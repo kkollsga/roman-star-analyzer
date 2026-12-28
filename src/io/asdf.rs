@@ -228,11 +228,47 @@ fn read_block_payload(file: &mut File, blk: &AsdfBlockInfo) -> io::Result<Vec<u8
             dec.read_to_end(&mut out)?;
             Ok(out)
         }
+        "lz4" => decompress_asdf_lz4(&compressed, blk.data_size as usize),
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("Unsupported ASDF block compression '{other}'"),
         )),
     }
+}
+
+/// Decompresses ASDF `lz4` blocks (sequence of `[4-byte BE chunk_len][4-byte LE orig_len][lz4 block]`).
+fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_size);
+    let mut pos = 0usize;
+
+    while pos < input.len() {
+        if pos + 4 > input.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Truncated ASDF lz4 chunk header",
+            ));
+        }
+        let chunk_len = u32::from_be_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if chunk_len < 4 || pos + chunk_len > input.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid ASDF lz4 chunk length {chunk_len} at offset {pos}"),
+            ));
+        }
+        let orig_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+        let payload = &input[pos + 4..pos + chunk_len];
+        let decoded = lz4_flex::block::decompress(payload, orig_len).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("LZ4 block decompression failed: {e}"),
+            )
+        })?;
+        out.extend_from_slice(&decoded);
+        pos += chunk_len;
+    }
+
+    Ok(out)
 }
 
 fn parse_yaml_summary(
@@ -258,13 +294,19 @@ fn parse_yaml_summary(
                 }
             }
         }
-        if filter.is_none() && trimmed.starts_with("optical_element:") {
-            let val = trimmed["optical_element:".len()..]
-                .trim()
-                .trim_matches('\'')
-                .trim_matches('"');
-            if !val.is_empty() {
-                filter = Some(val.to_string());
+        if filter.is_none() {
+            if let Some(idx) = trimmed.find("optical_element:") {
+                let after = trimmed[idx + "optical_element:".len()..].trim();
+                let val = after
+                    .split([',', '}'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"');
+                if !val.is_empty() && !val.starts_with('[') {
+                    filter = Some(val.to_string());
+                }
             }
         }
 
