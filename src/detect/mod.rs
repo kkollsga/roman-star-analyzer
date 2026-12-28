@@ -2,9 +2,14 @@ pub mod background;
 pub mod peaks;
 pub mod photometry;
 pub mod psf;
+pub mod psf_photometry;
 
 use crate::config::{Preset, TileBounds};
-use crate::stats::{LinearStar, TileResult};
+use crate::io::asdf::AsdfWcs;
+use crate::stats::{TileResult, WorkerAgg};
+pub use psf_photometry::{
+    detect_and_measure_linear, run_completeness_test, LinearDetectConfig, LinearDetectionOutput,
+};
 
 pub const MAX_CANDIDATES: usize = 8192;
 
@@ -72,15 +77,14 @@ impl Scratch {
     }
 }
 
-/// Detects, filters, and color-classifies stars inside an 8-bit RGB tile.
-///
-/// Produces bit-for-bit deterministic counts, spectral bins, and checksums
-/// matching the verified Roman Milky Way Core census.
-pub fn detect_stars_rgb(
+/// Detects, filters, and color-classifies stars inside an 8-bit RGB tile,
+/// optionally accumulating luminosity & 2D Color–Magnitude histograms into `agg`.
+pub fn detect_stars_rgb_with_analytics(
     rgb: &[u8],
     bounds: TileBounds,
     preset: Preset,
     sc: &mut Scratch,
+    agg: Option<&mut WorkerAgg>,
 ) -> TileResult {
     let TileBounds {
         w,
@@ -187,17 +191,29 @@ pub fn detect_stars_rgb(
         &sc.candidates,
         &mut sc.claimed[..n_pixels],
         sc.generation,
+        agg,
     )
 }
 
-/// Detects stars and measures circular-aperture flux & SNR on a calibrated
-/// linear float32 science image (e.g., Roman WFI L2/L3 ASDF frames).
+/// Detects, filters, and color-classifies stars inside an 8-bit RGB tile.
+pub fn detect_stars_rgb(
+    rgb: &[u8],
+    bounds: TileBounds,
+    preset: Preset,
+    sc: &mut Scratch,
+) -> TileResult {
+    detect_stars_rgb_with_analytics(rgb, bounds, preset, sc, None)
+}
+
+/// Convenience wrapper for calibrated linear float32 star detection & PSF photometry.
 pub fn detect_stars_linear(
     flux: &[f32],
+    err: Option<&[f32]>,
+    weight: Option<&[f32]>,
+    wcs: Option<&AsdfWcs>,
     w: usize,
     h: usize,
-    k_sigma: f32,
-    ridge_ratio: f32,
-) -> (Vec<LinearStar>, usize) {
-    photometry::detect_stars_linear_impl(flux, w, h, k_sigma, ridge_ratio)
+    cfg: LinearDetectConfig,
+) -> LinearDetectionOutput {
+    detect_and_measure_linear(flux, err, weight, wcs, w, h, cfg)
 }

@@ -1,8 +1,9 @@
-use crate::stats::{LinearStar, TileResult};
+use crate::stats::{TileResult, WorkerAgg};
 
 /// Deterministic descending-strength non-maximum suppression (skipping radius-1
 /// writes because adjacent candidates cannot both pass the tie-broken 3×3 test)
-/// plus local 4-pixel-offset sky-subtracted RGB color classification.
+/// plus local 4-pixel-offset sky-subtracted RGB color classification and
+/// optional luminosity / 2D Color–Magnitude Diagram (CMD) histogram accumulation.
 #[allow(clippy::too_many_arguments)]
 pub fn nms_and_classify_rgb(
     rgb: &[u8],
@@ -13,6 +14,7 @@ pub fn nms_and_classify_rgb(
     candidates: &[u64],
     claimed: &mut [u8],
     generation: u8,
+    mut agg: Option<&mut WorkerAgg>,
 ) -> TileResult {
     let mut res = TileResult::default();
 
@@ -82,204 +84,37 @@ pub fn nms_and_classify_rgb(
         let db = (rgb[p_c + 2] as f32 - bg_b).max(0.0);
         let sum_rgb = dr + dg + db;
 
-        if sum_rgb > 3.0 {
-            let diff_rb = (dr - db) / sum_rgb;
-            if diff_rb < -0.07 {
+        let diff_rb = if sum_rgb > 3.0 {
+            let ci = (dr - db) / sum_rgb;
+            if ci < -0.07 {
                 res.blue += 1;
-            } else if diff_rb > 0.22 {
+            } else if ci > 0.22 {
                 res.red += 1;
-            } else if diff_rb > 0.075 {
+            } else if ci > 0.075 {
                 res.warm += 1;
             } else {
                 res.white += 1;
             }
+            ci
         } else {
             res.white += 1;
+            0.0
+        };
+
+        if let Some(a) = agg.as_deref_mut() {
+            let l_bin = ((s_val.clamp(0.0, 255.9) as usize) >> 4).min(15);
+            a.peak_luminance_hist[l_bin] += 1;
+
+            // Map color index [-0.6, +0.6] into 12 bins (and 8 bins for the 8x8 CMD grid).
+            let norm_c = ((diff_rb + 0.6) / 1.2).clamp(0.0, 0.9999);
+            let c12 = (norm_c * 12.0) as usize;
+            a.color_index_hist[c12] += 1;
+
+            let b8 = (l_bin >> 1).min(7);
+            let c8 = (norm_c * 8.0) as usize;
+            a.cmd_grid_8x8[b8][c8] += 1;
         }
     }
 
     res
-}
-
-/// Linear float32 star detector & circular-aperture photometer for calibrated
-/// Roman WFI L2/L3 ASDF science frames.
-///
-/// Handles NaN / Inf masked pixels cleanly, estimates local sky background in
-/// 64×64 cells via median + negative-half MAD sigma, finds 3×3 local peaks
-/// above `k_sigma * sigma`, rejects 4-axis cosmic-ray/diffraction ridges,
-/// and integrates background-subtracted flux inside an `r = 3 px` aperture.
-pub fn detect_stars_linear_impl(
-    flux: &[f32],
-    w: usize,
-    h: usize,
-    k_sigma: f32,
-    ridge_ratio: f32,
-) -> (Vec<LinearStar>, usize) {
-    if w < 7 || h < 7 || flux.len() < w * h {
-        return (Vec::new(), 0);
-    }
-
-    let n = w * h;
-    let mut valid_pixels = 0usize;
-    let mut clean = vec![0.0f32; n];
-    let mut valid = vec![0u8; n];
-    for i in 0..n {
-        let v = flux[i];
-        if v.is_finite() {
-            clean[i] = v;
-            valid[i] = 1;
-            valid_pixels += 1;
-        }
-    }
-    if valid_pixels < 64 {
-        return (Vec::new(), valid_pixels);
-    }
-
-    // 3x3 matched-filter smoothing on valid pixels.
-    let mut smooth = vec![0.0f32; n];
-    for y in 1..h - 1 {
-        let row = y * w;
-        for x in 1..w - 1 {
-            let idx = row + x;
-            if valid[idx] == 0 {
-                continue;
-            }
-            let s = (clean[idx - w - 1] + 2.0 * clean[idx - w] + clean[idx - w + 1]
-                + 2.0 * clean[idx - 1] + 4.0 * clean[idx] + 2.0 * clean[idx + 1]
-                + clean[idx + w - 1] + 2.0 * clean[idx + w] + clean[idx + w + 1])
-                * 0.0625;
-            smooth[idx] = s;
-        }
-    }
-
-    // Cell-wise sky background (median) & robust noise floor (negative-half MAD -> sigma).
-    let grid_cols = w.div_ceil(64);
-    let grid_rows = h.div_ceil(64);
-    let mut cell_bg = vec![0.0f32; grid_cols * grid_rows];
-    let mut cell_sigma = vec![0.0f32; grid_cols * grid_rows];
-    let mut scratch_vals = Vec::with_capacity(4096);
-
-    for gy in 0..grid_rows {
-        let cy0 = gy * 64;
-        let cy1 = (cy0 + 64).min(h);
-        for gx in 0..grid_cols {
-            let cx0 = gx * 64;
-            let cx1 = (cx0 + 64).min(w);
-            scratch_vals.clear();
-            for y in cy0..cy1 {
-                let off = y * w;
-                for x in cx0..cx1 {
-                    if valid[off + x] != 0 {
-                        scratch_vals.push(smooth[off + x]);
-                    }
-                }
-            }
-            let cidx = gy * grid_cols + gx;
-            if scratch_vals.len() < 16 {
-                cell_bg[cidx] = 0.0;
-                cell_sigma[cidx] = f32::INFINITY;
-                continue;
-            }
-            let mid = scratch_vals.len() / 2;
-            let (_, median_ref, _) =
-                scratch_vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            let bg = *median_ref;
-            cell_bg[cidx] = bg;
-
-            let mut neg_sq = 0.0f64;
-            let mut neg_cnt = 0usize;
-            for &v in &scratch_vals {
-                let d = v - bg;
-                if d < 0.0 {
-                    neg_sq += (d as f64) * (d as f64);
-                    neg_cnt += 1;
-                }
-            }
-            let sigma = if neg_cnt >= 8 {
-                (neg_sq / neg_cnt as f64).sqrt() as f32
-            } else {
-                f32::INFINITY
-            };
-            cell_sigma[cidx] = sigma.max(1e-7);
-        }
-    }
-
-    let mut stars = Vec::new();
-    for y in 3..h - 3 {
-        let row = y * w;
-        let gy = y >> 6;
-        for x in 3..w - 3 {
-            let idx = row + x;
-            if valid[idx] == 0 {
-                continue;
-            }
-            let cidx = gy * grid_cols + (x >> 6);
-            let sigma = cell_sigma[cidx];
-            if !sigma.is_finite() {
-                continue;
-            }
-            let bg = cell_bg[cidx];
-            let v = smooth[idx];
-            let net = v - bg;
-            if net < k_sigma * sigma {
-                continue;
-            }
-
-            // Tie-broken 3x3 local maximum.
-            if v <= smooth[idx - w - 1]
-                || v <= smooth[idx - w]
-                || v <= smooth[idx - w + 1]
-                || v <= smooth[idx - 1]
-                || v < smooth[idx + 1]
-                || v < smooth[idx + w - 1]
-                || v < smooth[idx + w]
-                || v < smooth[idx + w + 1]
-            {
-                continue;
-            }
-
-            // 4-axis ridge/spike rejection at +/- 2 px.
-            let d_h = v - 0.5 * (smooth[idx - 2] + smooth[idx + 2]);
-            let d_v = v - 0.5 * (smooth[idx - 2 * w] + smooth[idx + 2 * w]);
-            let d_1 = v - 0.5 * (smooth[idx - 2 * w - 2] + smooth[idx + 2 * w + 2]);
-            let d_2 = v - 0.5 * (smooth[idx - 2 * w + 2] + smooth[idx + 2 * w - 2]);
-            let max_drop = d_h.max(d_v).max(d_1).max(d_2);
-            if max_drop <= 0.0 {
-                continue;
-            }
-            let mut drops = [d_h, d_v, d_1, d_2];
-            drops.sort_by(|a, b| a.total_cmp(b));
-            if drops[1] < max_drop * ridge_ratio {
-                continue;
-            }
-
-            // Circular aperture photometry (r = 3 px) on unsmoothed linear flux.
-            let mut ap_flux = 0.0f32;
-            for dy in -3isize..=3 {
-                let sy = (y as isize + dy) as usize;
-                let s_row = sy * w;
-                for dx in -3isize..=3 {
-                    if dx * dx + dy * dy <= 9 {
-                        let sx = (x as isize + dx) as usize;
-                        if valid[s_row + sx] != 0 {
-                            ap_flux += clean[s_row + sx] - bg;
-                        }
-                    }
-                }
-            }
-
-            stars.push(LinearStar {
-                x,
-                y,
-                peak_flux: clean[idx],
-                background: bg,
-                net_flux: net,
-                snr: net / sigma,
-                aperture_flux: ap_flux,
-            });
-        }
-    }
-
-    stars.sort_unstable_by(|a, b| b.snr.total_cmp(&a.snr));
-    (stars, valid_pixels)
 }

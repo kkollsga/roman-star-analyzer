@@ -25,21 +25,67 @@ pub struct AsdfNdarrayMeta {
     pub shape: Vec<usize>,
 }
 
+/// Standard TAN (gnomonic) imaging WCS parsed from Roman ASDF `fitswcs_imaging`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AsdfWcs {
+    pub crpix: [f64; 2],
+    pub crval: [f64; 2],
+    pub cdelt: [f64; 2],
+    pub pc: [[f64; 2]; 2],
+}
+
+impl AsdfWcs {
+    /// Converts 0-indexed pixel coordinates `(x, y)` into `(ra_deg, dec_deg)` via TAN gnomonic projection.
+    pub fn pixel_to_sky(&self, x: f64, y: f64) -> (f64, f64) {
+        let dx = x - self.crpix[0];
+        let dy = y - self.crpix[1];
+        let xi_deg = (self.pc[0][0] * dx + self.pc[0][1] * dy) * self.cdelt[0];
+        let eta_deg = (self.pc[1][0] * dx + self.pc[1][1] * dy) * self.cdelt[1];
+
+        let xi = xi_deg.to_radians();
+        let eta = eta_deg.to_radians();
+        let ra0 = self.crval[0].to_radians();
+        let dec0 = self.crval[1].to_radians();
+
+        let denom = dec0.cos() - eta * dec0.sin();
+        let ra = ra0 + xi.atan2(denom);
+        let dec = ((dec0.sin() + eta * dec0.cos()) * (ra - ra0).cos()).atan2(denom);
+
+        let mut ra_deg = ra.to_degrees() % 360.0;
+        if ra_deg < 0.0 {
+            ra_deg += 360.0;
+        }
+        (ra_deg, dec.to_degrees())
+    }
+
+    /// Solid angle of one pixel in steradians (used to convert `MJy/sr` pixel sums into Janskys).
+    pub fn pixel_area_sr(&self) -> f64 {
+        let det = (self.pc[0][0] * self.pc[1][1] - self.pc[0][1] * self.pc[1][0]).abs();
+        let det = if det > 0.0 { det } else { 1.0 };
+        (self.cdelt[0].abs().to_radians()) * (self.cdelt[1].abs().to_radians()) * det
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AsdfMetadata {
     pub asdf_version: String,
     pub filter: Option<String>,
     pub model_tag: Option<String>,
+    pub wcs: Option<AsdfWcs>,
     pub arrays: Vec<AsdfNdarrayMeta>,
     pub blocks: Vec<AsdfBlockInfo>,
 }
 
-/// Decoded 2D linear-flux science array loaded from a Roman Space Telescope ASDF file.
+/// Decoded 2D linear-flux science array + optional `err` & `weight` planes + WCS
+/// loaded from a Roman Space Telescope ASDF file.
 pub struct AsdfScienceImage {
     pub width: usize,
     pub height: usize,
     pub filter: Option<String>,
+    pub wcs: Option<AsdfWcs>,
     pub data: Vec<f32>,
+    pub err: Option<Vec<f32>>,
+    pub weight: Option<Vec<f32>>,
 }
 
 /// Inspects an ASDF file's YAML tree and binary block table without loading
@@ -48,23 +94,25 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
     let mut file = File::open(path)?;
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
-    let (asdf_version, filter, model_tag, arrays) = parse_yaml_summary(&yaml_text);
+    let (asdf_version, filter, model_tag, wcs, arrays) = parse_yaml_summary(&yaml_text);
 
     Ok(AsdfMetadata {
         asdf_version,
         filter,
         model_tag,
+        wcs,
         arrays,
         blocks,
     })
 }
 
-/// Loads the primary 2D `float32` science `data` plane from a Roman L2/L3 ASDF file.
+/// Loads the primary 2D `float32` science `data` plane (plus `err`, `weight`, and `wcs`
+/// when present) from a Roman L2/L3 ASDF file.
 pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
     let mut file = File::open(path)?;
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
-    let (_ver, filter, _tag, arrays) = parse_yaml_summary(&yaml_text);
+    let (_ver, filter, _tag, wcs, arrays) = parse_yaml_summary(&yaml_text);
 
     // Prefer top-level `data` 2D float32 ndarray; fallback to first 2D float32 array.
     let target = arrays
@@ -82,18 +130,47 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
             )
         })?;
 
-    let blk = blocks.get(target.source_block).ok_or_else(|| {
+    let height = target.shape[0];
+    let width = target.shape[1];
+    let data = decode_f32_plane(&mut file, &blocks, target, width, height)?;
+
+    let err = arrays
+        .iter()
+        .find(|a| a.name == "err" && a.shape == [height, width] && a.datatype == "float32")
+        .and_then(|meta| decode_f32_plane(&mut file, &blocks, meta, width, height).ok());
+
+    let weight = arrays
+        .iter()
+        .find(|a| a.name == "weight" && a.shape == [height, width] && a.datatype == "float32")
+        .and_then(|meta| decode_f32_plane(&mut file, &blocks, meta, width, height).ok());
+
+    Ok(AsdfScienceImage {
+        width,
+        height,
+        filter,
+        wcs,
+        data,
+        err,
+        weight,
+    })
+}
+
+fn decode_f32_plane(
+    file: &mut File,
+    blocks: &[AsdfBlockInfo],
+    meta: &AsdfNdarrayMeta,
+    width: usize,
+    height: usize,
+) -> io::Result<Vec<f32>> {
+    let blk = blocks.get(meta.source_block).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Referenced ASDF block {} out of range", target.source_block),
+            format!("Referenced ASDF block {} out of range", meta.source_block),
         )
     })?;
 
-    let height = target.shape[0];
-    let width = target.shape[1];
     let expected_bytes = width * height * 4;
-
-    let raw_bytes = read_block_payload(&mut file, blk)?;
+    let raw_bytes = read_block_payload(file, blk)?;
     if raw_bytes.len() < expected_bytes {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -106,23 +183,17 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         ));
     }
 
-    let big_endian = target.byteorder == "big";
-    let mut data = Vec::with_capacity(width * height);
+    let big_endian = meta.byteorder == "big";
+    let mut out = Vec::with_capacity(width * height);
     for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
         let val = if big_endian {
             f32::from_be_bytes(arr)
         } else {
             f32::from_le_bytes(arr)
         };
-        data.push(val);
+        out.push(val);
     }
-
-    Ok(AsdfScienceImage {
-        width,
-        height,
-        filter,
-        data,
-    })
+    Ok(out)
 }
 
 fn read_asdf_header(file: &mut File) -> io::Result<(String, u64)> {
@@ -273,10 +344,17 @@ fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>
 
 fn parse_yaml_summary(
     yaml: &str,
-) -> (String, Option<String>, Option<String>, Vec<AsdfNdarrayMeta>) {
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<AsdfWcs>,
+    Vec<AsdfNdarrayMeta>,
+) {
     let mut asdf_version = String::new();
     let mut filter = None;
     let mut model_tag = None;
+    let mut wcs = None;
     let mut arrays = Vec::new();
 
     let lines: Vec<&str> = yaml.lines().collect();
@@ -308,6 +386,10 @@ fn parse_yaml_summary(
                     filter = Some(val.to_string());
                 }
             }
+        }
+
+        if wcs.is_none() && trimmed.contains("fitswcs_imaging-") {
+            wcs = parse_fitswcs_block(&lines[i + 1..]);
         }
 
         if trimmed.contains("!core/ndarray-") {
@@ -361,7 +443,55 @@ fn parse_yaml_summary(
         }
     }
 
-    (asdf_version, filter, model_tag, arrays)
+    (asdf_version, filter, model_tag, wcs, arrays)
+}
+
+fn parse_f64_pair(s: &str) -> Option<[f64; 2]> {
+    let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut vals = inner.split(',').filter_map(|v| v.trim().parse::<f64>().ok());
+    Some([vals.next()?, vals.next()?])
+}
+
+fn parse_fitswcs_block(lines: &[&str]) -> Option<AsdfWcs> {
+    let mut cdelt: Option<[f64; 2]> = None;
+    let mut crpix: Option<[f64; 2]> = None;
+    let mut crval: Option<[f64; 2]> = None;
+    let mut pc = [[1.0f64, 0.0], [0.0, 1.0]];
+
+    let mut i = 0usize;
+    let max_scan = lines.len().min(45);
+    while i < max_scan {
+        let t = lines[i].trim();
+        if t.starts_with("cdelt:") && i + 1 < max_scan {
+            if let Some(rest) = lines[i + 1].trim().strip_prefix("data:") {
+                cdelt = parse_f64_pair(rest);
+            }
+        } else if t.starts_with("crpix:") && i + 1 < max_scan {
+            if let Some(rest) = lines[i + 1].trim().strip_prefix("data:") {
+                crpix = parse_f64_pair(rest);
+            }
+        } else if t.starts_with("crval:") && i + 1 < max_scan {
+            if let Some(rest) = lines[i + 1].trim().strip_prefix("data:") {
+                crval = parse_f64_pair(rest);
+            }
+        } else if t.starts_with("pc:") && i + 3 < max_scan {
+            if let Some(r0) = lines[i + 2].trim().strip_prefix("- ") {
+                if let Some(r1) = lines[i + 3].trim().strip_prefix("- ") {
+                    if let (Some(p0), Some(p1)) = (parse_f64_pair(r0), parse_f64_pair(r1)) {
+                        pc = [p0, p1];
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Some(AsdfWcs {
+        crpix: crpix?,
+        crval: crval?,
+        cdelt: cdelt?,
+        pc,
+    })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

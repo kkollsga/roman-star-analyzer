@@ -4,10 +4,10 @@ pub mod io;
 pub mod stats;
 
 use config::{MosaicGeometry, Preset, TileBounds};
-use detect::{detect_stars_rgb, Scratch};
+use detect::{detect_stars_rgb, detect_stars_rgb_with_analytics, Scratch};
 use io::jpeg::TjDecompressor;
 use io::tiles::{list_available_tiles, TileCoord, TileReader};
-use stats::{RunSummary, TileRecord, WorkerAgg};
+use stats::{MosaicAnalytics, RunSummary, TileRecord, WorkerAgg};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
@@ -26,6 +26,7 @@ pub fn run_tile_mosaic(
     threads: usize,
     limit: usize,
     collect_records: bool,
+    collect_analytics: bool,
 ) -> std::io::Result<(RunSummary, Vec<TileRecord>)> {
     let geom = MosaicGeometry::load_near(dir);
     let tiles = list_available_tiles(dir, &geom, limit);
@@ -64,12 +65,22 @@ pub fn run_tile_mosaic(
                             if let Ok(jpg) = reader.read(tc) {
                                 if let Some((w, h)) = dec.decode_rgb(jpg, &mut rgb_buf) {
                                     let bounds = TileBounds::from_tile(tc.col, tc.row, w, h, &geom);
-                                    let res = detect_stars_rgb(
-                                        &rgb_buf[..w * h * 3],
-                                        bounds,
-                                        preset,
-                                        &mut scratch,
-                                    );
+                                    let res = if collect_analytics {
+                                        detect_stars_rgb_with_analytics(
+                                            &rgb_buf[..w * h * 3],
+                                            bounds,
+                                            preset,
+                                            &mut scratch,
+                                            Some(&mut agg),
+                                        )
+                                    } else {
+                                        detect_stars_rgb(
+                                            &rgb_buf[..w * h * 3],
+                                            bounds,
+                                            preset,
+                                            &mut scratch,
+                                        )
+                                    };
                                     agg.tiles_processed += 1;
                                     agg.total_stars += res.count;
                                     agg.total_bright += res.bright;
@@ -80,7 +91,7 @@ pub fn run_tile_mosaic(
                                     agg.peak_tile = agg.peak_tile.max(res.count);
                                     agg.checksum +=
                                         res.count as u128 * (tc.row * cols + tc.col + 1) as u128;
-                                    if collect_records {
+                                    if collect_records || collect_analytics {
                                         agg.records.push(TileRecord {
                                             col: tc.col,
                                             row: tc.row,
@@ -110,6 +121,11 @@ pub fn run_tile_mosaic(
     });
 
     let records = std::mem::take(&mut total.records);
+    let analytics = if collect_analytics {
+        Some(build_mosaic_analytics(&total, &records))
+    } else {
+        None
+    };
     let summary = build_summary(
         "e2e",
         &geom.id,
@@ -118,8 +134,9 @@ pub fn run_tile_mosaic(
         tiles.len(),
         elapsed_secs,
         &total,
+        analytics,
     );
-    Ok((summary, records))
+    Ok((summary, if collect_records { records } else { Vec::new() }))
 }
 
 struct DecodedTile {
@@ -212,6 +229,7 @@ pub fn run_kernel_benchmark(
         tiles.len(),
         elapsed_secs,
         &total,
+        None,
     ))
 }
 
@@ -270,6 +288,52 @@ fn decode_tiles_parallel(
     ordered.into_iter().map(|(_, dt)| dt).collect()
 }
 
+fn build_mosaic_analytics(total: &WorkerAgg, records: &[TileRecord]) -> MosaicAnalytics {
+    let mut empty_tiles = 0u64;
+    let mut non_empty: Vec<u64> = Vec::with_capacity(records.len());
+    let mut top: Vec<(usize, usize, u64)> = Vec::new();
+
+    for r in records {
+        if r.count == 0 {
+            empty_tiles += 1;
+        } else {
+            non_empty.push(r.count);
+            if top.len() < 10 {
+                top.push((r.col, r.row, r.count));
+                if top.len() == 10 {
+                    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                }
+            } else if r.count > top[9].2 {
+                top[9] = (r.col, r.row, r.count);
+                top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+            }
+        }
+    }
+    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+    non_empty.sort_unstable();
+
+    let pct = |p: usize| -> u64 {
+        if non_empty.is_empty() {
+            0
+        } else {
+            let idx = (non_empty.len() - 1) * p / 100;
+            non_empty[idx]
+        }
+    };
+
+    MosaicAnalytics {
+        peak_luminance_hist: total.peak_luminance_hist,
+        color_index_hist: total.color_index_hist,
+        cmd_grid_8x8: total.cmd_grid_8x8,
+        empty_tiles,
+        non_empty_median_per_tile: pct(50),
+        non_empty_p90_per_tile: pct(90),
+        non_empty_p99_per_tile: pct(99),
+        top_dense_tiles: top,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_summary(
     mode: &str,
     mosaic: &str,
@@ -278,6 +342,7 @@ fn build_summary(
     unique_tiles: usize,
     elapsed_secs: f64,
     total: &WorkerAgg,
+    analytics: Option<MosaicAnalytics>,
 ) -> RunSummary {
     let elapsed_ms = (elapsed_secs * 1000.0 * 100.0).round() / 100.0;
     let tiles_per_sec = if elapsed_secs > 0.0 {
@@ -307,5 +372,6 @@ fn build_summary(
         peak_tile: total.peak_tile,
         colors: [total.blue, total.white, total.warm, total.red],
         checksum: total.checksum.to_string(),
+        analytics,
     }
 }

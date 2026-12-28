@@ -27,6 +27,27 @@ pub struct TileRecord {
     pub red: u64,
 }
 
+/// Rich scientific analytics aggregated across a DeepZoom mosaic scan:
+/// luminosity histogram, 2D Color–Magnitude Diagram (CMD) grid, and density stats.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MosaicAnalytics {
+    /// Star counts binned by smoothed peak luminance `[0..16, 16..32, ..., 240..256]` (16 bins).
+    pub peak_luminance_hist: [u64; 16],
+    /// Star counts binned by color index `(dR - dB) / (dR + dG + dB)` across 12 bins in `[-0.6, +0.6]`.
+    pub color_index_hist: [u64; 12],
+    /// 2D Color–Magnitude Diagram grid: `8` brightness bins × `8` color-index bins.
+    pub cmd_grid_8x8: [[u64; 8]; 8],
+    /// Count of empty/dark border tiles (0 stars detected).
+    pub empty_tiles: u64,
+    /// Median, p90, and p99 star counts among non-empty tiles.
+    pub non_empty_median_per_tile: u64,
+    pub non_empty_p90_per_tile: u64,
+    pub non_empty_p99_per_tile: u64,
+    /// Top 10 densest tiles `(col, row, count)`.
+    pub top_dense_tiles: Vec<(usize, usize, u64)>,
+}
+
 /// Aggregated statistics across a mosaic or benchmark run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,18 +68,57 @@ pub struct RunSummary {
     pub peak_tile: u64,
     pub colors: [u64; 4],
     pub checksum: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<MosaicAnalytics>,
 }
 
-/// Single detected star in linear float32 science frames (ASDF).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// Single detected star in linear float32 science frames (Roman L2/L3 ASDF).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LinearStar {
-    pub x: usize,
-    pub y: usize,
+    pub x: f64,
+    pub y: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ra_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dec_deg: Option<f64>,
     pub peak_flux: f32,
     pub background: f32,
     pub net_flux: f32,
     pub snr: f32,
     pub aperture_flux: f32,
+    pub psf_flux: f32,
+    pub flux_err: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ab_mag: Option<f32>,
+    pub fwhm_px: f32,
+    pub sharpness: f32,
+    pub roundness: f32,
+    pub psf_chi2: f32,
+    pub detection_pass: u8,
+    pub is_blended: bool,
+    pub is_extended: bool,
+}
+
+/// Magnitude bin in a luminosity function or completeness test.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagBin {
+    pub mag_min: f32,
+    pub mag_max: f32,
+    pub count: usize,
+}
+
+/// Artificial-star completeness bin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletenessBin {
+    pub ab_mag: f32,
+    pub injected: usize,
+    pub recovered: usize,
+    pub completeness_pct: f64,
+    pub median_pos_err_px: f64,
+    pub median_mag_err: f64,
 }
 
 /// Summary report for a linear float32 science frame (Roman L2/L3 ASDF).
@@ -69,13 +129,25 @@ pub struct LinearFrameSummary {
     pub width: usize,
     pub height: usize,
     pub filter: Option<String>,
+    pub has_err_plane: bool,
+    pub has_weight_plane: bool,
+    pub has_wcs: bool,
     pub k_sigma: f32,
+    pub deblend_passes: usize,
     pub elapsed_ms: f64,
     pub valid_pixels: usize,
+    pub psf_stars_used: usize,
+    pub psf_fwhm_px: f32,
     pub total_stars: usize,
+    pub pass1_stars: usize,
+    pub deblended_pass2_stars: usize,
+    pub extended_sources: usize,
     pub median_snr: f32,
     pub max_snr: f32,
+    pub median_ab_mag: Option<f32>,
+    pub brightest_ab_mag: Option<f32>,
     pub total_aperture_flux: f64,
+    pub luminosity_function: Vec<MagBin>,
 }
 
 /// Accumulator used inside each worker thread before final reduction.
@@ -91,6 +163,9 @@ pub struct WorkerAgg {
     pub peak_tile: u64,
     pub checksum: u128,
     pub records: Vec<TileRecord>,
+    pub peak_luminance_hist: [u64; 16],
+    pub color_index_hist: [u64; 12],
+    pub cmd_grid_8x8: [[u64; 8]; 8],
 }
 
 impl WorkerAgg {
@@ -106,6 +181,17 @@ impl WorkerAgg {
         self.checksum += other.checksum;
         if !other.records.is_empty() {
             self.records.extend(other.records);
+        }
+        for i in 0..16 {
+            self.peak_luminance_hist[i] += other.peak_luminance_hist[i];
+        }
+        for i in 0..12 {
+            self.color_index_hist[i] += other.color_index_hist[i];
+        }
+        for b in 0..8 {
+            for c in 0..8 {
+                self.cmd_grid_8x8[b][c] += other.cmd_grid_8x8[b][c];
+            }
         }
     }
 }
@@ -128,12 +214,33 @@ pub fn write_tiles_csv(path: &Path, records: &mut [TileRecord]) -> std::io::Resu
 pub fn write_linear_stars_csv(path: &Path, stars: &[LinearStar]) -> std::io::Result<()> {
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
-    writeln!(w, "x,y,peak_flux,background,net_flux,snr,aperture_flux")?;
+    writeln!(
+        w,
+        "x,y,ra_deg,dec_deg,peak_flux,background,net_flux,snr,aperture_flux,psf_flux,flux_err,ab_mag,fwhm_px,sharpness,roundness,psf_chi2,pass,is_blended,is_extended"
+    )?;
     for s in stars {
         writeln!(
             w,
-            "{},{},{:.6},{:.6},{:.6},{:.3},{:.6}",
-            s.x, s.y, s.peak_flux, s.background, s.net_flux, s.snr, s.aperture_flux
+            "{:.3},{:.3},{},{},{:.6},{:.6},{:.6},{:.3},{:.6},{:.6},{:.6},{},{:.2},{:.3},{:.3},{:.3},{},{},{}",
+            s.x,
+            s.y,
+            s.ra_deg.map(|v| format!("{v:.7}")).unwrap_or_default(),
+            s.dec_deg.map(|v| format!("{v:.7}")).unwrap_or_default(),
+            s.peak_flux,
+            s.background,
+            s.net_flux,
+            s.snr,
+            s.aperture_flux,
+            s.psf_flux,
+            s.flux_err,
+            s.ab_mag.map(|v| format!("{v:.3}")).unwrap_or_default(),
+            s.fwhm_px,
+            s.sharpness,
+            s.roundness,
+            s.psf_chi2,
+            s.detection_pass,
+            s.is_blended,
+            s.is_extended
         )?;
     }
     w.flush()
