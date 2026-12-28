@@ -6,6 +6,7 @@ use roman_star_analyzer::detect::{
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
 use roman_star_analyzer::stats::{write_linear_stars_csv, write_tiles_csv, LinearFrameSummary};
+use roman_star_analyzer::timeseries::ingest_l2_series;
 use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -145,6 +146,26 @@ enum Commands {
         /// Artificial stars injected per magnitude bin
         #[arg(long, default_value_t = 250)]
         stars_per_bin: usize,
+    },
+
+    /// Stream Roman L2 `.asdf` exposures (S3 URLs or local files), extract forced PSF light curves,
+    /// discard raw files, and save self-contained Candidate Proof Packets
+    IngestL2 {
+        /// Output directory for `run_summary.json`, `lightcurves.csv`, and `proof_packets.json`
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Maximum number of top variable/transit/lens Proof Packets to save
+        #[arg(long, default_value_t = 12)]
+        top_candidates: usize,
+
+        /// Keep downloaded raw `.asdf` files instead of discarding after extraction
+        #[arg(long, default_value_t = false)]
+        keep_raw: bool,
+
+        /// List of S3 URLs or local `.asdf` paths in chronological order
+        #[arg(required = true)]
+        sources: Vec<String>,
     },
 }
 
@@ -492,6 +513,20 @@ fn main() {
                 stars_per_bin.max(10),
             );
             println!("{}", serde_json::to_string_pretty(&bins).unwrap());
+        }
+
+        Commands::IngestL2 {
+            out,
+            top_candidates,
+            keep_raw,
+            sources,
+        } => {
+            let (summary, _packets) = ingest_l2_series(&sources, &out, top_candidates, keep_raw)
+                .unwrap_or_else(|e| {
+                    eprintln!("L2 ingest failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
     }
 }

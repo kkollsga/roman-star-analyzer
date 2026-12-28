@@ -71,21 +71,28 @@ pub struct AsdfMetadata {
     pub asdf_version: String,
     pub filter: Option<String>,
     pub model_tag: Option<String>,
+    pub start_time: Option<String>,
+    pub ra_v1: Option<f64>,
+    pub dec_v1: Option<f64>,
     pub wcs: Option<AsdfWcs>,
     pub arrays: Vec<AsdfNdarrayMeta>,
     pub blocks: Vec<AsdfBlockInfo>,
 }
 
-/// Decoded 2D linear-flux science array + optional `err` & `weight` planes + WCS
-/// loaded from a Roman Space Telescope ASDF file.
+/// Decoded 2D linear-flux science array + optional `err`, `weight`, `dq` planes + WCS
+/// loaded from a Roman Space Telescope L2/L3 ASDF file.
 pub struct AsdfScienceImage {
     pub width: usize,
     pub height: usize,
     pub filter: Option<String>,
+    pub start_time: Option<String>,
+    pub ra_v1: Option<f64>,
+    pub dec_v1: Option<f64>,
     pub wcs: Option<AsdfWcs>,
     pub data: Vec<f32>,
     pub err: Option<Vec<f32>>,
     pub weight: Option<Vec<f32>>,
+    pub dq: Option<Vec<u32>>,
 }
 
 /// Inspects an ASDF file's YAML tree and binary block table without loading
@@ -94,32 +101,37 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
     let mut file = File::open(path)?;
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
-    let (asdf_version, filter, model_tag, wcs, arrays) = parse_yaml_summary(&yaml_text);
+    let parsed = parse_yaml_summary(&yaml_text);
 
     Ok(AsdfMetadata {
-        asdf_version,
-        filter,
-        model_tag,
-        wcs,
-        arrays,
+        asdf_version: parsed.asdf_version,
+        filter: parsed.filter,
+        model_tag: parsed.model_tag,
+        start_time: parsed.start_time,
+        ra_v1: parsed.ra_v1,
+        dec_v1: parsed.dec_v1,
+        wcs: parsed.wcs,
+        arrays: parsed.arrays,
         blocks,
     })
 }
 
-/// Loads the primary 2D `float32` science `data` plane (plus `err`, `weight`, and `wcs`
-/// when present) from a Roman L2/L3 ASDF file.
+/// Loads the primary 2D `float32` science `data` plane (plus `err` in float32/float16,
+/// `weight`, `dq`, `start_time`, and `wcs` when present) from a Roman L2/L3 ASDF file.
 pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
     let mut file = File::open(path)?;
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
-    let (_ver, filter, _tag, wcs, arrays) = parse_yaml_summary(&yaml_text);
+    let parsed = parse_yaml_summary(&yaml_text);
 
     // Prefer top-level `data` 2D float32 ndarray; fallback to first 2D float32 array.
-    let target = arrays
+    let target = parsed
+        .arrays
         .iter()
         .find(|a| a.name == "data" && a.shape.len() == 2 && a.datatype == "float32")
         .or_else(|| {
-            arrays
+            parsed
+                .arrays
                 .iter()
                 .find(|a| a.shape.len() == 2 && a.datatype == "float32")
         })
@@ -132,30 +144,50 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
 
     let height = target.shape[0];
     let width = target.shape[1];
-    let data = decode_f32_plane(&mut file, &blocks, target, width, height)?;
+    let data = decode_float_plane(&mut file, &blocks, target, width, height)?;
 
-    let err = arrays
+    let err = parsed
+        .arrays
         .iter()
-        .find(|a| a.name == "err" && a.shape == [height, width] && a.datatype == "float32")
-        .and_then(|meta| decode_f32_plane(&mut file, &blocks, meta, width, height).ok());
+        .find(|a| {
+            a.name == "err"
+                && a.shape == [height, width]
+                && (a.datatype == "float32" || a.datatype == "float16")
+        })
+        .and_then(|meta| decode_float_plane(&mut file, &blocks, meta, width, height).ok());
 
-    let weight = arrays
+    let weight = parsed
+        .arrays
         .iter()
-        .find(|a| a.name == "weight" && a.shape == [height, width] && a.datatype == "float32")
-        .and_then(|meta| decode_f32_plane(&mut file, &blocks, meta, width, height).ok());
+        .find(|a| {
+            a.name == "weight"
+                && a.shape == [height, width]
+                && (a.datatype == "float32" || a.datatype == "float16")
+        })
+        .and_then(|meta| decode_float_plane(&mut file, &blocks, meta, width, height).ok());
+
+    let dq = parsed
+        .arrays
+        .iter()
+        .find(|a| a.name == "dq" && a.shape == [height, width] && a.datatype == "uint32")
+        .and_then(|meta| decode_u32_plane(&mut file, &blocks, meta, width, height).ok());
 
     Ok(AsdfScienceImage {
         width,
         height,
-        filter,
-        wcs,
+        filter: parsed.filter,
+        start_time: parsed.start_time,
+        ra_v1: parsed.ra_v1,
+        dec_v1: parsed.dec_v1,
+        wcs: parsed.wcs,
         data,
         err,
         weight,
+        dq,
     })
 }
 
-fn decode_f32_plane(
+fn decode_float_plane(
     file: &mut File,
     blocks: &[AsdfBlockInfo],
     meta: &AsdfNdarrayMeta,
@@ -169,7 +201,8 @@ fn decode_f32_plane(
         )
     })?;
 
-    let expected_bytes = width * height * 4;
+    let elem_bytes = if meta.datatype == "float16" { 2 } else { 4 };
+    let expected_bytes = width * height * elem_bytes;
     let raw_bytes = read_block_payload(file, blk)?;
     if raw_bytes.len() < expected_bytes {
         return Err(io::Error::new(
@@ -185,15 +218,89 @@ fn decode_f32_plane(
 
     let big_endian = meta.byteorder == "big";
     let mut out = Vec::with_capacity(width * height);
-    for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
-        let val = if big_endian {
-            f32::from_be_bytes(arr)
-        } else {
-            f32::from_le_bytes(arr)
-        };
-        out.push(val);
+    if elem_bytes == 2 {
+        for &arr in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
+            let bits = if big_endian {
+                u16::from_be_bytes(arr)
+            } else {
+                u16::from_le_bytes(arr)
+            };
+            out.push(f16_bits_to_f32(bits));
+        }
+    } else {
+        for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
+            let val = if big_endian {
+                f32::from_be_bytes(arr)
+            } else {
+                f32::from_le_bytes(arr)
+            };
+            out.push(val);
+        }
     }
     Ok(out)
+}
+
+fn decode_u32_plane(
+    file: &mut File,
+    blocks: &[AsdfBlockInfo],
+    meta: &AsdfNdarrayMeta,
+    width: usize,
+    height: usize,
+) -> io::Result<Vec<u32>> {
+    let blk = blocks.get(meta.source_block).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Referenced ASDF block {} out of range", meta.source_block),
+        )
+    })?;
+    let expected_bytes = width * height * 4;
+    let raw_bytes = read_block_payload(file, blk)?;
+    if raw_bytes.len() < expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated uint32 ASDF block",
+        ));
+    }
+    let big_endian = meta.byteorder == "big";
+    let mut out = Vec::with_capacity(width * height);
+    for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
+        out.push(if big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        });
+    }
+    Ok(out)
+}
+
+/// Converts IEEE-754 binary16 bits to `f32`.
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal half -> normal f32.
+        let mut m = mant;
+        let mut e = -14i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 31 {
+        let f_exp = 0xFFu32 << 23;
+        return f32::from_bits(sign | f_exp | (mant << 13));
+    }
+    let f_exp = (exp + 112) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
 }
 
 fn read_asdf_header(file: &mut File) -> io::Result<(String, u64)> {
@@ -342,18 +449,24 @@ fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>
     Ok(out)
 }
 
-fn parse_yaml_summary(
-    yaml: &str,
-) -> (
-    String,
-    Option<String>,
-    Option<String>,
-    Option<AsdfWcs>,
-    Vec<AsdfNdarrayMeta>,
-) {
+struct ParsedYaml {
+    asdf_version: String,
+    filter: Option<String>,
+    model_tag: Option<String>,
+    start_time: Option<String>,
+    ra_v1: Option<f64>,
+    dec_v1: Option<f64>,
+    wcs: Option<AsdfWcs>,
+    arrays: Vec<AsdfNdarrayMeta>,
+}
+
+fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut asdf_version = String::new();
     let mut filter = None;
     let mut model_tag = None;
+    let mut start_time = None;
+    let mut ra_v1 = None;
+    let mut dec_v1 = None;
     let mut wcs = None;
     let mut arrays = Vec::new();
 
@@ -371,6 +484,24 @@ fn parse_yaml_summary(
                     model_tag = Some(trimmed[start + 2..start + 2 + end].to_string());
                 }
             }
+        }
+        if start_time.is_none() && trimmed.starts_with("start_time:") {
+            let val = trimmed["start_time:".len()..].trim();
+            let iso = val
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches('\'')
+                .trim_matches('"');
+            if iso.contains('T') && iso.len() >= 19 {
+                start_time = Some(iso.to_string());
+            }
+        }
+        if ra_v1.is_none() && trimmed.starts_with("ra_v1:") {
+            ra_v1 = trimmed["ra_v1:".len()..].trim().parse::<f64>().ok();
+        }
+        if dec_v1.is_none() && trimmed.starts_with("dec_v1:") {
+            dec_v1 = trimmed["dec_v1:".len()..].trim().parse::<f64>().ok();
         }
         if filter.is_none() {
             if let Some(idx) = trimmed.find("optical_element:") {
@@ -443,7 +574,16 @@ fn parse_yaml_summary(
         }
     }
 
-    (asdf_version, filter, model_tag, wcs, arrays)
+    ParsedYaml {
+        asdf_version,
+        filter,
+        model_tag,
+        start_time,
+        ra_v1,
+        dec_v1,
+        wcs,
+        arrays,
+    }
 }
 
 fn parse_f64_pair(s: &str) -> Option<[f64; 2]> {

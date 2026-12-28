@@ -2,6 +2,7 @@ pub mod config;
 pub mod detect;
 pub mod io;
 pub mod stats;
+pub mod timeseries;
 
 use config::{MosaicGeometry, Preset, TileBounds};
 use detect::{detect_stars_rgb, detect_stars_rgb_with_analytics, Scratch};
