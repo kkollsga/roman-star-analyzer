@@ -1,0 +1,26 @@
+[package]
+name = "roman-star-analyzer"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance star counting and photometric analysis engine for Nancy Grace Roman Space Telescope mosaics and ASDF science frames"
+license = "MIT"
+
+[lib]
+name = "roman_star_analyzer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "roman-star-analyzer"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

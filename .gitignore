@@ -1,0 +1,13 @@
+/target/
+*.profraw
+*.profdata
+*.jpg
+*.jpeg
+*.asdf
+*.fits
+*.parquet
+*.tif
+*.tiff
+.DS_Store
+out/
+data/
