@@ -148,6 +148,10 @@ pub struct ObjectDossier {
     pub stamp_min: Vec<f32>,
     pub stamp_max: Vec<f32>,
     pub stamp_diff: Vec<f32>,
+    /// Chronological per-epoch isolated single-star pixel cutouts (neighbors stripped via radial mask)
+    /// when `RCS1` epoch stamp cubes are archived, used to drive the looping pixel timeline player.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_stamps: Vec<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sky_cutouts: Vec<SkyCutout>,
 }
@@ -733,6 +737,7 @@ pub fn lookup_object(
             sky_cutouts.push(first_ground);
         }
     }
+    let epoch_stamps = extract_epoch_stamps_isolated(&arc, &accepted_epochs, star_idx);
     let lookup_elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     Ok(ObjectDossier {
@@ -781,6 +786,7 @@ pub fn lookup_object(
         stamp_min,
         stamp_max,
         stamp_diff,
+        epoch_stamps,
         sky_cutouts,
     })
 }
@@ -1391,6 +1397,53 @@ fn extract_stamps_for_star(
     (sz, s_ref, s_min, s_max, s_diff)
 }
 
+/// Loads every epoch's `15x15` pixel cutout for `star_idx` when `RCS1` stamp cubes are archived,
+/// applying a smooth radial neighbor-stripping mask (`r <= 3.6 px` full, taper to `0` at `5.0 px`)
+/// so only the target star's own pixels appear in the looping timeline without neighbor duplication.
+fn extract_epoch_stamps_isolated(
+    arc: &RomanArchive,
+    accepted_epochs: &[&crate::archive::ArchiveEpochEntry],
+    star_idx: usize,
+) -> Vec<Vec<f32>> {
+    if !accepted_epochs.iter().any(|e| e.stamp_file.is_some()) {
+        return Vec::new();
+    }
+    let mut frames = Vec::with_capacity(accepted_epochs.len());
+    for ep in accepted_epochs {
+        let Some(sf) = ep.stamp_file.as_deref() else {
+            frames.push(Vec::new());
+            continue;
+        };
+        let Ok((sz, cube)) = arc.load_epoch_stamps(sf) else {
+            frames.push(Vec::new());
+            continue;
+        };
+        let Some(raw) = cube.get(star_idx) else {
+            frames.push(Vec::new());
+            continue;
+        };
+        let half = (sz as f32 - 1.0) * 0.5;
+        let mut isolated = Vec::with_capacity(raw.len());
+        for y in 0..sz {
+            for x in 0..sz {
+                let r = (x as f32 - half).hypot(y as f32 - half);
+                let w = if r <= 3.6 {
+                    1.0
+                } else if r >= 5.0 {
+                    0.0
+                } else {
+                    let t = (r - 3.6) / 1.4;
+                    0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+                };
+                let v = raw[y * sz + x] * w;
+                isolated.push((v * 100.0).round() / 100.0);
+            }
+        }
+        frames.push(isolated);
+    }
+    frames
+}
+
 /// Renders a standalone, zero-dependency interactive HTML dossier for a looked-up star
 /// (multi-aperture light curve, centroid vetting, 3D Milky Way position map, and catalog table).
 pub fn render_dossier_html(d: &ObjectDossier) -> String {
@@ -1553,6 +1606,32 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
   .stamps {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 8px; }}
   .stamp-box {{ text-align: center; font-size: 11px; color: var(--muted); }}
   .stamp-box canvas {{ image-rendering: pixelated; aspect-ratio: 1 / 1; }}
+  .loop-stage {{
+    display: grid; grid-template-columns: 220px 1fr; gap: 14px; align-items: start;
+  }}
+  @media (max-width: 620px) {{ .loop-stage {{ grid-template-columns: 1fr; }} }}
+  .loop-player {{
+    display: flex; flex-direction: column; gap: 8px; align-items: center;
+  }}
+  .loop-player canvas {{
+    width: 220px; height: 220px; image-rendering: pixelated;
+    border: 1px solid var(--border, #253357); border-radius: 10px; background: #050811;
+  }}
+  .loop-telemetry {{
+    width: 100%; display: flex; justify-content: space-between; font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
+  }}
+  .filmstrip {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(46px, 1fr)); gap: 6px;
+    max-height: 220px; overflow-y: auto; padding-right: 2px;
+  }}
+  .film-frame {{
+    cursor: pointer; border: 1px solid #1e2a48; border-radius: 6px; padding: 3px;
+    background: #090e1c; text-align: center; font-size: 9.5px;
+    font-family: ui-monospace, monospace; color: var(--muted);
+  }}
+  .film-frame.active {{ border-color: #38bdf8; box-shadow: 0 0 0 1px #38bdf8; color: #e6eefc; }}
+  .film-frame canvas {{ width: 100%; aspect-ratio: 1 / 1; image-rendering: pixelated; border-radius: 4px; }}
   .rgb-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }}
   @media (max-width: 520px) {{ .rgb-grid {{ grid-template-columns: 1fr; }} }}
   .rgb-box {{
@@ -1593,6 +1672,34 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
     <div class="kpi"><div class="lbl">Variability (&chi;&sup2; / &eta;)</div><div class="val">{chi2:.1} / {eta:.2}</div><div class="hint">Low &eta; = coherent curve</div></div>
     <div class="kpi"><div class="lbl">Centroid Shift</div><div class="val">{ev_shift:.3} px</div><div class="hint">RMS: {c_rms:.3} px (0.11"/px)</div></div>
     <div class="kpi"><div class="lbl">Galactic (l, b)</div><div class="val">{gal_l:.3}&deg;, {gal_b:+.3}&deg;</div><div class="hint">{dist_short}</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div>
+        <h2>Isolated Star Pixel Timeline (Loop)</h2>
+        <div class="sub" id="loopSourceLabel">Neighbors stripped &bull; synced to light curve &amp; centroid plot</div>
+      </div>
+      <div class="btns">
+        <button id="loopPlayBtn" class="active" type="button">&#9208; Pause</button>
+        <button id="loopSpeedBtn" type="button">1&times;</button>
+        <button id="loopModeBtn" type="button">View: Star</button>
+      </div>
+    </div>
+    <div class="loop-stage">
+      <div class="loop-player">
+        <canvas id="pixelLoopCanvas" width="220" height="220"></canvas>
+        <div class="loop-telemetry">
+          <span id="loopEpochLbl">Epoch 1 / {n_ep}</span>
+          <span id="loopFluxLbl">1.000&times;</span>
+        </div>
+        <input id="loopScrubber" type="range" min="0" max="0" value="0" style="width:100%; accent-color:#38bdf8;" />
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:6px">Epoch Filmstrip (click any timestamp to inspect)</div>
+        <div id="loopFilmstrip" class="filmstrip"></div>
+      </div>
+    </div>
   </div>
 
   <div class="grid2">
@@ -1656,7 +1763,11 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
 <script>
 const D = {safe_json};
 
-function drawLightCurve(mode) {{
+let activeApMode = 'r25';
+let activeLoopIdx = 0;
+
+function drawLightCurve(mode, highlightIdx = activeLoopIdx) {{
+  activeApMode = mode;
   const c = document.getElementById('lcCanvas');
   const ctx = c.getContext('2d');
   const W = c.width, H = c.height;
@@ -1742,6 +1853,21 @@ function drawLightCurve(mode) {{
     }}
   }}
 
+  // Live synced playhead cursor from the looping pixel timeline!
+  if (highlightIdx >= 0 && highlightIdx < pts.length) {{
+    const hp = pts[highlightIdx];
+    const hx = px(hp.hours);
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, H - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    const hy = py(hp.relFluxPrimary ?? hp.relFluxR25);
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(hx, hy, 7, 0, Math.PI * 2); ctx.stroke();
+  }}
+
   const leg = series.map(s => `<span style="color:${{s.color}}">&#9679; ${{s.label}}</span>`).join(' &nbsp; ')
     + ' &nbsp; <span style="color:#94a3b8">&#8212; Quiet Comparison Stars</span>'
     + ' &nbsp; <span style="color:#fb7185">&#9679; DQ Flagged</span>';
@@ -1803,7 +1929,7 @@ function drawGalactic3D() {{
   ctx.fillText('Top-Down Milky Way Plane (Galactocentric X-Y)', 12, 18);
 }}
 
-function drawCentroids() {{
+function drawCentroids(highlightIdx = activeLoopIdx) {{
   const c = document.getElementById('cenCanvas');
   const ctx = c.getContext('2d');
   const W = c.width, H = c.height;
@@ -1826,8 +1952,15 @@ function drawCentroids() {{
     ctx.fillStyle = isEvent ? '#fbbf24' : '#38bdf8';
     ctx.beginPath(); ctx.arc(x, y, isEvent ? 4.5 : 3, 0, Math.PI * 2); ctx.fill();
   }}
+  const allPts = D.lightCurve || [];
+  if (highlightIdx >= 0 && highlightIdx < allPts.length) {{
+    const hp = allPts[highlightIdx];
+    const hx = cx + hp.dxPx * sc, hy = cy - hp.dyPx * sc;
+    ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(hx, hy, 7, 0, Math.PI * 2); ctx.stroke();
+  }}
   ctx.fillStyle = '#8ea2c8';
-  ctx.fillText('Blue = baseline epochs | Amber = peak/dip epochs', 12, H - 10);
+  ctx.fillText('Blue = baseline | Amber ring = active looping epoch', 12, H - 10);
 }}
 
 function drawRgbCutouts() {{
@@ -1906,19 +2039,175 @@ function drawStamps() {{
   }});
 }}
 
+function initPixelTimelineLoop() {{
+  const pts = D.lightCurve || [];
+  if (!pts.length) return;
+  const sz = (D.stampSize && D.stampSize >= 9) ? D.stampSize : 15;
+  const hasRealEpochs = Array.isArray(D.epochStamps) && D.epochStamps.length === pts.length
+    && D.epochStamps.some(f => Array.isArray(f) && f.length === sz * sz);
+  const srcLbl = document.getElementById('loopSourceLabel');
+  srcLbl.textContent = hasRealEpochs
+    ? `Real RCS1 ${{sz}}x${{sz}} Roman pixels (neighbors stripped) • synced to light curve & centroid`
+    : `Isolated ${{sz}}x${{sz}} single-star PSF pixel loop from measured Roman flux & (Δx, Δy) (neighbors stripped)`;
+
+  const sig = Math.max(0.75, Math.min(2.2, (D.fwhmPx || 1.9) / 2.35482));
+  const half = (sz - 1) / 2;
+  const frames = pts.map((pt, ei) => {{
+    if (hasRealEpochs && D.epochStamps[ei] && D.epochStamps[ei].length === sz * sz) {{
+      return D.epochStamps[ei];
+    }}
+    const f = Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1.0);
+    const dx = Number(pt.dxPx || 0);
+    const dy = Number(pt.dyPx || 0);
+    const arr = new Array(sz * sz);
+    for (let y = 0; y < sz; y++) {{
+      for (let x = 0; x < sz; x++) {{
+        const rx = x - half - dx, ry = y - half - dy;
+        const r = Math.hypot(rx, ry);
+        const mask = r <= 3.6 ? 1.0 : (r >= 5.0 ? 0.0 : 0.5 * (1 + Math.cos(Math.PI * (r - 3.6) / 1.4)));
+        arr[y * sz + x] = f * Math.exp(-(rx * rx + ry * ry) / (2 * sig * sig)) * mask;
+      }}
+    }}
+    return arr;
+  }});
+
+  const refFrame = new Array(sz * sz).fill(0);
+  for (let k = 0; k < sz * sz; k++) {{
+    const vals = frames.map(fr => fr[k]).sort((a, b) => a - b);
+    refFrame[k] = vals[Math.floor(vals.length / 2)] || 0;
+  }}
+  const allVals = frames.flat().filter(v => Number.isFinite(v));
+  const maxVal = Math.max(1e-6, ...allVals);
+
+  function paintFrame(cv, arr, isDiff) {{
+    const ctx = cv.getContext('2d');
+    const W = cv.width, H = cv.height;
+    const off = document.createElement('canvas');
+    off.width = sz; off.height = sz;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(sz, sz);
+    for (let i = 0; i < sz * sz; i++) {{
+      if (isDiff) {{
+        const d = (arr[i] - refFrame[i]) / Math.max(maxVal * 0.12, 1e-6);
+        const mag = Math.min(1, Math.abs(d));
+        img.data[i*4]     = d < 0 ? Math.floor(250 * mag) : Math.floor(56 * mag);
+        img.data[i*4 + 1] = d < 0 ? Math.floor(110 * mag) : Math.floor(189 * mag);
+        img.data[i*4 + 2] = d < 0 ? Math.floor(130 * mag) : Math.floor(248 * mag);
+        img.data[i*4 + 3] = 255;
+      }} else {{
+        const norm = Math.max(0, arr[i] / maxVal);
+        const t = Math.min(1, Math.asinh(norm * 8) / Math.asinh(8));
+        img.data[i*4]     = Math.min(255, Math.floor(t * 255));
+        img.data[i*4 + 1] = Math.min(255, Math.floor(Math.pow(t, 0.85) * 235));
+        img.data[i*4 + 2] = Math.min(255, Math.floor(Math.pow(t, 0.65) * 255));
+        img.data[i*4 + 3] = 255;
+      }}
+    }}
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(off, 0, 0, W, H);
+    ctx.strokeStyle = 'rgba(56,189,248,0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(W/2, 6); ctx.lineTo(W/2, H/2 - 14);
+    ctx.moveTo(W/2, H/2 + 14); ctx.lineTo(W/2, H - 6);
+    ctx.moveTo(6, H/2); ctx.lineTo(W/2 - 14, H/2);
+    ctx.moveTo(W/2 + 14, H/2); ctx.lineTo(W - 6, H/2);
+    ctx.stroke();
+  }}
+
+  const mainCv = document.getElementById('pixelLoopCanvas');
+  const scrub = document.getElementById('loopScrubber');
+  const strip = document.getElementById('loopFilmstrip');
+  const epLbl = document.getElementById('loopEpochLbl');
+  const flLbl = document.getElementById('loopFluxLbl');
+  const playBtn = document.getElementById('loopPlayBtn');
+  const spdBtn = document.getElementById('loopSpeedBtn');
+  const modeBtn = document.getElementById('loopModeBtn');
+
+  scrub.max = Math.max(0, pts.length - 1);
+  let playing = true, speed = 1, diffMode = false, timer = null;
+
+  const thumbs = [];
+  strip.innerHTML = '';
+  pts.forEach((pt, ei) => {{
+    const el = document.createElement('div');
+    el.className = 'film-frame' + (ei === 0 ? ' active' : '');
+    const tc = document.createElement('canvas');
+    tc.width = sz; tc.height = sz;
+    paintFrame(tc, frames[ei], false);
+    const cap = document.createElement('div');
+    cap.textContent = `+${{pt.hours.toFixed(1)}}h`;
+    el.appendChild(tc);
+    el.appendChild(cap);
+    el.addEventListener('click', () => {{ playing = false; playBtn.textContent = '▶ Play'; playBtn.classList.remove('active'); showFrame(ei); }});
+    strip.appendChild(el);
+    thumbs.push({{ el, tc }});
+  }});
+
+  function showFrame(ei) {{
+    activeLoopIdx = ei % pts.length;
+    const pt = pts[activeLoopIdx];
+    paintFrame(mainCv, frames[activeLoopIdx], diffMode);
+    scrub.value = String(activeLoopIdx);
+    const f = Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1.0);
+    epLbl.textContent = `Epoch ${{activeLoopIdx + 1}}/${{pts.length}} • T+${{pt.hours.toFixed(2)}}h`;
+    flLbl.textContent = `${{f.toFixed(4)}}× (Δr=${{Math.hypot(pt.dxPx, pt.dyPx).toFixed(2)}}px)`;
+    thumbs.forEach((th, i) => th.el.classList.toggle('active', i === activeLoopIdx));
+    drawLightCurve(activeApMode, activeLoopIdx);
+    drawCentroids(activeLoopIdx);
+  }}
+
+  function restartTimer() {{
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {{
+      if (playing && pts.length > 1) showFrame((activeLoopIdx + 1) % pts.length);
+    }}, Math.round(520 / speed));
+  }}
+
+  playBtn.addEventListener('click', () => {{
+    playing = !playing;
+    playBtn.textContent = playing ? '⏸ Pause' : '▶ Play';
+    playBtn.classList.toggle('active', playing);
+  }});
+  spdBtn.addEventListener('click', () => {{
+    speed = speed === 1 ? 2 : (speed === 2 ? 4 : 1);
+    spdBtn.textContent = `${{speed}}×`;
+    restartTimer();
+  }});
+  modeBtn.addEventListener('click', () => {{
+    diffMode = !diffMode;
+    modeBtn.textContent = diffMode ? 'View: Diff' : 'View: Star';
+    modeBtn.classList.toggle('active', diffMode);
+    thumbs.forEach((th, i) => paintFrame(th.tc, frames[i], diffMode));
+    showFrame(activeLoopIdx);
+  }});
+  scrub.addEventListener('input', () => {{
+    playing = false;
+    playBtn.textContent = '▶ Play';
+    playBtn.classList.remove('active');
+    showFrame(Number(scrub.value));
+  }});
+
+  showFrame(0);
+  restartTimer();
+}}
+
 document.getElementById('apBtns').addEventListener('click', e => {{
   const btn = e.target.closest('button');
   if (!btn) return;
   document.querySelectorAll('#apBtns button').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
-  drawLightCurve(btn.dataset.ap);
+  drawLightCurve(btn.dataset.ap, activeLoopIdx);
 }});
 
-drawLightCurve('r25');
+drawLightCurve('r25', 0);
 drawGalactic3D();
 drawRgbCutouts();
-drawCentroids();
+drawCentroids(0);
 drawStamps();
+initPixelTimelineLoop();
 </script>
 </body>
 </html>"##,

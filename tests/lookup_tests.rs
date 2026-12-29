@@ -286,6 +286,8 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
     assert!(html.contains("RSA J052201.85-693230.6"));
     assert!(html.contains("Top-Down Milky Way Plane"));
     assert!(html.contains("Live Multi-Survey RGB Sky Cutouts"));
+    assert!(html.contains("pixelLoopCanvas"));
+    assert!(html.contains("Isolated Star Pixel Timeline (Loop)"));
 
     let _ = fs::remove_dir_all(&root);
 }
