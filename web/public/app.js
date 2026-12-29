@@ -49,6 +49,11 @@ const hudStatusEl = document.getElementById('hud-status');
 const hudSubtitleEl = document.getElementById('hud-subtitle');
 const hudProgressWrap = document.getElementById('hud-progress-wrap');
 const hudProgressFill = document.getElementById('hud-progress-fill');
+const hudPlanetCoverage = document.getElementById('hud-planet-coverage');
+const hudPlanetAvailZone = document.getElementById('hud-planet-avail-zone');
+const hudPlanetMissingLbl = document.getElementById('hud-planet-missing-lbl');
+const modeBtnStars = document.getElementById('mode-btn-stars');
+const modeBtnPlanets = document.getElementById('mode-btn-planets');
 const btnPrimary = document.getElementById('btn-primary');
 const btnPrimaryLabel = document.getElementById('btn-primary-label');
 const btnPrimaryIcon = document.getElementById('btn-primary-icon');
@@ -108,7 +113,9 @@ const state = {
     hasPresaved: true,
     hasLiveScan: false,
     regions: [],
+    planetSurveyedBox: { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 },
   },
+  appMode: 'stars', // 'stars' | 'planets' (Planet Discovery Mode: low-sat unscanned tiles, vivid Roman-scanned tiles!)
   mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
   scanKind: 'replay', // 'live' | 'replay'
   starDbLoaded: false,
@@ -460,27 +467,73 @@ function smoothstep(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
+function isPlanetSurveyedCell(gx, gy) {
+  const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+  return gx >= box.gxMin && gx <= box.gxMax && gy >= box.gyMin && gy <= box.gyMax;
+}
+
+function getPlanetSurveyedCellCount() {
+  const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+  return Math.max(0, (box.gxMax - box.gxMin + 1) * (box.gyMax - box.gyMin + 1));
+}
+
+function setAppMode(nextMode) {
+  if (state.appMode === nextMode) return;
+  state.appMode = nextMode;
+  modeBtnStars?.classList.toggle('active', nextMode === 'stars');
+  modeBtnStars?.setAttribute('aria-selected', String(nextMode === 'stars'));
+  modeBtnPlanets?.classList.toggle('active', nextMode === 'planets');
+  modeBtnPlanets?.setAttribute('aria-selected', String(nextMode === 'planets'));
+  closeInspectors();
+  closeSkyMenu();
+  if (state.planetOpen && nextMode === 'planets') closePlanetSheet();
+
+  renderer.revealDirty = true;
+  updateHud();
+  if (nextMode === 'planets') {
+    // Frame the glowing Roman Galactic Bulge surveyed patch surrounded by the low-sat unscanned Milky Way!
+    animateCameraTo(0.50, 0.72, 1.15, 650);
+    showCaption('Planet Discovery Mode · Unscanned sky dimmed in low saturation. Click the vivid Galactic Bulge patch to scan.', 4600);
+  } else {
+    showCaption('Star Count Mode · Showing all 69.1 million counted stars.', 2800);
+  }
+  requestRender();
+}
+
 function updateRevealTexture(now) {
   let anyAnimating = false;
   const bytes = renderer.revealBytes;
+  const inPlanetMode = state.appMode === 'planets';
+
   for (let i = 0; i < TOTAL_CELLS; i++) {
-    const start = state.cellRevealStart[i];
     let revByte = 0;
-    if (start === 0) {
-      revByte = 255;
-    } else if (start > 0) {
-      const dur = prefersReducedMotion ? 1 : state.cellRevealDuration[i];
-      const elapsed = now - start;
-      if (elapsed >= dur) {
-        state.cellRevealStart[i] = 0; // Settled permanently
+    let dlByte = 0;
+
+    if (inPlanetMode) {
+      // Planet Discovery Mode: ONLY tiles with real multi-epoch Roman planet-scan coverage glow in full saturation!
+      const gx = i % GRID_COLS;
+      const gy = Math.floor(i / GRID_COLS);
+      revByte = isPlanetSurveyedCell(gx, gy) ? 255 : 0;
+      dlByte = 0;
+    } else {
+      const start = state.cellRevealStart[i];
+      if (start === 0) {
         revByte = 255;
-      } else {
-        const p = smoothstep(0, dur, elapsed);
-        revByte = Math.round(p * 255);
-        anyAnimating = true;
+      } else if (start > 0) {
+        const dur = prefersReducedMotion ? 1 : state.cellRevealDuration[i];
+        const elapsed = now - start;
+        if (elapsed >= dur) {
+          state.cellRevealStart[i] = 0; // Settled permanently
+          revByte = 255;
+        } else {
+          const p = smoothstep(0, dur, elapsed);
+          revByte = Math.round(p * 255);
+          anyAnimating = true;
+        }
       }
+      dlByte = state.cellDownloading[i] ? 255 : 0;
     }
-    const dlByte = state.cellDownloading[i] ? 255 : 0;
+
     const off = i * 4;
     if (bytes[off] !== revByte || bytes[off + 1] !== dlByte) {
       bytes[off] = revByte;
@@ -820,6 +873,37 @@ function setPrimaryIcon(kind) {
 }
 
 function updateHud() {
+  if (state.appMode === 'planets') {
+    const bulgeReg = (state.config.regions || []).find((r) => r.id === 'milky-way-heart');
+    const starsScanned = Number(bulgeReg?.totalStars || 20000);
+    const coveredCells = getPlanetSurveyedCellCount();
+    const covPct = ((coveredCells / TOTAL_CELLS) * 100).toFixed(1);
+    const missPct = (100 - Number(covPct)).toFixed(1);
+
+    hudCountEl.textContent = starsScanned.toLocaleString();
+    hudUnitEl.textContent = 'stars scanned for planets';
+    hudStatusEl.textContent = `${coveredCells} / ${TOTAL_CELLS} tiles (${covPct}%) · 0 confirmed`;
+    hudStatusEl.className = '';
+    hudSubtitleEl.hidden = true;
+    hudProgressWrap.hidden = true;
+    if (hudPlanetCoverage) {
+      hudPlanetCoverage.hidden = false;
+      if (hudPlanetAvailZone) hudPlanetAvailZone.style.width = `${Math.max(12, Math.round(Number(covPct)))}%`;
+      if (hudPlanetMissingLbl) {
+        hudPlanetMissingLbl.textContent = `${missPct}% of Milky Way unscanned for planets (low-sat) · Click vivid patch to scan`;
+      }
+    }
+
+    setPrimaryIcon('planet');
+    btnPrimaryLabel.textContent = 'Scan Galactic Bulge';
+    btnSecondaryLabel.textContent = 'Check STScI for new data';
+    btnSecondary.hidden = false;
+    btnTertiaryLabel.textContent = 'LMC (20 epochs)';
+    btnTertiary.hidden = false;
+    return;
+  }
+
+  if (hudPlanetCoverage) hudPlanetCoverage.hidden = true;
   const pct = Math.min(100, Math.round((state.completedCount / TOTAL_CELLS) * 100));
   hudProgressFill.style.width = `${pct}%`;
 
@@ -998,6 +1082,43 @@ function drawOverlayPass(now) {
   ctx.save();
   ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
   ctx.clearRect(0, 0, state.vw, state.vh);
+
+  // A0. Planet Discovery Mode — highlight the vivid surveyed Roman GBTDS footprint cleanly!
+  if (state.appMode === 'planets') {
+    const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+    const p0 = worldToScreen(box.gxMin / GRID_COLS, box.gyMin / GRID_ROWS);
+    const p1 = worldToScreen((box.gxMax + 1) / GRID_COLS, (box.gyMax + 1) / GRID_ROWS);
+    const rw = Math.max(8, p1.x - p0.x);
+    const rh = Math.max(8, p1.y - p0.y);
+    const pulse = 0.55 + 0.25 * Math.sin(now * 0.0028);
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(244, 217, 172, ${pulse.toFixed(3)})`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.roundRect(p0.x, p0.y, rw, rh, 12);
+    ctx.stroke();
+
+    // Frosted label pill centered just above the vivid Roman footprint
+    const lbl = '✦ Roman Galactic Bulge · 16 epochs · 1 candidate · 0 confirmed';
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+    const tw = ctx.measureText(lbl).width;
+    const lx = p0.x + rw * 0.5 - (tw + 22) * 0.5;
+    const ly = p0.y - 34;
+    if (ly > 54 && lx + tw + 22 > 0 && lx < state.vw) {
+      ctx.fillStyle = 'rgba(12, 15, 22, 0.82)';
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, tw + 22, 26, 13);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(244, 217, 172, 0.48)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#FFF0D6';
+      ctx.fillText(lbl, lx + 11, ly + 17);
+    }
+    ctx.restore();
+    keepAnimating = true;
+  }
 
   // A. Selected processed tile gentle frame
   if (state.selectedTileIdx !== null && state.cells[state.selectedTileIdx]) {
@@ -2010,6 +2131,17 @@ skyStage.addEventListener('pointerup', (e) => {
   const gy = Math.min(GRID_ROWS - 1, Math.max(0, Math.floor(v * GRID_ROWS)));
   const idx = gy * GRID_COLS + gx;
 
+  // In Planet Discovery Mode, clicking any tile goes straight into the Planet Scan theater
+  // (vivid surveyed tiles start the calm Roman scan; low-sat unscanned tiles show honest 0-detection view!)
+  if (state.appMode === 'planets') {
+    const cell = state.cells[idx] || { gx, gy, stars: 0, sampleCol: Math.round((gx + 0.5) * 19), sampleRow: Math.round((gy + 0.5) * 19) };
+    const ctxLabel = isPlanetSurveyedCell(gx, gy)
+      ? 'The heart of the Milky Way'
+      : `Sky Tile (${gx + 1}, ${gy + 1})`;
+    theater.openForTile(cell, ctxLabel);
+    return;
+  }
+
   if (state.cellRevealStart[idx] >= 0 && state.cells[idx]) {
     openTileInspector(state.cells[idx], e.clientX, e.clientY);
   } else {
@@ -2091,18 +2223,43 @@ document.getElementById('btn-reset-view').addEventListener('click', () => {
   animateCameraTo(0.5, 0.55, 1.0, 520);
 });
 
+modeBtnStars?.addEventListener('click', () => setAppMode('stars'));
+modeBtnPlanets?.addEventListener('click', () => setAppMode('planets'));
+
 btnPrimary.addEventListener('click', () => {
+  if (state.appMode === 'planets') {
+    const bulgeCell = state.cells[17 * GRID_COLS + 10] || { gx: 10, gy: 17, stars: 180000, sampleCol: 190, sampleRow: 320 };
+    theater.openForTile(bulgeCell, 'The heart of the Milky Way');
+    return;
+  }
   if (state.mode === 'idle') {
     if (state.config.hasLiveScan) startLiveRustScan();
     else startReplayScan();
   } else if (state.mode === 'scanning' || state.mode === 'paused') {
     togglePauseResume();
   } else {
-    openPlanetSheet();
+    setAppMode('planets');
   }
 });
 
-btnSecondary.addEventListener('click', () => {
+btnSecondary.addEventListener('click', async () => {
+  if (state.appMode === 'planets') {
+    showCaption('Checking STScI Roman S3 archive for new unseen exposures…', 4000);
+    try {
+      const resp = await fetch('/api/planets/check-new?sector=milky-way-heart');
+      const info = await resp.json();
+      if (info.offline) {
+        showCaption('Could not reach STScI S3 (offline).', 3600);
+      } else if (info.newAvailableCount > 0) {
+        showCaption(`${info.newAvailableCount} new unseen Roman exposures on STScI S3! Open Galactic Bulge & click "↓ Check new data" to fetch only new data.`, 5200);
+      } else {
+        showCaption(`✓ Up to date with STScI S3 · All ${info.alreadyProcessed} available exposures already archived (0 bytes fetched).`, 4600);
+      }
+    } catch {
+      showCaption('STScI S3 check failed.', 3200);
+    }
+    return;
+  }
   if (state.mode === 'idle') {
     loadPresavedInstant();
   } else {
@@ -2111,6 +2268,11 @@ btnSecondary.addEventListener('click', () => {
 });
 
 btnTertiary.addEventListener('click', () => {
+  if (state.appMode === 'planets') {
+    const lmcCell = state.cells[16 * GRID_COLS + 15] || { gx: 15, gy: 16, stars: 95000, sampleCol: 290, sampleRow: 300 };
+    theater.openForRegion ? theater.openForRegion('lmc', lmcCell) : theater.openForTile(lmcCell, 'Large Magellanic Cloud');
+    return;
+  }
   if (state.mode === 'complete') {
     if (state.config.hasLiveScan) {
       startLiveRustScan();
@@ -2121,7 +2283,7 @@ btnTertiary.addEventListener('click', () => {
       updateFamousListDom();
     }
   } else {
-    openPlanetSheet();
+    setAppMode('planets');
   }
 });
 

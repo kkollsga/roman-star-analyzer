@@ -38,6 +38,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const scanPauseBtn = document.getElementById('scan-pause-btn');
   const scanSpeedBtn = document.getElementById('scan-speed-btn');
   const scanRescanBtn = document.getElementById('scan-rescan-btn');
+  const scanSyncBtn = document.getElementById('scan-sync-btn');
 
   const kickerEl = document.getElementById('theater-kicker');
   const headlineEl = document.getElementById('theater-headline');
@@ -1389,6 +1390,84 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       await loadAndStartRomanScan(nextReg);
     });
     panelBodyEl.appendChild(switchBtn);
+
+    const syncPanelBtn = document.createElement('button');
+    syncPanelBtn.type = 'button';
+    syncPanelBtn.className = 'btn btn-ghost full-width';
+    syncPanelBtn.textContent = '↓ Check STScI S3 for newly released data';
+    syncPanelBtn.addEventListener('click', checkAndSyncNewStsciData);
+    panelBodyEl.appendChild(syncPanelBtn);
+  }
+
+  let syncSse = null;
+  async function checkAndSyncNewStsciData() {
+    if (syncSse) { syncSse.close(); syncSse = null; }
+    t.scanPaused = true;
+    syncScanControls();
+    skyHudTextEl.textContent = 'Checking STScI Roman S3 archive for unseen exposures…';
+    singleBarStatusEl.textContent = 'Querying STScI S3 for unseen Roman exposures (0 bytes downloaded)…';
+    if (scanSyncBtn) scanSyncBtn.textContent = 'Checking…';
+
+    try {
+      const resp = await fetch(`/api/planets/check-new?sector=${encodeURIComponent(t.activeRegionId)}`);
+      const info = await resp.json();
+      if (info.offline) {
+        skyHudTextEl.textContent = 'STScI S3 check failed (offline)';
+        singleBarStatusEl.textContent = 'Could not reach STScI S3 — using local archive.';
+        if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
+        t.scanPaused = false;
+        syncScanControls();
+        return;
+      }
+
+      if (info.newAvailableCount === 0) {
+        skyHudTextEl.textContent = `✓ Up to date with STScI S3 · all ${info.alreadyProcessed} available exposures already archived (0 bytes fetched)`;
+        singleBarStatusEl.textContent = `✓ Up to date (${info.alreadyProcessed} / ${info.totalOnStsci} STScI exposures already local · 0 new bytes fetched)`;
+        if (scanSyncBtn) scanSyncBtn.textContent = '✓ Up to date';
+        setTimeout(() => { if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data'; }, 4000);
+        t.scanPaused = false;
+        syncScanControls();
+        return;
+      }
+
+      // Stream ONLY unseen exposures via incremental Rust ingest-l2!
+      skyHudTextEl.textContent = `Found ${info.newAvailableCount} unseen STScI exposure(s) — fetching only new data…`;
+      if (scanSyncBtn) scanSyncBtn.textContent = `Syncing ${info.newAvailableCount}…`;
+      syncSse = new EventSource(`/api/planets/sync-new?sector=${encodeURIComponent(t.activeRegionId)}&maxNew=2`);
+      syncSse.addEventListener('status', (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          skyHudTextEl.textContent = d.message;
+          singleBarStatusEl.textContent = d.message;
+        } catch {}
+      });
+      syncSse.addEventListener('upToDate', (ev) => {
+        syncSse?.close(); syncSse = null;
+        const d = JSON.parse(ev.data);
+        skyHudTextEl.textContent = d.message;
+        singleBarStatusEl.textContent = d.message;
+        if (scanSyncBtn) scanSyncBtn.textContent = '✓ Up to date';
+        t.scanPaused = false;
+        syncScanControls();
+      });
+      syncSse.addEventListener('complete', async (ev) => {
+        syncSse?.close(); syncSse = null;
+        const d = JSON.parse(ev.data);
+        skyHudTextEl.textContent = d.message;
+        if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
+        await loadAndStartRomanScan(t.activeRegionId);
+      });
+      syncSse.addEventListener('error', () => {
+        syncSse?.close(); syncSse = null;
+        if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
+        t.scanPaused = false;
+        syncScanControls();
+      });
+    } catch {
+      if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
+      t.scanPaused = false;
+      syncScanControls();
+    }
   }
 
   function buildMiniSparklineSvg(points) {
@@ -1645,6 +1724,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     startCalmScan();
   });
 
+  scanSyncBtn?.addEventListener('click', checkAndSyncNewStsciData);
+
   popoutCloseBtn.addEventListener('click', () => closeCandidateDetailView(true));
   popoutContinueBtn.addEventListener('click', () => closeCandidateDetailView(true));
   popoutInspectBtn.addEventListener('click', () => {
@@ -1683,9 +1764,33 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   closeBtn.addEventListener('click', close);
   window.addEventListener('resize', () => { if (t.open) resizeCanvas(); });
 
+  async function openForRegion(regionId, cell) {
+    stopAllAsync();
+    t.prevCam = { ...getCamera() };
+    t.tile = cell;
+    t.contextLabel = regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way';
+    t.open = true;
+    t.detailOpen = false;
+    t.detailItem = null;
+    popoutBackdrop.hidden = true;
+    t.scanPaused = false;
+    t.scanComplete = false;
+    t.scanSpeed = 1;
+    if (cell) tileBgImg.src = `/api/tile-image/${cell.sampleCol}/${cell.sampleRow}`;
+    stageEl.classList.add('photo-focus');
+    view.hidden = false;
+    requestAnimationFrame(() => {
+      document.body.classList.add('theater-mode');
+      resizeCanvas();
+      startLoop();
+    });
+    await loadAndStartRomanScan(regionId);
+  }
+
   function stopAllAsync() {
     clearInterval(t.dlTimer);
     t.dlTimer = null;
+    if (syncSse) { syncSse.close(); syncSse = null; }
     stopBlink();
   }
 
@@ -1693,5 +1798,5 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     if (t.blinkTimer) { clearInterval(t.blinkTimer); t.blinkTimer = null; }
   }
 
-  return { openForTile, close, isOpen };
+  return { openForTile, openForRegion, close, isOpen };
 }

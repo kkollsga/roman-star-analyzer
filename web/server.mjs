@@ -63,8 +63,100 @@ const KNOWN_EXOPLANETS_PATH = path.join(DATA_DIR, 'known_exoplanets.json');
 const ROMAN_IMAGE_DB_DIR = path.join(REPO_ROOT, 'out', 'v3_sectors', 'roman_images');
 const STSCI_L17_BASE = 'https://stsci-opo.org/STScI-01M8S7KHFSSGZG3Y26GBBRKDS8/manifest_files/17';
 const NASA_EXO_TAP_URL = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync';
+const STSCI_S3_BUCKET = 'https://stpubdata.s3.amazonaws.com';
 const cutoutCache = new Map();
 const nasaFieldExoCache = new Map();
+
+function listStsciS3Keys(prefix, maxPages = 3) {
+  return new Promise((resolve, reject) => {
+    const keys = [];
+    let page = 0;
+    const fetchPage = (token) => {
+      let url = `${STSCI_S3_BUCKET}/?list-type=2&prefix=${encodeURIComponent(prefix)}&max-keys=1000`;
+      if (token) url += `&continuation-token=${encodeURIComponent(token)}`;
+      fetchJsonText(url, 8000)
+        .then((xml) => {
+          const keyRe = /<Key>([^<]+)<\/Key>/g;
+          let m;
+          while ((m = keyRe.exec(xml)) !== null) {
+            keys.push(m[1]);
+          }
+          const trunc = /<IsTruncated>true<\/IsTruncated>/.test(xml);
+          const tokMatch = /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(xml);
+          page += 1;
+          if (trunc && tokMatch && page < maxPages) {
+            fetchPage(tokMatch[1]);
+          } else {
+            resolve(keys);
+          }
+        })
+        .catch(reject);
+    };
+    fetchPage(null);
+  });
+}
+
+async function checkNewStsciExposures(region) {
+  const perArchive = [];
+  let alreadyProcessed = 0;
+  let totalOnStsci = 0;
+  let newAvailableCount = 0;
+  const s3PrefixCache = new Map();
+
+  for (const dir of region.archives) {
+    const manifest = safeReadJson(path.join(dir, 'manifest.json'));
+    if (!manifest || !Array.isArray(manifest.epochs) || manifest.epochs.length === 0) continue;
+
+    const seenObs = new Set(manifest.epochs.map((e) => e.obsId));
+    const sampleUri = String(manifest.epochs[0].sourceUri || '');
+    const det = String(manifest.detector || 'wfi01').toLowerCase();
+    const filt = String(manifest.filter || 'f146').toLowerCase();
+
+    // Extract S3 prefix like `roman/public/1054/L2/` from the manifest's real sourceUri
+    const mPref = /stpubdata\.s3\.amazonaws\.com\/(.+\/L2\/)/.exec(sampleUri);
+    const prefix = mPref ? mPref[1] : null;
+    if (!prefix) continue;
+
+    let keys = s3PrefixCache.get(prefix);
+    if (!keys) {
+      keys = await listStsciS3Keys(prefix, 3);
+      s3PrefixCache.set(prefix, keys);
+    }
+
+    const suffix = `_${det}_${filt}_cal.asdf`;
+    const matching = keys.filter((k) => k.toLowerCase().endsWith(suffix));
+    const unseen = matching.filter((k) => {
+      const fname = k.split('/').pop() || '';
+      const obsId = fname.replace(/\.asdf$/i, '');
+      return !seenObs.has(obsId);
+    });
+
+    alreadyProcessed += seenObs.size;
+    totalOnStsci += matching.length;
+    newAvailableCount += unseen.length;
+    perArchive.push({
+      archiveDir: dir,
+      archiveName: path.basename(dir),
+      detector: det.toUpperCase(),
+      filter: filt.toUpperCase(),
+      prefix,
+      alreadyProcessed: seenObs.size,
+      totalOnStsci: matching.length,
+      newAvailableCount: unseen.length,
+      newUrls: unseen.map((k) => `${STSCI_S3_BUCKET}/${k}`),
+    });
+  }
+
+  return {
+    regionId: region.id,
+    regionName: region.name,
+    alreadyProcessed,
+    totalOnStsci,
+    newAvailableCount,
+    checkedAt: new Date().toISOString(),
+    perArchive,
+  };
+}
 
 function fetchJsonText(url, timeoutMs = 6000) {
   return new Promise((resolve, reject) => {
@@ -731,11 +823,14 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/config') {
     const l3Summary = safeReadJson(path.join(REPO_ROOT, 'out', 'gbtds_l3_mosaic', 'l3_mosaic_census.json'));
+    // Exact Milky Way 20x22 grid footprint covered by our multi-epoch Galactic Bulge Roman archive
+    const planetSurveyedBox = { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
     sendJson(res, 200, {
       startPresaved: START_PRESAVED && fs.existsSync(PRESAVED_PATH),
       hasPresaved: fs.existsSync(PRESAVED_PATH),
       hasLiveScan: Boolean(RUST_BIN && TILES_DIR),
       regions: PLANET_REGIONS.map(getRegionInfo),
+      planetSurveyedBox,
       romanMosaicStars: l3Summary ? l3Summary.totalStars : null,
     });
     return;
@@ -861,10 +956,10 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/planets/coverage') {
     const gx = Number(parsed.searchParams.get('gx'));
     const gy = Number(parsed.searchParams.get('gy'));
-    const u = Number.isFinite(gx) ? (gx + 0.5) / 20 : 0.5;
-    const v = Number.isFinite(gy) ? (gy + 0.5) / 22 : 0.78;
-    // Strictly report ONLY our own downloaded Roman multi-epoch archives!
-    const inBulgeRegion = u >= 0.35 && u <= 0.68 && v >= 0.64 && v <= 0.92;
+    // Strictly match the exact Galactic Bulge Roman footprint shown in Planet Discovery Mode
+    const inBulgeRegion = Number.isFinite(gx) && Number.isFinite(gy)
+      ? (gx >= 8 && gx <= 12 && gy >= 15 && gy <= 18)
+      : true;
     const bulgeInfo = getRegionInfo(PLANET_REGIONS[0]);
     const lmcInfo = getRegionInfo(PLANET_REGIONS[1]);
 
@@ -874,6 +969,130 @@ const server = http.createServer((req, res) => {
       regionInfo: inBulgeRegion && bulgeInfo.available ? bulgeInfo : null,
       availableRegions: [bulgeInfo, lmcInfo].filter((r) => r.available),
     });
+    return;
+  }
+
+  if (pathname === '/api/planets/check-new') {
+    const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
+    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+    checkNewStsciExposures(region)
+      .then((info) => {
+        sendJson(res, 200, {
+          ...info,
+          perArchive: info.perArchive.map((a) => ({
+            archiveName: a.archiveName,
+            detector: a.detector,
+            filter: a.filter,
+            alreadyProcessed: a.alreadyProcessed,
+            totalOnStsci: a.totalOnStsci,
+            newAvailableCount: a.newAvailableCount,
+          })),
+        });
+      })
+      .catch((err) => {
+        sendJson(res, 200, {
+          regionId: region.id,
+          regionName: region.name,
+          alreadyProcessed: 0,
+          totalOnStsci: 0,
+          newAvailableCount: 0,
+          offline: true,
+          error: String(err.message || err),
+        });
+      });
+    return;
+  }
+
+  if (pathname === '/api/planets/sync-new') {
+    const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
+    const maxNew = Math.max(1, Math.min(12, Number(parsed.searchParams.get('maxNew') || 4)));
+    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const sendEvt = (event, payload) => {
+      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    let closed = false;
+    let activeChild = null;
+    req.on('close', () => {
+      closed = true;
+      if (activeChild && !activeChild.killed) activeChild.kill('SIGTERM');
+    });
+
+    (async () => {
+      try {
+        sendEvt('status', { message: 'Checking STScI Roman S3 archive for unseen exposures…' });
+        const check = await checkNewStsciExposures(region);
+        if (closed) return;
+
+        if (check.newAvailableCount === 0) {
+          sendEvt('upToDate', {
+            alreadyProcessed: check.alreadyProcessed,
+            totalOnStsci: check.totalOnStsci,
+            newAvailableCount: 0,
+            message: `Up to date with STScI S3 · all ${check.alreadyProcessed} available exposures already archived (0 bytes fetched)`,
+          });
+          res.end();
+          return;
+        }
+
+        if (!RUST_BIN) {
+          sendEvt('error', { message: 'Native Rust binary missing — build with cargo build --release.' });
+          res.end();
+          return;
+        }
+
+        let ingestedTotal = 0;
+        let remainingBudget = maxNew;
+        for (const arcInfo of check.perArchive) {
+          if (closed || remainingBudget <= 0 || arcInfo.newUrls.length === 0) continue;
+          const batch = arcInfo.newUrls.slice(0, remainingBudget);
+          remainingBudget -= batch.length;
+          sendEvt('status', {
+            message: `Fetching ${batch.length} new unseen ${arcInfo.detector} exposure(s) from STScI S3 (skipping ${arcInfo.alreadyProcessed} already archived)…`,
+          });
+
+          await new Promise((resolve) => {
+            activeChild = spawn(
+              RUST_BIN,
+              ['ingest-l2', '--archive', arcInfo.archiveDir, '--aperture', 'psf', ...batch],
+              { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+            );
+            activeChild.stderr.on('data', (chunk) => {
+              const line = chunk.toString('utf8').trim();
+              if (line) sendEvt('status', { message: line.split('\n').pop() });
+            });
+            activeChild.on('close', () => {
+              activeChild = null;
+              ingestedTotal += batch.length;
+              resolve();
+            });
+            activeChild.on('error', () => {
+              activeChild = null;
+              resolve();
+            });
+          });
+        }
+
+        if (!closed) {
+          sendEvt('complete', {
+            ingestedNew: ingestedTotal,
+            remainingNewOnStsci: Math.max(0, check.newAvailableCount - ingestedTotal),
+            message: `Ingested ${ingestedTotal} new exposure(s) incrementally (0 duplicate downloads)`,
+          });
+          res.end();
+        }
+      } catch (err) {
+        sendEvt('error', { message: `STScI sync failed: ${err.message || err}` });
+        if (!res.writableEnded) res.end();
+      }
+    })();
     return;
   }
 

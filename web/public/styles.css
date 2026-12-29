@@ -171,6 +171,70 @@ body.chrome-hidden.is-scanning #fs-mini-pill {
   z-index: 30;
 }
 
+.top-center {
+  position: fixed;
+  top: max(22px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+}
+
+.mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  gap: 3px;
+}
+
+.mode-tab {
+  border: none;
+  background: transparent;
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 13.5px;
+  font-weight: 560;
+  padding: 8px 16px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: background 180ms var(--ease-soft), color 180ms var(--ease-soft);
+}
+
+.mode-tab:hover {
+  color: var(--primary);
+}
+
+.mode-tab.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.mode-tab.active span:first-child {
+  color: var(--accent-bright);
+}
+
+.hud-planet-coverage {
+  width: 100%;
+}
+
+.hud-planet-coverage[hidden] {
+  display: none;
+}
+
+.scan-ctrl-btn.accent {
+  background: rgba(244, 217, 172, 0.18);
+  color: var(--accent-bright);
+  border: 1px solid rgba(244, 217, 172, 0.34);
+}
+
+.scan-ctrl-btn.accent:hover {
+  background: rgba(244, 217, 172, 0.28);
+}
+
 .top-right {
   position: fixed;
   top: max(24px, env(safe-area-inset-top));
@@ -3235,6 +3299,7 @@ body.theater-mode .theater-panel {
 /* Reduced motion & mobile responsiveness */
 @media (max-width: 640px) {
   .top-left { top: max(14px, env(safe-area-inset-top)); left: 12px; }
+  .top-center { top: max(62px, env(safe-area-inset-top)); }
   .top-right { top: max(14px, env(safe-area-inset-top)); right: 12px; }
   #hud {
     bottom: max(14px, env(safe-area-inset-bottom));

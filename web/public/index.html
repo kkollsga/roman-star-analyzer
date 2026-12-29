@@ -76,6 +76,20 @@
     </div>
   </div>
 
+  <!-- Top-Center Apple-Minimalist Mode Switcher (Star Count vs Planet Discovery) -->
+  <div class="top-center top-chrome chrome">
+    <div id="mode-switcher" class="mode-switcher glass" role="tablist" aria-label="Explorer mode">
+      <button id="mode-btn-stars" class="mode-tab active" type="button" role="tab" aria-selected="true">
+        <span aria-hidden="true">★</span>
+        <span>Star Count</span>
+      </button>
+      <button id="mode-btn-planets" class="mode-tab" type="button" role="tab" aria-selected="false">
+        <span aria-hidden="true">✦</span>
+        <span>Planet Discovery</span>
+      </button>
+    </div>
+  </div>
+
   <!-- Top-Right Zoom Controls -->
   <div class="top-right top-chrome chrome">
     <div class="zoom-group glass" role="group" aria-label="Zoom controls">
@@ -111,6 +125,18 @@
 
     <div id="hud-progress-wrap" class="progress-track">
       <div id="hud-progress-fill" class="progress-fill"></div>
+    </div>
+
+    <!-- Planet Discovery Mode Missing-Coverage Bar inside Bottom HUD -->
+    <div id="hud-planet-coverage" class="hud-planet-coverage" hidden>
+      <div class="coverage-bar-shell" style="height:18px;">
+        <div id="hud-planet-avail-zone" class="coverage-avail-zone" style="width:14%;">
+          <div class="coverage-scan-fill" style="width:100%;"></div>
+        </div>
+        <div class="coverage-missing-zone">
+          <span id="hud-planet-missing-lbl" class="coverage-missing-label">95.5% of Milky Way unscanned for planets (low-sat) · Awaiting multi-epoch Roman coverage</span>
+        </div>
+      </div>
     </div>
 
     <div class="hud-actions">
@@ -277,6 +303,7 @@
           <button id="scan-pause-btn" class="scan-ctrl-btn" type="button">Pause</button>
           <button id="scan-speed-btn" class="scan-ctrl-btn" type="button">1×</button>
           <button id="scan-rescan-btn" class="scan-ctrl-btn" type="button">Rescan</button>
+          <button id="scan-sync-btn" class="scan-ctrl-btn accent" type="button" title="Check STScI S3 and fetch ONLY newly released Roman exposures">↓ Check new data</button>
         </div>
       </div>
 
