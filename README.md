@@ -1,6 +1,6 @@
 # Roman Star Analyzer
 
-[![CI](https://github.com/OWNER/roman-star-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/roman-star-analyzer/actions/workflows/ci.yml)
+[![CI](https://github.com/kkollsga/roman-star-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/kkollsga/roman-star-analyzer/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 High-performance star counting, empirical PSF-subtraction photometry, **idempotent condensed L2 time-series archiving**, and exoplanet transit / gravitational microlensing analysis in Rust for the **Nancy Grace Roman Space Telescope**.

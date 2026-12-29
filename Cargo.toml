@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "High-performance star counting, PSF-subtraction photometry, condensed L2 time-series archiving, and exoplanet transit/microlensing analysis for the Nancy Grace Roman Space Telescope"
 license = "MIT"
+repository = "https://github.com/kkollsga/roman-star-analyzer"
 readme = "README.md"
 keywords = ["astronomy", "roman", "exoplanets", "photometry", "asdf"]
 categories = ["science", "command-line-utilities"]
