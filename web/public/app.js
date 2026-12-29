@@ -1434,8 +1434,12 @@ function drawOverlayPass(now) {
     ctx.roundRect(p0.x, p0.y, rw, rh, 12);
     ctx.stroke();
 
-    // Frosted label pill centered just above the vivid Roman footprint
-    const lbl = '✦ Roman Galactic Bulge · 16 epochs · 1 candidate · 0 confirmed';
+    // Frosted label pill centered just above the vivid Roman footprint (bound dynamically to live ledger counts!)
+    const ds = state.config.discoverySummary || {};
+    const nCand = Number(ds.planetCandidates || 0);
+    const nConf = Number(ds.confirmedPlanets || 0);
+    const candWord = nCand === 1 ? 'candidate' : 'candidates';
+    const lbl = `✦ Roman Galactic Bulge · 16 epochs · ${nCand} ${candWord} · ${nConf} confirmed`;
     ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
     const tw = ctx.measureText(lbl).width;
     const lx = p0.x + rw * 0.5 - (tw + 22) * 0.5;
