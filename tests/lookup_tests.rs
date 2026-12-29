@@ -562,15 +562,68 @@ fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s
         "Swapped/mismatched RCTS1 payload_sha256 must be rejected!"
     );
 
-    // Strict offline download boundary blocks `s3://` AND incomplete/garbage cached files of ANY size!
+    // Strict offline download boundary blocks `s3://`, garbage caches of ANY size,
+    // missing `#ASDF ` signature, AND truncated ASDF files whose `data` block is missing!
     let cache_dir = root.join("raw_cache");
     fs::create_dir_all(&cache_dir).unwrap();
     fs::write(cache_dir.join("trunc.asdf"), b"too small").unwrap();
     fs::write(cache_dir.join("trunc_64k.asdf"), vec![b'#'; 65_536]).unwrap();
+
+    // Build a synthetic ASDF with `err` in block 0 (present) and `data` in block 1 (missing!)
+    let mut partial_asdf = Vec::new();
+    let yaml_body = concat!(
+        "#ASDF 1.0.0\n",
+        "%YAML 1.1\n",
+        "---\n",
+        "roman:\n",
+        "  err: !core/ndarray-1.0.0\n",
+        "    source: 0\n",
+        "    datatype: float32\n",
+        "    byteorder: little\n",
+        "    shape: [4, 4]\n",
+        "  data: !core/ndarray-1.0.0\n",
+        "    source: 1\n",
+        "    datatype: float32\n",
+        "    byteorder: little\n",
+        "    shape: [4, 4]\n",
+        "...\n"
+    );
+    partial_asdf.extend_from_slice(yaml_body.as_bytes());
+    let mut blk_hdr = vec![0u8; 54];
+    blk_hdr[0..4].copy_from_slice(b"\xD3BLK");
+    blk_hdr[4..6].copy_from_slice(&48u16.to_be_bytes());
+    let payload_sz = 64u64; // 4x4 float32
+    blk_hdr[6 + 8..6 + 16].copy_from_slice(&payload_sz.to_be_bytes());
+    blk_hdr[6 + 16..6 + 24].copy_from_slice(&payload_sz.to_be_bytes());
+    blk_hdr[6 + 24..6 + 32].copy_from_slice(&payload_sz.to_be_bytes());
+    partial_asdf.extend_from_slice(&blk_hdr);
+    partial_asdf.extend_from_slice(&[0u8; 64]);
+    fs::write(cache_dir.join("missing_data_block.asdf"), &partial_asdf).unwrap();
+
+    // Also build a complete 2-block ASDF (valid), then strip its `#ASDF ` signature (invalid)
+    let mut complete_asdf = partial_asdf.clone();
+    complete_asdf.extend_from_slice(&blk_hdr);
+    complete_asdf.extend_from_slice(&[0u8; 64]);
+    fs::write(cache_dir.join("complete_ok.asdf"), &complete_asdf).unwrap();
+    let mut no_sig_asdf = complete_asdf.clone();
+    no_sig_asdf[0..6].copy_from_slice(b"XXXXXX");
+    fs::write(cache_dir.join("no_sig.asdf"), &no_sig_asdf).unwrap();
+
+    assert!(
+        materialize_asdf_cached_with_policy(
+            "https://example.invalid/complete_ok.asdf",
+            &cache_dir,
+            false
+        )
+        .is_ok(),
+        "Complete valid cached ASDF should succeed offline"
+    );
     for src in [
         "s3://stpubdata/roman/public/foo.asdf",
         "https://example.invalid/trunc.asdf",
         "https://example.invalid/trunc_64k.asdf",
+        "https://example.invalid/missing_data_block.asdf",
+        "https://example.invalid/no_sig.asdf",
     ] {
         let err = materialize_asdf_cached_with_policy(src, &cache_dir, false);
         assert!(err.is_err(), "Expected offline rejection for {src}");

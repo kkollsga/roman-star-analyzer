@@ -656,8 +656,13 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert!(shard_out.join("foreign.txt").exists());
     fs::remove_file(shard_out.join("foreign.txt")).unwrap();
 
-    // Nested foreign files inside analysis/ or epochs/ MUST also be protected under --force!
-    for nested_rel in ["analysis/sentinel.txt", "epochs/sentinel.txt"] {
+    // Nested foreign files (including unlisted files sharing shard extensions!) MUST be protected under --force!
+    for nested_rel in [
+        "analysis/sentinel.txt",
+        "epochs/sentinel.txt",
+        "epochs/sentinel.rce3.lz4",
+        "stamps/sentinel.stamps.lz4",
+    ] {
         let nested_p = shard_out.join(nested_rel);
         fs::write(&nested_p, b"nested sentinel").unwrap();
         assert!(export_contribution_shard_with_options(

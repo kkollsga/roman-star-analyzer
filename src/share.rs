@@ -751,6 +751,37 @@ fn find_foreign_shard_entry(shard_root: &Path) -> io::Result<Option<String>> {
         "run_summary.json",
         "lightcurves.csv",
     ];
+
+    // Load the existing shard's manifest so `epochs/` and `stamps/` require EXACT manifest
+    // membership (never allowing unlisted files that merely share a `.rce3.lz4` / `.stamps.lz4` suffix!).
+    let existing_manifest = RomanArchive::open_existing(shard_root)
+        .and_then(|a| a.load_manifest())
+        .ok();
+    let Some(manifest) = existing_manifest else {
+        return Ok(Some(
+            "missing or unreadable existing manifest.json".to_string(),
+        ));
+    };
+    let mut allowed_epoch_names = BTreeSet::<String>::new();
+    let mut allowed_stamp_names = BTreeSet::<String>::new();
+    for ep in &manifest.epochs {
+        if let Some(name) = Path::new(&ep.epoch_file)
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            if ep.epoch_file == format!("epochs/{name}") {
+                allowed_epoch_names.insert(name.to_string());
+            }
+        }
+        if let Some(ref sf) = ep.stamp_file {
+            if let Some(name) = Path::new(sf).file_name().and_then(|s| s.to_str()) {
+                if *sf == format!("stamps/{name}") {
+                    allowed_stamp_names.insert(name.to_string());
+                }
+            }
+        }
+    }
+
     for entry in fs::read_dir(shard_root)? {
         let entry = entry?;
         let p = entry.path();
@@ -777,18 +808,14 @@ fn find_foreign_shard_entry(shard_root: &Path) -> io::Result<Option<String>> {
                     )));
                 }
                 let allowed = match name.as_str() {
-                    "epochs" => {
-                        sname.ends_with(".rce3.lz4")
-                            || sname.ends_with(".rce2.lz4")
-                            || sname.ends_with(".rce1.lz4")
-                    }
-                    "stamps" => sname.ends_with(".stamps.lz4"),
+                    "epochs" => allowed_epoch_names.contains(&sname),
+                    "stamps" => allowed_stamp_names.contains(&sname),
                     "analysis" => ALLOWED_ANALYSIS_FILES.contains(&sname.as_str()),
                     _ => false,
                 };
                 if !allowed {
                     return Ok(Some(format!(
-                        "contains non-shard nested file '{name}/{sname}'"
+                        "contains unlisted nested file '{name}/{sname}'"
                     )));
                 }
             }

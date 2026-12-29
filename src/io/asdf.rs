@@ -344,8 +344,9 @@ impl AsdfScienceImage {
 }
 
 /// Quickly validates structural completeness of a cached `.asdf` file without decoding pixel
-/// arrays: verifies `#ASDF ` header, YAML tree, every declared binary block fitting inside
-/// `file_len`, and presence of a valid 2D `float32` science array referencing an in-bounds block.
+/// arrays: verifies exact `#ASDF ` signature, YAML tree, every binary block fitting strictly
+/// within `file_len`, every declared ndarray's `source_block` existing in `blocks`, and the
+/// exact primary 2D `float32` science array selected by `load_science_image` having full payload.
 pub fn is_valid_complete_asdf(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -353,6 +354,13 @@ pub fn is_valid_complete_asdf(path: &Path) -> bool {
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
+    let mut sig = [0u8; 6];
+    if file.read_exact(&mut sig).is_err() || &sig != b"#ASDF " {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
     let Ok((yaml_text, first_block_offset)) = read_asdf_header(&mut file) else {
         return false;
     };
@@ -373,15 +381,37 @@ pub fn is_valid_complete_asdf(path: &Path) -> bool {
         }
     }
     let parsed = parse_yaml_summary(&yaml_text);
-    parsed.arrays.iter().any(|a| {
-        a.shape.len() == 2
-            && a.datatype == "float32"
-            && a.shape[0] > 0
-            && a.shape[1] > 0
-            && a.shape[0] <= MAX_ASDF_DIM
-            && a.shape[1] <= MAX_ASDF_DIM
-            && a.source_block < blocks.len()
-    })
+    if parsed.arrays.is_empty() {
+        return false;
+    }
+    // Every declared array block reference MUST exist in the scanned binary blocks!
+    if parsed.arrays.iter().any(|a| a.source_block >= blocks.len()) {
+        return false;
+    }
+    // Validate the exact primary 2D float32 science array that `load_science_image` will decode!
+    let Some(target) = parsed
+        .arrays
+        .iter()
+        .find(|a| a.name == "data" && a.shape.len() == 2 && a.datatype == "float32")
+        .or_else(|| {
+            parsed
+                .arrays
+                .iter()
+                .find(|a| a.shape.len() == 2 && a.datatype == "float32")
+        })
+    else {
+        return false;
+    };
+    let height = target.shape[0];
+    let width = target.shape[1];
+    if width == 0 || height == 0 || width > MAX_ASDF_DIM || height > MAX_ASDF_DIM {
+        return false;
+    }
+    let Some(expected_bytes) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    let blk = &blocks[target.source_block];
+    blk.data_size >= expected_bytes as u64
 }
 
 /// Inspects an ASDF file's YAML tree and binary block table without loading
