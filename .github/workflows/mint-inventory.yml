@@ -29,6 +29,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
       - name: Install libturbojpeg (Linux)
         run: sudo apt-get update && sudo apt-get install -y libturbojpeg0-dev
 
@@ -45,12 +48,7 @@ jobs:
               shard_dir="$(dirname "$contrib_json")"
               # Skip shards that already have an up-to-date snapshot-bound receipt
               if [ -f "$shard_dir/verification.json" ]; then
-                MATCH=$(python3 -c '
-import json, sys
-m = json.load(open(sys.argv[1]))
-v = json.load(open(sys.argv[2]))
-print("1" if (v.get("replayPassed") and v.get("snapshotDigest") == m.get("snapshotDigest") and v.get("profileDigest") == m.get("profileDigest")) else "0")
-' "$shard_dir/manifest.json" "$shard_dir/verification.json" 2>/dev/null || echo 0)
+                MATCH=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); v=json.load(open(sys.argv[2])); print("1" if (v.get("replayPassed") and v.get("snapshotDigest")==m.get("snapshotDigest") and v.get("profileDigest")==m.get("profileDigest")) else "0")' "$shard_dir/manifest.json" "$shard_dir/verification.json" 2>/dev/null || echo 0)
                 if [ "$MATCH" = "1" ]; then
                   continue
                 fi
