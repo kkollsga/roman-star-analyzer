@@ -4,6 +4,7 @@ use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
+use roman_star_analyzer::lookup::{lookup_object, render_dossier_html, LookupConfig};
 use roman_star_analyzer::registry::{crossmatch_archive, write_registry_csv, CrossmatchConfig};
 use roman_star_analyzer::stats::{write_linear_stars_csv, write_tiles_csv, LinearFrameSummary};
 use roman_star_analyzer::timeseries::{
@@ -297,6 +298,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_vsx: bool,
 
+        /// Skip querying 2MASS IR (`II/246/out`) for optical dropouts
+        #[arg(long, default_value_t = false)]
+        skip_2mass: bool,
+
         /// Print a compact human-readable table instead of JSON
         #[arg(long, default_value_t = false)]
         table: bool,
@@ -304,6 +309,42 @@ enum Commands {
         /// Optional path to also export the candidate registry as a flat CSV
         #[arg(long)]
         export_csv: Option<PathBuf>,
+    },
+
+    /// Look up any star by official ID (Gaia DR3, OGLE/VSX, 2MASS), candidate ID (`RSA J...`),
+    /// coordinates (`RA Dec` or J2000), or local `#star_id`, extracting all archived light curves,
+    /// 3D coordinates, and an optional standalone interactive HTML dossier
+    Lookup {
+        /// Archive directory or parent folder containing multiple sector archives
+        #[arg(long, required = true)]
+        archives: Vec<PathBuf>,
+
+        /// Query string: Gaia DR3 ID, OGLE/VSX name, `RSA J...`, `2MASS J...`, `RA Dec`, or `#star_id`
+        query: String,
+
+        /// Cone-search radius in arcseconds (default: 2.0")
+        #[arg(long, default_value_t = 2.0)]
+        radius_arcsec: f64,
+
+        /// Aperture for planet/variability analysis (`r15`, `r25`, or `r35`)
+        #[arg(long, default_value = "r25")]
+        aperture: String,
+
+        /// Strict offline mode (disable live external ID resolution)
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+
+        /// Enrich the matched star with live Gaia DR3 / 2MASS / VSX metadata if not in local registry
+        #[arg(long, default_value_t = false)]
+        enrich: bool,
+
+        /// Optional path to write a standalone interactive HTML dossier
+        #[arg(long)]
+        html: Option<PathBuf>,
+
+        /// Optional path to write the complete dossier JSON
+        #[arg(long)]
+        export_json: Option<PathBuf>,
     },
 }
 
@@ -853,6 +894,7 @@ fn main() {
             limit,
             skip_gaia,
             skip_vsx,
+            skip_2mass,
             table,
             export_csv,
         } => {
@@ -865,6 +907,7 @@ fn main() {
                 limit: limit.max(1),
                 query_gaia: !skip_gaia,
                 query_vsx: !skip_vsx,
+                query_2mass: !skip_2mass,
             };
             let reg = crossmatch_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Crossmatch failed: {e}");
@@ -933,6 +976,59 @@ fn main() {
             } else {
                 println!("{}", serde_json::to_string_pretty(&reg).unwrap());
             }
+        }
+
+        Commands::Lookup {
+            archives,
+            query,
+            radius_arcsec,
+            aperture,
+            offline,
+            enrich,
+            html,
+            export_json,
+        } => {
+            let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
+                eprintln!("Unknown aperture '{aperture}' (use r15, r25, or r35)");
+                std::process::exit(1);
+            });
+            let cfg = LookupConfig {
+                radius_arcsec: radius_arcsec.max(0.1),
+                aperture: ap,
+                allow_online_resolve: !offline,
+                enrich_online: enrich && !offline,
+            };
+            let dossier = lookup_object(&archives, &query, &cfg).unwrap_or_else(|e| {
+                eprintln!("Lookup failed: {e}");
+                std::process::exit(1);
+            });
+
+            if let Some(html_path) = html {
+                if let Some(parent) = html_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let html_str = render_dossier_html(&dossier);
+                if let Err(e) = std::fs::write(&html_path, html_str) {
+                    eprintln!("Failed to write HTML dossier {}: {e}", html_path.display());
+                    std::process::exit(1);
+                }
+            }
+            if let Some(json_path) = export_json {
+                if let Some(parent) = json_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let json_str = serde_json::to_string_pretty(&dossier).unwrap();
+                if let Err(e) = std::fs::write(&json_path, json_str) {
+                    eprintln!("Failed to write JSON dossier {}: {e}", json_path.display());
+                    std::process::exit(1);
+                }
+            }
+
+            println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
         }
     }
 }

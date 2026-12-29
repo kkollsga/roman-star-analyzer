@@ -2,6 +2,7 @@ pub mod archive;
 pub mod config;
 pub mod detect;
 pub mod io;
+pub mod lookup;
 pub mod planet;
 pub mod registry;
 pub mod stats;

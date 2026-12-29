@@ -16,7 +16,7 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 - **Cryptographic validation & independent S3 replay:** `validate` enforces strict path-traversal and decompression-bomb bounds before allocating; `verify --replay <k>` re-downloads `k` post-commitment challenge exposures from STScI S3 and checks exact payload parity and scientific tolerance bounds.
 - **Deterministic merge with conflict quarantine:** `merge --into <dataset> <shard_a> <shard_b>` is commutative, associative, and idempotent — deduplicating identical epochs, rejecting catalog/profile mismatches, and quarantining payload conflicts into `conflicts/` without ever silently overwriting accepted data.
 - **Calibrated L2 physics + offline reanalysis:** Converts L2 `DN/s` into physical `MJy/sr` via STScI `photometry.conversion_megajanskys` and `pixel_area`, enforces unique one-to-one iteratively clipped `Affine2D` alignment quality gates, stores **three concentric sub-pixel apertures (`r = 1.5, 2.5, 3.5 px`) with per-aperture uncertainties and per-aperture DQ bitmasks**, and runs offline `reanalyze` in ~90 ms (10,000 stars × 20 epochs).
-- **Built-in Gaia DR3 & AAVSO VSX Candidate Registry (`crossmatch`):** Cross-matches top Proof Packet candidates against ESA Gaia DR3 TAP and AAVSO VSX (via CDS VizieR), computes J2000 sexagesimal coordinates, classifies host stars (`main_sequence_dwarf`, `giant_or_supergiant`, `optical_dropout_ir_only`, etc.) and novelty (`KNOWN_VARIABLE` vs. `NOVEL_CANDIDATE`), and writes a citable, snapshot-bound `analysis/candidate_registry.json` (plus optional CSV) so contributors can record and share verified candidates.
+- **Built-in Gaia DR3, 2MASS IR & AAVSO VSX Candidate Registry (`crossmatch`) + Instant Object Lookup (`lookup`):** Cross-matches top Proof Packet candidates against ESA Gaia DR3 TAP (with Harvard VizieR `I/355/gaiadr3` failover), 2MASS IR (`II/246/out` for dust-obscured optical dropouts), and AAVSO VSX (`B/vsx/vsx`); assigns standardized IAU-style coordinate IDs (`RSA JHHMMSS.SS±DDMMSS.S`); computes Galactic `(l, b)` and 3D Heliocentric/Galactocentric `(X, Y, Z)` coordinates when Gaia parallax/GSP-Phot distance is available; and lets contributors look up **any official ID, candidate ID, or `(RA, Dec)`** in milliseconds across all local sector archives to extract multi-aperture light curves and a standalone interactive HTML dossier.
 - See [docs/ARCHIVE_FORMAT.md](docs/ARCHIVE_FORMAT.md) for the complete `RCE2` v2 binary specification and Python reader.
 
 ### 2. Exoplanet Transit & Microlensing Physics (`src/planet.rs`)
@@ -82,11 +82,14 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 ./target/release/roman-star-analyzer validate --archive shard_a
 ./target/release/roman-star-analyzer verify --archive shard_a --replay 2
 
-# 4. Deterministically merge verified shards, run offline planet analysis, & build the Gaia DR3 + VSX candidate registry
+# 4. Deterministically merge verified shards, run offline planet analysis, & build the Gaia DR3 / 2MASS / VSX candidate registry
 ./target/release/roman-star-analyzer merge --into dataset_f1_wfi01 shard_a shard_b
 ./target/release/roman-star-analyzer status --archive dataset_f1_wfi01 --table
 ./target/release/roman-star-analyzer reanalyze --archive dataset_f1_wfi01 --aperture r25 --top-candidates 20
 ./target/release/roman-star-analyzer crossmatch --archive dataset_f1_wfi01 --limit 25 --table --export-csv dataset_f1_wfi01/analysis/candidate_registry.csv
+
+# 5. Instantly look up any Gaia DR3 ID, OGLE/VSX name, RSA J... candidate ID, or RA/Dec and render an interactive HTML dossier
+./target/release/roman-star-analyzer lookup --archives out/v3_sectors "Gaia DR3 4657986835433208192" --html out/dossier_4070.html
 ```
 
 ### Count & Validate Single Roman L2/L3 ASDF Frames

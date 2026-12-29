@@ -1,0 +1,260 @@
+use roman_star_analyzer::archive::{
+    ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile,
+    RawStarEpoch, RomanArchive, ARCHIVE_SCHEMA_VERSION,
+};
+use roman_star_analyzer::lookup::{lookup_object, render_dossier_html, LookupConfig};
+use roman_star_analyzer::registry::{
+    compute_sky_coords_3d, format_candidate_id, format_sexagesimal_j2000, CandidateRegistry,
+    CandidateRegistryEntry, GaiaMatch, VsxMatch,
+};
+use roman_star_analyzer::timeseries::Affine2D;
+use std::fs;
+use std::path::PathBuf;
+
+fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
+    let _ = fs::remove_dir_all(root);
+    let arc = RomanArchive::open_or_create(root).unwrap();
+
+    let stars = vec![
+        ArchiveStar {
+            id: 0,
+            x_ref: 100.0,
+            y_ref: 100.0,
+            ra_deg: Some(80.507708),
+            dec_deg: Some(-69.541833),
+            ref_flux_r15: 80.0,
+            ref_flux_r25: 100.0,
+            ref_flux_r35: 110.0,
+            ref_snr: 120.0,
+            fwhm_px: 2.1,
+            sharpness: 0.72,
+            roundness: 0.04,
+            psf_chi2: 1.1,
+            is_extended: false,
+        },
+        ArchiveStar {
+            id: 1,
+            x_ref: 150.0,
+            y_ref: 140.0,
+            ra_deg: Some(80.512000),
+            dec_deg: Some(-69.543000),
+            ref_flux_r15: 75.0,
+            ref_flux_r25: 95.0,
+            ref_flux_r35: 105.0,
+            ref_snr: 110.0,
+            fwhm_px: 2.0,
+            sharpness: 0.74,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        },
+    ];
+    let cat_digest = arc.save_catalog(&stars).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut epochs = Vec::new();
+    for ei in 0..10usize {
+        let dip = if ei == 4 || ei == 5 { 0.85 } else { 1.0 };
+        let recs = vec![
+            RawStarEpoch {
+                flux_r15: 80.0 * dip,
+                flux_r25: 100.0 * dip,
+                flux_r35: 110.0 * dip,
+                err_r15: 0.8,
+                err_r25: 0.9,
+                err_r35: 1.1,
+                sky_bg: 1.2,
+                sky_rms: 0.3,
+                dx_px: 0.01,
+                dy_px: -0.02,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35,
+            },
+            RawStarEpoch {
+                flux_r15: 75.0,
+                flux_r25: 95.0,
+                flux_r35: 105.0,
+                err_r15: 0.7,
+                err_r25: 0.8,
+                err_r35: 1.0,
+                sky_bg: 1.2,
+                sky_rms: 0.3,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35,
+            },
+        ];
+        let obs_id = format!("obs_syn_{ei:02}");
+        let (rel, pay_sha, art_sha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: "synthetic://test".into(),
+            start_time: format!("2026-10-01T{ei:02}:00:00Z"),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            raw_bytes: 1_000_000,
+            input_sha256: "00".repeat(32),
+            input_etag: None,
+            input_version_id: None,
+            conversion_megajanskys: None,
+            payload_sha256: pay_sha,
+            artifact_sha256: art_sha,
+            epoch_file: rel,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.04,
+            matched_align_stars: 100,
+            alignment_accepted: true,
+            global_sky_bg: 1.2,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "0.3.0".into(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest.clone(),
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(80.5),
+        dec_v1: Some(-69.5),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "obs_syn_00".into(),
+        master_stars_count: stars.len(),
+        stamps_archived: false,
+        raw_bytes_ingested_total: 10_000_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs,
+    };
+    arc.save_manifest(&mut manifest).unwrap();
+
+    // Write a local candidate_registry.json binding star #0 to a Gaia DR3 & VSX entry.
+    let gaia = GaiaMatch {
+        source_id: "4657986835433208192".into(),
+        sep_arcsec: 0.02,
+        ra_deg: 80.507708,
+        dec_deg: -69.541833,
+        g_mag: Some(17.55),
+        bp_rp: Some(-0.006),
+        parallax_mas: Some(0.5),
+        parallax_err_mas: Some(0.05),
+        teff_k: Some(9800.0),
+        logg: Some(4.2),
+        distance_pc: Some(1980.0),
+        phot_variable_flag: Some("NOT_AVAILABLE".into()),
+    };
+    let reg = CandidateRegistry {
+        schema_version: 1,
+        archive_dir: root.display().to_string(),
+        catalog_digest: cat_digest,
+        snapshot_digest: manifest.snapshot_digest,
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        search_radius_arcsec: 2.0,
+        gaia_provider: "esa_gaia_tap".into(),
+        total_checked: 1,
+        gaia_matched: 1,
+        known_variables: 1,
+        novel_candidates: 0,
+        catalog_errors: 0,
+        entries: vec![CandidateRegistryEntry {
+            star_id: 0,
+            candidate_id: format_candidate_id(80.507708, -69.541833),
+            j2000_coord: format_sexagesimal_j2000(80.507708, -69.541833),
+            ra_deg: 80.507708,
+            dec_deg: -69.541833,
+            coords_3d: Some(compute_sky_coords_3d(80.507708, -69.541833, Some(&gaia))),
+            classification: "eclipsing_binary".into(),
+            vetting_status: "PASS".into(),
+            novelty_status: "KNOWN_VARIABLE".into(),
+            host_classification: "main_sequence_dwarf".into(),
+            median_ab_mag: 17.8,
+            amplitude_mag: 0.18,
+            von_neumann_eta: 0.45,
+            event_centroid_shift_px: 0.02,
+            bls_depth_pct: Some(15.0),
+            bls_snr: Some(12.0),
+            gaia_dr3: Some(gaia),
+            two_mass: None,
+            vsx: Some(VsxMatch {
+                name: "SYN-LMC-ECL-001".into(),
+                var_type: "E".into(),
+                period_days: Some(0.45),
+                max_mag: None,
+                min_mag: None,
+                sep_arcsec: 0.03,
+            }),
+        }],
+    };
+    fs::write(
+        arc.analysis_dir().join("candidate_registry.json"),
+        serde_json::to_string_pretty(&reg).unwrap(),
+    )
+    .unwrap();
+    root.to_path_buf()
+}
+
+#[test]
+fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
+    let root = std::env::temp_dir().join("roman_lookup_offline_test");
+    let arc_dir = build_synthetic_archive(&root);
+
+    let cfg = LookupConfig {
+        radius_arcsec: 2.0,
+        aperture: ApertureChoice::R25,
+        allow_online_resolve: false,
+        enrich_online: false,
+    };
+
+    for q in [
+        "Gaia DR3 4657986835433208192",
+        "4657986835433208192",
+        "SYN-LMC-ECL-001",
+        "RSA J052201.85-693230.6",
+        "80.507708 -69.541833",
+        "#0",
+    ] {
+        let dossier = lookup_object(std::slice::from_ref(&arc_dir), q, &cfg)
+            .unwrap_or_else(|e| panic!("lookup failed for '{q}': {e}"));
+        assert_eq!(dossier.star_id, 0);
+        assert_eq!(dossier.epochs_count, 10);
+        assert_eq!(dossier.light_curve.len(), 10);
+        assert!((dossier.light_curve[4].rel_flux_r25 - 0.85).abs() < 0.01);
+        assert_eq!(dossier.coords_3d.distance_source, "gaia_parallax");
+        assert_eq!(dossier.coords_3d.distance_pc, Some(2000.0));
+        assert!(dossier.coords_3d.galactocentric_xyz_pc.is_some());
+        assert_eq!(dossier.comparison_stars.len(), 1);
+    }
+
+    // Verify interactive HTML dossier renders cleanly with embedded data and 3D map.
+    let dossier = lookup_object(&[arc_dir], "Gaia DR3 4657986835433208192", &cfg).unwrap();
+    let html = render_dossier_html(&dossier);
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("4657986835433208192"));
+    assert!(html.contains("SYN-LMC-ECL-001"));
+    assert!(html.contains("RSA J052201.85-693230.6"));
+    assert!(html.contains("Top-Down Milky Way Plane"));
+
+    let _ = fs::remove_dir_all(&root);
+}

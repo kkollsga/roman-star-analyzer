@@ -1,6 +1,7 @@
 use roman_star_analyzer::registry::{
-    angular_sep_arcsec, classify_host_star, classify_novelty, format_sexagesimal_j2000,
-    is_vizier_backend_error, parse_gaia_tap_json, parse_vizier_gaia_tsv, parse_vizier_vsx_tsv,
+    angular_sep_arcsec, classify_host_star, classify_novelty, compute_sky_coords_3d,
+    format_candidate_id, format_sexagesimal_j2000, is_vizier_backend_error, parse_coordinate_query,
+    parse_gaia_tap_json, parse_vizier_2mass_tsv, parse_vizier_gaia_tsv, parse_vizier_vsx_tsv,
     write_registry_csv, CandidateRegistry, CandidateRegistryEntry, GaiaMatch, VsxMatch,
 };
 
@@ -217,9 +218,11 @@ fn writes_valid_registry_csv() {
         catalog_errors: 0,
         entries: vec![CandidateRegistryEntry {
             star_id: 4070,
+            candidate_id: format_candidate_id(79.892341, -69.123456),
             j2000_coord: "05h19m34.16s -69d07m24.4s".into(),
             ra_deg: 79.892341,
             dec_deg: -69.123456,
+            coords_3d: Some(compute_sky_coords_3d(79.892341, -69.123456, None)),
             classification: "VARIABLE".into(),
             vetting_status: "PASS".into(),
             novelty_status: "NOVEL_CANDIDATE".into(),
@@ -244,6 +247,7 @@ fn writes_valid_registry_csv() {
                 distance_pc: None,
                 phot_variable_flag: Some("NOT_AVAILABLE".into()),
             }),
+            two_mass: None,
             vsx: None,
         }],
     };
@@ -252,8 +256,80 @@ fn writes_valid_registry_csv() {
     let text = std::fs::read_to_string(&csv_path).expect("CSV should be readable");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2);
-    assert!(lines[0].starts_with("star_id,j2000,ra_deg,dec_deg,"));
+    assert!(lines[0].starts_with("star_id,candidate_id,j2000,ra_deg,dec_deg,"));
     assert!(lines[1].contains("4657986835433208192"));
+    assert!(lines[1].contains("RSA J051934.16-690724.4"));
     assert!(lines[1].contains("NOVEL_CANDIDATE"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_candidate_ids_and_2mass_and_computes_exact_galactic_3d_coords() {
+    // Round-trip RSA candidate ID and 2MASS J-designation
+    let cid = format_candidate_id(80.507708, -69.541833);
+    assert_eq!(cid, "RSA J052201.85-693230.6");
+    let (ra, dec) = parse_coordinate_query(&cid).expect("RSA ID should parse");
+    assert!(angular_sep_arcsec(ra, dec, 80.507708, -69.541833) < 0.15);
+
+    let (ra_tm, dec_tm) =
+        parse_coordinate_query("2MASS J17541796-2841124").expect("2MASS J ID should parse");
+    assert!((ra_tm - 268.574833).abs() < 1e-3);
+    assert!((dec_tm - (-28.686778)).abs() < 1e-3);
+
+    // Galactic Center (Sgr A*): RA = 266.4168 deg, Dec = -29.0078 deg -> l ≈ 359.94 deg, b ≈ -0.05 deg
+    let gc = compute_sky_coords_3d(266.4168, -29.0078, None);
+    let dl = (gc.galactic_l_deg + 180.0).rem_euclid(360.0) - 180.0;
+    assert!(
+        dl.abs() < 0.15,
+        "GC l should be near 0, got {}",
+        gc.galactic_l_deg
+    );
+    assert!(
+        gc.galactic_b_deg.abs() < 0.15,
+        "GC b should be near 0, got {}",
+        gc.galactic_b_deg
+    );
+    assert!(gc.heliocentric_xyz_pc.is_none());
+
+    // North Galactic Pole: RA = 192.85948 deg, Dec = +27.12825 deg -> b ≈ +90.0 deg
+    let ngp = compute_sky_coords_3d(192.85948, 27.12825, None);
+    assert!((ngp.galactic_b_deg - 90.0).abs() < 0.01);
+
+    // High-SNR Gaia parallax -> exact 3D Heliocentric & Galactocentric Cartesian coords
+    let nearby = GaiaMatch {
+        source_id: "999".into(),
+        sep_arcsec: 0.04,
+        ra_deg: 266.4168,
+        dec_deg: -29.0078,
+        g_mag: Some(12.0),
+        bp_rp: Some(1.0),
+        parallax_mas: Some(1.0), // 1000 pc toward Galactic Center
+        parallax_err_mas: Some(0.05),
+        teff_k: Some(5500.0),
+        logg: Some(4.4),
+        distance_pc: Some(980.0),
+        phot_variable_flag: None,
+    };
+    let c3 = compute_sky_coords_3d(266.4168, -29.0078, Some(&nearby));
+    assert_eq!(c3.distance_source, "gaia_parallax");
+    assert_eq!(c3.distance_pc, Some(1000.0));
+    let hxyz = c3.heliocentric_xyz_pc.expect("should have 3D xyz");
+    assert!((hxyz[0] - 1000.0).abs() < 5.0);
+    let gxyz = c3
+        .galactocentric_xyz_pc
+        .expect("should have galactocentric xyz");
+    assert!((gxyz[0] - (-7178.0)).abs() < 5.0);
+
+    // 2MASS VizieR TSV parser
+    let tsv = "\
+#Title: 2MASS All-Sky Catalog
+2MASS\tRAJ2000\tDEJ2000\tJmag\tHmag\tKmag\t_r
+\tdeg\tdeg\tmag\tmag\tmag\tarcsec
+---\t---\t---\t---\t---\t---\t---
+17541796-2841124\t268.574833\t-28.686778\t15.231\t14.112\t13.654\t0.142
+";
+    let tm = parse_vizier_2mass_tsv(tsv).expect("should parse 2MASS TSV");
+    assert_eq!(tm.designation, "2MASS J17541796-2841124");
+    assert_eq!(tm.k_mag, Some(13.654));
+    assert_eq!(tm.sep_arcsec, 0.142);
 }

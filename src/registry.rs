@@ -11,13 +11,15 @@ use std::time::Duration;
 const ESA_GAIA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
 const VIZIER_TSV_URL: &str = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv";
 
-/// Configuration for cross-matching Proof Packet candidates against Gaia DR3 and AAVSO VSX.
+/// Configuration for cross-matching Proof Packet candidates against Gaia DR3, 2MASS, and AAVSO VSX.
 #[derive(Debug, Clone)]
 pub struct CrossmatchConfig {
     pub radius_arcsec: f64,
     pub limit: usize,
     pub query_gaia: bool,
     pub query_vsx: bool,
+    /// Query 2MASS IR (`II/246/out`) automatically for optical dropouts (`gaia` missing or `sep > 0.5"`).
+    pub query_2mass: bool,
 }
 
 impl Default for CrossmatchConfig {
@@ -27,6 +29,7 @@ impl Default for CrossmatchConfig {
             limit: 25,
             query_gaia: true,
             query_vsx: true,
+            query_2mass: true,
         }
     }
 }
@@ -72,14 +75,60 @@ pub struct VsxMatch {
     pub sep_arcsec: f64,
 }
 
+/// Closest 2MASS Point Source Catalog (`II/246/out`) infrared counterpart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoMassMatch {
+    pub designation: String,
+    pub sep_arcsec: f64,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub j_mag: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h_mag: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub k_mag: Option<f64>,
+}
+
+/// 2D sky unit vectors, Galactic `(l, b)`, and (when Gaia distance is available) 3D Galactic Cartesian coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkyCoords3D {
+    pub galactic_l_deg: f64,
+    pub galactic_b_deg: f64,
+    /// Unit direction vector `[x, y, z]` on the ICRS celestial sphere.
+    pub unit_vec_icrs: [f64; 3],
+    /// Unit direction vector `[x, y, z]` in Galactic Cartesian frame (`+X` GC, `+Y` rotation, `+Z` NGP).
+    pub unit_vec_galactic: [f64; 3],
+    /// Distance in parsecs when reliably measured by Gaia DR3 parallax (`SNR >= 3`) or GSP-Phot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_pc: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_err_pc: Option<f64>,
+    /// Provenance of `distance_pc`: `gaia_parallax`, `gaia_gspphot`, `unavailable_low_snr_parallax`, or `unavailable_no_gaia_distance`.
+    pub distance_source: String,
+    /// Heliocentric Galactic 3D Cartesian coordinates `[X, Y, Z]` in parsecs (`+X` toward Galactic Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heliocentric_xyz_pc: Option<[f64; 3]>,
+    /// Galactocentric 3D Cartesian coordinates `[X, Y, Z]` in parsecs (`R_sun = 8178 pc`, `Z_sun = +20.8 pc`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub galactocentric_xyz_pc: Option<[f64; 3]>,
+}
+
 /// Shareable, citable registry record for one Roman variable / transit / microlensing candidate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateRegistryEntry {
     pub star_id: usize,
+    /// Standardized IAU-style coordinate identifier (`RSA JHHMMSS.SS±DDMMSS.S`).
+    #[serde(default)]
+    pub candidate_id: String,
     pub j2000_coord: String,
     pub ra_deg: f64,
     pub dec_deg: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coords_3d: Option<SkyCoords3D>,
     pub classification: String,
     pub vetting_status: String,
     pub novelty_status: String,
@@ -94,6 +143,8 @@ pub struct CandidateRegistryEntry {
     pub bls_snr: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gaia_dr3: Option<GaiaMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_mass: Option<TwoMassMatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsx: Option<VsxMatch>,
 }
@@ -226,6 +277,20 @@ pub fn crossmatch_archive(
             gaia_matched += 1;
         }
 
+        let two_mass_match =
+            if cfg.query_2mass && gaia_match.as_ref().is_none_or(|g| g.sep_arcsec > 0.5) {
+                thread::sleep(Duration::from_millis(180));
+                match query_2mass_cone(ra, dec, cfg.radius_arcsec.max(2.0)) {
+                    Ok(tm) => tm,
+                    Err(e) => {
+                        eprintln!("Warning: 2MASS query failed for Star #{}: {e}", p.star_id);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         let (vsx_match, vsx_ok) = if cfg.query_vsx {
             if idx > 0 {
                 thread::sleep(Duration::from_millis(250));
@@ -269,11 +334,15 @@ pub fn crossmatch_archive(
             None => (None, None),
         };
 
+        let coords_3d = Some(compute_sky_coords_3d(ra, dec, gaia_match.as_ref()));
+
         entries.push(CandidateRegistryEntry {
             star_id: p.star_id,
+            candidate_id: format_candidate_id(ra, dec),
             j2000_coord: format_sexagesimal_j2000(ra, dec),
             ra_deg: ra,
             dec_deg: dec,
+            coords_3d,
             classification: p.classification.clone(),
             vetting_status: p.vetting_status.clone(),
             novelty_status,
@@ -285,6 +354,7 @@ pub fn crossmatch_archive(
             bls_depth_pct,
             bls_snr,
             gaia_dr3: gaia_match,
+            two_mass: two_mass_match,
             vsx: vsx_match,
         });
     }
@@ -324,19 +394,29 @@ pub fn write_registry_csv(path: &Path, reg: &CandidateRegistry) -> io::Result<()
     let mut w = BufWriter::new(File::create(path)?);
     writeln!(
         w,
-        "star_id,j2000,ra_deg,dec_deg,classification,vetting,novelty,host_type,ab_mag,amp_mag,eta,shift_px,bls_depth_pct,bls_snr,gaia_dr3_id,gaia_sep_arcsec,gaia_g_mag,gaia_teff_k,gaia_logg,gaia_dist_pc,gaia_var,vsx_name,vsx_type,vsx_period_d"
+        "star_id,candidate_id,j2000,ra_deg,dec_deg,gal_l_deg,gal_b_deg,dist_pc,helio_x_pc,helio_y_pc,helio_z_pc,classification,vetting,novelty,host_type,ab_mag,amp_mag,eta,shift_px,bls_depth_pct,bls_snr,gaia_dr3_id,gaia_sep_arcsec,gaia_g_mag,gaia_teff_k,gaia_logg,gaia_dist_pc,gaia_var,twomass_id,twomass_k_mag,vsx_name,vsx_type,vsx_period_d"
     )?;
     for e in &reg.entries {
         let g = e.gaia_dr3.as_ref();
+        let tm = e.two_mass.as_ref();
         let v = e.vsx.as_ref();
+        let c3 = e.coords_3d.as_ref();
         let opt_f = |o: Option<f64>| o.map(|x| format!("{x:.4}")).unwrap_or_default();
+        let xyz = c3.and_then(|c| c.heliocentric_xyz_pc);
         writeln!(
             w,
-            "{},\"{}\",{:.7},{:.7},{},{},{},{},{:.2},{:.3},{:.2},{:.3},{},{},{},{},{},{},{},{},{},\"{}\",{},{}",
+            "{},\"{}\",\"{}\",{:.7},{:.7},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.2},{:.3},{},{},{},{},{},{},{},{},{},\"{}\",{},\"{}\",{},{}",
             e.star_id,
+            e.candidate_id,
             e.j2000_coord,
             e.ra_deg,
             e.dec_deg,
+            opt_f(c3.map(|c| c.galactic_l_deg)),
+            opt_f(c3.map(|c| c.galactic_b_deg)),
+            opt_f(c3.and_then(|c| c.distance_pc)),
+            opt_f(xyz.map(|p| p[0])),
+            opt_f(xyz.map(|p| p[1])),
+            opt_f(xyz.map(|p| p[2])),
             e.classification,
             e.vetting_status,
             e.novelty_status,
@@ -354,12 +434,238 @@ pub fn write_registry_csv(path: &Path, reg: &CandidateRegistry) -> io::Result<()
             opt_f(g.and_then(|x| x.logg)),
             opt_f(g.and_then(|x| x.distance_pc)),
             g.and_then(|x| x.phot_variable_flag.as_deref()).unwrap_or(""),
+            tm.map(|x| x.designation.as_str()).unwrap_or(""),
+            opt_f(tm.and_then(|x| x.k_mag)),
             v.map(|x| x.name.as_str()).unwrap_or(""),
             v.map(|x| x.var_type.as_str()).unwrap_or(""),
             opt_f(v.and_then(|x| x.period_days)),
         )?;
     }
     w.flush()
+}
+
+/// Formats an IAU-style coordinate-based survey designation (`RSA JHHMMSS.SS±DDMMSS.S`).
+pub fn format_candidate_id(ra_deg: f64, dec_deg: f64) -> String {
+    let ra_norm = ra_deg.rem_euclid(360.0);
+    let ra_h_tot = ra_norm / 15.0;
+    let rh = ra_h_tot.floor() as u32;
+    let rm_tot = (ra_h_tot - rh as f64) * 60.0;
+    let rm = rm_tot.floor() as u32;
+    let rs = (rm_tot - rm as f64) * 60.0;
+
+    let sign = if dec_deg < 0.0 { '-' } else { '+' };
+    let dec_abs = dec_deg.abs();
+    let dd = dec_abs.floor() as u32;
+    let dm_tot = (dec_abs - dd as f64) * 60.0;
+    let dm = dm_tot.floor() as u32;
+    let ds = (dm_tot - dm as f64) * 60.0;
+
+    format!("RSA J{rh:02}{rm:02}{rs:05.2}{sign}{dd:02}{dm:02}{ds:04.1}")
+}
+
+/// Converts ICRS `(ra_deg, dec_deg)` into Galactic `(l_deg, b_deg)`, unit direction vectors,
+/// and 3D Heliocentric & Galactocentric Cartesian coordinates `[X, Y, Z]` (pc) when Gaia provides
+/// a reliable parallax (`SNR >= 3`) or GSP-Phot distance.
+pub fn compute_sky_coords_3d(ra_deg: f64, dec_deg: f64, gaia: Option<&GaiaMatch>) -> SkyCoords3D {
+    // Official Hipparcos / Gaia DR3 ICRS-to-Galactic orthogonal rotation matrix.
+    const R_GAL: [[f64; 3]; 3] = [
+        [
+            -0.0548755604162154,
+            -0.873_437_090_234_885,
+            -0.4838350155487132,
+        ],
+        [
+            0.4941094278755837,
+            -0.4448296299600112,
+            0.746_982_244_497_219,
+        ],
+        [-0.8676661490190047, -0.1980763734312015, 0.4559837761750669],
+    ];
+    // GRAVITY Collaboration (2019) R_0 = 8178 pc; Bennett & Bovy (2019) Z_sun = +20.8 pc.
+    const R_SUN_PC: f64 = 8178.0;
+    const Z_SUN_PC: f64 = 20.8;
+
+    let ra = ra_deg.to_radians();
+    let dec = dec_deg.to_radians();
+    let u_icrs = [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+    let u_gal = [
+        R_GAL[0][0] * u_icrs[0] + R_GAL[0][1] * u_icrs[1] + R_GAL[0][2] * u_icrs[2],
+        R_GAL[1][0] * u_icrs[0] + R_GAL[1][1] * u_icrs[1] + R_GAL[1][2] * u_icrs[2],
+        R_GAL[2][0] * u_icrs[0] + R_GAL[2][1] * u_icrs[1] + R_GAL[2][2] * u_icrs[2],
+    ];
+    let l_deg = u_gal[1].atan2(u_gal[0]).to_degrees().rem_euclid(360.0);
+    let b_deg = u_gal[2].clamp(-1.0, 1.0).asin().to_degrees();
+
+    let (distance_pc, distance_err_pc, distance_source) = match gaia {
+        Some(g) if g.sep_arcsec <= 0.5 => {
+            if let (Some(plx), Some(plx_err)) = (g.parallax_mas, g.parallax_err_mas) {
+                if plx > 0.0 && plx_err > 0.0 && (plx / plx_err) >= 3.0 {
+                    let d = 1000.0 / plx;
+                    let d_err = d * (plx_err / plx);
+                    (
+                        Some((d * 10.0).round() / 10.0),
+                        Some((d_err * 10.0).round() / 10.0),
+                        "gaia_parallax".to_string(),
+                    )
+                } else if let Some(d_gsp) = g.distance_pc.filter(|&d| d > 0.0) {
+                    (
+                        Some((d_gsp * 10.0).round() / 10.0),
+                        None,
+                        "gaia_gspphot".to_string(),
+                    )
+                } else {
+                    (None, None, "unavailable_low_snr_parallax".to_string())
+                }
+            } else if let Some(d_gsp) = g.distance_pc.filter(|&d| d > 0.0) {
+                (
+                    Some((d_gsp * 10.0).round() / 10.0),
+                    None,
+                    "gaia_gspphot".to_string(),
+                )
+            } else {
+                (None, None, "unavailable_no_gaia_distance".to_string())
+            }
+        }
+        _ => (None, None, "unavailable_no_gaia_distance".to_string()),
+    };
+
+    let (heliocentric_xyz_pc, galactocentric_xyz_pc) = match distance_pc {
+        Some(d) => {
+            let hx = (d * u_gal[0] * 10.0).round() / 10.0;
+            let hy = (d * u_gal[1] * 10.0).round() / 10.0;
+            let hz = (d * u_gal[2] * 10.0).round() / 10.0;
+            let gx = ((hx - R_SUN_PC) * 10.0).round() / 10.0;
+            let gy = hy;
+            let gz = ((hz + Z_SUN_PC) * 10.0).round() / 10.0;
+            (Some([hx, hy, hz]), Some([gx, gy, gz]))
+        }
+        None => (None, None),
+    };
+
+    let round6 = |v: f64| (v * 1e6).round() / 1e6;
+    SkyCoords3D {
+        galactic_l_deg: (l_deg * 1e5).round() / 1e5,
+        galactic_b_deg: (b_deg * 1e5).round() / 1e5,
+        unit_vec_icrs: [round6(u_icrs[0]), round6(u_icrs[1]), round6(u_icrs[2])],
+        unit_vec_galactic: [round6(u_gal[0]), round6(u_gal[1]), round6(u_gal[2])],
+        distance_pc,
+        distance_err_pc,
+        distance_source,
+        heliocentric_xyz_pc,
+        galactocentric_xyz_pc,
+    }
+}
+
+/// Parses sky coordinates from decimal (`80.5077 -69.5418`), sexagesimal (`05h22m01.85s -69d32m30.6s`),
+/// or J2000 coordinate designations (`RSA J052201.85-693230.6`, `2MASS J17541796-2841124`).
+pub fn parse_coordinate_query(raw: &str) -> Option<(f64, f64)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // 1. Compact J-designation: `RSA J052201.85-693230.6`, `2MASS J17541796-2841124`, or `J...`
+    let after_j = if let Some(rest) = s.strip_prefix("RSA J").or_else(|| s.strip_prefix("rsa j")) {
+        Some(rest.trim())
+    } else if let Some(rest) = s
+        .strip_prefix("2MASS J")
+        .or_else(|| s.strip_prefix("2mass j"))
+    {
+        Some(rest.trim())
+    } else if (s.starts_with('J') || s.starts_with('j')) && s.len() >= 14 {
+        Some(&s[1..])
+    } else {
+        None
+    };
+    if let Some(jstr) = after_j {
+        if let Some(sign_pos) = jstr.find(['+', '-']) {
+            let ra_part = &jstr[..sign_pos];
+            let dec_part = &jstr[sign_pos..];
+            if ra_part.len() >= 6 && dec_part.len() >= 7 {
+                let rh: f64 = ra_part[0..2].parse().ok()?;
+                let rm: f64 = ra_part[2..4].parse().ok()?;
+                let rs: f64 = if ra_part.contains('.') {
+                    ra_part[4..].parse().ok()?
+                } else if ra_part.len() == 8 {
+                    // 2MASS `HHMMSSss` (hundredths of a second)
+                    ra_part[4..8].parse::<f64>().ok()? / 100.0
+                } else {
+                    ra_part[4..].parse().ok()?
+                };
+                let sign = if dec_part.starts_with('-') { -1.0 } else { 1.0 };
+                let d = &dec_part[1..];
+                let dd: f64 = d[0..2].parse().ok()?;
+                let dm: f64 = d[2..4].parse().ok()?;
+                let ds: f64 = if d.contains('.') {
+                    d[4..].parse().ok()?
+                } else if d.len() == 7 {
+                    // 2MASS `DDMMSSs` (tenths of an arcsecond)
+                    d[4..7].parse::<f64>().ok()? / 10.0
+                } else {
+                    d[4..].parse().ok()?
+                };
+                let ra_deg = (rh + rm / 60.0 + rs / 3600.0) * 15.0;
+                let dec_deg = sign * (dd + dm / 60.0 + ds / 3600.0);
+                if (0.0..=360.0).contains(&ra_deg) && (-90.0..=90.0).contains(&dec_deg) {
+                    return Some((ra_deg, dec_deg));
+                }
+            }
+        }
+    }
+
+    // 2. Two-token decimal or sexagesimal (`05h22m01.85s -69d32m30.6s`, `05:22:01.85 -69:32:30.6`, `80.5077, -69.5418`)
+    let cleaned = s.replace(',', " ");
+    let parts: Vec<&str> = cleaned.split_whitespace().collect();
+    if parts.len() == 2 {
+        if let (Ok(ra), Ok(dec)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+            if (0.0..=360.0).contains(&ra) && (-90.0..=90.0).contains(&dec) {
+                return Some((ra, dec));
+            }
+        }
+        if let (Some(ra), Some(dec)) = (
+            parse_sexagesimal_hms(parts[0]),
+            parse_sexagesimal_dms(parts[1]),
+        ) {
+            return Some((ra, dec));
+        }
+    }
+    None
+}
+
+fn parse_sexagesimal_hms(tok: &str) -> Option<f64> {
+    let low = tok.to_ascii_lowercase();
+    let cleaned = low
+        .replace(['h', 'm', 's'], ":")
+        .trim_end_matches(':')
+        .to_string();
+    let p: Vec<&str> = cleaned.split(':').filter(|x| !x.is_empty()).collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let h: f64 = p[0].parse().ok()?;
+    let m: f64 = p[1].parse().ok()?;
+    let s: f64 = p[2].parse().ok()?;
+    let deg = (h + m / 60.0 + s / 3600.0) * 15.0;
+    (0.0..=360.0).contains(&deg).then_some(deg)
+}
+
+fn parse_sexagesimal_dms(tok: &str) -> Option<f64> {
+    let low = tok.to_ascii_lowercase();
+    let sign = if low.starts_with('-') { -1.0 } else { 1.0 };
+    let unsigned = low.trim_start_matches(['+', '-']);
+    let cleaned = unsigned
+        .replace(['d', 'm', 's', '°', '\'', '"'], ":")
+        .trim_end_matches(':')
+        .to_string();
+    let p: Vec<&str> = cleaned.split(':').filter(|x| !x.is_empty()).collect();
+    if p.len() != 3 {
+        return None;
+    }
+    let d: f64 = p[0].parse().ok()?;
+    let m: f64 = p[1].parse().ok()?;
+    let s: f64 = p[2].parse().ok()?;
+    let deg = sign * (d + m / 60.0 + s / 3600.0);
+    (-90.0..=90.0).contains(&deg).then_some(deg)
 }
 
 /// Formats ICRS `(ra_deg, dec_deg)` into standard astronomical J2000 sexagesimal notation
@@ -757,4 +1063,271 @@ pub fn parse_vizier_vsx_tsv(text: &str) -> Option<VsxMatch> {
         }
     }
     best
+}
+
+fn query_2mass_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Option<TwoMassMatch>> {
+    let args = vec![
+        "-fsSL".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-G".to_string(),
+        "--data-urlencode".to_string(),
+        "-source=II/246/out".to_string(),
+        "--data-urlencode".to_string(),
+        format!("-c={ra:.6} {dec:+.6}"),
+        "--data-urlencode".to_string(),
+        format!("-c.rs={radius_arcsec:.2}"),
+        "--data-urlencode".to_string(),
+        "-out=2MASS,RAJ2000,DEJ2000,Jmag,Hmag,Kmag,_r".to_string(),
+        "--data-urlencode".to_string(),
+        "-out.max=5".to_string(),
+        VIZIER_TSV_URL.to_string(),
+    ];
+    let text = query_vizier_with_retry(&args)?;
+    Ok(parse_vizier_2mass_tsv(&text))
+}
+
+/// Parses a CDS VizieR `asu-tsv` response for `II/246/out` (2MASS PSC) and returns the closest match.
+pub fn parse_vizier_2mass_tsv(text: &str) -> Option<TwoMassMatch> {
+    let mut header_seen = false;
+    let mut sep_seen = false;
+    let mut best: Option<TwoMassMatch> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("DocumentRef:") {
+            continue;
+        }
+        if !header_seen {
+            if trimmed.starts_with("2MASS\t") || trimmed.contains("\tRAJ2000\t") {
+                header_seen = true;
+            }
+            continue;
+        }
+        if !sep_seen {
+            if trimmed.starts_with("---") {
+                sep_seen = true;
+            }
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() >= 7 && !cols[0].is_empty() {
+            let (Ok(ra_deg), Ok(dec_deg), Ok(sep_arcsec)) = (
+                cols[1].parse::<f64>(),
+                cols[2].parse::<f64>(),
+                cols[6].parse::<f64>(),
+            ) else {
+                continue;
+            };
+            let sep_rounded = (sep_arcsec * 1000.0).round() / 1000.0;
+            if best.as_ref().is_none_or(|b| sep_rounded < b.sep_arcsec) {
+                let opt_f = |s: &str| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(|v| (v * 1000.0).round() / 1000.0)
+                };
+                let desig = if cols[0].starts_with("2MASS") {
+                    cols[0].to_string()
+                } else {
+                    format!("2MASS J{}", cols[0])
+                };
+                best = Some(TwoMassMatch {
+                    designation: desig,
+                    sep_arcsec: sep_rounded,
+                    ra_deg,
+                    dec_deg,
+                    j_mag: opt_f(cols[3]),
+                    h_mag: opt_f(cols[4]),
+                    k_mag: opt_f(cols[5]),
+                });
+            }
+        }
+    }
+    best
+}
+
+/// Live single-coordinate enrichment against Gaia DR3, 2MASS (if optical dropout), and AAVSO VSX.
+pub fn query_catalogs_for_coord(
+    ra: f64,
+    dec: f64,
+    radius_arcsec: f64,
+) -> (Option<GaiaMatch>, Option<TwoMassMatch>, Option<VsxMatch>) {
+    let gaia = match query_gaia_dr3_batch(&[(ra, dec)], radius_arcsec) {
+        Ok(rows) => closest_gaia_match(&rows, ra, dec, radius_arcsec),
+        Err(_) => query_vizier_gaia_cone(ra, dec, radius_arcsec)
+            .ok()
+            .and_then(|rows| closest_gaia_match(&rows, ra, dec, radius_arcsec)),
+    };
+    let two_mass = if gaia.as_ref().is_none_or(|g| g.sep_arcsec > 0.5) {
+        query_2mass_cone(ra, dec, radius_arcsec.max(2.0))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let vsx = query_vsx_cone(ra, dec, radius_arcsec.max(2.5))
+        .ok()
+        .flatten();
+    (gaia, two_mass, vsx)
+}
+
+/// Result of resolving an external official identifier (Gaia DR3 ID or VSX/OGLE name) to ICRS coordinates.
+#[derive(Debug, Clone)]
+pub struct ResolvedExternalObject {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub gaia_dr3: Option<GaiaMatch>,
+    pub vsx: Option<VsxMatch>,
+}
+
+/// Resolves an external Gaia DR3 numeric source ID (`Gaia DR3 <id>` or `<15-19 digit id>`)
+/// or an AAVSO VSX / OGLE name (`OGLE-BLG-ECL-168808`, etc.) into ICRS `(RA, Dec)` via ESA/VizieR.
+pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObject>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Gaia DR3 source_id (either `Gaia DR3 <digits>` or bare 15-19 digit number).
+    let maybe_gaia_digits = q
+        .strip_prefix("Gaia DR3 ")
+        .or_else(|| q.strip_prefix("gaia dr3 "))
+        .or_else(|| q.strip_prefix("GAIA DR3 "))
+        .or_else(|| q.strip_prefix("GaiaDR3 "))
+        .map(str::trim)
+        .or_else(|| {
+            if q.len() >= 14 && q.bytes().all(|b| b.is_ascii_digit()) {
+                Some(q)
+            } else {
+                None
+            }
+        });
+
+    if let Some(digits) = maybe_gaia_digits {
+        if digits.bytes().all(|b| b.is_ascii_digit()) && !digits.is_empty() {
+            let adql = format!(
+                "SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_error, teff_gspphot, logg_gspphot, distance_gspphot, phot_variable_flag FROM gaiadr3.gaia_source WHERE source_id = {digits}"
+            );
+            let out = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "20",
+                    "--data-urlencode",
+                    "REQUEST=doQuery",
+                    "--data-urlencode",
+                    "LANG=ADQL",
+                    "--data-urlencode",
+                    "FORMAT=json",
+                    "--data-urlencode",
+                    &format!("QUERY={adql}"),
+                    ESA_GAIA_TAP_URL,
+                ])
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    if let Ok(mut rows) = parse_gaia_tap_json(&o.stdout) {
+                        if let Some(g) = rows.pop() {
+                            return Ok(Some(ResolvedExternalObject {
+                                ra_deg: g.ra_deg,
+                                dec_deg: g.dec_deg,
+                                gaia_dr3: Some(g),
+                                vsx: None,
+                            }));
+                        }
+                    }
+                }
+            }
+            // Fallback to VizieR I/355/gaiadr3 by exact Source ID.
+            let args = vec![
+                "-fsSL".to_string(),
+                "--max-time".to_string(),
+                "20".to_string(),
+                "-G".to_string(),
+                "--data-urlencode".to_string(),
+                "-source=I/355/gaiadr3".to_string(),
+                "--data-urlencode".to_string(),
+                format!("Source={digits}"),
+                "--data-urlencode".to_string(),
+                "-out=Source,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r"
+                    .to_string(),
+                "--data-urlencode".to_string(),
+                "-out.max=1".to_string(),
+                VIZIER_TSV_URL.to_string(),
+            ];
+            if let Ok(text) = query_vizier_with_retry(&args) {
+                if let Some(g) = parse_vizier_gaia_tsv(&text).into_iter().next() {
+                    return Ok(Some(ResolvedExternalObject {
+                        ra_deg: g.ra_deg,
+                        dec_deg: g.dec_deg,
+                        gaia_dr3: Some(g),
+                        vsx: None,
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    // 2. AAVSO VSX / OGLE / GCVS variable star name lookup via VizieR B/vsx/vsx.
+    let args = vec![
+        "-fsSL".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-G".to_string(),
+        "--data-urlencode".to_string(),
+        "-source=B/vsx/vsx".to_string(),
+        "--data-urlencode".to_string(),
+        format!("Name={q}"),
+        "--data-urlencode".to_string(),
+        "-out=Name,RAJ2000,DEJ2000,Type,Period,max,min".to_string(),
+        "--data-urlencode".to_string(),
+        "-out.max=1".to_string(),
+        VIZIER_TSV_URL.to_string(),
+    ];
+    if let Ok(text) = query_vizier_with_retry(&args) {
+        let mut header_seen = false;
+        let mut sep_seen = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("DocumentRef:")
+            {
+                continue;
+            }
+            if !header_seen {
+                if trimmed.starts_with("Name\t") {
+                    header_seen = true;
+                }
+                continue;
+            }
+            if !sep_seen {
+                if trimmed.starts_with("---") {
+                    sep_seen = true;
+                }
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+            if cols.len() >= 7 && !cols[0].is_empty() {
+                if let (Ok(ra_deg), Ok(dec_deg)) = (cols[1].parse::<f64>(), cols[2].parse::<f64>())
+                {
+                    return Ok(Some(ResolvedExternalObject {
+                        ra_deg,
+                        dec_deg,
+                        gaia_dr3: None,
+                        vsx: Some(VsxMatch {
+                            name: cols[0].to_string(),
+                            var_type: cols[3].to_string(),
+                            period_days: cols[4].parse::<f64>().ok(),
+                            max_mag: (!cols[5].is_empty()).then(|| cols[5].to_string()),
+                            min_mag: (!cols[6].is_empty()).then(|| cols[6].to_string()),
+                            sep_arcsec: 0.0,
+                        }),
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
