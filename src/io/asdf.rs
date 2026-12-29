@@ -5,6 +5,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const BLOCK_MAGIC: &[u8; 4] = b"\xD3BLK";
+const MAX_ASDF_BLOCK_BYTES: usize = 512 * 1024 * 1024;
+const MAX_ASDF_DIM: usize = 32_768;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AsdfBlockInfo {
@@ -232,7 +234,12 @@ fn wrap_dra(d: f64) -> f64 {
 pub struct AsdfMetadata {
     pub asdf_version: String,
     pub filter: Option<String>,
+    pub detector: Option<String>,
     pub model_tag: Option<String>,
+    pub is_level2: bool,
+    pub original_unit: String,
+    pub conversion_megajanskys: Option<f64>,
+    pub pixel_area_sr: Option<f64>,
     pub start_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
@@ -241,12 +248,17 @@ pub struct AsdfMetadata {
     pub blocks: Vec<AsdfBlockInfo>,
 }
 
-/// Decoded 2D linear-flux science array + optional `err`, `weight`, `dq` planes + WCS
-/// loaded from a Roman Space Telescope L2/L3 ASDF file.
+/// Decoded 2D linear-flux science array (converted to physical `MJy/sr` when L2
+/// `conversion_megajanskys` is present) + optional `err`, `weight`, `dq` planes + WCS.
 pub struct AsdfScienceImage {
     pub width: usize,
     pub height: usize,
     pub filter: Option<String>,
+    pub detector: Option<String>,
+    pub is_level2: bool,
+    pub original_unit: String,
+    pub conversion_megajanskys: Option<f64>,
+    pub pixel_area_sr: Option<f64>,
     pub start_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
@@ -255,6 +267,25 @@ pub struct AsdfScienceImage {
     pub err: Option<Vec<f32>>,
     pub weight: Option<Vec<f32>>,
     pub dq: Option<Vec<u32>>,
+}
+
+impl AsdfScienceImage {
+    /// Returns the best available pixel solid angle in steradians:
+    /// official `photometry.pixel_area` -> WCS Jacobian -> nominal 0.11"/px fallback.
+    pub fn effective_pixel_area_sr(&self) -> f64 {
+        if let Some(pa) = self.pixel_area_sr {
+            if pa.is_finite() && pa > 0.0 {
+                return pa;
+            }
+        }
+        if let Some(ref wcs) = self.wcs {
+            let pa = wcs.pixel_area_sr();
+            if pa.is_finite() && pa > 0.0 {
+                return pa;
+            }
+        }
+        (0.11f64 / 3600.0).to_radians().powi(2)
+    }
 }
 
 /// Inspects an ASDF file's YAML tree and binary block table without loading
@@ -268,7 +299,16 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
     Ok(AsdfMetadata {
         asdf_version: parsed.asdf_version,
         filter: parsed.filter,
+        detector: parsed.detector,
         model_tag: parsed.model_tag,
+        is_level2: parsed.is_level2,
+        original_unit: if parsed.is_level2 {
+            "DN/s".to_string()
+        } else {
+            "MJy/sr".to_string()
+        },
+        conversion_megajanskys: parsed.conversion_megajanskys,
+        pixel_area_sr: parsed.pixel_area_sr,
         start_time: parsed.start_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
@@ -278,15 +318,18 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
     })
 }
 
-/// Loads the primary 2D `float32` science `data` plane (plus `err` in float32/float16,
-/// `weight`, `dq`, `start_time`, and `wcs` when present) from a Roman L2/L3 ASDF file.
+/// Loads the primary 2D `float32` science `data` plane (plus `err`, `weight`, `dq`,
+/// `start_time`, calibration metadata, and `wcs` when present) from a Roman L2/L3 ASDF file.
+///
+/// For Level-2 calibrated detector frames (`DN/s`) that provide `conversion_megajanskys`,
+/// `data` and `err` are scaled once into calibrated `MJy/sr` so downstream photometry and
+/// AB magnitude conversions are physically accurate across both L2 and L3 products.
 pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
     let mut file = File::open(path)?;
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
     let parsed = parse_yaml_summary(&yaml_text);
 
-    // Prefer top-level `data` 2D float32 ndarray; fallback to first 2D float32 array.
     let target = parsed
         .arrays
         .iter()
@@ -306,38 +349,80 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
 
     let height = target.shape[0];
     let width = target.shape[1];
-    let data = decode_float_plane(&mut file, &blocks, target, width, height)?;
+    if width == 0 || height == 0 || width > MAX_ASDF_DIM || height > MAX_ASDF_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid ASDF image dimensions {width}x{height}"),
+        ));
+    }
+    let _ = width
+        .checked_mul(height)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ASDF dimension overflow"))?;
 
-    let err = parsed
-        .arrays
-        .iter()
-        .find(|a| {
-            a.name == "err"
-                && a.shape == [height, width]
-                && (a.datatype == "float32" || a.datatype == "float16")
-        })
-        .and_then(|meta| decode_float_plane(&mut file, &blocks, meta, width, height).ok());
+    let mut data = decode_float_plane(&mut file, &blocks, target, width, height)?;
 
-    let weight = parsed
-        .arrays
-        .iter()
-        .find(|a| {
-            a.name == "weight"
-                && a.shape == [height, width]
-                && (a.datatype == "float32" || a.datatype == "float16")
-        })
-        .and_then(|meta| decode_float_plane(&mut file, &blocks, meta, width, height).ok());
+    // Propagate decode errors on present optional planes rather than silently dropping damaged DQ/err.
+    let mut err = match parsed.arrays.iter().find(|a| {
+        a.name == "err"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    }) {
+        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
+        None => None,
+    };
 
-    let dq = parsed
+    let weight = match parsed.arrays.iter().find(|a| {
+        a.name == "weight"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    }) {
+        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
+        None => None,
+    };
+
+    let dq = match parsed
         .arrays
         .iter()
         .find(|a| a.name == "dq" && a.shape == [height, width] && a.datatype == "uint32")
-        .and_then(|meta| decode_u32_plane(&mut file, &blocks, meta, width, height).ok());
+    {
+        Some(meta) => Some(decode_u32_plane(&mut file, &blocks, meta, width, height)?),
+        None => None,
+    };
+
+    // Convert L2 DN/s into calibrated MJy/sr using STScI `photometry.conversion_megajanskys`.
+    if parsed.is_level2 {
+        if let Some(conv) = parsed.conversion_megajanskys {
+            if conv.is_finite() && conv > 0.0 {
+                let c = conv as f32;
+                for v in &mut data {
+                    if v.is_finite() {
+                        *v *= c;
+                    }
+                }
+                if let Some(ref mut e_plane) = err {
+                    for e in e_plane.iter_mut() {
+                        if e.is_finite() {
+                            *e *= c;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     Ok(AsdfScienceImage {
         width,
         height,
         filter: parsed.filter,
+        detector: parsed.detector,
+        is_level2: parsed.is_level2,
+        original_unit: if parsed.is_level2 {
+            "DN/s".to_string()
+        } else {
+            "MJy/sr".to_string()
+        },
+        conversion_megajanskys: parsed.conversion_megajanskys,
+        pixel_area_sr: parsed.pixel_area_sr,
         start_time: parsed.start_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
@@ -556,6 +641,17 @@ fn scan_binary_blocks(file: &mut File, start_offset: u64) -> io::Result<Vec<Asdf
 }
 
 fn read_block_payload(file: &mut File, blk: &AsdfBlockInfo) -> io::Result<Vec<u8>> {
+    if blk.used_size as usize > MAX_ASDF_BLOCK_BYTES
+        || blk.data_size as usize > MAX_ASDF_BLOCK_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ASDF block {} exceeds safety limit ({} / {} bytes > {})",
+                blk.index, blk.used_size, blk.data_size, MAX_ASDF_BLOCK_BYTES
+            ),
+        ));
+    }
     file.seek(SeekFrom::Start(blk.offset))?;
     let mut compressed = vec![0u8; blk.used_size as usize];
     file.read_exact(&mut compressed)?;
@@ -563,9 +659,16 @@ fn read_block_payload(file: &mut File, blk: &AsdfBlockInfo) -> io::Result<Vec<u8
     match blk.compression.as_str() {
         "none" => Ok(compressed),
         "zlib" => {
-            let mut dec = ZlibDecoder::new(compressed.as_slice());
-            let mut out = Vec::with_capacity(blk.data_size as usize);
+            let max_out = (blk.data_size as usize).min(MAX_ASDF_BLOCK_BYTES);
+            let mut dec = ZlibDecoder::new(compressed.as_slice()).take((max_out + 1) as u64);
+            let mut out = Vec::with_capacity(max_out.min(16 * 1024 * 1024));
             dec.read_to_end(&mut out)?;
+            if out.len() > max_out {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ASDF zlib block decompressed past declared data_size",
+                ));
+            }
             Ok(out)
         }
         "lz4" => decompress_asdf_lz4(&compressed, blk.data_size as usize),
@@ -576,9 +679,11 @@ fn read_block_payload(file: &mut File, blk: &AsdfBlockInfo) -> io::Result<Vec<u8
     }
 }
 
-/// Decompresses ASDF `lz4` blocks (sequence of `[4-byte BE chunk_len][4-byte LE orig_len][lz4 block]`).
+/// Decompresses ASDF `lz4` blocks (sequence of `[4-byte BE chunk_len][4-byte LE orig_len][lz4 block]`)
+/// with strict aggregate output bounds to prevent decompression bombs.
 fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_size);
+    let max_out = expected_size.min(MAX_ASDF_BLOCK_BYTES);
+    let mut out = Vec::with_capacity(max_out.min(16 * 1024 * 1024));
     let mut pos = 0usize;
 
     while pos < input.len() {
@@ -597,6 +702,12 @@ fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>
             ));
         }
         let orig_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
+        if out.len().saturating_add(orig_len) > max_out {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ASDF lz4 aggregate output exceeds declared bound ({max_out} bytes)"),
+            ));
+        }
         let payload = &input[pos + 4..pos + chunk_len];
         let decoded = lz4_flex::block::decompress(payload, orig_len).map_err(|e| {
             io::Error::new(
@@ -614,7 +725,11 @@ fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>
 struct ParsedYaml {
     asdf_version: String,
     filter: Option<String>,
+    detector: Option<String>,
     model_tag: Option<String>,
+    is_level2: bool,
+    conversion_megajanskys: Option<f64>,
+    pixel_area_sr: Option<f64>,
     start_time: Option<String>,
     ra_v1: Option<f64>,
     dec_v1: Option<f64>,
@@ -625,16 +740,32 @@ struct ParsedYaml {
 fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut asdf_version = String::new();
     let mut filter = None;
+    let mut detector = None;
     let mut model_tag = None;
+    let mut is_level2 = false;
+    let mut conversion_megajanskys = None;
+    let mut pixel_area_sr = None;
     let mut start_time = None;
+    let mut exposure_start_time = None;
     let mut ra_v1 = None;
     let mut dec_v1 = None;
     let mut wcs = None;
     let mut arrays = Vec::new();
+    let mut in_exposure_block: Option<usize> = None;
 
     let lines: Vec<&str> = yaml.lines().collect();
     for (i, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(exp_ind) = in_exposure_block {
+            if !trimmed.is_empty() && indent <= exp_ind {
+                in_exposure_block = None;
+            }
+        }
+        if trimmed == "exposure:" {
+            in_exposure_block = Some(indent);
+        }
+
         if let Some(rest) = trimmed.strip_prefix("#ASDF ") {
             if asdf_version.is_empty() {
                 asdf_version = rest.trim().to_string();
@@ -643,12 +774,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if model_tag.is_none() && trimmed.starts_with("roman: !<") {
             if let Some(start) = trimmed.find("!<") {
                 if let Some(end) = trimmed[start + 2..].find('>') {
-                    model_tag = Some(trimmed[start + 2..start + 2 + end].to_string());
+                    let tag = trimmed[start + 2..start + 2 + end].to_string();
+                    is_level2 = tag.contains("wfi_image");
+                    model_tag = Some(tag);
                 }
             }
         }
-        if start_time.is_none() && trimmed.starts_with("start_time:") {
-            let val = trimmed["start_time:".len()..].trim();
+        if let Some(rest) = trimmed.strip_prefix("start_time:") {
+            let val = rest.trim();
             let iso = val
                 .split_whitespace()
                 .last()
@@ -656,7 +789,35 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                 .trim_matches('\'')
                 .trim_matches('"');
             if iso.contains('T') && iso.len() >= 19 {
-                start_time = Some(iso.to_string());
+                if in_exposure_block.is_some() && exposure_start_time.is_none() {
+                    exposure_start_time = Some(iso.to_string());
+                } else if start_time.is_none() {
+                    start_time = Some(iso.to_string());
+                }
+            }
+        }
+        if conversion_megajanskys.is_none() && trimmed.starts_with("conversion_megajanskys:") {
+            conversion_megajanskys = trimmed["conversion_megajanskys:".len()..]
+                .trim()
+                .parse::<f64>()
+                .ok();
+        }
+        if pixel_area_sr.is_none() && trimmed.starts_with("pixel_area:") {
+            pixel_area_sr = trimmed["pixel_area:".len()..].trim().parse::<f64>().ok();
+        }
+        if detector.is_none() {
+            if let Some(idx) = trimmed.find("detector:") {
+                let after = trimmed[idx + "detector:".len()..].trim();
+                let val = after
+                    .split([',', '}'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"');
+                if val.starts_with("WFI") {
+                    detector = Some(val.to_string());
+                }
             }
         }
         if ra_v1.is_none() && trimmed.starts_with("ra_v1:") {
@@ -742,8 +903,12 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     ParsedYaml {
         asdf_version,
         filter,
+        detector,
         model_tag,
-        start_time,
+        is_level2,
+        conversion_megajanskys,
+        pixel_area_sr,
+        start_time: exposure_start_time.or(start_time),
         ra_v1,
         dec_v1,
         wcs,

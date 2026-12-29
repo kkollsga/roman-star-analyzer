@@ -1,21 +1,63 @@
 use crate::timeseries::Affine2D;
 use lz4_flex::{compress_prepend_size, decompress_size_prepended};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-pub const ARCHIVE_SCHEMA_VERSION: u32 = 1;
-const RCE_MAGIC: &[u8; 4] = b"RCE1";
+pub const ARCHIVE_SCHEMA_VERSION: u32 = 2;
+const RCE1_MAGIC: &[u8; 4] = b"RCE1";
+const RCE2_MAGIC: &[u8; 4] = b"RCE2";
 const RCS_MAGIC: &[u8; 4] = b"RCS1";
-pub const RCE_RECORD_BYTES: usize = 36;
+pub const RCE1_RECORD_BYTES: usize = 36;
+pub const RCE2_RECORD_BYTES: usize = 56;
+const MAX_STARS_LIMIT: usize = 1_000_000;
+const MAX_STAMP_SIZE: usize = 63;
+const MAX_EPOCH_RAW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STAMP_RAW_BYTES: usize = 256 * 1024 * 1024;
+
+/// Computes lowercase hex SHA-256 digest of a byte slice.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Computes SHA-256 hex digest of a file on disk using streaming reads.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Ok(s)
+}
 
 /// Aperture choice when loading / re-analyzing condensed light curves from an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApertureChoice {
-    /// Tight `r = 1.5 px` core aperture (highest SNR in crowded fields).
+    /// Tight `r = 1.5 px` core aperture.
     R15,
     /// Nominal `r = 2.5 px` sub-pixel aperture (best immunity to undersampled PSF phase wobble).
     R25,
@@ -42,7 +84,43 @@ impl ApertureChoice {
     }
 }
 
-/// Master star metadata recorded once from the reference epoch in `catalog.json`.
+/// Versioned extraction profile bound into every v2 archive and shard via SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionProfile {
+    pub algorithm_version: String,
+    pub aperture_radii_px: [f32; 3],
+    pub sky_annulus_px: [f32; 2],
+    pub dq_fatal_mask: u32,
+    pub max_align_rms_px: f64,
+    pub min_align_stars: usize,
+    pub flux_unit: String,
+    pub stamp_size: usize,
+}
+
+impl Default for ExtractionProfile {
+    fn default() -> Self {
+        Self {
+            algorithm_version: "roman-l2-v2".to_string(),
+            aperture_radii_px: [1.5, 2.5, 3.5],
+            sky_annulus_px: [5.5, 8.0],
+            dq_fatal_mask: 0x0000_0003,
+            max_align_rms_px: 0.75,
+            min_align_stars: 15,
+            flux_unit: "MJy/sr".to_string(),
+            stamp_size: 15,
+        }
+    }
+}
+
+impl ExtractionProfile {
+    pub fn digest(&self) -> String {
+        let canonical = serde_json::to_vec(self).unwrap_or_default();
+        sha256_hex(&canonical)
+    }
+}
+
+/// Canonical master star metadata recorded once in `catalog.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveStar {
@@ -75,38 +153,48 @@ impl ArchiveStar {
     }
 }
 
-/// Raw un-zeropointed per-star observables stored in `epochs/<obs_id>.rce.lz4`.
-///
-/// Storing three concentric sub-pixel apertures (`r = 1.5, 2.5, 3.5 px`), sky background,
-/// sub-pixel centroid shifts, and the raw Roman DQ bitmask ensures future detection,
-/// detrending, and blend-vetting algorithms can re-run completely offline without
-/// re-downloading raw `.asdf` exposures.
+/// Raw un-zeropointed calibrated (`MJy/sr`) per-star observables stored in `epochs/<obs_id>.rce2.lz4` (56 bytes).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawStarEpoch {
     pub flux_r15: f32,
     pub flux_r25: f32,
     pub flux_r35: f32,
-    pub flux_err: f32,
+    pub err_r15: f32,
+    pub err_r25: f32,
+    pub err_r35: f32,
     pub sky_bg: f32,
+    pub sky_rms: f32,
     pub dx_px: f32,
     pub dy_px: f32,
-    pub dq_flags: u32,
-    /// Bit 0 = `dq_clean`, bit 1 = `in_bounds`.
+    pub dq_r15: u32,
+    pub dq_r25: u32,
+    pub dq_r35: u32,
+    /// Bit 0 = `in_bounds`, Bit 1 = `clean_r15`, Bit 2 = `clean_r25`, Bit 3 = `clean_r35`.
     pub flags: u32,
 }
 
 impl RawStarEpoch {
-    pub const FLAG_DQ_CLEAN: u32 = 1 << 0;
-    pub const FLAG_IN_BOUNDS: u32 = 1 << 1;
-
-    #[inline]
-    pub fn dq_clean(&self) -> bool {
-        (self.flags & Self::FLAG_DQ_CLEAN) != 0
-    }
+    pub const FLAG_IN_BOUNDS: u32 = 1 << 0;
+    pub const FLAG_CLEAN_R15: u32 = 1 << 1;
+    pub const FLAG_CLEAN_R25: u32 = 1 << 2;
+    pub const FLAG_CLEAN_R35: u32 = 1 << 3;
 
     #[inline]
     pub fn in_bounds(&self) -> bool {
         (self.flags & Self::FLAG_IN_BOUNDS) != 0
+    }
+
+    #[inline]
+    pub fn dq_clean(&self, ap: ApertureChoice) -> bool {
+        if !self.in_bounds() {
+            return false;
+        }
+        let bit = match ap {
+            ApertureChoice::R15 => Self::FLAG_CLEAN_R15,
+            ApertureChoice::R25 => Self::FLAG_CLEAN_R25,
+            ApertureChoice::R35 => Self::FLAG_CLEAN_R35,
+        };
+        (self.flags & bit) != 0
     }
 
     #[inline]
@@ -117,9 +205,27 @@ impl RawStarEpoch {
             ApertureChoice::R35 => self.flux_r35,
         }
     }
+
+    #[inline]
+    pub fn flux_err(&self, ap: ApertureChoice) -> f32 {
+        match ap {
+            ApertureChoice::R15 => self.err_r15,
+            ApertureChoice::R25 => self.err_r25,
+            ApertureChoice::R35 => self.err_r35,
+        }
+    }
+
+    #[inline]
+    pub fn dq_flags(&self, ap: ApertureChoice) -> u32 {
+        match ap {
+            ApertureChoice::R15 => self.dq_r15,
+            ApertureChoice::R25 => self.dq_r25,
+            ApertureChoice::R35 => self.dq_r35,
+        }
+    }
 }
 
-/// Transparent ledger entry for one processed L2 exposure in `manifest.json`.
+/// Cryptographically bound ledger entry for one processed L2 exposure in `manifest.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveEpochEntry {
@@ -129,28 +235,66 @@ pub struct ArchiveEpochEntry {
     pub hours_since_start: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversion_megajanskys: Option<f64>,
     pub raw_bytes: u64,
+    /// SHA-256 of the raw STScI `.asdf` input file.
+    #[serde(default)]
+    pub input_sha256: String,
+    /// S3 ETag observed during download (if fetched via HTTP/S3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_etag: Option<String>,
+    /// S3 `x-amz-version-id` observed during download (if available).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_version_id: Option<String>,
     pub epoch_file: String,
+    /// SHA-256 of the canonical uncompressed `RCE2` payload bytes (compression-independent).
+    #[serde(default)]
+    pub payload_sha256: String,
+    /// SHA-256 of the compressed `.rce2.lz4` artifact on disk.
+    #[serde(default)]
+    pub artifact_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stamp_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp_sha256: Option<String>,
     pub affine: Affine2D,
     pub shift_x: f64,
     pub shift_y: f64,
     pub rotation_arcsec: f64,
     pub align_rms_px: f64,
     pub matched_align_stars: usize,
+    /// Whether this exposure passed affine alignment quality gates (`min_align_stars`, `max_align_rms_px`).
+    #[serde(default = "default_true")]
+    pub alignment_accepted: bool,
     pub global_sky_bg: f32,
     pub zeropoint_r25_est: f64,
 }
 
-/// Top-level human-readable ledger (`manifest.json`) tracking every processed exposure.
+fn default_true() -> bool {
+    true
+}
+
+/// Top-level human-readable ledger (`manifest.json`) tracking every processed exposure and its digests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveManifest {
     pub schema_version: u32,
     pub extractor_version: String,
+    #[serde(default)]
+    pub extraction_profile: ExtractionProfile,
+    #[serde(default)]
+    pub profile_digest: String,
+    #[serde(default)]
+    pub catalog_digest: String,
+    #[serde(default)]
+    pub snapshot_digest: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ra_v1: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +324,47 @@ impl ArchiveManifest {
             _ => 0.0,
         }
     }
+
+    /// Deterministic SHA-256 snapshot digest binding catalog, profile, and every accepted epoch's
+    /// `(obs_id, input_sha256, payload_sha256)`.
+    pub fn compute_snapshot_digest(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"ROMAN-SNAPSHOT-V2\n");
+        h.update(self.catalog_digest.as_bytes());
+        h.update(b"\n");
+        h.update(self.profile_digest.as_bytes());
+        h.update(b"\n");
+
+        let mut sorted: Vec<(&str, &str, &str, bool)> = self
+            .epochs
+            .iter()
+            .map(|e| {
+                (
+                    e.obs_id.as_str(),
+                    e.input_sha256.as_str(),
+                    e.payload_sha256.as_str(),
+                    e.alignment_accepted,
+                )
+            })
+            .collect();
+        sorted.sort_unstable();
+        for (obs, inp, pay, ok) in sorted {
+            h.update(obs.as_bytes());
+            h.update(b"|");
+            h.update(inp.as_bytes());
+            h.update(b"|");
+            h.update(pay.as_bytes());
+            h.update(if ok { b"|1\n" } else { b"|0\n" });
+        }
+
+        let out = h.finalize();
+        let mut s = String::with_capacity(64);
+        for b in out {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
 }
 
 /// Summary printed by `roman-star-analyzer status --archive <dir>`.
@@ -189,12 +374,17 @@ pub struct ArchiveStatusReport {
     pub archive_dir: String,
     pub schema_version: u32,
     pub extractor_version: String,
+    pub catalog_digest: String,
+    pub profile_digest: String,
+    pub snapshot_digest: String,
     pub filter: Option<String>,
+    pub detector: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
     pub master_obs_id: String,
     pub master_stars_count: usize,
     pub epochs_ingested: usize,
+    pub epochs_alignment_accepted: usize,
     pub time_span_hours: f64,
     pub time_span_days: f64,
     pub stamps_archived: bool,
@@ -204,6 +394,35 @@ pub struct ArchiveStatusReport {
     pub first_start_time: Option<String>,
     pub last_start_time: Option<String>,
     pub epochs: Vec<ArchiveEpochEntry>,
+}
+
+/// Report emitted by `roman-star-analyzer validate --archive <dir>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationReport {
+    pub archive_dir: String,
+    pub schema_version: u32,
+    pub valid: bool,
+    pub catalog_digest_ok: bool,
+    pub profile_digest_ok: bool,
+    pub snapshot_digest_ok: bool,
+    pub epochs_checked: usize,
+    pub stamps_checked: usize,
+    pub errors: Vec<String>,
+}
+
+/// Report emitted by `roman-star-analyzer merge --into <target> <sources>...`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeReport {
+    pub target_dir: String,
+    pub sources_merged: usize,
+    pub epochs_added: usize,
+    pub epochs_deduplicated: usize,
+    pub epochs_conflicted: usize,
+    pub total_epochs_after: usize,
+    pub snapshot_digest: String,
+    pub conflicts: Vec<String>,
 }
 
 /// Handle to an on-disk condensed Roman L2 time-series archive.
@@ -243,13 +462,67 @@ impl RomanArchive {
         self.root.join("manifest.json").exists()
     }
 
+    /// Resolves a manifest-relative path safely, rejecting absolute paths, `..`, and symlink escapes.
+    pub fn resolve_safe_rel(&self, rel: &str) -> io::Result<PathBuf> {
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Absolute archive path rejected: {rel}"),
+            ));
+        }
+        for comp in p.components() {
+            match comp {
+                Component::Normal(_) => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Unsafe path component rejected: {rel}"),
+                    ));
+                }
+            }
+        }
+        let joined = self.root.join(p);
+        if joined.exists() {
+            let canon_root = fs::canonicalize(&self.root)?;
+            let canon_path = fs::canonicalize(&joined)?;
+            if !canon_path.starts_with(&canon_root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Symlink escape outside archive rejected: {rel}"),
+                ));
+            }
+        }
+        Ok(joined)
+    }
+
     pub fn load_manifest(&self) -> io::Result<ArchiveManifest> {
-        let bytes = fs::read(self.root.join("manifest.json"))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest.json: {e}")))
+        let path = self.root.join("manifest.json");
+        let md = fs::metadata(&path)?;
+        if md.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest.json exceeds 64 MiB safety limit",
+            ));
+        }
+        let bytes = fs::read(&path)?;
+        let m: ArchiveManifest = serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("manifest.json: {e}"))
+        })?;
+        if m.schema_version == 0 || m.schema_version > ARCHIVE_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported archive schema version {}", m.schema_version),
+            ));
+        }
+        Ok(m)
     }
 
     pub fn save_manifest(&self, manifest: &mut ArchiveManifest) -> io::Result<()> {
+        if manifest.profile_digest.is_empty() {
+            manifest.profile_digest = manifest.extraction_profile.digest();
+        }
+        manifest.snapshot_digest = manifest.compute_snapshot_digest();
         manifest.archive_bytes_total = self.compute_archive_bytes();
         manifest.compression_ratio = if manifest.archive_bytes_total > 0 {
             ((manifest.raw_bytes_ingested_total as f64 / manifest.archive_bytes_total as f64)
@@ -264,47 +537,267 @@ impl RomanArchive {
     }
 
     pub fn load_catalog(&self) -> io::Result<Vec<ArchiveStar>> {
-        let bytes = fs::read(self.root.join("catalog.json"))?;
+        let path = self.root.join("catalog.json");
+        let md = fs::metadata(&path)?;
+        if md.len() > 256 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "catalog.json exceeds 256 MiB safety limit",
+            ));
+        }
+        let bytes = fs::read(&path)?;
         serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("catalog.json: {e}")))
     }
 
-    pub fn save_catalog(&self, stars: &[ArchiveStar]) -> io::Result<()> {
+    /// Saves `catalog.json` atomically and returns its canonical SHA-256 hex digest.
+    pub fn save_catalog(&self, stars: &[ArchiveStar]) -> io::Result<String> {
         let json = serde_json::to_vec(stars).map_err(io::Error::other)?;
-        write_atomic(&self.root.join("catalog.json"), &json)
+        let digest = sha256_hex(&json);
+        write_atomic(&self.root.join("catalog.json"), &json)?;
+        Ok(digest)
     }
 
-    /// Saves one epoch's packed multi-aperture observables to `epochs/<obs_id>.rce.lz4` atomically.
-    pub fn save_epoch_records(&self, obs_id: &str, records: &[RawStarEpoch]) -> io::Result<String> {
-        let rel = format!("epochs/{obs_id}.rce.lz4");
-        let encoded = encode_epoch_records(records);
+    /// Copies an externally published canonical `catalog.json` into this archive and returns `(stars, digest)`.
+    pub fn install_canonical_catalog(
+        &self,
+        catalog_path: &Path,
+    ) -> io::Result<(Vec<ArchiveStar>, String)> {
+        let bytes = fs::read(catalog_path)?;
+        let stars: Vec<ArchiveStar> = serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid canonical catalog {}: {e}", catalog_path.display()),
+            )
+        })?;
+        if stars.is_empty() || stars.len() > MAX_STARS_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Canonical catalog star count {} out of bounds", stars.len()),
+            ));
+        }
+        let digest = sha256_hex(&bytes);
+        write_atomic(&self.root.join("catalog.json"), &bytes)?;
+        Ok((stars, digest))
+    }
+
+    /// Saves one epoch's packed `RCE2` observables atomically and returns `(rel_path, payload_sha256, artifact_sha256)`.
+    pub fn save_epoch_records(
+        &self,
+        obs_id: &str,
+        records: &[RawStarEpoch],
+    ) -> io::Result<(String, String, String)> {
+        let safe_id = sanitize_obs_id(obs_id)?;
+        let rel = format!("epochs/{safe_id}.rce2.lz4");
+        let (encoded, payload_sha) = encode_epoch_records_v2(records);
+        let artifact_sha = sha256_hex(&encoded);
         write_atomic(&self.root.join(&rel), &encoded)?;
-        Ok(rel)
+        Ok((rel, payload_sha, artifact_sha))
     }
 
-    /// Loads one epoch's packed multi-aperture observables from `epochs/<obs_id>.rce.lz4`.
+    /// Loads one epoch's packed observables (`RCE2` or legacy `RCE1`) safely with bounds & path checks.
     pub fn load_epoch_records(&self, rel_path: &str) -> io::Result<Vec<RawStarEpoch>> {
-        let bytes = fs::read(self.root.join(rel_path))?;
+        let full = self.resolve_safe_rel(rel_path)?;
+        let md = fs::metadata(&full)?;
+        if md.len() as usize > MAX_EPOCH_RAW_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Epoch file {rel_path} exceeds safety size limit"),
+            ));
+        }
+        let bytes = fs::read(&full)?;
         decode_epoch_records(&bytes)
     }
 
-    /// Saves one epoch's `15 x 15` bilinearly aligned float16 postage-stamp cube to `stamps/<obs_id>.stamps.lz4`.
+    /// Saves one epoch's `15 x 15` float16 postage-stamp cube atomically and returns `(rel_path, stamp_sha256)`.
     pub fn save_epoch_stamps(
         &self,
         obs_id: &str,
         stamp_size: usize,
         stamps: &[Vec<f32>],
-    ) -> io::Result<String> {
-        let rel = format!("stamps/{obs_id}.stamps.lz4");
+    ) -> io::Result<(String, String)> {
+        let safe_id = sanitize_obs_id(obs_id)?;
+        let rel = format!("stamps/{safe_id}.stamps.lz4");
         let encoded = encode_stamp_cube(stamp_size, stamps);
+        let sha = sha256_hex(&encoded);
         write_atomic(&self.root.join(&rel), &encoded)?;
-        Ok(rel)
+        Ok((rel, sha))
     }
 
-    /// Loads one epoch's float16 postage-stamp cube back into `Vec<Vec<f32>>`.
+    /// Loads one epoch's float16 postage-stamp cube safely with bounds & path checks.
     pub fn load_epoch_stamps(&self, rel_path: &str) -> io::Result<(usize, Vec<Vec<f32>>)> {
-        let bytes = fs::read(self.root.join(rel_path))?;
+        let full = self.resolve_safe_rel(rel_path)?;
+        let md = fs::metadata(&full)?;
+        if md.len() as usize > MAX_STAMP_RAW_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Stamp file {rel_path} exceeds safety size limit"),
+            ));
+        }
+        let bytes = fs::read(&full)?;
         decode_stamp_cube(&bytes)
+    }
+
+    /// Cryptographically & structurally validates an untrusted archive before accepting or merging it.
+    pub fn validate(&self) -> io::Result<ValidationReport> {
+        let manifest = self.load_manifest()?;
+        let mut errors = Vec::new();
+
+        // 1. Verify catalog.json & catalog_digest.
+        let cat_path = self.root.join("catalog.json");
+        let cat_bytes = match fs::read(&cat_path) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(format!("Missing catalog.json: {e}"));
+                Vec::new()
+            }
+        };
+        let actual_cat_digest = sha256_hex(&cat_bytes);
+        let catalog_digest_ok =
+            manifest.catalog_digest.is_empty() || actual_cat_digest == manifest.catalog_digest;
+        if !catalog_digest_ok {
+            errors.push(format!(
+                "catalog_digest mismatch: manifest={} actual={}",
+                manifest.catalog_digest, actual_cat_digest
+            ));
+        }
+
+        let catalog_len = match serde_json::from_slice::<Vec<ArchiveStar>>(&cat_bytes) {
+            Ok(stars) => {
+                if stars.len() != manifest.master_stars_count {
+                    errors.push(format!(
+                        "catalog length {} != manifest.masterStarsCount {}",
+                        stars.len(),
+                        manifest.master_stars_count
+                    ));
+                }
+                stars.len()
+            }
+            Err(e) => {
+                errors.push(format!("Invalid catalog.json: {e}"));
+                0
+            }
+        };
+
+        // 2. Verify profile_digest & snapshot_digest (v2).
+        let actual_prof = manifest.extraction_profile.digest();
+        let profile_digest_ok =
+            manifest.profile_digest.is_empty() || actual_prof == manifest.profile_digest;
+        if !profile_digest_ok {
+            errors.push(format!(
+                "profile_digest mismatch: manifest={} actual={}",
+                manifest.profile_digest, actual_prof
+            ));
+        }
+
+        let actual_snap = manifest.compute_snapshot_digest();
+        let snapshot_digest_ok =
+            manifest.snapshot_digest.is_empty() || actual_snap == manifest.snapshot_digest;
+        if !snapshot_digest_ok {
+            errors.push(format!(
+                "snapshot_digest mismatch: manifest={} actual={}",
+                manifest.snapshot_digest, actual_snap
+            ));
+        }
+
+        // 3. Verify every epoch file, artifact digest, decoded payload digest, star count & stamp cube.
+        let mut epochs_checked = 0usize;
+        let mut stamps_checked = 0usize;
+
+        for ep in &manifest.epochs {
+            match self.resolve_safe_rel(&ep.epoch_file) {
+                Err(e) => errors.push(format!("Epoch {} path invalid: {e}", ep.obs_id)),
+                Ok(full) => match fs::read(&full) {
+                    Err(e) => errors.push(format!("Epoch {} unreadable: {e}", ep.obs_id)),
+                    Ok(bytes) => {
+                        if !ep.artifact_sha256.is_empty() {
+                            let art = sha256_hex(&bytes);
+                            if art != ep.artifact_sha256 {
+                                errors.push(format!(
+                                    "Epoch {} artifact_sha256 mismatch: expected {}, got {}",
+                                    ep.obs_id, ep.artifact_sha256, art
+                                ));
+                            }
+                        }
+                        match decode_epoch_records(&bytes) {
+                            Err(e) => {
+                                errors.push(format!("Epoch {} decode failed: {e}", ep.obs_id))
+                            }
+                            Ok(recs) => {
+                                if catalog_len > 0 && recs.len() != catalog_len {
+                                    errors.push(format!(
+                                        "Epoch {} star count {} != catalog {}",
+                                        ep.obs_id,
+                                        recs.len(),
+                                        catalog_len
+                                    ));
+                                }
+                                if !ep.payload_sha256.is_empty() {
+                                    let pay = hash_raw_records(&recs);
+                                    if pay != ep.payload_sha256 {
+                                        errors.push(format!(
+                                            "Epoch {} payload_sha256 mismatch: expected {}, got {}",
+                                            ep.obs_id, ep.payload_sha256, pay
+                                        ));
+                                    }
+                                }
+                                epochs_checked += 1;
+                            }
+                        }
+                    }
+                },
+            }
+
+            if let Some(ref sf) = ep.stamp_file {
+                match self.resolve_safe_rel(sf) {
+                    Err(e) => errors.push(format!("Stamp {} path invalid: {e}", ep.obs_id)),
+                    Ok(full) => match fs::read(&full) {
+                        Err(e) => errors.push(format!("Stamp {} unreadable: {e}", ep.obs_id)),
+                        Ok(bytes) => {
+                            if let Some(ref expected) = ep.stamp_sha256 {
+                                let got = sha256_hex(&bytes);
+                                if &got != expected {
+                                    errors.push(format!(
+                                        "Stamp {} sha256 mismatch: expected {expected}, got {got}",
+                                        ep.obs_id
+                                    ));
+                                }
+                            }
+                            match decode_stamp_cube(&bytes) {
+                                Err(e) => {
+                                    errors.push(format!("Stamp {} decode failed: {e}", ep.obs_id))
+                                }
+                                Ok((sz, st)) => {
+                                    if sz != manifest.stamp_size
+                                        || (catalog_len > 0 && st.len() != catalog_len)
+                                    {
+                                        errors.push(format!(
+                                            "Stamp {} dimensions {}x{} mismatch manifest",
+                                            ep.obs_id,
+                                            st.len(),
+                                            sz
+                                        ));
+                                    }
+                                    stamps_checked += 1;
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        Ok(ValidationReport {
+            archive_dir: self.root.display().to_string(),
+            schema_version: manifest.schema_version,
+            valid: errors.is_empty(),
+            catalog_digest_ok,
+            profile_digest_ok,
+            snapshot_digest_ok,
+            epochs_checked,
+            stamps_checked,
+            errors,
+        })
     }
 
     /// Returns a transparent status ledger of all exposures processed into this archive.
@@ -318,16 +811,22 @@ impl RomanArchive {
             0.0
         };
         let span_hr = m.time_span_hours();
+        let accepted = m.epochs.iter().filter(|e| e.alignment_accepted).count();
         Ok(ArchiveStatusReport {
             archive_dir: self.root.display().to_string(),
             schema_version: m.schema_version,
             extractor_version: m.extractor_version,
+            catalog_digest: m.catalog_digest,
+            profile_digest: m.profile_digest,
+            snapshot_digest: m.snapshot_digest,
             filter: m.filter,
+            detector: m.detector,
             ra_v1: m.ra_v1,
             dec_v1: m.dec_v1,
             master_obs_id: m.master_obs_id,
             master_stars_count: m.master_stars_count,
             epochs_ingested: m.epochs.len(),
+            epochs_alignment_accepted: accepted,
             time_span_hours: span_hr,
             time_span_days: (span_hr / 24.0 * 1000.0).round() / 1000.0,
             stamps_archived: m.stamps_archived,
@@ -340,7 +839,6 @@ impl RomanArchive {
         })
     }
 
-    /// Sums bytes on disk for `manifest.json`, `catalog.json`, `epochs/`, and `stamps/`.
     pub fn compute_archive_bytes(&self) -> u64 {
         let mut total = 0u64;
         for name in ["manifest.json", "catalog.json"] {
@@ -363,66 +861,363 @@ impl RomanArchive {
     }
 }
 
-/// Encodes `RawStarEpoch` slice into `RCE1` + `u32 count` + LZ4 block.
-pub fn encode_epoch_records(records: &[RawStarEpoch]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(records.len() * RCE_RECORD_BYTES);
-    for r in records {
-        raw.extend_from_slice(&r.flux_r15.to_le_bytes());
-        raw.extend_from_slice(&r.flux_r25.to_le_bytes());
-        raw.extend_from_slice(&r.flux_r35.to_le_bytes());
-        raw.extend_from_slice(&r.flux_err.to_le_bytes());
-        raw.extend_from_slice(&r.sky_bg.to_le_bytes());
-        raw.extend_from_slice(&r.dx_px.to_le_bytes());
-        raw.extend_from_slice(&r.dy_px.to_le_bytes());
-        raw.extend_from_slice(&r.dq_flags.to_le_bytes());
-        raw.extend_from_slice(&r.flags.to_le_bytes());
-    }
-    let comp = compress_prepend_size(&raw);
-    let mut out = Vec::with_capacity(8 + comp.len());
-    out.extend_from_slice(RCE_MAGIC);
-    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
-    out.extend_from_slice(&comp);
-    out
-}
-
-/// Decodes `RCE1` LZ4 epoch binary file back into `Vec<RawStarEpoch>`.
-pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
-    if bytes.len() < 8 || &bytes[0..4] != RCE_MAGIC {
+/// Deterministic, commutative, associative, idempotent merge of multiple verified `v2` archives
+/// sharing the same canonical `catalog_digest` and `profile_digest`.
+///
+/// - Identical `(obs_id, input_sha256, payload_sha256)` -> deduplicated.
+/// - Disjoint `(obs_id, input_sha256)` -> unioned into `target_dir`.
+/// - Conflicting `payload_sha256` for the same `(obs_id, input_sha256)` -> NEVER overwritten;
+///   quarantined into `target_dir/conflicts/` and listed in `MergeReport.conflicts`.
+pub fn merge_archives(target_dir: &Path, source_dirs: &[PathBuf]) -> io::Result<MergeReport> {
+    if source_dirs.is_empty() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid RCE1 epoch archive header",
+            io::ErrorKind::InvalidInput,
+            "Provide at least one source archive directory to merge",
         ));
     }
+
+    let target = RomanArchive::open_or_create(target_dir)?;
+    let mut target_manifest: Option<ArchiveManifest> = if target.has_manifest() {
+        let v = target.validate()?;
+        if !v.valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Target archive failed validation: {:?}", v.errors),
+            ));
+        }
+        Some(target.load_manifest()?)
+    } else {
+        None
+    };
+
+    let mut existing_by_key: BTreeMap<(String, String), String> = BTreeMap::new();
+    if let Some(ref tm) = target_manifest {
+        for e in &tm.epochs {
+            existing_by_key.insert(
+                (e.obs_id.clone(), e.input_sha256.clone()),
+                e.payload_sha256.clone(),
+            );
+        }
+    }
+
+    let mut epochs_added = 0usize;
+    let mut epochs_dedup = 0usize;
+    let mut conflicts = Vec::new();
+
+    for src_dir in source_dirs {
+        let src = RomanArchive::open_existing(src_dir)?;
+        let v = src.validate()?;
+        if !v.valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Source archive {} failed validation: {:?}",
+                    src_dir.display(),
+                    v.errors
+                ),
+            ));
+        }
+        let sm = src.load_manifest()?;
+        if sm.catalog_digest.is_empty() || sm.profile_digest.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Source archive {} lacks v2 catalog/profile digests and cannot be safely merged",
+                    src_dir.display()
+                ),
+            ));
+        }
+
+        if let Some(ref tm) = target_manifest {
+            if tm.catalog_digest != sm.catalog_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Catalog digest mismatch merging {}: target={} vs source={}",
+                        src_dir.display(),
+                        tm.catalog_digest,
+                        sm.catalog_digest
+                    ),
+                ));
+            }
+            if tm.profile_digest != sm.profile_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Extraction profile digest mismatch merging {}: target={} vs source={}",
+                        src_dir.display(),
+                        tm.profile_digest,
+                        sm.profile_digest
+                    ),
+                ));
+            }
+        } else {
+            // Initialize target archive from the first valid source's canonical catalog & header.
+            let cat_bytes = fs::read(src.root().join("catalog.json"))?;
+            write_atomic(&target.root().join("catalog.json"), &cat_bytes)?;
+            let mut init = sm.clone();
+            init.epochs.clear();
+            init.raw_bytes_ingested_total = 0;
+            init.archive_bytes_total = 0;
+            init.compression_ratio = 0.0;
+            target_manifest = Some(init);
+        }
+
+        let tm = target_manifest.as_mut().unwrap();
+
+        for ep in &sm.epochs {
+            let key = (ep.obs_id.clone(), ep.input_sha256.clone());
+            if let Some(prev_payload) = existing_by_key.get(&key) {
+                if prev_payload == &ep.payload_sha256 {
+                    epochs_dedup += 1;
+                } else {
+                    // Quarantine conflicting payload instead of overwriting!
+                    let conf_dir = target.root().join("conflicts");
+                    fs::create_dir_all(&conf_dir)?;
+                    let src_ep_file = src.resolve_safe_rel(&ep.epoch_file)?;
+                    let short_sha = &ep.payload_sha256[..ep.payload_sha256.len().min(12)];
+                    let dst_conf = conf_dir.join(format!("{}_{short_sha}.rce2.lz4", ep.obs_id));
+                    fs::copy(&src_ep_file, &dst_conf)?;
+                    conflicts.push(format!(
+                        "{}: existing payload {} != incoming {} (quarantined to {})",
+                        ep.obs_id,
+                        prev_payload,
+                        ep.payload_sha256,
+                        dst_conf.display()
+                    ));
+                }
+                continue;
+            }
+
+            // Copy verified epoch file (and optional stamp cube) into target archive atomically.
+            let src_ep = src.resolve_safe_rel(&ep.epoch_file)?;
+            let dst_ep = target.resolve_safe_rel(&ep.epoch_file)?;
+            write_atomic(&dst_ep, &fs::read(&src_ep)?)?;
+
+            if let Some(ref sf) = ep.stamp_file {
+                let src_st = src.resolve_safe_rel(sf)?;
+                let dst_st = target.resolve_safe_rel(sf)?;
+                write_atomic(&dst_st, &fs::read(&src_st)?)?;
+            }
+
+            tm.raw_bytes_ingested_total += ep.raw_bytes;
+            tm.epochs.push(ep.clone());
+            existing_by_key.insert(key, ep.payload_sha256.clone());
+            epochs_added += 1;
+        }
+    }
+
+    let tm = target_manifest.as_mut().unwrap();
+    // Deterministic chronological sort with stable obs_id tie-breaker.
+    tm.epochs.sort_by(|a, b| {
+        a.start_time
+            .cmp(&b.start_time)
+            .then(a.obs_id.cmp(&b.obs_id))
+    });
+    let t0 = tm
+        .epochs
+        .first()
+        .and_then(|e| crate::timeseries::parse_iso_utc_seconds(&e.start_time));
+    for (i, ep) in tm.epochs.iter_mut().enumerate() {
+        ep.hours_since_start = match (t0, crate::timeseries::parse_iso_utc_seconds(&ep.start_time))
+        {
+            (Some(s0), Some(s)) => ((s - s0) / 3600.0 * 10000.0).round() / 10000.0,
+            _ => i as f64 * 0.1,
+        };
+    }
+
+    target.save_manifest(tm)?;
+
+    Ok(MergeReport {
+        target_dir: target.root().display().to_string(),
+        sources_merged: source_dirs.len(),
+        epochs_added,
+        epochs_deduplicated: epochs_dedup,
+        epochs_conflicted: conflicts.len(),
+        total_epochs_after: tm.epochs.len(),
+        snapshot_digest: tm.snapshot_digest.clone(),
+        conflicts,
+    })
+}
+
+fn sanitize_obs_id(obs_id: &str) -> io::Result<String> {
+    if obs_id.is_empty()
+        || obs_id.len() > 160
+        || !obs_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        || obs_id.contains("..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid obs_id '{obs_id}'"),
+        ));
+    }
+    Ok(obs_id.to_string())
+}
+
+fn serialize_raw_records_v2(records: &[RawStarEpoch]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(records.len() * RCE2_RECORD_BYTES);
+    for r in records {
+        // Canonicalize -0.0 -> +0.0 for deterministic cross-platform hashing.
+        let c = |v: f32| if v == 0.0 { 0.0f32 } else { v };
+        raw.extend_from_slice(&c(r.flux_r15).to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_r25).to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_r35).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r15).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r25).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r35).to_le_bytes());
+        raw.extend_from_slice(&c(r.sky_bg).to_le_bytes());
+        raw.extend_from_slice(&c(r.sky_rms).to_le_bytes());
+        raw.extend_from_slice(&c(r.dx_px).to_le_bytes());
+        raw.extend_from_slice(&c(r.dy_px).to_le_bytes());
+        raw.extend_from_slice(&r.dq_r15.to_le_bytes());
+        raw.extend_from_slice(&r.dq_r25.to_le_bytes());
+        raw.extend_from_slice(&r.dq_r35.to_le_bytes());
+        raw.extend_from_slice(&r.flags.to_le_bytes());
+    }
+    raw
+}
+
+/// Computes canonical SHA-256 over the uncompressed `RCE2` measurement payload.
+pub fn hash_raw_records(records: &[RawStarEpoch]) -> String {
+    sha256_hex(&serialize_raw_records_v2(records))
+}
+
+/// Encodes `RawStarEpoch` slice into `RCE2` + `u32 count` + LZ4 block, returning `(bytes, payload_sha256)`.
+pub fn encode_epoch_records_v2(records: &[RawStarEpoch]) -> (Vec<u8>, String) {
+    let raw = serialize_raw_records_v2(records);
+    let payload_sha = sha256_hex(&raw);
+    let comp = compress_prepend_size(&raw);
+    let mut out = Vec::with_capacity(8 + comp.len());
+    out.extend_from_slice(RCE2_MAGIC);
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&comp);
+    (out, payload_sha)
+}
+
+/// Decodes either `RCE2` (56 B/star) or legacy `RCE1` (36 B/star) with strict pre-allocation bounds.
+pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
+    if bytes.len() < 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Truncated epoch archive header",
+        ));
+    }
+    let magic = &bytes[0..4];
+    let is_v2 = if magic == RCE2_MAGIC {
+        true
+    } else if magic == RCE1_MAGIC {
+        false
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid epoch archive magic (expected RCE2 or RCE1)",
+        ));
+    };
+
     let n = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if n > MAX_STARS_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Epoch star count {n} exceeds safety limit {MAX_STARS_LIMIT}"),
+        ));
+    }
+    let rec_size = if is_v2 {
+        RCE2_RECORD_BYTES
+    } else {
+        RCE1_RECORD_BYTES
+    };
+    let expected_raw = n
+        .checked_mul(rec_size)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Epoch size overflow"))?;
+    if expected_raw > MAX_EPOCH_RAW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Epoch uncompressed payload {expected_raw} exceeds {MAX_EPOCH_RAW_BYTES}"),
+        ));
+    }
+
+    // Validate prepended uncompressed size BEFORE calling LZ4 decompress (prevents OOM bomb!).
+    let declared_uncomp = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if declared_uncomp != expected_raw {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Epoch declared LZ4 size {declared_uncomp} != expected {expected_raw}"),
+        ));
+    }
+
     let raw = decompress_size_prepended(&bytes[8..])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCE1 lz4: {e}")))?;
-    if raw.len() != n * RCE_RECORD_BYTES {
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Epoch lz4: {e}")))?;
+    if raw.len() != expected_raw {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "RCE1 payload size mismatch: expected {}, got {}",
-                n * RCE_RECORD_BYTES,
+                "Epoch payload size mismatch: expected {expected_raw}, got {}",
                 raw.len()
             ),
         ));
     }
+
     let mut out = Vec::with_capacity(n);
-    for chunk in raw.as_chunks::<RCE_RECORD_BYTES>().0 {
-        let f32_at =
-            |o: usize| f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
-        let u32_at =
-            |o: usize| u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
-        out.push(RawStarEpoch {
-            flux_r15: f32_at(0),
-            flux_r25: f32_at(4),
-            flux_r35: f32_at(8),
-            flux_err: f32_at(12),
-            sky_bg: f32_at(16),
-            dx_px: f32_at(20),
-            dy_px: f32_at(24),
-            dq_flags: u32_at(28),
-            flags: u32_at(32),
-        });
+    if is_v2 {
+        for chunk in raw.as_chunks::<RCE2_RECORD_BYTES>().0 {
+            let f32_at =
+                |o: usize| f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            let u32_at =
+                |o: usize| u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            out.push(RawStarEpoch {
+                flux_r15: f32_at(0),
+                flux_r25: f32_at(4),
+                flux_r35: f32_at(8),
+                err_r15: f32_at(12),
+                err_r25: f32_at(16),
+                err_r35: f32_at(20),
+                sky_bg: f32_at(24),
+                sky_rms: f32_at(28),
+                dx_px: f32_at(32),
+                dy_px: f32_at(36),
+                dq_r15: u32_at(40),
+                dq_r25: u32_at(44),
+                dq_r35: u32_at(48),
+                flags: u32_at(52),
+            });
+        }
+    } else {
+        for chunk in raw.as_chunks::<RCE1_RECORD_BYTES>().0 {
+            let f32_at =
+                |o: usize| f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            let u32_at =
+                |o: usize| u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            let err = f32_at(12);
+            let dq = u32_at(28);
+            let old_flags = u32_at(32);
+            let mut flags = 0u32;
+            if (old_flags & (1 << 1)) != 0 {
+                flags |= RawStarEpoch::FLAG_IN_BOUNDS;
+            }
+            if (old_flags & (1 << 0)) != 0 {
+                flags |= RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35;
+            }
+            out.push(RawStarEpoch {
+                flux_r15: f32_at(0),
+                flux_r25: f32_at(4),
+                flux_r35: f32_at(8),
+                err_r15: err,
+                err_r25: err,
+                err_r35: err,
+                sky_bg: f32_at(16),
+                sky_rms: 0.0,
+                dx_px: f32_at(20),
+                dy_px: f32_at(24),
+                dq_r15: dq,
+                dq_r25: dq,
+                dq_r35: dq,
+                flags,
+            });
+        }
     }
     Ok(out)
 }
@@ -446,9 +1241,9 @@ pub fn encode_stamp_cube(stamp_size: usize, stamps: &[Vec<f32>]) -> Vec<u8> {
     out
 }
 
-/// Decodes an `RCS1` float16 LZ4 stamp cube into `(stamp_size, Vec<Vec<f32>>)`.
+/// Decodes an `RCS1` float16 LZ4 stamp cube with strict pre-allocation bounds.
 pub fn decode_stamp_cube(bytes: &[u8]) -> io::Result<(usize, Vec<Vec<f32>>)> {
-    if bytes.len() < 10 || &bytes[0..4] != RCS_MAGIC {
+    if bytes.len() < 14 || &bytes[0..4] != RCS_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid RCS1 stamp cube header",
@@ -456,15 +1251,39 @@ pub fn decode_stamp_cube(bytes: &[u8]) -> io::Result<(usize, Vec<Vec<f32>>)> {
     }
     let n = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let stamp_size = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if n > MAX_STARS_LIMIT || stamp_size == 0 || stamp_size > MAX_STAMP_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("RCS1 dimensions {n} x {stamp_size}x{stamp_size} out of bounds"),
+        ));
+    }
     let px_per_star = stamp_size * stamp_size;
+    let expected_raw = n
+        .checked_mul(px_per_star)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCS1 size overflow"))?;
+    if expected_raw > MAX_STAMP_RAW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("RCS1 payload {expected_raw} exceeds limit {MAX_STAMP_RAW_BYTES}"),
+        ));
+    }
+
+    let declared_uncomp = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    if declared_uncomp != expected_raw {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("RCS1 declared LZ4 size {declared_uncomp} != expected {expected_raw}"),
+        ));
+    }
+
     let raw = decompress_size_prepended(&bytes[10..])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCS1 lz4: {e}")))?;
-    if raw.len() != n * px_per_star * 2 {
+    if raw.len() != expected_raw {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "RCS1 payload size mismatch: expected {}, got {}",
-                n * px_per_star * 2,
+                "RCS1 payload size mismatch: expected {expected_raw}, got {}",
                 raw.len()
             ),
         ));
@@ -493,14 +1312,13 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
 
     if exp == 255 {
         if frac != 0 {
-            return sign | 0x7e00; // NaN
+            return sign | 0x7e00;
         }
-        return sign | 0x7c00; // Inf
+        return sign | 0x7c00;
     }
 
     let new_exp = exp - 127 + 15;
     if new_exp >= 31 {
-        // Clamp large finite science fluxes to max finite f16 (65504.0) instead of Inf.
         return sign | 0x7bff;
     }
     if new_exp <= 0 {
@@ -548,7 +1366,8 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("tmp.{pid}"));
     fs::write(&tmp, data)?;
     fs::rename(&tmp, path)
 }

@@ -312,3 +312,104 @@ fn wcs_roman_l2_gwcs_matches_official_s_region_corners() {
         "unexpected WFI pixel scale {scale_arcsec}\""
     );
 }
+
+#[test]
+fn deepzoom_scratch_wraparound_stays_deterministic() {
+    // Regression test for Astra P2 finding: alternating small/large tiles across >256
+    // iterations (forcing u8 generation wraparound) must match a fresh Scratch buffer.
+    let w_big = 96;
+    let h_big = 96;
+    let mut big_rgb = vec![12u8; w_big * h_big * 3];
+    for &(cx, cy) in &[(20usize, 20usize), (48, 48), (74, 70)] {
+        for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                let d2 = (dx * dx + dy * dy) as f32;
+                let v = (240.0 * (-d2 / 2.2).exp()) as u8;
+                let idx = ((cy as isize + dy) as usize * w_big + (cx as isize + dx) as usize) * 3;
+                big_rgb[idx] = big_rgb[idx].saturating_add(v);
+                big_rgb[idx + 1] = big_rgb[idx + 1].saturating_add(v);
+                big_rgb[idx + 2] = big_rgb[idx + 2].saturating_add(v);
+            }
+        }
+    }
+    let small_rgb = vec![12u8; 32 * 32 * 3];
+    let big_bounds = TileBounds {
+        w: w_big,
+        h: h_big,
+        trim_left: 0,
+        trim_top: 0,
+        content_w: w_big,
+        content_h: h_big,
+    };
+    let small_bounds = TileBounds {
+        w: 32,
+        h: 32,
+        trim_left: 0,
+        trim_top: 0,
+        content_w: 32,
+        content_h: 32,
+    };
+
+    let mut fresh = Scratch::new();
+    let expected = detect_stars_rgb(&big_rgb, big_bounds, Preset::BALANCED, &mut fresh);
+    assert_eq!(expected.count, 3);
+
+    let mut reused = Scratch::new();
+    for iter in 0..520 {
+        let _ = detect_stars_rgb(&small_rgb, small_bounds, Preset::BALANCED, &mut reused);
+        let got = detect_stars_rgb(&big_rgb, big_bounds, Preset::BALANCED, &mut reused);
+        assert_eq!(
+            got.count, expected.count,
+            "generation wraparound mismatch at iter {iter}"
+        );
+    }
+}
+
+#[test]
+fn asdf_l2_applies_conversion_megajanskys_once() {
+    use roman_star_analyzer::io::asdf::load_science_image;
+
+    let path = std::env::temp_dir().join(format!("roman_l2_conv_{}.asdf", std::process::id()));
+    let mut payload = Vec::new();
+    for _ in 0..(8 * 8) {
+        payload.extend_from_slice(&100.0f32.to_le_bytes());
+    }
+    let yaml = "\
+#ASDF 1.0.0
+%YAML 1.1
+--- !core/asdf-1.1.0
+roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_image-1.1.0>
+  meta:
+    instrument:
+      detector: WFI01
+      optical_element: F146
+    photometry:
+      conversion_megajanskys: 0.215
+      pixel_area: 2.80e-13
+  data: !core/ndarray-1.1.0
+    source: 0
+    datatype: float32
+    byteorder: little
+    shape: [8, 8]
+...
+";
+    let mut bytes = yaml.as_bytes().to_vec();
+    bytes.extend_from_slice(b"\xD3BLK");
+    bytes.extend_from_slice(&48u16.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 4]);
+    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&payload);
+
+    std::fs::write(&path, &bytes).unwrap();
+    let img = load_science_image(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(img.is_level2);
+    assert_eq!(img.detector.as_deref(), Some("WFI01"));
+    assert!((img.data[0] - 21.5).abs() < 1e-4, "got {}", img.data[0]);
+    assert!((img.effective_pixel_area_sr() - 2.80e-13).abs() < 1e-16);
+}

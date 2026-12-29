@@ -1,12 +1,13 @@
 use clap::{Parser, Subcommand};
-use roman_star_analyzer::archive::{ApertureChoice, RomanArchive};
+use roman_star_analyzer::archive::{merge_archives, ApertureChoice, RomanArchive};
 use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
 use roman_star_analyzer::stats::{write_linear_stars_csv, write_tiles_csv, LinearFrameSummary};
 use roman_star_analyzer::timeseries::{
-    ingest_l2_series, reanalyze_archive, IngestConfig, ReanalyzeConfig,
+    build_canonical_catalog, ingest_l2_series, reanalyze_archive, verify_archive_with_replay,
+    IngestConfig, ReanalyzeConfig,
 };
 use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic};
 use serde::Serialize;
@@ -149,15 +150,34 @@ enum Commands {
         stars_per_bin: usize,
     },
 
-    /// Incrementally stream Roman L2 `.asdf` exposures into a condensed archive (`manifest.json` +
-    /// LZ4 multi-aperture epochs + optional float16 stamp cubes), skipping already-processed obs IDs
+    /// Build a canonical, SHA-256-fingerprinted `catalog.json` from a reference L2 `.asdf` frame
+    /// so independent contributors can extract mergeable disjoint epoch slices
+    CatalogBuild {
+        /// Reference Roman L2 `.asdf` URL or local path
+        source: String,
+
+        /// Output path for the canonical `catalog.json`
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Maximum number of stars to include in the canonical catalog
+        #[arg(long, default_value_t = 10_000)]
+        max_stars: usize,
+    },
+
+    /// Incrementally stream Roman L2 `.asdf` exposures into a verifiable v2 condensed archive
+    /// (`manifest.json` + SHA-256 `RCE2` LZ4 shards), skipping already-processed obs IDs
     IngestL2 {
         /// Condensed archive directory (also accepts `--out`)
         #[arg(long, alias = "out")]
         archive: PathBuf,
 
-        /// Maximum number of bright stars tracked in the master catalog (set on epoch 0)
-        #[arg(long, default_value_t = 4000)]
+        /// Optional path to an official canonical `catalog.json` (enables cross-contributor merging)
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+
+        /// Maximum number of bright stars tracked if initializing a new master catalog
+        #[arg(long, default_value_t = 10_000)]
         max_stars: usize,
 
         /// Aperture for initial analysis (`r15`, `r25`, or `r35`; all 3 are always archived)
@@ -168,20 +188,24 @@ enum Commands {
         #[arg(long, default_value_t = 12)]
         top_candidates: usize,
 
-        /// Skip archiving `15x15` float16 postage-stamp cubes (ultra-compact ~2,300x mode)
+        /// Archive `15x15` float16 postage-stamp cubes for every star (~1.7-4.2 MB/epoch)
         #[arg(long, default_value_t = false)]
-        no_stamps: bool,
+        stamps: bool,
 
-        /// Keep downloaded raw `.asdf` files instead of discarding after extraction
+        /// Keep downloaded raw `.asdf` files in `<archive>/raw/` instead of discarding
         #[arg(long, default_value_t = false)]
         keep_raw: bool,
+
+        /// Skip running offline analysis after ingestion (useful for shard-extraction workers)
+        #[arg(long, default_value_t = false)]
+        no_analyze: bool,
 
         /// List of S3 URLs or local `.asdf` paths to ingest (duplicates already in manifest are skipped)
         #[arg(required = true)]
         sources: Vec<String>,
     },
 
-    /// Inspect a condensed Roman L2 archive: list every processed exposure, time span, and compression
+    /// Inspect a condensed Roman L2 archive: list every processed exposure, digests, and compression
     Status {
         /// Path to a condensed archive directory created by `ingest-l2`
         #[arg(long)]
@@ -192,7 +216,36 @@ enum Commands {
         table: bool,
     },
 
-    /// Re-run zeropointing, variability vetting, BLS transit & Paczyński microlensing detection,
+    /// Structurally and cryptographically validate an untrusted condensed archive (zero network)
+    Validate {
+        /// Path to a condensed archive directory
+        #[arg(long)]
+        archive: PathBuf,
+    },
+
+    /// Authenticate a contributed archive via structural validation + independent STScI S3 replay
+    Verify {
+        /// Path to a condensed archive directory
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Number of deterministically challenged exposures to re-download and replay from STScI S3
+        #[arg(long, default_value_t = 1)]
+        replay: usize,
+    },
+
+    /// Deterministically merge multiple verified v2 archive shards sharing a canonical catalog
+    Merge {
+        /// Target merged archive directory
+        #[arg(long)]
+        into: PathBuf,
+
+        /// Source archive shard directories to merge
+        #[arg(required = true)]
+        sources: Vec<PathBuf>,
+    },
+
+    /// Re-run zeropointing, variability vetting, weighted BLS transit & blended Paczyński fitting,
     /// and Proof Packet generation completely offline from a condensed archive (zero S3 fetches)
     Reanalyze {
         /// Path to a condensed archive directory created by `ingest-l2`
@@ -215,9 +268,9 @@ enum Commands {
         #[arg(long, default_value_t = 0.6)]
         sys_floor_pct: f32,
 
-        /// Skip writing flat `analysis/lightcurves.csv` (faster for very large archives)
+        /// Export flat `analysis/lightcurves.csv` (opt-in to avoid large CSV writes on big archives)
         #[arg(long, default_value_t = false)]
-        no_csv: bool,
+        export_csv: bool,
     },
 }
 
@@ -567,13 +620,27 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&bins).unwrap());
         }
 
+        Commands::CatalogBuild {
+            source,
+            out,
+            max_stars,
+        } => {
+            let report = build_canonical_catalog(&source, &out, max_stars).unwrap_or_else(|e| {
+                eprintln!("Catalog build failed: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+
         Commands::IngestL2 {
             archive,
+            catalog,
             max_stars,
             aperture,
             top_candidates,
-            no_stamps,
+            stamps,
             keep_raw,
+            no_analyze,
             sources,
         } => {
             let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
@@ -582,20 +649,32 @@ fn main() {
             });
             let cfg = IngestConfig {
                 max_stars,
-                store_stamps: !no_stamps,
+                canonical_catalog: catalog,
+                store_stamps: stamps,
                 keep_raw,
+                run_analysis: !no_analyze,
                 reanalyze: ReanalyzeConfig {
                     aperture: ap,
                     top_candidates,
                     ..Default::default()
                 },
             };
-            let (summary, _packets) =
+            let (summary_opt, _packets, newly, skipped) =
                 ingest_l2_series(&sources, &archive, &cfg).unwrap_or_else(|e| {
                     eprintln!("L2 ingest failed: {e}");
                     std::process::exit(1);
                 });
-            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            if let Some(summary) = summary_opt {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                let arc = RomanArchive::open_existing(&archive).unwrap();
+                let mut status = arc.status_report().unwrap();
+                eprintln!(
+                    "Ingested {newly} new epoch(s), skipped {skipped} duplicate(s) (analysis deferred)."
+                );
+                status.epochs.clear();
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            }
         }
 
         Commands::Status { archive, table } => {
@@ -613,9 +692,11 @@ fn main() {
                     report.archive_dir, report.schema_version, report.extractor_version
                 );
                 println!(
-                    "Filter: {} | Stars: {} | Epochs: {} | Span: {:.2}h ({:.2}d) | Stamps: {}",
+                    "Filter: {} | Detector: {} | Stars: {} | Epochs: {}/{} accepted | Span: {:.2}h ({:.2}d) | Stamps: {}",
                     report.filter.as_deref().unwrap_or("unknown"),
+                    report.detector.as_deref().unwrap_or("unknown"),
                     report.master_stars_count,
+                    report.epochs_alignment_accepted,
                     report.epochs_ingested,
                     report.time_span_hours,
                     report.time_span_days,
@@ -626,28 +707,80 @@ fn main() {
                     }
                 );
                 println!(
+                    "Digests: catalog={}.. snapshot={}..",
+                    report.catalog_digest.chars().take(12).collect::<String>(),
+                    report.snapshot_digest.chars().take(12).collect::<String>()
+                );
+                println!(
                     "Storage: {:.2} GB raw -> {:.2} MB archived ({:.1}x compression)\n",
                     report.raw_bytes_ingested_total as f64 / 1e9,
                     report.archive_bytes_total as f64 / 1e6,
                     report.compression_ratio
                 );
                 println!(
-                    "{:<4} {:<44} {:<20} {:>7} {:>8} {:>7}",
-                    "#", "obs_id", "start_time", "t(h)", "rms(px)", "zp_r25"
+                    "{:<4} {:<44} {:<20} {:>7} {:>8} {:>7} {:>4}",
+                    "#", "obs_id", "start_time", "t(h)", "rms(px)", "zp_r25", "ok"
                 );
                 for (i, ep) in report.epochs.iter().enumerate() {
+                    let ts_short: String = ep.start_time.chars().take(19).collect();
                     println!(
-                        "{:<4} {:<44} {:<20} {:>7.2} {:>8.3} {:>7.4}",
+                        "{:<4} {:<44} {:<20} {:>7.2} {:>8.3} {:>7.4} {:>4}",
                         i,
                         ep.obs_id,
-                        &ep.start_time[..ep.start_time.len().min(19)],
+                        ts_short,
                         ep.hours_since_start,
                         ep.align_rms_px,
-                        ep.zeropoint_r25_est
+                        ep.zeropoint_r25_est,
+                        if ep.alignment_accepted { "yes" } else { "NO" }
                     );
                 }
             } else {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            }
+        }
+
+        Commands::Validate { archive } => {
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let report = arc.validate().unwrap_or_else(|e| {
+                eprintln!("Validation error: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.valid {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::Verify { archive, replay } => {
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let report = verify_archive_with_replay(&arc, replay).unwrap_or_else(|e| {
+                eprintln!("Verification failed: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.structural_valid || !report.replay_passed {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::Merge { into, sources } => {
+            let report = merge_archives(&into, &sources).unwrap_or_else(|e| {
+                eprintln!("Merge failed: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if report.epochs_conflicted > 0 {
+                eprintln!(
+                    "WARNING: {} conflicting epoch payload(s) quarantined in {}/conflicts/",
+                    report.epochs_conflicted,
+                    into.display()
+                );
             }
         }
 
@@ -657,7 +790,7 @@ fn main() {
             top_candidates,
             min_chi2,
             sys_floor_pct,
-            no_csv,
+            export_csv,
         } => {
             let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
                 eprintln!("Unknown aperture '{aperture}' (use r15, r25, or r35)");
@@ -672,7 +805,7 @@ fn main() {
                 top_candidates,
                 min_chi2_red: min_chi2,
                 sys_floor_frac: (sys_floor_pct / 100.0).max(0.0005),
-                export_csv: !no_csv,
+                export_csv,
             };
             let (summary, _packets) = reanalyze_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Reanalysis failed: {e}");

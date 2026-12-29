@@ -68,6 +68,7 @@ impl Scratch {
             self.smooth.resize(n_pixels, 0.0);
             self.diff.resize(n_pixels, 0.0);
             self.claimed.resize(n_pixels, 0);
+            self.claimed.fill(0);
             self.generation = 0;
         }
         let need_cells = w.div_ceil(64) * h.div_ceil(64);
@@ -178,7 +179,7 @@ pub fn detect_stars_rgb_with_analytics(
 
     sc.generation = sc.generation.wrapping_add(1);
     if sc.generation == 0 {
-        sc.claimed[..n_pixels].fill(0);
+        sc.claimed.fill(0);
         sc.generation = 1;
     }
 

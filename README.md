@@ -11,16 +11,17 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 
 ## Key Capabilities
 
-### 1. Condensed Incremental L2 Archive (`ingest-l2`, `status`, `reanalyze`)
-- **Zero duplicate work:** Tracks every processed `obs_id` in a human-readable `manifest.json`. Re-running `ingest-l2` with overlapping exposure lists skips already-archived exposures before downloading a single byte; interrupted runs resume cleanly.
-- **6-parameter 2D affine alignment (`Affine2D`) + multi-aperture sub-pixel photometry:** Solves detector roll, scale, shear, and dither shifts (`0.07–0.32 px` RMS) and extracts **three concentric fractional circular apertures (`r = 1.5, 2.5, 3.5 px`)**, propagated errors, local sky background, sub-pixel centroid shifts `(dx, dy)`, and raw Roman DQ bitmasks into atomic LZ4-compressed `RCE1` files (~124 KB/epoch, **`~1,670×` compression**).
-- **Offline Proof Packet regeneration:** Optionally archives bilinearly-aligned `15 × 15` `float16` stamp cubes (`RCS1`, ~1.7 MB/epoch, **`~120×` compression**) so `reanalyze` can switch apertures (`r15` / `r25` / `r35`), tune variability thresholds, or run upgraded planet models completely offline in ~10 ms.
-- See [docs/ARCHIVE_FORMAT.md](docs/ARCHIVE_FORMAT.md) for the complete binary specification and a Python reader snippet.
+### 1. Verifiable Condensed L2 Archive (`v2`: `catalog-build`, `ingest-l2`, `validate`, `verify`, `merge`, `status`, `reanalyze`)
+- **Zero-trust volunteer load sharing:** Publish one canonical SHA-256-fingerprinted `catalog.json` per `(field, detector, filter)` via `catalog-build`. Independent contributors process disjoint epoch slices (`ingest-l2 --catalog <canonical.json> --no-analyze`), producing `56 B/star` LZ4 `RCE2` shards (~295 KB/epoch per 10k stars) bound to `catalog_digest`, `profile_digest`, STScI S3 `ETag` / `x-amz-version-id`, `input_sha256`, and `payload_sha256`.
+- **Cryptographic validation & independent S3 replay:** `validate` enforces strict path-traversal and decompression-bomb bounds before allocating; `verify --replay <k>` re-downloads `k` post-commitment challenge exposures from STScI S3 and checks exact payload parity and scientific tolerance bounds.
+- **Deterministic merge with conflict quarantine:** `merge --into <dataset> <shard_a> <shard_b>` is commutative, associative, and idempotent — deduplicating identical epochs, rejecting catalog/profile mismatches, and quarantining payload conflicts into `conflicts/` without ever silently overwriting accepted data.
+- **Calibrated L2 physics + offline reanalysis:** Converts L2 `DN/s` into physical `MJy/sr` via STScI `photometry.conversion_megajanskys` and `pixel_area`, enforces unique one-to-one iteratively clipped `Affine2D` alignment quality gates, stores **three concentric sub-pixel apertures (`r = 1.5, 2.5, 3.5 px`) with per-aperture uncertainties and per-aperture DQ bitmasks**, and runs offline `reanalyze` in ~90 ms (10,000 stars × 20 epochs).
+- See [docs/ARCHIVE_FORMAT.md](docs/ARCHIVE_FORMAT.md) for the complete `RCE2` v2 binary specification and Python reader.
 
 ### 2. Exoplanet Transit & Microlensing Physics (`src/planet.rs`)
-- **Box Least Squares (BLS)** single-event and periodic transit search with $R_p / R_\star$ and empirical Chen & Kipping (2017) approximate mass-radius scaling.
-- **Paczyński point-lens microlensing** fitter ($t_0, t_E, u_0, A_{\max}, \Delta\chi^2$) with planetary caustic anomaly mass-ratio ($q = M_p / M_\star$) estimation.
-- **Automated false-positive vetting:** `von Neumann η` temporal coherence, sub-pixel centroid-shift vetting (`PASS` / `CHECK_CENTROID` / `BLEND_WARNING`), multi-aperture blend ratio (`flux_r35 / flux_r15`), 4 nearby quiet comparison stars, and monopole vs. dipole difference cutouts.
+- **Strictly masked weighted two-level BLS** single-event (`O(m)` sliding window) and phase-binned periodic transit search with independent in/out-of-transit flux estimation, odd/even depth consistency, and all-star screening so shallow periodic transits are never discarded by high-variance preselection.
+- **Blended Paczyński point-lens microlensing** fitter (`F(t) = F_s A(t; t_0, u_0, t_E) + F_b`) with continuous coordinate-descent refinement and localized contiguous residual gating (eliminating false planetary anomalies from model mismatch).
+- **Automated false-positive vetting:** strict `dq_clean` masking across every stage, `von Neumann η` coherence, sub-pixel centroid-shift vetting (`PASS` / `CHECK_CENTROID` / `BLEND_WARNING`), multi-aperture blend ratio (`flux_r35 / flux_r15`), and 4 nearby quiet comparison stars.
 
 ### 3. Calibrated Linear ASDF Science Engine (`inspect-asdf`, `count-asdf`, `compare-catalog`, `completeness`)
 - Pure-Rust ASDF YAML + binary block reader supporting raw, `zlib`, and chunked `lz4` blocks (`float32` science, `float16` `err`, `uint32` `dq`, `weight`).
@@ -63,25 +64,27 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 ## CLI Quick Reference
 
-### Stream & Archive Roman L2 Time-Series Exposures
+### Distributed Citizen-Science L2 Workflow (`v2`)
 ```bash
-# 1. Incrementally stream L2 exposures from STScI S3 into a condensed archive
-#    (already-ingested obs_ids are skipped automatically; raw .asdf files are discarded)
+# 1. Publish one canonical master catalog per (field, detector, filter)
+./target/release/roman-star-analyzer catalog-build \
+  https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_0001_wfi01_f146_cal.asdf \
+  --out catalog_1054_f1_wfi01.json --max-stars 10000
+
+# 2. Contributors process disjoint epoch slices against the canonical catalog
 ./target/release/roman-star-analyzer ingest-l2 \
-  --archive out/lmc_wfi01 \
-  --top-candidates 12 \
-  https://stpubdata.s3.amazonaws.com/roman/public/1018/L2/r0101802001001001001_0001_wfi01_f146_cal.asdf \
-  https://stpubdata.s3.amazonaws.com/roman/public/1018/L2/r0101802001001001050_0001_wfi01_f146_cal.asdf
+  --archive shard_a --catalog catalog_1054_f1_wfi01.json --no-analyze <EPOCHS_1_TO_32...>
+./target/release/roman-star-analyzer ingest-l2 \
+  --archive shard_b --catalog catalog_1054_f1_wfi01.json --no-analyze <EPOCHS_33_TO_64...>
 
-# 2. Inspect exactly what has been processed (zero network, instant)
-./target/release/roman-star-analyzer status --archive out/lmc_wfi01 --table
+# 3. Authenticate a contributed shard (structural checks + live STScI S3 replay)
+./target/release/roman-star-analyzer validate --archive shard_a
+./target/release/roman-star-analyzer verify --archive shard_a --replay 2
 
-# 3. Re-run detection & planet models offline on a different aperture or threshold
-./target/release/roman-star-analyzer reanalyze \
-  --archive out/lmc_wfi01 \
-  --aperture r15 \
-  --min-chi2 3.0 \
-  --top-candidates 20
+# 4. Deterministically merge verified shards & run offline planet analysis
+./target/release/roman-star-analyzer merge --into dataset_f1_wfi01 shard_a shard_b
+./target/release/roman-star-analyzer status --archive dataset_f1_wfi01 --table
+./target/release/roman-star-analyzer reanalyze --archive dataset_f1_wfi01 --aperture r25 --top-candidates 20
 ```
 
 ### Count & Validate Single Roman L2/L3 ASDF Frames

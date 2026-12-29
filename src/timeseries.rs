@@ -1,11 +1,12 @@
 use crate::archive::{
-    ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ArchiveStar, RawStarEpoch, RomanArchive,
-    ARCHIVE_SCHEMA_VERSION,
+    sha256_file, ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ArchiveStar,
+    ExtractionProfile, RawStarEpoch, RomanArchive, ARCHIVE_SCHEMA_VERSION,
 };
 use crate::detect::{detect_stars_linear, LinearDetectConfig};
 use crate::io::asdf::{load_science_image, AsdfScienceImage};
-use crate::planet::{analyze_light_curve, PlanetAnalysis};
+use crate::planet::{analyze_light_curve, fast_bls_screen, PlanetAnalysis};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -93,6 +94,12 @@ impl Affine2D {
         let b2 = py[2] / SC;
         let b0 = py[0] - b1 * CX - b2 * CY;
 
+        // Sanity-check Jacobian determinant (reject degenerate flips or extreme scale blowup).
+        let det = a1 * b2 - a2 * b1;
+        if !det.is_finite() || det.abs() < 0.85 || det.abs() > 1.15 {
+            return None;
+        }
+
         Some(Self {
             a0,
             a1,
@@ -137,21 +144,25 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     Some(x)
 }
 
-/// Configuration for streaming L2 ingestion into a persistent `RomanArchive`.
+/// Configuration for streaming L2 ingestion into a persistent `v2` `RomanArchive`.
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
     pub max_stars: usize,
+    pub canonical_catalog: Option<PathBuf>,
     pub store_stamps: bool,
     pub keep_raw: bool,
+    pub run_analysis: bool,
     pub reanalyze: ReanalyzeConfig,
 }
 
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
-            max_stars: 4000,
-            store_stamps: true,
+            max_stars: 10_000,
+            canonical_catalog: None,
+            store_stamps: false,
             keep_raw: false,
+            run_analysis: true,
             reanalyze: ReanalyzeConfig::default(),
         }
     }
@@ -174,7 +185,7 @@ impl Default for ReanalyzeConfig {
             top_candidates: 12,
             min_chi2_red: 4.0,
             sys_floor_frac: 0.006,
-            export_csv: true,
+            export_csv: false,
         }
     }
 }
@@ -230,6 +241,8 @@ pub struct ProofPacket {
     pub classification: String,
     pub vetting_status: String,
     pub aperture_used: String,
+    pub catalog_digest: String,
+    pub snapshot_digest: String,
     pub x_ref: f64,
     pub y_ref: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -252,7 +265,7 @@ pub struct ProofPacket {
     pub is_extended: bool,
     pub centroid_rms_px: f32,
     pub event_centroid_shift_px: f32,
-    pub ref_epoch: usize,
+    pub ref_epoch: Option<usize>,
     pub min_epoch: usize,
     pub max_epoch: usize,
     pub planet_analysis: PlanetAnalysis,
@@ -270,34 +283,141 @@ pub struct ProofPacket {
 pub struct TimeSeriesSummary {
     pub archive_dir: String,
     pub aperture_used: String,
+    pub catalog_digest: String,
+    pub snapshot_digest: String,
     pub epochs_processed: usize,
+    pub epochs_alignment_rejected: usize,
     pub epochs_newly_ingested: usize,
     pub epochs_skipped_duplicate: usize,
     pub time_span_hours: f64,
     pub filter: Option<String>,
+    pub detector: Option<String>,
     pub raw_bytes_streamed: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
     pub master_stars_monitored: usize,
     pub median_quiet_rms_pct: f64,
     pub variable_candidates_found: usize,
+    pub transit_candidates_found: usize,
     pub proof_packets_saved: usize,
     pub elapsed_sec: f64,
     pub epochs: Vec<EpochMeta>,
 }
 
-/// Incrementally streams Roman L2 `.asdf` exposures into a persistent `RomanArchive`.
-///
-/// - Automatically skips any `obs_id` already recorded in `manifest.json` (zero redundant downloads).
-/// - Extracts 3 concentric sub-pixel apertures (`r = 1.5, 2.5, 3.5 px`), sky background,
-///   sub-pixel centroids, raw DQ bitmasks, and optional `15 x 15` float16 cutouts per epoch.
-/// - Immediately deletes temporary downloaded `.asdf` files after atomic LZ4 persistence.
-/// - Runs offline `reanalyze_archive` at the end to generate `analysis/` outputs & Proof Packets.
+/// Summary of building a canonical master catalog from one reference L2 exposure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanonicalCatalogReport {
+    pub catalog_path: String,
+    pub catalog_digest: String,
+    pub source_obs_id: String,
+    pub input_sha256: String,
+    pub filter: Option<String>,
+    pub detector: Option<String>,
+    pub stars_count: usize,
+    pub stars_with_sky_coords: usize,
+    pub conversion_megajanskys: Option<f64>,
+    pub pixel_area_sr: f64,
+}
+
+/// Verification result for one independently replayed exposure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayEpochResult {
+    pub obs_id: String,
+    pub input_sha256_match: bool,
+    pub exact_payload_match: bool,
+    pub scientific_tolerance_pass: bool,
+    pub stars_compared: usize,
+    pub stars_within_tolerance: usize,
+    pub max_rel_flux_diff: f64,
+    pub max_centroid_diff_px: f64,
+    pub flag_mismatches: usize,
+}
+
+/// Complete verification report combining structural validation + independent S3 replay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyArchiveReport {
+    pub archive_dir: String,
+    pub structural_valid: bool,
+    pub replay_passed: bool,
+    pub snapshot_digest: String,
+    pub epochs_replayed: usize,
+    pub structural_errors: Vec<String>,
+    pub replays: Vec<ReplayEpochResult>,
+}
+
+/// Builds a canonical, deterministic `catalog.json` from one reference Roman L2 exposure
+/// so independent volunteers can extract disjoint epoch slices and merge them seamlessly.
+pub fn build_canonical_catalog(
+    source: &str,
+    out_path: &Path,
+    max_stars: usize,
+) -> io::Result<CanonicalCatalogReport> {
+    let tmp_dir = std::env::temp_dir().join(format!("roman_cat_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)?;
+    let dl = materialize_source(source, &tmp_dir, 0)?;
+    let img = load_science_image(&dl.local_path)?;
+    if dl.is_temp {
+        let _ = fs::remove_file(&dl.local_path);
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+    let mut catalog = detect_master_catalog(&clean, &img, max_stars);
+    let (raw_obs, _) = extract_multi_aperture_epoch(
+        &clean,
+        &valid,
+        img.err.as_deref(),
+        img.dq.as_deref(),
+        img.width,
+        img.height,
+        bg_global,
+        &catalog,
+        Affine2D::identity(),
+        false,
+    );
+    for (star, r) in catalog.iter_mut().zip(raw_obs.iter()) {
+        star.ref_flux_r15 = r.flux_r15;
+        star.ref_flux_r25 = r.flux_r25;
+        star.ref_flux_r35 = r.flux_r35;
+    }
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_vec(&catalog).map_err(io::Error::other)?;
+    let digest = crate::archive::sha256_hex(&json);
+    fs::write(out_path, &json)?;
+
+    let stars_with_sky_coords = catalog
+        .iter()
+        .filter(|s| s.ra_deg.is_some() && s.dec_deg.is_some())
+        .count();
+
+    Ok(CanonicalCatalogReport {
+        catalog_path: out_path.display().to_string(),
+        catalog_digest: digest,
+        source_obs_id: source_obs_id(source),
+        input_sha256: dl.input_sha256,
+        filter: img.filter.clone(),
+        detector: img.detector.clone(),
+        stars_count: catalog.len(),
+        stars_with_sky_coords,
+        conversion_megajanskys: img.conversion_megajanskys,
+        pixel_area_sr: img.effective_pixel_area_sr(),
+    })
+}
+
+/// Incrementally streams Roman L2 `.asdf` exposures into a persistent `v2` `RomanArchive`.
 pub fn ingest_l2_series(
     sources: &[String],
     archive_dir: &Path,
     cfg: &IngestConfig,
-) -> io::Result<(TimeSeriesSummary, Vec<ProofPacket>)> {
+) -> io::Result<(Option<TimeSeriesSummary>, Vec<ProofPacket>, usize, usize)> {
     if sources.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -306,36 +426,58 @@ pub fn ingest_l2_series(
     }
 
     let archive = RomanArchive::open_or_create(archive_dir)?;
-    let tmp_dir = archive_dir.join("_stream_tmp");
+    let tmp_dir = archive_dir.join(format!("_stream_tmp_{}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
 
     let t_start = Instant::now();
-    let l2_pixel_scale = 0.11f64;
-    let l2_pixel_sr = (l2_pixel_scale / 3600.0).to_radians().powi(2);
+    let profile = ExtractionProfile::default();
+    let profile_digest = profile.digest();
 
     let (mut manifest, mut catalog) = if archive.has_manifest() {
-        (archive.load_manifest()?, archive.load_catalog()?)
+        let m = archive.load_manifest()?;
+        if !m.profile_digest.is_empty() && m.profile_digest != profile_digest {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Archive extraction profile mismatch: existing={} vs current={}",
+                    m.profile_digest, profile_digest
+                ),
+            ));
+        }
+        let cat = archive.load_catalog()?;
+        (m, cat)
     } else {
-        (
-            ArchiveManifest {
-                schema_version: ARCHIVE_SCHEMA_VERSION,
-                extractor_version: env!("CARGO_PKG_VERSION").to_string(),
-                filter: None,
-                ra_v1: None,
-                dec_v1: None,
-                pixel_scale_arcsec: l2_pixel_scale,
-                pixel_area_sr: l2_pixel_sr,
-                stamp_size: STAMP_SIZE,
-                master_obs_id: String::new(),
-                master_stars_count: 0,
-                stamps_archived: cfg.store_stamps,
-                raw_bytes_ingested_total: 0,
-                archive_bytes_total: 0,
-                compression_ratio: 0.0,
-                epochs: Vec::new(),
-            },
-            Vec::new(),
-        )
+        let mut init_cat = Vec::new();
+        let mut init_cat_digest = String::new();
+        if let Some(ref cat_path) = cfg.canonical_catalog {
+            let (stars, dig) = archive.install_canonical_catalog(cat_path)?;
+            init_cat = stars;
+            init_cat_digest = dig;
+        }
+        let m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+            extraction_profile: profile.clone(),
+            profile_digest: profile_digest.clone(),
+            catalog_digest: init_cat_digest,
+            snapshot_digest: String::new(),
+            filter: None,
+            detector: None,
+            ra_v1: None,
+            dec_v1: None,
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: (0.11f64 / 3600.0).to_radians().powi(2),
+            stamp_size: STAMP_SIZE,
+            master_obs_id: String::new(),
+            master_stars_count: init_cat.len(),
+            stamps_archived: cfg.store_stamps,
+            raw_bytes_ingested_total: 0,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        (m, init_cat)
     };
 
     let mut seen_obs = manifest.obs_id_set();
@@ -355,207 +497,201 @@ pub fn ingest_l2_series(
             continue;
         }
 
-        let (local_path, is_temp, file_size) = materialize_source(src, &tmp_dir, idx)?;
-        let img = load_science_image(&local_path)?;
-        if is_temp && !cfg.keep_raw {
-            let _ = fs::remove_file(&local_path);
+        let dl = materialize_source(src, &tmp_dir, idx)?;
+        let img = load_science_image(&dl.local_path)?;
+
+        if dl.is_temp {
+            if cfg.keep_raw {
+                let raw_dir = archive_dir.join("raw");
+                fs::create_dir_all(&raw_dir)?;
+                let dst = raw_dir.join(format!("{obs_id}.asdf"));
+                let _ = fs::rename(&dl.local_path, dst);
+            } else {
+                let _ = fs::remove_file(&dl.local_path);
+            }
         }
 
-        let start_str = img
-            .start_time
-            .clone()
-            .unwrap_or_else(|| format!("epoch-{:04}", manifest.epochs.len()));
+        // Enforce filter/detector compatibility when appending to an existing archive.
+        if let (Some(ref mf), Some(ref f)) = (&manifest.filter, &img.filter) {
+            if mf != f {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Filter mismatch on {obs_id}: archive={mf} vs exposure={f}"),
+                ));
+            }
+        }
+        if let (Some(ref md), Some(ref d)) = (&manifest.detector, &img.detector) {
+            if md != d {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Detector mismatch on {obs_id}: archive={md} vs exposure={d}"),
+                ));
+            }
+        }
+
+        let start_str = img.start_time.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Exposure {obs_id} is missing a valid ISO exposure start_time"),
+            )
+        })?;
         let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+        let eff_pixel_sr = img.effective_pixel_area_sr();
 
-        if catalog.is_empty() {
-            // Initialize Master Star Catalog from the first ingested exposure.
-            let det_cfg = LinearDetectConfig {
-                k_sigma: 10.0,
-                deblend_passes: 1,
-                ..Default::default()
-            };
-            let det = detect_stars_linear(
+        let is_master_init = catalog.is_empty();
+        let (affine, align_rms, matched_n, alignment_accepted) = if is_master_init {
+            catalog = detect_master_catalog(&clean, &img, cfg.max_stars);
+            if catalog.is_empty() {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Zero valid master stars detected in initial exposure {obs_id}"),
+                ));
+            }
+            (Affine2D::identity(), 0.0, catalog.len(), true)
+        } else {
+            let (aff, rms, n_match, ok) = align_epoch_affine(
                 &clean,
                 img.err.as_deref(),
-                None,
-                img.wcs.as_ref(),
                 img.width,
                 img.height,
-                det_cfg,
-            );
-
-            let margin = 24.0;
-            let mut selected: Vec<_> = det
-                .stars
-                .into_iter()
-                .filter(|s| {
-                    s.x >= margin
-                        && s.x < (img.width as f64 - margin)
-                        && s.y >= margin
-                        && s.y < (img.height as f64 - margin)
-                        && s.aperture_flux > 0.0
-                        && s.snr >= 18.0
-                })
-                .collect();
-            selected.sort_unstable_by(|a, b| b.snr.total_cmp(&a.snr));
-            selected.truncate(cfg.max_stars.max(10));
-
-            catalog = selected
-                .into_iter()
-                .enumerate()
-                .map(|(id, s)| ArchiveStar {
-                    id,
-                    x_ref: s.x,
-                    y_ref: s.y,
-                    ra_deg: s.ra_deg,
-                    dec_deg: s.dec_deg,
-                    ref_flux_r15: 0.0,
-                    ref_flux_r25: 0.0,
-                    ref_flux_r35: 0.0,
-                    ref_snr: s.snr,
-                    fwhm_px: s.fwhm_px,
-                    sharpness: s.sharpness,
-                    roundness: s.roundness,
-                    psf_chi2: s.psf_chi2,
-                    is_extended: s.is_extended,
-                })
-                .collect();
-
-            let (raw_obs, stamps) = extract_multi_aperture_epoch(
-                &clean,
-                &valid,
-                img.err.as_deref(),
-                img.dq.as_deref(),
-                img.width,
-                img.height,
-                bg_global,
                 &catalog,
-                Affine2D::identity(),
-                cfg.store_stamps,
+                &manifest.extraction_profile,
             );
+            (aff, rms, n_match, ok)
+        };
 
+        let want_stamps =
+            cfg.store_stamps && (manifest.epochs.is_empty() || manifest.stamps_archived);
+        let (raw_obs, stamps) = extract_multi_aperture_epoch(
+            &clean,
+            &valid,
+            img.err.as_deref(),
+            img.dq.as_deref(),
+            img.width,
+            img.height,
+            bg_global,
+            &catalog,
+            affine,
+            want_stamps,
+        );
+
+        if is_master_init {
             for (star, r) in catalog.iter_mut().zip(raw_obs.iter()) {
                 star.ref_flux_r15 = r.flux_r15;
                 star.ref_flux_r25 = r.flux_r25;
                 star.ref_flux_r35 = r.flux_r35;
             }
-            archive.save_catalog(&catalog)?;
-
-            let epoch_file = archive.save_epoch_records(&obs_id, &raw_obs)?;
-            let stamp_file = if cfg.store_stamps {
-                Some(archive.save_epoch_stamps(&obs_id, STAMP_SIZE, &stamps)?)
-            } else {
-                None
-            };
-
-            manifest.filter = img.filter.clone();
-            manifest.ra_v1 = img.ra_v1;
-            manifest.dec_v1 = img.dec_v1;
+            manifest.catalog_digest = archive.save_catalog(&catalog)?;
             manifest.master_obs_id = obs_id.clone();
             manifest.master_stars_count = catalog.len();
-            manifest.stamps_archived = cfg.store_stamps;
-            manifest.raw_bytes_ingested_total += file_size;
-            manifest.epochs.push(ArchiveEpochEntry {
-                obs_id: obs_id.clone(),
-                source_uri: src.clone(),
-                start_time: start_str,
-                hours_since_start: 0.0,
-                filter: img.filter.clone(),
-                raw_bytes: file_size,
-                epoch_file,
-                stamp_file,
-                affine: Affine2D::identity(),
-                shift_x: 0.0,
-                shift_y: 0.0,
-                rotation_arcsec: 0.0,
-                align_rms_px: 0.0,
-                matched_align_stars: catalog.len(),
-                global_sky_bg: bg_global,
-                zeropoint_r25_est: 1.0,
-            });
-            normalize_epoch_chronology(&mut manifest);
-            archive.save_manifest(&mut manifest)?;
-            seen_obs.insert(obs_id.clone());
-            newly_ingested += 1;
-
-            eprintln!(
-                "[ingest {}/{}] {} | master_stars={} | raw={:.1} MB | archived",
-                idx + 1,
-                sources.len(),
-                obs_id,
-                catalog.len(),
-                file_size as f64 / 1e6
-            );
-        } else {
-            let (affine, align_rms, matched_n) =
-                align_epoch_affine(&clean, img.err.as_deref(), img.width, img.height, &catalog);
-            let (cx_new, cy_new) = affine.apply(2044.0, 2044.0);
-            let shift_x = cx_new - 2044.0;
-            let shift_y = cy_new - 2044.0;
-            let rot_arcsec = affine.b1.atan2(affine.a1).to_degrees() * 3600.0;
-
-            let want_stamps = cfg.store_stamps && manifest.stamps_archived;
-            let (raw_obs, stamps) = extract_multi_aperture_epoch(
-                &clean,
-                &valid,
-                img.err.as_deref(),
-                img.dq.as_deref(),
-                img.width,
-                img.height,
-                bg_global,
-                &catalog,
-                affine,
-                want_stamps,
-            );
-
-            let zp_r25 = compute_differential_zeropoint(&catalog, &raw_obs, ApertureChoice::R25);
-            let epoch_file = archive.save_epoch_records(&obs_id, &raw_obs)?;
-            let stamp_file = if want_stamps {
-                Some(archive.save_epoch_stamps(&obs_id, STAMP_SIZE, &stamps)?)
-            } else {
-                None
-            };
-
-            manifest.raw_bytes_ingested_total += file_size;
-            manifest.epochs.push(ArchiveEpochEntry {
-                obs_id: obs_id.clone(),
-                source_uri: src.clone(),
-                start_time: start_str,
-                hours_since_start: 0.0,
-                filter: img.filter.clone(),
-                raw_bytes: file_size,
-                epoch_file,
-                stamp_file,
-                affine,
-                shift_x: (shift_x * 1000.0).round() / 1000.0,
-                shift_y: (shift_y * 1000.0).round() / 1000.0,
-                rotation_arcsec: (rot_arcsec * 100.0).round() / 100.0,
-                align_rms_px: (align_rms * 1000.0).round() / 1000.0,
-                matched_align_stars: matched_n,
-                global_sky_bg: bg_global,
-                zeropoint_r25_est: (zp_r25 as f64 * 10000.0).round() / 10000.0,
-            });
-            normalize_epoch_chronology(&mut manifest);
-            archive.save_manifest(&mut manifest)?;
-            seen_obs.insert(obs_id.clone());
-            newly_ingested += 1;
-
-            eprintln!(
-                "[ingest {}/{}] {} | shift=({:+.2},{:+.2})px rot={:+.1}\" rms={:.3}px ({} stars) | zp={:.4}",
-                idx + 1,
-                sources.len(),
-                obs_id,
-                shift_x,
-                shift_y,
-                rot_arcsec,
-                align_rms,
-                matched_n,
-                zp_r25
-            );
+            manifest.stamps_archived = want_stamps;
         }
+        if manifest.filter.is_none() {
+            manifest.filter = img.filter.clone();
+        }
+        if manifest.detector.is_none() {
+            manifest.detector = img.detector.clone();
+        }
+        if manifest.ra_v1.is_none() {
+            manifest.ra_v1 = img.ra_v1;
+            manifest.dec_v1 = img.dec_v1;
+            manifest.pixel_area_sr = eff_pixel_sr;
+            manifest.pixel_scale_arcsec =
+                (eff_pixel_sr.sqrt().to_degrees() * 3600.0 * 10000.0).round() / 10000.0;
+        }
+        if manifest.master_obs_id.is_empty() {
+            manifest.master_obs_id = obs_id.clone();
+        }
+
+        let (cx_new, cy_new) = affine.apply(2044.0, 2044.0);
+        let shift_x = cx_new - 2044.0;
+        let shift_y = cy_new - 2044.0;
+        let rot_arcsec = affine.b1.atan2(affine.a1).to_degrees() * 3600.0;
+        let zp_r25 = if is_master_init {
+            1.0
+        } else {
+            compute_differential_zeropoint(&catalog, &raw_obs, ApertureChoice::R25)
+        };
+
+        let (epoch_file, payload_sha256, artifact_sha256) =
+            archive.save_epoch_records(&obs_id, &raw_obs)?;
+        let (stamp_file, stamp_sha256) = if want_stamps {
+            let (sf, ss) = archive.save_epoch_stamps(&obs_id, STAMP_SIZE, &stamps)?;
+            (Some(sf), Some(ss))
+        } else {
+            (None, None)
+        };
+
+        manifest.raw_bytes_ingested_total += dl.raw_bytes;
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: src.clone(),
+            start_time: start_str,
+            hours_since_start: 0.0,
+            filter: img.filter.clone(),
+            detector: img.detector.clone(),
+            conversion_megajanskys: img.conversion_megajanskys,
+            raw_bytes: dl.raw_bytes,
+            input_sha256: dl.input_sha256,
+            input_etag: dl.etag,
+            input_version_id: dl.version_id,
+            epoch_file,
+            payload_sha256,
+            artifact_sha256,
+            stamp_file,
+            stamp_sha256,
+            affine,
+            shift_x: (shift_x * 1000.0).round() / 1000.0,
+            shift_y: (shift_y * 1000.0).round() / 1000.0,
+            rotation_arcsec: (rot_arcsec * 100.0).round() / 100.0,
+            align_rms_px: (align_rms * 1000.0).round() / 1000.0,
+            matched_align_stars: matched_n,
+            alignment_accepted,
+            global_sky_bg: bg_global,
+            zeropoint_r25_est: (zp_r25 as f64 * 10000.0).round() / 10000.0,
+        });
+        normalize_epoch_chronology(&mut manifest);
+        archive.save_manifest(&mut manifest)?;
+        seen_obs.insert(obs_id.clone());
+        newly_ingested += 1;
+
+        eprintln!(
+            "[ingest {}/{}] {} | shift=({:+.2},{:+.2})px rot={:+.1}\" rms={:.3}px ({} stars, {}) | zp={:.4}",
+            idx + 1,
+            sources.len(),
+            obs_id,
+            shift_x,
+            shift_y,
+            rot_arcsec,
+            align_rms,
+            matched_n,
+            if alignment_accepted { "OK" } else { "REJECTED" },
+            zp_r25
+        );
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
+
+    let accepted_count = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .count();
+    if !cfg.run_analysis || accepted_count < 2 {
+        return Ok((None, Vec::new(), newly_ingested, skipped_dup));
+    }
+    if newly_ingested == 0 && archive.analysis_dir().join("run_summary.json").exists() {
+        let prev_bytes = fs::read(archive.analysis_dir().join("run_summary.json"))?;
+        if let Ok(mut prev) = serde_json::from_slice::<TimeSeriesSummary>(&prev_bytes) {
+            prev.epochs_newly_ingested = 0;
+            prev.epochs_skipped_duplicate = skipped_dup;
+            prev.elapsed_sec = (t_start.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            return Ok((Some(prev), Vec::new(), 0, skipped_dup));
+        }
+    }
 
     let (mut summary, packets) = reanalyze_archive(&archive, &cfg.reanalyze)?;
     summary.epochs_newly_ingested = newly_ingested;
@@ -566,12 +702,162 @@ pub fn ingest_l2_series(
         serde_json::to_string_pretty(&summary).unwrap(),
     )?;
 
-    Ok((summary, packets))
+    Ok((Some(summary), packets, newly_ingested, skipped_dup))
 }
 
-/// Runs the complete differential zeropointing, variability vetting, BLS transit search,
-/// Paczyński microlensing fit, and Proof Packet builder completely offline from a
-/// condensed `RomanArchive` (zero network, zero raw `.asdf` files!).
+/// Independently verifies an archive: runs strict structural/digest validation AND
+/// optionally replays `replay_count` deterministically challenged exposures directly from
+/// STScI S3, checking both exact SHA-256 parity and scientific tolerance bounds.
+pub fn verify_archive_with_replay(
+    archive: &RomanArchive,
+    replay_count: usize,
+) -> io::Result<VerifyArchiveReport> {
+    let val = archive.validate()?;
+    let manifest = archive.load_manifest()?;
+    let catalog = archive.load_catalog()?;
+
+    if !val.valid || replay_count == 0 || manifest.epochs.is_empty() {
+        return Ok(VerifyArchiveReport {
+            archive_dir: archive.root().display().to_string(),
+            structural_valid: val.valid,
+            replay_passed: val.valid,
+            snapshot_digest: manifest.snapshot_digest,
+            epochs_replayed: 0,
+            structural_errors: val.errors,
+            replays: Vec::new(),
+        });
+    }
+
+    // Post-commitment challenge selection derived deterministically from `snapshot_digest`!
+    let mut indices: Vec<usize> = (0..manifest.epochs.len()).collect();
+    let seed_u64 = u64::from_str_radix(
+        &manifest.snapshot_digest[..manifest.snapshot_digest.len().min(16)],
+        16,
+    )
+    .unwrap_or(0x5EED_CAFE);
+    let mut state = seed_u64;
+    for i in (1..indices.len()).rev() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = (state as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+    let chosen: Vec<usize> = indices
+        .into_iter()
+        .take(replay_count.min(manifest.epochs.len()))
+        .collect();
+
+    let tmp_dir = std::env::temp_dir().join(format!("roman_verify_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let mut replays = Vec::with_capacity(chosen.len());
+    let mut all_pass = true;
+
+    for (ri, ei) in chosen.into_iter().enumerate() {
+        let ep = &manifest.epochs[ei];
+        let submitted = archive.load_epoch_records(&ep.epoch_file)?;
+
+        let dl = materialize_source(&ep.source_uri, &tmp_dir, ri)?;
+        let img = load_science_image(&dl.local_path)?;
+        if dl.is_temp {
+            let _ = fs::remove_file(&dl.local_path);
+        }
+
+        let input_sha256_match = ep.input_sha256.is_empty() || dl.input_sha256 == ep.input_sha256;
+        let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+        let (affine, _, _, _) = if ep.obs_id == manifest.master_obs_id {
+            (Affine2D::identity(), 0.0, catalog.len(), true)
+        } else {
+            align_epoch_affine(
+                &clean,
+                img.err.as_deref(),
+                img.width,
+                img.height,
+                &catalog,
+                &manifest.extraction_profile,
+            )
+        };
+        let (replayed, _) = extract_multi_aperture_epoch(
+            &clean,
+            &valid,
+            img.err.as_deref(),
+            img.dq.as_deref(),
+            img.width,
+            img.height,
+            bg_global,
+            &catalog,
+            affine,
+            false,
+        );
+
+        let replayed_sha = crate::archive::hash_raw_records(&replayed);
+        let exact_payload_match =
+            !ep.payload_sha256.is_empty() && replayed_sha == ep.payload_sha256;
+
+        let mut within = 0usize;
+        let mut max_rel = 0.0f64;
+        let mut max_cent = 0.0f64;
+        let mut flag_mismatches = 0usize;
+
+        for (s, r) in submitted.iter().zip(replayed.iter()) {
+            if s.flags != r.flags {
+                flag_mismatches += 1;
+            }
+            let f_diff = (s.flux_r25 - r.flux_r25).abs() as f64;
+            let f_ref = r.flux_r25.abs() as f64;
+            let sig_ref = r.err_r25.abs() as f64;
+            let tol = (1e-4_f64).max(1e-3 * f_ref).max(0.05 * sig_ref);
+            let rel = f_diff / f_ref.max(1e-4);
+            if rel > max_rel {
+                max_rel = rel;
+            }
+            let c_diff = ((s.dx_px - r.dx_px) as f64).hypot((s.dy_px - r.dy_px) as f64);
+            if c_diff > max_cent {
+                max_cent = c_diff;
+            }
+            if f_diff <= tol && c_diff <= 0.01 && s.flags == r.flags {
+                within += 1;
+            }
+        }
+
+        let frac_ok = within as f64 / submitted.len().max(1) as f64;
+        let scientific_tolerance_pass = input_sha256_match
+            && (exact_payload_match
+                || (frac_ok >= 0.999 && flag_mismatches <= submitted.len() / 1000));
+        if !scientific_tolerance_pass {
+            all_pass = false;
+        }
+
+        replays.push(ReplayEpochResult {
+            obs_id: ep.obs_id.clone(),
+            input_sha256_match,
+            exact_payload_match,
+            scientific_tolerance_pass,
+            stars_compared: submitted.len(),
+            stars_within_tolerance: within,
+            max_rel_flux_diff: (max_rel * 1e6).round() / 1e6,
+            max_centroid_diff_px: (max_cent * 1e5).round() / 1e5,
+            flag_mismatches,
+        });
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    Ok(VerifyArchiveReport {
+        archive_dir: archive.root().display().to_string(),
+        structural_valid: val.valid,
+        replay_passed: all_pass,
+        snapshot_digest: manifest.snapshot_digest,
+        epochs_replayed: replays.len(),
+        structural_errors: val.errors,
+        replays,
+    })
+}
+
+/// Runs differential zeropointing, variability vetting, all-star BLS screening,
+/// blended Paczyński microlensing fitting, and Proof Packet generation completely offline
+/// from a condensed `RomanArchive` (strictly excluding `dq_clean == false` and alignment-rejected epochs!).
 pub fn reanalyze_archive(
     archive: &RomanArchive,
     cfg: &ReanalyzeConfig,
@@ -580,22 +866,28 @@ pub fn reanalyze_archive(
     let mut manifest = archive.load_manifest()?;
     let catalog = archive.load_catalog()?;
 
-    if manifest.epochs.len() < 2 {
+    normalize_epoch_chronology(&mut manifest);
+    let accepted_entries: Vec<&ArchiveEpochEntry> = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .collect();
+    let epochs_alignment_rejected = manifest.epochs.len() - accepted_entries.len();
+
+    if accepted_entries.len() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "Archive at {} has only {} epoch(s); at least 2 are required for time-series analysis",
+                "Archive at {} has only {} alignment-accepted epoch(s); at least 2 are required",
                 archive.root().display(),
-                manifest.epochs.len()
+                accepted_entries.len()
             ),
         ));
     }
 
-    normalize_epoch_chronology(&mut manifest);
-    let n_epochs = manifest.epochs.len();
+    let n_epochs = accepted_entries.len();
     let n_stars = catalog.len();
 
-    // Load all packed LZ4 epoch records into memory and apply differential zeropointing for `cfg.aperture`.
     let mut epoch_metas: Vec<EpochMeta> = Vec::with_capacity(n_epochs);
     let mut zp_scales: Vec<f32> = Vec::with_capacity(n_epochs);
     let mut flux_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
@@ -605,8 +897,12 @@ pub fn reanalyze_archive(
     let mut dx_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
     let mut dy_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
     let mut clean_table: Vec<Vec<bool>> = vec![Vec::with_capacity(n_epochs); n_stars];
+    let mut ref_epoch_idx: Option<usize> = None;
 
-    for (ei, ep) in manifest.epochs.iter().enumerate() {
+    for (ei, ep) in accepted_entries.iter().enumerate() {
+        if ep.obs_id == manifest.master_obs_id {
+            ref_epoch_idx = Some(ei);
+        }
         let recs = archive.load_epoch_records(&ep.epoch_file)?;
         if recs.len() != n_stars {
             return Err(io::Error::new(
@@ -629,14 +925,14 @@ pub fn reanalyze_archive(
 
         for (si, r) in recs.iter().enumerate() {
             let f = r.flux(cfg.aperture) * zp;
-            let fe = r.flux_err * zp;
+            let fe = r.flux_err(cfg.aperture) * zp;
             flux_table[si].push(f);
             err_table[si].push(fe);
             r15_table[si].push(r.flux_r15 * zp);
             r35_table[si].push(r.flux_r35 * zp);
             dx_table[si].push(r.dx_px);
             dy_table[si].push(r.dy_px);
-            clean_table[si].push(r.dq_clean() && r.in_bounds());
+            clean_table[si].push(r.dq_clean(cfg.aperture));
         }
 
         epoch_metas.push(EpochMeta {
@@ -656,7 +952,8 @@ pub fn reanalyze_archive(
         });
     }
 
-    // Score every star for variability, smoothness (von Neumann eta), and quiet-star RMS.
+    let hours_vec: Vec<f64> = epoch_metas.iter().map(|e| e.hours_since_start).collect();
+
     struct StarScore {
         si: usize,
         chi2_red: f32,
@@ -664,6 +961,7 @@ pub fn reanalyze_archive(
         amp_mag: f32,
         max_dip_sig: f32,
         max_spike_sig: f32,
+        bls_screen_snr: f32,
         med_f: f32,
         med_mag: f32,
         min_ep: usize,
@@ -675,6 +973,10 @@ pub fn reanalyze_archive(
     let mut median_mags = vec![25.0f32; n_stars];
     let mut star_var_chi2 = vec![0.0f32; n_stars];
     let mut all_rms_pct: Vec<f64> = Vec::with_capacity(n_stars);
+    let mut transit_candidates_found = 0usize;
+
+    let mut rel_buf = vec![1.0f32; n_epochs];
+    let mut err_buf = vec![0.01f32; n_epochs];
 
     for si in 0..n_stars {
         let mut clean_fluxes: Vec<f32> = (0..n_epochs)
@@ -723,11 +1025,14 @@ pub fn reanalyze_archive(
 
         for ei in 0..n_epochs {
             let f = flux_table[si][ei];
+            let fe = err_table[si][ei];
+            let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
+            rel_buf[ei] = if med_f > 0.0 { f / med_f } else { 1.0 };
+            err_buf[ei] = if med_f > 0.0 { sig / med_f } else { 0.02 };
+
             if !clean_table[si][ei] || !f.is_finite() || f <= 0.0 {
                 continue;
             }
-            let fe = err_table[si][ei];
-            let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
             let dev = (f - med_f) / sig;
             chi2 += (dev as f64) * (dev as f64);
             n_good += 1;
@@ -753,10 +1058,22 @@ pub fn reanalyze_archive(
         star_var_chi2[si] = chi2_red;
         let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
 
-        if chi2_red >= cfg.min_chi2_red
-            && (0.008..=4.0).contains(&amp_mag)
-            && catalog[si].ref_snr >= 25.0
-        {
+        // Screen shallow periodic transits even when overall chi2_red is modest!
+        let mut bls_screen_snr = 0.0f32;
+        if catalog[si].ref_snr >= 25.0 && (max_dip_sig >= 2.5 || chi2_red >= 1.8) && n_good >= 6 {
+            if let Some((snr, depth)) =
+                fast_bls_screen(&hours_vec, &rel_buf, &err_buf, &clean_table[si])
+            {
+                bls_screen_snr = snr;
+                if snr >= 6.0 && depth < 0.05 {
+                    transit_candidates_found += 1;
+                }
+            }
+        }
+
+        let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
+        let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
+        if (passes_var || passes_bls) && catalog[si].ref_snr >= 25.0 {
             star_scores.push(StarScore {
                 si,
                 chi2_red,
@@ -764,6 +1081,7 @@ pub fn reanalyze_archive(
                 amp_mag,
                 max_dip_sig,
                 max_spike_sig,
+                bls_screen_snr,
                 med_f,
                 med_mag,
                 min_ep,
@@ -782,31 +1100,31 @@ pub fn reanalyze_archive(
     star_scores.sort_by(|a, b| {
         let smooth_a = 1.0 / a.eta.clamp(0.15, 2.5);
         let smooth_b = 1.0 / b.eta.clamp(0.15, 2.5);
-        let sa = (a.max_dip_sig.max(a.max_spike_sig) * 2.0 + a.chi2_red.sqrt()) * smooth_a;
-        let sb = (b.max_dip_sig.max(b.max_spike_sig) * 2.0 + b.chi2_red.sqrt()) * smooth_b;
-        sb.total_cmp(&sa)
+        let sa =
+            (a.max_dip_sig.max(a.max_spike_sig) * 2.0 + a.bls_screen_snr * 1.5 + a.chi2_red.sqrt())
+                * smooth_a;
+        let sb =
+            (b.max_dip_sig.max(b.max_spike_sig) * 2.0 + b.bls_screen_snr * 1.5 + b.chi2_red.sqrt())
+                * smooth_b;
+        sb.total_cmp(&sa).then(a.si.cmp(&b.si))
     });
     let variable_candidates_found = star_scores.len();
 
     let top_scores: Vec<StarScore> = star_scores.into_iter().take(cfg.top_candidates).collect();
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
 
-    // Load 15x15 cutouts ONLY for the selected top candidate stars from `stamps/*.stamps.lz4`!
+    // Load 15x15 cutouts ONLY for the selected top candidates when stamp cubes are archived.
     let n_st = manifest.stamp_size * manifest.stamp_size;
-    let mut cand_stamps: Vec<Vec<Vec<f32>>> =
-        vec![vec![vec![0.0f32; n_st]; n_epochs]; top_indices.len()];
-    let mut have_any_stamps = false;
+    let mut cand_stamps: Vec<Vec<Option<Vec<f32>>>> = vec![vec![None; n_epochs]; top_indices.len()];
     if !top_indices.is_empty() {
-        for (ei, ep) in manifest.epochs.iter().enumerate() {
+        for (ei, ep) in accepted_entries.iter().enumerate() {
             if let Some(ref sf) = ep.stamp_file {
                 if let Ok((_, ep_stamps)) = archive.load_epoch_stamps(sf) {
-                    have_any_stamps = true;
                     let zp = zp_scales[ei];
                     for (ci, &si) in top_indices.iter().enumerate() {
                         if let Some(st) = ep_stamps.get(si) {
-                            for k in 0..n_st.min(st.len()) {
-                                cand_stamps[ci][ei][k] = st[k] * zp;
-                            }
+                            let scaled: Vec<f32> = st.iter().take(n_st).map(|&v| v * zp).collect();
+                            cand_stamps[ci][ei] = Some(scaled);
                         }
                     }
                 }
@@ -823,19 +1141,24 @@ pub fn reanalyze_archive(
         let mut hrs = Vec::with_capacity(n_epochs);
         let mut rfl = Vec::with_capacity(n_epochs);
         let mut rer = Vec::with_capacity(n_epochs);
+        let mut val_mask = Vec::with_capacity(n_epochs);
 
+        let sys_err = sc.med_f * cfg.sys_floor_frac;
         for (ei, em) in epoch_metas.iter().enumerate() {
             let f = flux_table[si][ei];
             let fe = err_table[si][ei];
+            let tot_err = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
             let rel_f = if sc.med_f > 0.0 { f / sc.med_f } else { 1.0 };
             let rel_e = if sc.med_f > 0.0 {
-                (fe / sc.med_f).max(cfg.sys_floor_frac)
+                tot_err / sc.med_f
             } else {
                 0.02
             };
+            let ok = clean_table[si][ei] && f.is_finite() && f > 0.0;
             hrs.push(em.hours_since_start);
             rfl.push(rel_f);
             rer.push(rel_e);
+            val_mask.push(ok);
             lc_points.push(LightCurvePoint {
                 epoch_idx: ei,
                 hours: em.hours_since_start,
@@ -846,11 +1169,12 @@ pub fn reanalyze_archive(
                     / 1000.0,
                 dx_px: (dx_table[si][ei] * 1000.0).round() / 1000.0,
                 dy_px: (dy_table[si][ei] * 1000.0).round() / 1000.0,
-                dq_clean: clean_table[si][ei],
+                dq_clean: ok,
             });
         }
 
-        let planet_analysis = analyze_light_curve(&hrs, &rfl, &rer, 1.0, 0.5);
+        // STRICT VALIDITY MASK: invalid/DQ-flagged epochs NEVER enter BLS or Paczynski fitting!
+        let planet_analysis = analyze_light_curve(&hrs, &rfl, &rer, &val_mask, 1.0, 0.5);
 
         let classification = if let Some(ref tr) = planet_analysis.transit {
             if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
@@ -875,9 +1199,8 @@ pub fn reanalyze_archive(
         }
         .to_string();
 
-        // Multi-aperture blend diagnostic: ratio of wide (r=3.5) to tight (r=1.5) aperture flux.
         let mut ratios_blend: Vec<f32> = (0..n_epochs)
-            .filter(|&ei| clean_table[si][ei] && r15_table[si][ei] > 1.0 && r35_table[si][ei] > 1.0)
+            .filter(|&ei| val_mask[ei] && r15_table[si][ei] > 1e-3 && r35_table[si][ei] > 1e-3)
             .map(|ei| r35_table[si][ei] / r15_table[si][ei])
             .collect();
         ratios_blend.sort_by(|a, b| a.total_cmp(b));
@@ -886,7 +1209,6 @@ pub fn reanalyze_archive(
             .copied()
             .unwrap_or(1.0);
 
-        // Centroid-shift vetting.
         let extreme_ep = if sc.max_dip_sig >= sc.max_spike_sig {
             sc.min_ep
         } else {
@@ -895,7 +1217,7 @@ pub fn reanalyze_archive(
         let mut cent_sq = 0.0f64;
         let mut cent_n = 0usize;
         for ei in 0..n_epochs {
-            if clean_table[si][ei] {
+            if val_mask[ei] {
                 let dx = dx_table[si][ei];
                 let dy = dy_table[si][ei];
                 cent_sq += (dx * dx + dy * dy) as f64;
@@ -917,7 +1239,6 @@ pub fn reanalyze_archive(
         }
         .to_string();
 
-        // 4 nearest quiet comparison stars of similar AB magnitude.
         let mut comp_cands: Vec<(usize, f64)> = catalog
             .iter()
             .enumerate()
@@ -931,7 +1252,7 @@ pub fn reanalyze_archive(
             })
             .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
             .collect();
-        comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
 
         let comparison_stars: Vec<ComparisonStarCurve> = comp_cands
             .into_iter()
@@ -953,18 +1274,21 @@ pub fn reanalyze_archive(
             })
             .collect();
 
-        // Median reference, min, max, and difference 15x15 stamps from archived stamp cubes.
+        // Only combine valid non-missing stamps into median reference!
         let mut stamp_ref = vec![0.0f32; n_st];
         let mut stamp_min = vec![0.0f32; n_st];
         let mut stamp_max = vec![0.0f32; n_st];
         let mut stamp_diff = vec![0.0f32; n_st];
-        if have_any_stamps {
+        let has_stamps = cand_stamps[ci].iter().any(|o| o.is_some());
+        if has_stamps {
             let mut col_vals = Vec::with_capacity(n_epochs);
             for k in 0..n_st {
                 col_vals.clear();
                 for ei in 0..n_epochs {
-                    if clean_table[si][ei] {
-                        col_vals.push(cand_stamps[ci][ei][k]);
+                    if val_mask[ei] {
+                        if let Some(ref st) = cand_stamps[ci][ei] {
+                            col_vals.push(st[k]);
+                        }
                     }
                 }
                 if !col_vals.is_empty() {
@@ -973,14 +1297,12 @@ pub fn reanalyze_archive(
                     stamp_ref[k] = (*m * 10.0).round() / 10.0;
                 }
             }
-            stamp_min = cand_stamps[ci][sc.min_ep]
-                .iter()
-                .map(|&v| (v * 10.0).round() / 10.0)
-                .collect();
-            stamp_max = cand_stamps[ci][sc.max_ep]
-                .iter()
-                .map(|&v| (v * 10.0).round() / 10.0)
-                .collect();
+            if let Some(ref st) = cand_stamps[ci][sc.min_ep] {
+                stamp_min = st.iter().map(|&v| (v * 10.0).round() / 10.0).collect();
+            }
+            if let Some(ref st) = cand_stamps[ci][sc.max_ep] {
+                stamp_max = st.iter().map(|&v| (v * 10.0).round() / 10.0).collect();
+            }
             let extreme_stamp = if sc.max_dip_sig >= sc.max_spike_sig {
                 &stamp_min
             } else {
@@ -998,6 +1320,8 @@ pub fn reanalyze_archive(
             classification,
             vetting_status,
             aperture_used: cfg.aperture.as_str().to_string(),
+            catalog_digest: manifest.catalog_digest.clone(),
+            snapshot_digest: manifest.snapshot_digest.clone(),
             x_ref: (ms.x_ref * 100.0).round() / 100.0,
             y_ref: (ms.y_ref * 100.0).round() / 100.0,
             ra_deg: ms.ra_deg.map(|v| (v * 1e7).round() / 1e7),
@@ -1018,7 +1342,7 @@ pub fn reanalyze_archive(
             is_extended: ms.is_extended,
             centroid_rms_px: (centroid_rms * 1000.0).round() / 1000.0,
             event_centroid_shift_px: (event_shift * 1000.0).round() / 1000.0,
-            ref_epoch: 0,
+            ref_epoch: ref_epoch_idx,
             min_epoch: sc.min_ep,
             max_epoch: sc.max_ep,
             planet_analysis,
@@ -1047,7 +1371,7 @@ pub fn reanalyze_archive(
                 let f = flux_table[si][ei];
                 writeln!(
                     w,
-                    "{},{:.2},{:.2},{},{:.4},{:.2},{:.2},{:.3},{:.3},{:.3},{}",
+                    "{},{:.2},{:.2},{},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{}",
                     ms.id,
                     ms.x_ref,
                     ms.y_ref,
@@ -1055,7 +1379,7 @@ pub fn reanalyze_archive(
                     em.hours_since_start,
                     f,
                     err_table[si][ei],
-                    flux_to_ab_mag(f.max(1e-3), manifest.pixel_area_sr),
+                    flux_to_ab_mag(f.max(1e-4), manifest.pixel_area_sr),
                     dx_table[si][ei],
                     dy_table[si][ei],
                     clean_table[si][ei] as u8
@@ -1082,17 +1406,22 @@ pub fn reanalyze_archive(
     let summary = TimeSeriesSummary {
         archive_dir: archive.root().display().to_string(),
         aperture_used: cfg.aperture.as_str().to_string(),
+        catalog_digest: manifest.catalog_digest.clone(),
+        snapshot_digest: manifest.snapshot_digest.clone(),
         epochs_processed: n_epochs,
+        epochs_alignment_rejected,
         epochs_newly_ingested: 0,
         epochs_skipped_duplicate: 0,
         time_span_hours: manifest.time_span_hours(),
         filter: manifest.filter.clone(),
+        detector: manifest.detector.clone(),
         raw_bytes_streamed: manifest.raw_bytes_ingested_total,
         archive_bytes_total,
         compression_ratio,
         master_stars_monitored: n_stars,
         median_quiet_rms_pct,
         variable_candidates_found,
+        transit_candidates_found,
         proof_packets_saved: packets.len(),
         elapsed_sec: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
         epochs: epoch_metas,
@@ -1103,6 +1432,70 @@ pub fn reanalyze_archive(
     )?;
 
     Ok((summary, packets))
+}
+
+fn detect_master_catalog(
+    clean: &[f32],
+    img: &AsdfScienceImage,
+    max_stars: usize,
+) -> Vec<ArchiveStar> {
+    let det_cfg = LinearDetectConfig {
+        k_sigma: 10.0,
+        deblend_passes: 1,
+        ..Default::default()
+    };
+    let det = detect_stars_linear(
+        clean,
+        img.err.as_deref(),
+        None,
+        img.wcs.as_ref(),
+        img.width,
+        img.height,
+        det_cfg,
+    );
+
+    let margin = 24.0;
+    let mut selected: Vec<_> = det
+        .stars
+        .into_iter()
+        .filter(|s| {
+            s.x >= margin
+                && s.x < (img.width as f64 - margin)
+                && s.y >= margin
+                && s.y < (img.height as f64 - margin)
+                && s.aperture_flux > 0.0
+                && s.snr >= 18.0
+        })
+        .collect();
+    // Deterministic total ordering: SNR descending, then y ascending, then x ascending.
+    selected.sort_by(|a, b| {
+        b.snr
+            .total_cmp(&a.snr)
+            .then(a.y.total_cmp(&b.y))
+            .then(a.x.total_cmp(&b.x))
+    });
+    selected.truncate(max_stars.max(10));
+
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(id, s)| ArchiveStar {
+            id,
+            x_ref: s.x,
+            y_ref: s.y,
+            ra_deg: s.ra_deg,
+            dec_deg: s.dec_deg,
+            ref_flux_r15: 0.0,
+            ref_flux_r25: 0.0,
+            ref_flux_r35: 0.0,
+            ref_snr: s.snr,
+            fwhm_px: s.fwhm_px,
+            sharpness: s.sharpness,
+            roundness: s.roundness,
+            psf_chi2: s.psf_chi2,
+            is_extended: s.is_extended,
+        })
+        .collect()
 }
 
 fn source_obs_id(src: &str) -> String {
@@ -1116,16 +1509,24 @@ fn source_obs_id(src: &str) -> String {
 }
 
 fn normalize_epoch_chronology(manifest: &mut ArchiveManifest) {
-    manifest
-        .epochs
-        .sort_by(|a, b| a.start_time.cmp(&b.start_time));
+    manifest.epochs.sort_by(|a, b| {
+        let ta = parse_iso_utc_seconds(&a.start_time);
+        let tb = parse_iso_utc_seconds(&b.start_time);
+        match (ta, tb) {
+            (Some(sa), Some(sb)) => sa.total_cmp(&sb).then(a.obs_id.cmp(&b.obs_id)),
+            _ => a
+                .start_time
+                .cmp(&b.start_time)
+                .then(a.obs_id.cmp(&b.obs_id)),
+        }
+    });
     let t0 = manifest
         .epochs
         .first()
         .and_then(|e| parse_iso_utc_seconds(&e.start_time));
     for (i, ep) in manifest.epochs.iter_mut().enumerate() {
         ep.hours_since_start = match (t0, parse_iso_utc_seconds(&ep.start_time)) {
-            (Some(s0), Some(s)) => ((s - s0) / 3600.0 * 10000.0).round() / 10000.0,
+            (Some(s0), Some(s)) => ((s - s0) / 3600.0 * 100_000.0).round() / 100_000.0,
             _ => i as f64 * 0.1,
         };
     }
@@ -1140,12 +1541,7 @@ fn compute_differential_zeropoint(
     for (star, r) in catalog.iter().zip(recs.iter()) {
         let f_obs = r.flux(ap);
         let f_ref = star.ref_flux(ap);
-        if r.dq_clean()
-            && r.in_bounds()
-            && f_obs > 0.0
-            && f_ref > 0.0
-            && star.ref_snr >= 40.0
-            && !star.is_extended
+        if r.dq_clean(ap) && f_obs > 0.0 && f_ref > 0.0 && star.ref_snr >= 40.0 && !star.is_extended
         {
             ratios.push(f_ref / f_obs);
         }
@@ -1159,23 +1555,68 @@ fn compute_differential_zeropoint(
     }
 }
 
-fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<(PathBuf, bool, u64)> {
+struct MaterializedSource {
+    local_path: PathBuf,
+    is_temp: bool,
+    raw_bytes: u64,
+    input_sha256: String,
+    etag: Option<String>,
+    version_id: Option<String>,
+}
+
+fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<MaterializedSource> {
     if src.starts_with("http://") || src.starts_with("https://") {
         let out_path = tmp_dir.join(format!("epoch_{idx:04}.asdf"));
+        let hdr_path = tmp_dir.join(format!("epoch_{idx:04}.hdr"));
         let status = Command::new("curl")
-            .args(["-fL", "-s", "-S", "-o"])
+            .args(["-fL", "-s", "-S", "-D"])
+            .arg(&hdr_path)
+            .arg("-o")
             .arg(&out_path)
             .arg(src)
             .status()?;
         if !status.success() {
+            let _ = fs::remove_file(&hdr_path);
             return Err(io::Error::other(format!("curl failed downloading {src}")));
         }
-        let sz = fs::metadata(&out_path)?.len();
-        Ok((out_path, true, sz))
+        let mut etag = None;
+        let mut version_id = None;
+        if let Ok(hdr_text) = fs::read_to_string(&hdr_path) {
+            for line in hdr_text.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let val = v.trim().trim_matches('"').to_string();
+                    if kl == "etag" && !val.is_empty() {
+                        etag = Some(val);
+                    } else if kl == "x-amz-version-id" && !val.is_empty() {
+                        version_id = Some(val);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&hdr_path);
+        let raw_bytes = fs::metadata(&out_path)?.len();
+        let input_sha256 = sha256_file(&out_path)?;
+        Ok(MaterializedSource {
+            local_path: out_path,
+            is_temp: true,
+            raw_bytes,
+            input_sha256,
+            etag,
+            version_id,
+        })
     } else {
         let p = PathBuf::from(src);
-        let sz = fs::metadata(&p)?.len();
-        Ok((p, false, sz))
+        let raw_bytes = fs::metadata(&p)?.len();
+        let input_sha256 = sha256_file(&p)?;
+        Ok(MaterializedSource {
+            local_path: p,
+            is_temp: false,
+            raw_bytes,
+            input_sha256,
+            etag: None,
+            version_id: None,
+        })
     }
 }
 
@@ -1207,14 +1648,16 @@ fn preprocess_l2_frame(img: &AsdfScienceImage) -> (Vec<f32>, Vec<u8>, f32) {
 }
 
 /// Aligns Epoch `k` to the master catalog via coarse offset voting followed by
-/// 2-stage iteratively sigma-clipped 6-parameter 2D affine least-squares fitting.
+/// unique one-to-one matching, 3-sigma outlier clipping, 6-parameter 2D affine least-squares,
+/// and strict quality gates (`min_align_stars`, `max_align_rms_px`).
 fn align_epoch_affine(
     clean: &[f32],
     err: Option<&[f32]>,
     w: usize,
     h: usize,
     catalog: &[ArchiveStar],
-) -> (Affine2D, f64, usize) {
+    profile: &ExtractionProfile,
+) -> (Affine2D, f64, usize, bool) {
     let cfg = LinearDetectConfig {
         k_sigma: 22.0,
         deblend_passes: 1,
@@ -1222,7 +1665,12 @@ fn align_epoch_affine(
     };
     let det = detect_stars_linear(clean, err, None, None, w, h, cfg);
     let mut bright_k = det.stars;
-    bright_k.sort_unstable_by(|a, b| b.snr.total_cmp(&a.snr));
+    bright_k.sort_by(|a, b| {
+        b.snr
+            .total_cmp(&a.snr)
+            .then(a.y.total_cmp(&b.y))
+            .then(a.x.total_cmp(&b.x))
+    });
     bright_k.truncate(600);
 
     let bright_0: Vec<&ArchiveStar> = catalog.iter().take(600).collect();
@@ -1273,12 +1721,14 @@ fn align_epoch_affine(
         grid[gy * gcols + gx].push(i);
     }
 
-    let mut last_rms = 1.0f64;
+    let mut last_rms = f64::INFINITY;
     let mut last_n = 0usize;
-    for &radius in &[2.5f64, 0.8f64] {
+    let mut fitted_once = false;
+
+    for &radius in &[2.5f64, 1.0f64, 0.7f64] {
         let r2 = radius * radius;
-        let mut pairs = Vec::with_capacity(bright_0.len());
-        for s0 in &bright_0 {
+        let mut cand_matches: Vec<(usize, usize, f64)> = Vec::with_capacity(bright_0.len());
+        for (i0, s0) in bright_0.iter().enumerate() {
             let (px, py) = affine.apply(s0.x_ref, s0.y_ref);
             if px < 0.0 || py < 0.0 || px >= w as f64 || py >= h as f64 {
                 continue;
@@ -1296,23 +1746,65 @@ fn align_epoch_affine(
                     }
                 }
             }
-            if let Some((ki, _)) = best {
+            if let Some((ki, d2)) = best {
+                cand_matches.push((i0, ki, d2));
+            }
+        }
+
+        // Enforce strict one-to-one matching (closest distance wins per detected star `ki`).
+        cand_matches.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+        let mut used_k: HashSet<usize> = HashSet::with_capacity(cand_matches.len());
+        let mut pairs: Vec<PointPair> = Vec::with_capacity(cand_matches.len());
+        for (i0, ki, _) in cand_matches {
+            if used_k.insert(ki) {
+                let s0 = bright_0[i0];
                 pairs.push(((s0.x_ref, s0.y_ref), (bright_k[ki].x, bright_k[ki].y)));
             }
         }
+
         if let Some(fitted) = Affine2D::fit(&pairs) {
-            affine = fitted;
-            let mut sq = 0.0f64;
-            for &((x, y), (xp, yp)) in &pairs {
-                let (px, py) = affine.apply(x, y);
-                sq += (px - xp).powi(2) + (py - yp).powi(2);
+            // Iterative 3-sigma outlier rejection!
+            let resids: Vec<f64> = pairs
+                .iter()
+                .map(|&((x, y), (xp, yp))| {
+                    let (px, py) = fitted.apply(x, y);
+                    (px - xp).hypot(py - yp)
+                })
+                .collect();
+            let rms0 = (resids.iter().map(|r| r * r).sum::<f64>() / resids.len() as f64).sqrt();
+            let clip_lim = (rms0 * 2.8).max(0.25);
+            let inliers: Vec<PointPair> = pairs
+                .iter()
+                .zip(resids.iter())
+                .filter(|&(_, &r)| r <= clip_lim)
+                .map(|(&p, _)| p)
+                .collect();
+
+            if let Some(refined) = Affine2D::fit(&inliers) {
+                affine = refined;
+                let sq: f64 = inliers
+                    .iter()
+                    .map(|&((x, y), (xp, yp))| {
+                        let (px, py) = affine.apply(x, y);
+                        (px - xp).powi(2) + (py - yp).powi(2)
+                    })
+                    .sum();
+                last_rms = (sq / inliers.len() as f64).sqrt();
+                last_n = inliers.len();
+                fitted_once = true;
             }
-            last_rms = (sq / pairs.len() as f64).sqrt();
-            last_n = pairs.len();
         }
     }
 
-    (affine, last_rms, last_n)
+    let accepted = fitted_once
+        && last_n >= profile.min_align_stars
+        && last_rms.is_finite()
+        && last_rms <= profile.max_align_rms_px;
+    if !last_rms.is_finite() {
+        last_rms = 99.0;
+    }
+
+    (affine, last_rms, last_n, accepted)
 }
 
 #[inline]
@@ -1338,8 +1830,9 @@ fn subpixel_circle_frac(dxf: f64, dyf: f64, r: f64) -> f64 {
     inside as f64 / 16.0
 }
 
-/// Fused multi-aperture sub-pixel circular photometry (`r = 1.5, 2.5, 3.5 px`) +
-/// optional bilinearly-aligned `15 x 15` postage-stamp extraction for archive storage.
+/// Fused multi-aperture sub-pixel circular photometry (`r = 1.5, 2.5, 3.5 px`) with
+/// per-aperture propagated uncertainties, per-aperture DQ bitmasks, local sky scatter,
+/// and optional bilinearly-aligned `15 x 15` cutouts.
 #[allow(clippy::too_many_arguments)]
 fn extract_multi_aperture_epoch(
     clean: &[f32],
@@ -1376,7 +1869,7 @@ fn extract_multi_aperture_epoch(
             continue;
         }
 
-        // Local sky annulus (`r in [5.5, 8.0] px`, 40th percentile).
+        // Local sky annulus (`r in [5.5, 8.0] px`, 40th percentile + robust MAD scatter).
         ann_vals.clear();
         for dy in -8isize..=8 {
             let sy = (cy + dy) as usize;
@@ -1391,20 +1884,33 @@ fn extract_multi_aperture_epoch(
                 }
             }
         }
-        let local_bg = if ann_vals.len() >= 10 {
-            let p40 = (ann_vals.len() * 40) / 100;
-            let (_, m, _) = ann_vals.select_nth_unstable_by(p40, |a, b| a.total_cmp(b));
-            *m
+        let (local_bg, sky_rms) = if ann_vals.len() >= 10 {
+            ann_vals.sort_by(|a, b| a.total_cmp(b));
+            let p40 = ann_vals[(ann_vals.len() * 40) / 100];
+            let p16 = ann_vals[(ann_vals.len() * 16) / 100];
+            let p50 = ann_vals[ann_vals.len() / 2];
+            let rms = ((p50 - p16).abs() * 1.1).max(1e-4);
+            (p40, rms)
         } else {
-            bg_fallback
+            (bg_fallback, 1.0)
         };
 
-        let mut dq_clean = true;
-        let mut dq_or = 0u32;
+        let mut clean_15 = true;
+        let mut clean_25 = true;
+        let mut clean_35 = true;
+        let mut dq_15 = 0u32;
+        let mut dq_25 = 0u32;
+        let mut dq_35 = 0u32;
+
         let mut flux_15 = 0.0f64;
         let mut flux_25 = 0.0f64;
         let mut flux_35 = 0.0f64;
+        let mut var_15 = 0.0f64;
         let mut var_25 = 0.0f64;
+        let mut var_35 = 0.0f64;
+        let mut area_15 = 0.0f64;
+        let mut area_25 = 0.0f64;
+        let mut area_35 = 0.0f64;
         let mut sum_w = 0.0f64;
         let mut sum_dx = 0.0f64;
         let mut sum_dy = 0.0f64;
@@ -1434,15 +1940,23 @@ fn extract_multi_aperture_epoch(
                     0.0
                 };
 
-                if let Some(d) = dq {
-                    if dist <= 2.5 {
-                        dq_or |= d[idx];
-                    }
+                let px_dq = dq.map(|d| d[idx]).unwrap_or(0);
+                if f15 > 0.0 {
+                    dq_15 |= px_dq;
                 }
-                if valid[idx] == 0 || dq.is_some_and(|d| (d[idx] & 0x0000_0003) != 0) {
-                    if dist <= 1.8 {
-                        dq_clean = false;
+                if f25 > 0.0 {
+                    dq_25 |= px_dq;
+                }
+                dq_35 |= px_dq;
+
+                if valid[idx] == 0 || (px_dq & 0x0000_0003) != 0 {
+                    if f15 > 0.0 {
+                        clean_15 = false;
                     }
+                    if f25 > 0.0 {
+                        clean_25 = false;
+                    }
+                    clean_35 = false;
                     continue;
                 }
 
@@ -1452,15 +1966,20 @@ fn extract_multi_aperture_epoch(
                         if e[idx].is_finite() && e[idx] > 0.0 {
                             e[idx] as f64
                         } else {
-                            1.0
+                            sky_rms as f64
                         }
                     })
-                    .unwrap_or(1.0);
+                    .unwrap_or(sky_rms as f64);
 
                 flux_15 += f15 * net;
                 flux_25 += f25 * net;
                 flux_35 += f35 * net;
+                var_15 += f15 * f15 * sig * sig;
                 var_25 += f25 * f25 * sig * sig;
+                var_35 += f35 * f35 * sig * sig;
+                area_15 += f15;
+                area_25 += f25;
+                area_35 += f35;
 
                 if dist <= 1.8 {
                     let wt = net.max(0.0);
@@ -1470,6 +1989,13 @@ fn extract_multi_aperture_epoch(
                 }
             }
         }
+
+        // Propagate background estimation uncertainty into each aperture variance.
+        let n_sky = ann_vals.len().max(10) as f64;
+        let bg_var_per_px = (sky_rms as f64).powi(2) / n_sky;
+        var_15 += area_15 * area_15 * bg_var_per_px;
+        var_25 += area_25 * area_25 * bg_var_per_px;
+        var_35 += area_35 * area_35 * bg_var_per_px;
 
         let dx_cent = if sum_w > 0.0 {
             (sum_dx / sum_w).clamp(-1.5, 1.5)
@@ -1483,19 +2009,30 @@ fn extract_multi_aperture_epoch(
         };
 
         let mut flags = RawStarEpoch::FLAG_IN_BOUNDS;
-        if dq_clean {
-            flags |= RawStarEpoch::FLAG_DQ_CLEAN;
+        if clean_15 {
+            flags |= RawStarEpoch::FLAG_CLEAN_R15;
+        }
+        if clean_25 {
+            flags |= RawStarEpoch::FLAG_CLEAN_R25;
+        }
+        if clean_35 {
+            flags |= RawStarEpoch::FLAG_CLEAN_R35;
         }
 
         obs.push(RawStarEpoch {
             flux_r15: flux_15 as f32,
             flux_r25: flux_25 as f32,
             flux_r35: flux_35 as f32,
-            flux_err: var_25.sqrt() as f32,
+            err_r15: var_15.sqrt() as f32,
+            err_r25: var_25.sqrt() as f32,
+            err_r35: var_35.sqrt() as f32,
             sky_bg: local_bg,
+            sky_rms,
             dx_px: dx_cent as f32,
             dy_px: dy_cent as f32,
-            dq_flags: dq_or,
+            dq_r15: dq_15,
+            dq_r25: dq_25,
+            dq_r35: dq_35,
             flags,
         });
 
@@ -1537,12 +2074,12 @@ fn extract_multi_aperture_epoch(
 }
 
 #[inline]
-fn flux_to_ab_mag(flux_mjy_sr: f32, pixel_sr: f64) -> f32 {
-    let jy = (flux_mjy_sr.max(1e-4) as f64) * 1e6 * pixel_sr;
+pub fn flux_to_ab_mag(flux_mjy_sr: f32, pixel_sr: f64) -> f32 {
+    let jy = (flux_mjy_sr.max(1e-6) as f64) * 1e6 * pixel_sr;
     (-2.5 * jy.log10() + 8.9000656) as f32
 }
 
-fn parse_iso_utc_seconds(s: &str) -> Option<f64> {
+pub fn parse_iso_utc_seconds(s: &str) -> Option<f64> {
     let (date_part, time_part) = s.split_once('T')?;
     let mut dp = date_part.split('-');
     let year: i64 = dp.next()?.parse().ok()?;

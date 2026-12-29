@@ -300,18 +300,11 @@ fn build_mosaic_analytics(total: &WorkerAgg, records: &[TileRecord]) -> MosaicAn
             empty_tiles += 1;
         } else {
             non_empty.push(r.count);
-            if top.len() < 10 {
-                top.push((r.col, r.row, r.count));
-                if top.len() == 10 {
-                    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-                }
-            } else if r.count > top[9].2 {
-                top[9] = (r.col, r.row, r.count);
-                top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-            }
+            top.push((r.col, r.row, r.count));
         }
     }
-    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+    top.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+    top.truncate(10);
     non_empty.sort_unstable();
 
     let pct = |p: usize| -> u64 {
