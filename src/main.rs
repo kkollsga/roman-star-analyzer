@@ -276,8 +276,10 @@ enum Commands {
         #[arg(long)]
         catalog: Option<PathBuf>,
 
-        /// Maximum number of bright stars tracked if initializing a new master catalog (0 = uncapped, all detected stars)
-        #[arg(long, default_value_t = 0)]
+        /// Maximum number of bright stars tracked if initializing a new master catalog
+        /// (defaults to canonical 10,000 for GitHub-safe shards & identical cross-contributor digests;
+        /// pass `0` for uncapped local research)
+        #[arg(long, default_value_t = roman_star_analyzer::archive::CANONICAL_MAX_STARS)]
         max_stars: usize,
 
         /// Photometry mode for initial analysis (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
@@ -535,6 +537,59 @@ enum Commands {
         /// Write a snapshot-bound `verification.json` receipt into the shard after live S3 replay passes
         #[arg(long, default_value_t = false)]
         write_receipt: bool,
+    },
+
+    /// Verify a full batched community PR (enforces minimum sector count / open-sector fraction,
+    /// minimum aligned exposures per sector, untrusted receipt rejection, and STScI S3 replay)
+    VerifyBatch {
+        /// One or more contribution shard directories included in the PR batch
+        #[arg(long, required = true)]
+        shards: Vec<PathBuf>,
+
+        /// Number of random epochs to replay per shard from STScI S3 (planet claims force 100%)
+        #[arg(long, default_value_t = 1)]
+        replay: usize,
+
+        /// Minimum distinct sectors required per PR batch (default: 5)
+        #[arg(long, default_value_t = roman_star_analyzer::share::DEFAULT_MIN_BATCH_SECTORS)]
+        min_sectors: usize,
+
+        /// Minimum fraction of currently open sectors required (effective min = min(min_sectors, ceil(open * frac)))
+        #[arg(long, default_value_t = roman_star_analyzer::share::DEFAULT_MIN_OPEN_FRACTION)]
+        min_open_fraction: f64,
+
+        /// Number of currently open/unscanned sectors in the active survey target (optional)
+        #[arg(long)]
+        open_sectors: Option<usize>,
+
+        /// Minimum aligned Roman exposures required per contributed sector (default: 6)
+        #[arg(long, default_value_t = roman_star_analyzer::share::DEFAULT_MIN_EPOCHS_PER_SECTOR)]
+        min_epochs: usize,
+
+        /// Allow pre-existing `verification.json` inside shards (default: false on untrusted PRs)
+        #[arg(long, default_value_t = false)]
+        allow_receipts: bool,
+    },
+
+    /// Re-run offline planet/variability detection across all verified RCE3 archives (0 NASA bytes
+    /// downloaded!), clean up scratch temp files, and rebuild `inventory/community_inventory.json`
+    /// stamped with the current `DETECTION_ALGORITHM_VERSION`
+    ReanalyzeInventory {
+        /// One or more root folders to scan for verified archives (`contributions/`, `out/v3_sectors/`, etc.)
+        #[arg(long, required = true)]
+        roots: Vec<PathBuf>,
+
+        /// Output path for `community_inventory.json`
+        #[arg(long, default_value = "inventory/community_inventory.json")]
+        out: PathBuf,
+    },
+
+    /// Sweep orphaned `_stream_tmp_*` / `tmp_ingest_*` / `tmp_verify_*` staging directories and
+    /// stray raw download fragments from one or more archive roots
+    Cleanup {
+        /// One or more archive directories or parent folders to sweep
+        #[arg(long, required = true)]
+        roots: Vec<PathBuf>,
     },
 
     /// Build canonical `inventory/community_inventory.json` from verified archives and contributions
@@ -1905,6 +1960,75 @@ fn main() {
             if !rep.passed {
                 std::process::exit(2);
             }
+        }
+
+        Commands::VerifyBatch {
+            shards,
+            replay,
+            min_sectors,
+            min_open_fraction,
+            open_sectors,
+            min_epochs,
+            allow_receipts,
+        } => {
+            let policy = roman_star_analyzer::share::BatchPolicy {
+                min_sectors,
+                min_open_fraction,
+                open_sectors,
+                min_epochs_per_sector: min_epochs,
+                forbid_untrusted_receipts: !allow_receipts,
+            };
+            let rep =
+                roman_star_analyzer::share::verify_contribution_batch(&shards, replay, &policy)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Batch verification failed: {e}");
+                        std::process::exit(1);
+                    });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.passed {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::ReanalyzeInventory { roots, out } => {
+            let rep = roman_star_analyzer::share::reanalyze_inventory_shards(&roots, &out)
+                .unwrap_or_else(|e| {
+                    eprintln!("Reanalyze inventory failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+
+        Commands::Cleanup { roots } => {
+            let mut freed_total = 0u64;
+            let mut dirs_checked = 0usize;
+            for root in &roots {
+                if !root.exists() {
+                    continue;
+                }
+                freed_total +=
+                    roman_star_analyzer::timeseries::cleanup_archive_scratch(root).unwrap_or(0);
+                dirs_checked += 1;
+                if let Ok(rd) = std::fs::read_dir(root) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            freed_total +=
+                                roman_star_analyzer::timeseries::cleanup_archive_scratch(&p)
+                                    .unwrap_or(0);
+                            dirs_checked += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dirsChecked": dirs_checked,
+                    "bytesFreed": freed_total,
+                    "mbFreed": ((freed_total as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0,
+                })
+            );
         }
 
         Commands::BuildInventory { roots, out } => {

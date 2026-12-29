@@ -1,0 +1,88 @@
+name: Mint Receipts & Reanalyze Community Inventory
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contributions/**'
+      - 'src/planet.rs'
+      - 'src/timeseries.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mint-inventory-main
+  cancel-in-progress: false
+
+jobs:
+  mint-and-reanalyze:
+    name: Trusted Post-Merge Receipt Minting & Offline Fleet Reanalysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libturbojpeg (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libturbojpeg0-dev
+
+      - name: Build release analyzer
+        run: cargo build --release --locked
+
+      - name: Mint snapshot-bound verification.json receipts for newly merged shards
+        run: |
+          set -euo pipefail
+          BIN="./target/release/roman-star-analyzer"
+          if [ -d contributions ]; then
+            while IFS= read -r contrib_json; do
+              [ -z "$contrib_json" ] && continue
+              shard_dir="$(dirname "$contrib_json")"
+              # Skip shards that already have an up-to-date snapshot-bound receipt
+              if [ -f "$shard_dir/verification.json" ]; then
+                MATCH=$(python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1]))
+v = json.load(open(sys.argv[2]))
+print("1" if (v.get("replayPassed") and v.get("snapshotDigest") == m.get("snapshotDigest") and v.get("profileDigest") == m.get("profileDigest")) else "0")
+' "$shard_dir/manifest.json" "$shard_dir/verification.json" 2>/dev/null || echo 0)
+                if [ "$MATCH" = "1" ]; then
+                  continue
+                fi
+              fi
+              echo "=== Minting trusted STScI S3 receipt for $shard_dir ==="
+              "$BIN" verify-contribution --shard "$shard_dir" --replay 1 --write-receipt
+            done < <(find contributions -name contribution.json | sort)
+          fi
+
+      - name: Offline fleet reanalysis (0 NASA downloads) & inventory rebuild
+        run: |
+          set -euo pipefail
+          BIN="./target/release/roman-star-analyzer"
+          ROOTS=()
+          [ -d contributions ] && ROOTS+=(--roots contributions)
+          if [ "${#ROOTS[@]}" -gt 0 ]; then
+            "$BIN" reanalyze-inventory "${ROOTS[@]}" --out inventory/community_inventory.json
+            "$BIN" cleanup "${ROOTS[@]}"
+          fi
+
+      - name: Commit minted receipts and updated community inventory
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add inventory/community_inventory.json || true
+          if [ -d contributions ]; then
+            find contributions -name verification.json -exec git add {} + || true
+          fi
+          if git diff --cached --quiet; then
+            echo "No receipt or inventory updates needed."
+            exit 0
+          fi
+          git commit -m "Mint trusted receipts & update community inventory [skip ci]"
+          git push origin main

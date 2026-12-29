@@ -649,6 +649,139 @@ fn dia_lanczos3_subpixel_dither_accuracy_and_explicit_flag() {
             "Lanczos-3 DIA median error at dither={dither}px was {med_err:.3}% (expected < 0.35%)"
         );
     }
+
+    // Narrow-PSF (FWHM 1.35..2.50 px, 100 stars, random subpixel phases) DIA stress test
+    // reproducing Astra's LMC narrow-PSF benchmark: 4-basis Alard-Lupton/Bramich kernel
+    // must keep worst-case residual well below the previous 11.68% scalar-k_t bias!
+    let w2 = 340usize;
+    let h2 = 340usize;
+    let valid2 = vec![1u8; w2 * h2];
+    let mut cat2 = Vec::new();
+    let mut stars2 = Vec::new();
+    for iy in 0..10usize {
+        for ix in 0..10usize {
+            let id = iy * 10 + ix;
+            let x = 24.0 + ix as f64 * 30.0 + ((id * 17) % 11) as f64 * 0.085;
+            let y = 24.0 + iy as f64 * 30.0 + ((id * 29) % 11) as f64 * 0.085;
+            let fwhm = 1.35 + (id % 10) as f64 * 0.125; // 1.35..2.475 px
+            let amp = 450.0 + (id % 7) as f64 * 45.0;
+            stars2.push((x, y, fwhm / 2.35482, amp));
+            cat2.push(ArchiveStar {
+                id,
+                x_ref: x,
+                y_ref: y,
+                ra_deg: None,
+                dec_deg: None,
+                ref_flux_r15: 500.0,
+                ref_flux_r25: 800.0,
+                ref_flux_r35: 900.0,
+                ref_snr: 100.0,
+                fwhm_px: fwhm as f32,
+                sharpness: 0.7,
+                roundness: 0.0,
+                psf_chi2: 1.0,
+                is_extended: false,
+            });
+        }
+    }
+    let render2 = |dx: f64, dy: f64, scale: f64, bg: f32| -> Vec<f32> {
+        let mut img = vec![bg; w2 * h2];
+        for &(sx, sy, sig, amp) in &stars2 {
+            let tx = sx + dx;
+            let ty = sy + dy;
+            let inv2 = 1.0 / (2.0 * sig * sig);
+            let x0 = (tx.floor() as isize - 8).max(0) as usize;
+            let x1 = (tx.ceil() as isize + 8).min(w2 as isize - 1) as usize;
+            let y0 = (ty.floor() as isize - 8).max(0) as usize;
+            let y1 = (ty.ceil() as isize + 8).min(h2 as isize - 1) as usize;
+            for py in y0..=y1 {
+                let ddy = py as f64 - ty;
+                for px in x0..=x1 {
+                    let ddx = px as f64 - tx;
+                    img[py * w2 + px] +=
+                        (scale * amp * (-(ddx * ddx + ddy * ddy) * inv2).exp()) as f32;
+                }
+            }
+        }
+        img
+    };
+    let ref2 = render2(0.0, 0.0, 1.0, 10.0);
+    let (ref2_obs, _) = extract_multi_aperture_epoch(
+        &ref2,
+        &valid2,
+        None,
+        None,
+        w2,
+        h2,
+        10.0,
+        &cat2,
+        Affine2D::identity(),
+        None,
+        false,
+    );
+    let ref2_bgs: Vec<f32> = ref2_obs.iter().map(|r| r.sky_bg).collect();
+    let ref2_psf: Vec<f32> = ref2_obs.iter().map(|r| r.flux_psf).collect();
+    for dither in [0.25f64, 0.50] {
+        let ep2 = render2(dither, dither, 1.10, 38.0);
+        let aff = Affine2D {
+            a0: dither,
+            a1: 1.0,
+            a2: 0.0,
+            b0: dither,
+            b1: 0.0,
+            b2: 1.0,
+        };
+        let (ep2_obs, _) = extract_multi_aperture_epoch(
+            &ep2,
+            &valid2,
+            None,
+            None,
+            w2,
+            h2,
+            38.0,
+            &cat2,
+            aff,
+            Some((&ref2, &valid2, &ref2_bgs, &ref2_psf)),
+            false,
+        );
+        let mut errs: Vec<f64> = ep2_obs
+            .iter()
+            .zip(ref2_psf.iter())
+            .map(|(r, &f0)| ((r.flux_dia as f64 - f0 as f64).abs() / f0 as f64) * 100.0)
+            .collect();
+        errs.sort_by(|a, b| a.total_cmp(b));
+        let med = errs[errs.len() / 2];
+        let worst = *errs.last().unwrap();
+        assert!(
+            med < 0.85 && worst < 3.0,
+            "v4 4-basis DIA narrow-PSF (1.35..2.5px) at dither={dither}: median={med:.3}%, worst={worst:.3}%"
+        );
+    }
+}
+
+#[test]
+fn cleanup_archive_scratch_removes_temp_dirs_and_preserves_shards() {
+    use roman_star_analyzer::timeseries::cleanup_archive_scratch;
+    let dir = PathBuf::from(format!("/tmp/roman_cleanup_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let tmp_sub = dir.join("_stream_tmp_99999");
+    fs::create_dir_all(&tmp_sub).unwrap();
+    fs::write(tmp_sub.join("epoch_0000.asdf"), vec![42u8; 4096]).unwrap();
+    fs::write(dir.join("leftover.hdr"), b"ETag: abc").unwrap();
+    fs::write(dir.join("manifest.json"), b"{}").unwrap();
+
+    let freed = cleanup_archive_scratch(&dir).unwrap();
+    assert!(freed >= 4096, "Expected >= 4096 bytes freed, got {freed}");
+    assert!(!tmp_sub.exists(), "Temp staging dir must be removed");
+    assert!(
+        !dir.join("leftover.hdr").exists(),
+        "Stray .hdr must be removed"
+    );
+    assert!(
+        dir.join("manifest.json").exists(),
+        "Archive manifest must be preserved!"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

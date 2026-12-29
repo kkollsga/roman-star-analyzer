@@ -93,12 +93,21 @@ Because all raw Roman `.asdf` exposures live on NASA/STScI's public, immutable S
   --region-id milky-way-heart \
   --tile-gx 10 --tile-gy 17
 
-# 5. (Optional) Run the exact same zero-trust check locally before opening your Pull Request
-./target/release/roman-star-analyzer verify-contribution \
-  --shard contributions/gbtds_f1_wfi03/your_handle --replay 1
+# 5. (Optional) Verify your batched PR locally before pushing (min 5 sectors or 10% of open sectors, >= 6 epochs/sector)
+./target/release/roman-star-analyzer verify-batch \
+  --shards contributions/gbtds_f1_wfi03/your_handle \
+  --shards contributions/gbtds_f1_wfi04/your_handle \
+  --shards contributions/gbtds_f1_wfi05/your_handle \
+  --shards contributions/gbtds_f1_wfi06/your_handle \
+  --shards contributions/gbtds_f1_wfi07/your_handle \
+  --replay 1
 ```
 
-Then open a Pull Request with your `contributions/<sector>/<handle>/` folder! Once GitHub Actions passes STScI S3 replay and merges it, [`inventory/community_inventory.json`](inventory/community_inventory.json) updates and every user's Milky Way Explorer automatically picks up your verified sector.
+Then open **one batched Pull Request** with your `contributions/<sector>/<handle>/` folders!
+- **Minimum batch policy:** To avoid 1-tile PR churn on GitHub, PRs must include at least **`5` distinct sectors** (or **`≥ 10%`** of remaining open sectors near the end of a survey, whichever is smaller) and **`≥ 6` aligned exposures** per sector.
+- **Zero-trust CI & trusted receipt minting:** PRs cannot submit `verification.json` or modify `inventory/community_inventory.json`. GitHub Actions runs the pinned verifier from `main` against NASA STScI S3 (`100%` bit-exact full replay on any planet claim); once merged, trusted post-merge CI (`.github/workflows/mint-inventory.yml`) mints snapshot-bound `verification.json` receipts and updates [`inventory/community_inventory.json`](inventory/community_inventory.json).
+- **Zero-redownload algorithm upgrades:** Whenever detection/vetting algorithms advance (`DETECTION_ALGORITHM_VERSION`), trusted CI automatically runs `reanalyze-inventory` completely offline across all verified `RCE3` shards (~22 ms/sector, **0 bytes downloaded from NASA**).
+- **Automatic storage cleanup:** Every downloaded `~207 MB` raw `.asdf` frame is protected by RAII `Drop` guards and immediately deleted the instant its epoch is extracted into `RCE3` (bounding peak temp disk usage to 1 frame). You can also sweep any interrupted runs with `cleanup --roots out/`.
 
 *(You can also trigger both **Sync Community Inventory** and **Share Scanned Sector** directly from the **Milky Way** menu inside the web app!)*
 
@@ -107,10 +116,10 @@ Then open a Pull Request with your `contributions/<sector>/<handle>/` folder! On
 ## Scientific Integrity & Verified Benchmarks
 
 We hold our pipeline to strict research honesty:
-- **No fabricated planets:** Unvetted single-lens brightenings, isolated spikes, eclipsing binaries, and known Gaia/VSX variables are never promoted to planet candidates. Positional proximity (`≤ 3"`) to a NASA Exoplanet Archive host is labeled `KNOWN_PLANET_HOST_NEARBY`, never a confirmed recovery.
+- **No fabricated planets:** Unvetted single-lens brightenings, isolated spikes, eclipsing binaries, correlated chip-wide systematics (`EPOCH_SYSTEMATIC`), diluted blended binaries (`BLENDED_BINARY`), and known Gaia/VSX variables are never promoted to planet candidates. Positional proximity (`≤ 3"`) to a NASA Exoplanet Archive host is labeled `KNOWN_PLANET_HOST_NEARBY`, never a confirmed recovery.
 - **Exact `0.00%` null test:** Six copies of a real 259 MB Roman WFI01 F146 calibrated exposure produce `0.00%` RMS, `0` false variables, and `1.0000` zeropoint across all five modes (`r15`, `r25`, `r35`, `psf`, `dia`).
 - **Sub-milliarcsecond WCS (`< 0.01 mas`):** Full L2 `gwcs` 5th-order distortion + DVA + Tweakreg `tp_affine` and L3 FITS TAN match official STScI ASDF footprints to `< 0.01 mas`.
-- **Calibrated `RCE3` profile versioning (`roman-l2-v3-mjy-rce3`):** Prevents accidentally mixing incompatible calibration scales; canonical `RCC1` catalog round-tripping ensures deterministic STScI S3 replay (`verify --replay`).
+- **Calibrated `RCE3` profile versioning (`roman-l2-v4-mjy-rce3`):** Locks canonical `10,000`-star per-chip extraction + 4-basis Alard-Lupton/Bramich matched-kernel DIA so independent contributors produce bit-identical `catalog_digest`s and deterministic STScI S3 replay (`verify --replay`).
 
 | Dataset | Scope | Measured Result | Speed / Compression |
 |---|---|---|---|
@@ -141,7 +150,10 @@ We hold our pipeline to strict research honesty:
 |---|---|
 | `sync-inventory` | Fetch latest `inventory/community_inventory.json` from GitHub via ETag conditional GET |
 | `export-shard` | Export a sanitized, privacy-stripped Contribution Shard for PR submission |
-| `verify-contribution` | Zero-trust CI verifier (origin allowlist, size caps, profile check, STScI S3 replay; 100% replay on planet claims) |
+| `verify-contribution` | Zero-trust single-shard verifier (origin allowlist, size caps, profile check, STScI S3 replay; 100% replay on planet claims) |
+| `verify-batch` | Batched PR gate enforcing minimum sectors / open-sector fraction, minimum epochs/sector, untrusted receipt rejection, & S3 replay |
+| `reanalyze-inventory` | Re-run offline planet/variability detection across all verified `RCE3` shards (`0` NASA bytes downloaded) and update `detectionVersion` |
+| `cleanup` | Sweep orphaned `_stream_tmp_*` / `tmp_ingest_*` / `tmp_verify_*` download staging remnants |
 | `build-inventory` | Rebuild `inventory/community_inventory.json` from verified sector directories |
 
 ### Single-Frame ASDF & DeepZoom Mosaic Tools

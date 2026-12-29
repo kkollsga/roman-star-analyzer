@@ -1,0 +1,7 @@
+# Protect trust-critical verification workflows, inventory, and extraction/detection engines.
+/.github/workflows/ @kkollsga
+/inventory/ @kkollsga
+/src/share.rs @kkollsga
+/src/archive.rs @kkollsga
+/src/timeseries.rs @kkollsga
+/src/planet.rs @kkollsga

@@ -1591,6 +1591,23 @@ const server = http.createServer((req, res) => {
               resolve();
             });
           });
+
+          // Immediately sweep any staging/temp raw download remnants after processing each archive
+          try {
+            const entries = fs.readdirSync(arcInfo.archiveDir, { withFileTypes: true });
+            for (const ent of entries) {
+              if (
+                ent.isDirectory() &&
+                (ent.name.startsWith('_stream_tmp_') ||
+                  ent.name.startsWith('tmp_ingest_') ||
+                  ent.name.startsWith('tmp_verify_'))
+              ) {
+                fs.rmSync(path.join(arcInfo.archiveDir, ent.name), { recursive: true, force: true });
+              }
+            }
+          } catch (_) {
+            // best-effort cleanup
+          }
         }
 
         if (!closed) {

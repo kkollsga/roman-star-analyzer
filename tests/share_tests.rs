@@ -150,3 +150,226 @@ fn build_inventory_never_publishes_unverified_shards() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyze() {
+    use roman_star_analyzer::archive::DETECTION_ALGORITHM_VERSION;
+    use roman_star_analyzer::share::{
+        export_contribution_shard, reanalyze_inventory_shards, verify_contribution_batch,
+        BatchPolicy, VerificationReceipt,
+    };
+
+    // 1. Dynamic open-sector scaling: never deadlocks end-of-survey tiles!
+    let p_large = BatchPolicy {
+        min_sectors: 5,
+        min_open_fraction: 0.10,
+        open_sectors: Some(440),
+        ..Default::default()
+    };
+    assert_eq!(p_large.required_min_sectors(), 5);
+
+    let p_mid = BatchPolicy {
+        min_sectors: 5,
+        min_open_fraction: 0.10,
+        open_sectors: Some(20),
+        ..Default::default()
+    };
+    assert_eq!(p_mid.required_min_sectors(), 2);
+
+    let p_tail = BatchPolicy {
+        min_sectors: 5,
+        min_open_fraction: 0.10,
+        open_sectors: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(p_tail.required_min_sectors(), 1);
+
+    // 2. Build 2 valid synthetic 6-epoch shards with official STScI URIs (replay=0 offline check)
+    let root = PathBuf::from(format!("/tmp/roman_batch_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut shard_dirs = Vec::new();
+    for s_idx in 0..2usize {
+        let src_dir = root.join(format!("src_{s_idx}"));
+        let arc = RomanArchive::open_or_create(&src_dir).unwrap();
+        let stars: Vec<ArchiveStar> = (0..12)
+            .map(|id| ArchiveStar {
+                id,
+                x_ref: 80.0 + id as f64 * 40.0,
+                y_ref: 100.0 + id as f64 * 20.0,
+                ra_deg: Some(268.5 + id as f64 * 0.001),
+                dec_deg: Some(-28.7 - id as f64 * 0.001),
+                ref_flux_r15: 800.0,
+                ref_flux_r25: 1000.0,
+                ref_flux_r35: 1100.0,
+                ref_snr: 90.0,
+                fwhm_px: 1.9,
+                sharpness: 0.7,
+                roundness: 0.0,
+                psf_chi2: 1.0,
+                is_extended: false,
+            })
+            .collect();
+        let cat_digest = arc.save_catalog(&stars).unwrap();
+        let profile = ExtractionProfile::default();
+        let mut m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+            profile_digest: profile.digest(),
+            extraction_profile: profile,
+            catalog_digest: cat_digest,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(268.5),
+            dec_v1: Some(-28.7),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            stamp_size: 15,
+            master_obs_id: "ep_000".into(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            raw_bytes_ingested_total: 6_000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in 0..6usize {
+            let recs: Vec<RawStarEpoch> = (0..stars.len())
+                .map(|_| RawStarEpoch {
+                    flux_r15: 800.0,
+                    flux_r25: 1000.0,
+                    flux_r35: 1100.0,
+                    err_r15: 2.0,
+                    err_r25: 2.5,
+                    err_r35: 3.0,
+                    sky_bg: 10.0,
+                    sky_rms: 0.5,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 950.0,
+                    err_psf: 2.0,
+                    flux_dia: 950.0,
+                    err_dia: 2.0,
+                    ..Default::default()
+                })
+                .collect();
+            let obs_id = format!("ep_{ei:03}");
+            let (epoch_file, payload_sha256, artifact_sha256) =
+                arc.save_epoch_records(&obs_id, &recs).unwrap();
+            m.epochs.push(ArchiveEpochEntry {
+                obs_id,
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r010540200200100200{ei}_0001_wfi01_f146_cal.asdf"
+                ),
+                start_time: format!("2026-09-29T{:02}:00:00Z", ei),
+                hours_since_start: ei as f64,
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{ei:064x}"),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file,
+                payload_sha256,
+                artifact_sha256,
+                stamp_file: None,
+                stamp_sha256: None,
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.0,
+                matched_align_stars: stars.len(),
+                alignment_accepted: true,
+                global_sky_bg: 10.0,
+                zeropoint_r25_est: 1.0,
+            });
+        }
+        arc.save_manifest(&mut m).unwrap();
+
+        let shard_out = root
+            .join("contributions")
+            .join(format!("sec_{s_idx}"))
+            .join("alice");
+        export_contribution_shard(
+            &src_dir,
+            &shard_out,
+            "alice",
+            &format!("sec_{s_idx}"),
+            "milky-way-heart",
+            Some(10),
+            Some(17),
+        )
+        .unwrap();
+        shard_dirs.push(shard_out);
+    }
+
+    // 2a. Batch of 2 fails when open_sectors = 440 (requires 5)
+    let rep_small = verify_contribution_batch(&shard_dirs, 0, &p_large).unwrap();
+    assert!(!rep_small.passed);
+    assert!(rep_small
+        .batch_errors
+        .iter()
+        .any(|e| e.contains("Batch too small")));
+
+    // 2b. Batch of 2 passes when open_sectors = 20 (10% = 2 required!)
+    let rep_ok = verify_contribution_batch(&shard_dirs, 0, &p_mid).unwrap();
+    assert!(
+        rep_ok.passed,
+        "Expected 2-sector batch to pass for open=20: {:?}",
+        rep_ok
+    );
+
+    // 2c. Untrusted PR containing a self-signed verification.json MUST be rejected!
+    let arc0 = RomanArchive::open_existing(&shard_dirs[0]).unwrap();
+    let m0 = arc0.load_manifest().unwrap();
+    let forged = VerificationReceipt {
+        schema_version: 1,
+        sector_id: "sec_0".into(),
+        contributor: "alice".into(),
+        profile_digest: m0.profile_digest.clone(),
+        catalog_digest: m0.catalog_digest.clone(),
+        snapshot_digest: m0.snapshot_digest.clone(),
+        trust_tier: "ci_replay_verified".into(),
+        epochs_replayed: 1,
+        all_exact_payload_match: true,
+        replay_passed: true,
+        verified_at: "2026-12-29T00:00:00Z".into(),
+    };
+    fs::write(
+        shard_dirs[0].join("verification.json"),
+        serde_json::to_vec_pretty(&forged).unwrap(),
+    )
+    .unwrap();
+    let rep_forged = verify_contribution_batch(&shard_dirs, 0, &p_mid).unwrap();
+    assert!(
+        !rep_forged.passed,
+        "Untrusted PR carrying verification.json must be rejected!"
+    );
+
+    // 3. Offline fleet reanalysis (`reanalyze-inventory`) upgrades verified shards with 0 NASA downloads
+    //    and sweeps any scratch files while stamping `DETECTION_ALGORITHM_VERSION`!
+    fs::create_dir_all(shard_dirs[0].join("_stream_tmp_1234")).unwrap();
+    fs::write(
+        shard_dirs[0].join("_stream_tmp_1234").join("junk.asdf"),
+        vec![1u8; 2048],
+    )
+    .unwrap();
+    let inv_out = root.join("community_inventory.json");
+    let re_rep = reanalyze_inventory_shards(&[root.join("contributions")], &inv_out).unwrap();
+    assert_eq!(re_rep.detection_version, DETECTION_ALGORITHM_VERSION);
+    assert_eq!(re_rep.shards_reanalyzed, 1);
+    assert!(re_rep.scratch_bytes_freed >= 2048);
+    assert_eq!(re_rep.inventory.total_sectors, 1);
+    assert_eq!(
+        re_rep.inventory.detection_version,
+        DETECTION_ALGORITHM_VERSION
+    );
+    let _ = fs::remove_dir_all(&root);
+}

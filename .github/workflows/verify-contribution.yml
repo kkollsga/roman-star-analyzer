@@ -4,17 +4,14 @@ on:
   pull_request:
     paths:
       - 'contributions/**'
-  push:
-    branches: [main]
-    paths:
-      - 'contributions/**'
+      - 'inventory/community_inventory.json'
 
 permissions:
   contents: read
 
 jobs:
   verify-shards:
-    name: Zero-Trust STScI S3 Replay Verification
+    name: Zero-Trust STScI S3 Batch Replay & Policy Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout trusted main verifier code
@@ -23,13 +20,14 @@ jobs:
           ref: main
           path: verifier
 
-      - name: Checkout PR data files only (contributions/)
+      - name: Checkout PR data files only (contributions/ & inventory/)
         uses: actions/checkout@v4
         with:
           path: pr_data
           fetch-depth: 0
           sparse-checkout: |
             contributions
+            inventory
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,29 +39,40 @@ jobs:
         working-directory: verifier
         run: cargo build --release --locked
 
-      - name: Verify changed contribution shards against NASA STScI S3
+      - name: Enforce trust boundary, minimum batch size, and STScI S3 replay
         env:
-          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
+          TOTAL_SURVEY_SECTORS: ${{ vars.TOTAL_SURVEY_SECTORS || '440' }}
+          MIN_BATCH_SECTORS: ${{ vars.MIN_BATCH_SECTORS || '5' }}
+          MIN_OPEN_FRACTION: ${{ vars.MIN_OPEN_FRACTION || '0.10' }}
+          MIN_EPOCHS_PER_SECTOR: ${{ vars.MIN_EPOCHS_PER_SECTOR || '6' }}
         run: |
           set -euo pipefail
           BIN="$PWD/verifier/target/release/roman-star-analyzer"
+          MAIN_INV="$PWD/verifier/inventory/community_inventory.json"
           cd pr_data
 
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
-            CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- contributions/)
-          else
-            CHANGED=$(find contributions -type f | sort)
-          fi
-
-          if [ -z "$CHANGED" ]; then
-            echo "ERROR: contributions/** triggered workflow but no changed contribution files found"
+          # 1. Trust boundary: PRs may NEVER edit inventory/community_inventory.json or submit
+          #    pre-forged verification.json receipts! Only post-merge CI on main mints those.
+          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- inventory/community_inventory.json | grep -q .; then
+            echo "ERROR: PRs cannot directly modify inventory/community_inventory.json (auto-updated post-merge on main)."
             exit 1
           fi
 
-          # Map every changed file to its enclosing shard directory containing contribution.json
-          # and reject any unaccounted stray file outside a valid shard!
+          CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- contributions/)
+          if [ -z "$CHANGED" ]; then
+            echo "ERROR: contributions/** triggered workflow but no changed contribution files found."
+            exit 1
+          fi
+
+          if printf "%s\n" "$CHANGED" | grep -E '(^|/)verification\.json$' >/dev/null; then
+            echo "ERROR: PRs cannot include verification.json receipts (minted exclusively by trusted main CI after merge)."
+            exit 1
+          fi
+
+          # 2. Map every changed file to its enclosing shard directory containing contribution.json
+          #    and reject any unaccounted stray file outside a valid shard!
           SHARDS=""
           while IFS= read -r f; do
             [ -z "$f" ] && continue
@@ -85,11 +94,28 @@ jobs:
 
           UNIQUE_SHARDS=$(printf "%s" "$SHARDS" | sort -u | sed '/^$/d')
           if [ -z "$UNIQUE_SHARDS" ]; then
-            echo "ERROR: No valid contribution.json shards discovered"
+            echo "ERROR: No valid contribution.json shards discovered."
             exit 1
           fi
 
+          # 3. Compute currently open (unscanned) sectors from main's canonical inventory
+          SCANNED=0
+          if [ -f "$MAIN_INV" ]; then
+            SCANNED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("totalSectors", 0))' "$MAIN_INV" 2>/dev/null || echo 0)
+          fi
+          OPEN_SECTORS=$(( TOTAL_SURVEY_SECTORS - SCANNED ))
+          if [ "$OPEN_SECTORS" -lt 1 ]; then OPEN_SECTORS=1; fi
+
+          SHARD_ARGS=()
           while IFS= read -r shard_dir; do
-            echo "=== Verifying $shard_dir ==="
-            "$BIN" verify-contribution --shard "$shard_dir" --replay 1
+            SHARD_ARGS+=(--shards "$shard_dir")
           done <<< "$UNIQUE_SHARDS"
+
+          echo "=== Verifying batch (${#SHARD_ARGS[@]} args, open_sectors=$OPEN_SECTORS, min_sectors=$MIN_BATCH_SECTORS, min_open_fraction=$MIN_OPEN_FRACTION) ==="
+          "$BIN" verify-batch \
+            "${SHARD_ARGS[@]}" \
+            --replay 1 \
+            --min-sectors "$MIN_BATCH_SECTORS" \
+            --min-open-fraction "$MIN_OPEN_FRACTION" \
+            --open-sectors "$OPEN_SECTORS" \
+            --min-epochs "$MIN_EPOCHS_PER_SECTOR"

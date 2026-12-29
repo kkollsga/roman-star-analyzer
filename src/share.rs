@@ -11,10 +11,13 @@
 //!    plus random STScI S3 deterministic replay; any shard claiming a planet candidate or confirmed
 //!    planet triggers **100% full-epoch S3 replay** plus independent offline reanalysis.
 
-use crate::archive::{ApertureChoice, ExtractionProfile, RomanArchive};
+use crate::archive::{
+    ApertureChoice, ExtractionProfile, RomanArchive, DETECTION_ALGORITHM_VERSION,
+};
 use crate::registry::CandidateRegistry;
 use crate::timeseries::{
-    reanalyze_archive, verify_archive_with_replay, ProofPacket, ReanalyzeConfig,
+    cleanup_archive_scratch, reanalyze_archive, verify_archive_with_replay, ProofPacket,
+    ReanalyzeConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +37,12 @@ pub const DEFAULT_COMMUNITY_INVENTORY_URL: &str =
 pub const MAX_CONTRIBUTION_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum byte size of any individual file in a contributed shard (5 MiB).
 pub const MAX_CONTRIBUTION_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Default minimum number of distinct sectors required per batched contribution PR.
+pub const DEFAULT_MIN_BATCH_SECTORS: usize = 5;
+/// Default minimum fraction of currently open/unscanned sectors (whichever is smaller than `min_sectors`).
+pub const DEFAULT_MIN_OPEN_FRACTION: f64 = 0.10;
+/// Default minimum number of aligned Roman exposures required per contributed sector.
+pub const DEFAULT_MIN_EPOCHS_PER_SECTOR: usize = 6;
 
 /// Strictly validates a contributor display handle (`1..=24` ASCII `[A-Za-z0-9_-]`).
 pub fn is_valid_handle(handle: &str) -> bool {
@@ -120,6 +129,77 @@ pub struct ContributionVerifyReport {
     pub errors: Vec<String>,
 }
 
+/// Minimum commit / batch size and trust-boundary policy enforced on community PRs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPolicy {
+    /// Minimum distinct sectors required when ample open sectors remain (default: 5).
+    pub min_sectors: usize,
+    /// Minimum fraction of remaining open sectors (e.g. `0.10` = 10%); effective requirement is
+    /// `min(min_sectors, ceil(open_sectors * min_open_fraction))` so final survey tiles never deadlock.
+    pub min_open_fraction: f64,
+    /// Known number of remaining open/unscanned sectors in the active survey target (`None` = use `min_sectors`).
+    pub open_sectors: Option<usize>,
+    /// Minimum aligned exposures required per contributed sector (default: 6).
+    pub min_epochs_per_sector: usize,
+    /// Reject contributor-supplied `verification.json` files inside untrusted PRs (default: true).
+    pub forbid_untrusted_receipts: bool,
+}
+
+impl Default for BatchPolicy {
+    fn default() -> Self {
+        Self {
+            min_sectors: DEFAULT_MIN_BATCH_SECTORS,
+            min_open_fraction: DEFAULT_MIN_OPEN_FRACTION,
+            open_sectors: None,
+            min_epochs_per_sector: DEFAULT_MIN_EPOCHS_PER_SECTOR,
+            forbid_untrusted_receipts: true,
+        }
+    }
+}
+
+impl BatchPolicy {
+    pub fn required_min_sectors(&self) -> usize {
+        let base = self.min_sectors.max(1);
+        match self.open_sectors {
+            Some(0) => 1,
+            Some(open) => {
+                let frac_req = ((open as f64 * self.min_open_fraction.clamp(0.01, 1.0)).ceil()
+                    as usize)
+                    .max(1);
+                base.min(frac_req).min(open).max(1)
+            }
+            None => base,
+        }
+    }
+}
+
+/// Verification summary for a batched community contribution PR.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionBatchReport {
+    pub passed: bool,
+    pub shards_submitted: usize,
+    pub unique_sectors: usize,
+    pub required_min_sectors: usize,
+    pub min_epochs_per_sector: usize,
+    pub total_bytes: u64,
+    pub batch_errors: Vec<String>,
+    pub shard_reports: Vec<ContributionVerifyReport>,
+}
+
+/// Summary returned by offline fleet-wide `reanalyze-inventory`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReanalyzeInventoryReport {
+    pub detection_version: String,
+    pub profile_version: String,
+    pub shards_reanalyzed: usize,
+    pub scratch_bytes_freed: u64,
+    pub elapsed_sec: f64,
+    pub inventory: CommunityInventory,
+}
+
 /// One verified sector record inside `inventory/community_inventory.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +221,8 @@ pub struct InventorySector {
     pub profile_digest: String,
     pub catalog_digest: String,
     pub snapshot_digest: String,
+    #[serde(default)]
+    pub detection_version: String,
     pub trust_tier: String,
     pub contributors: Vec<String>,
     pub shard_path: String,
@@ -174,6 +256,8 @@ pub struct CommunityInventory {
     pub repo: String,
     pub profile_version: String,
     pub profile_digest: String,
+    #[serde(default)]
+    pub detection_version: String,
     pub updated_at: String,
     pub total_sectors: usize,
     pub total_epochs: usize,
@@ -680,6 +764,169 @@ pub fn write_verification_receipt(
     Ok(receipt)
 }
 
+/// Verifies a full community PR contribution batch: enforces minimum sector count (or minimum
+/// fraction of open survey sectors), minimum exposures per sector, rejects contributor-forged
+/// `verification.json` receipts, and runs zero-trust STScI S3 replay on every shard.
+pub fn verify_contribution_batch(
+    shard_dirs: &[PathBuf],
+    replay_sample: usize,
+    policy: &BatchPolicy,
+) -> io::Result<ContributionBatchReport> {
+    let required_min = policy.required_min_sectors();
+    let mut batch_errors = Vec::new();
+    let mut shard_reports = Vec::with_capacity(shard_dirs.len());
+    let mut seen_sectors = BTreeSet::<String>::new();
+    let mut total_bytes = 0u64;
+
+    for dir in shard_dirs {
+        if policy.forbid_untrusted_receipts && dir.join("verification.json").exists() {
+            batch_errors.push(format!(
+                "Untrusted PR shard {} must not include verification.json (only post-merge CI on main may mint receipts)",
+                dir.display()
+            ));
+        }
+
+        let mut rep = verify_contribution_shard(dir, replay_sample)?;
+        total_bytes += rep.total_bytes;
+
+        if !seen_sectors.insert(rep.sector_id.clone()) {
+            batch_errors.push(format!(
+                "Duplicate sector '{}' submitted multiple times in the same PR batch",
+                rep.sector_id
+            ));
+        }
+
+        if let Ok(arc) = RomanArchive::open_existing(dir) {
+            if let Ok(manifest) = arc.load_manifest() {
+                let accepted_epochs = manifest
+                    .epochs
+                    .iter()
+                    .filter(|e| e.alignment_accepted)
+                    .count();
+                if accepted_epochs < policy.min_epochs_per_sector {
+                    let msg = format!(
+                        "Sector '{}' has only {} aligned epochs (minimum required per sector: {})",
+                        rep.sector_id, accepted_epochs, policy.min_epochs_per_sector
+                    );
+                    rep.errors.push(msg.clone());
+                    rep.passed = false;
+                    rep.trust_tier = "rejected".to_string();
+                    batch_errors.push(msg);
+                }
+            }
+        }
+        let _ = cleanup_archive_scratch(dir);
+        shard_reports.push(rep);
+    }
+
+    if seen_sectors.len() < required_min {
+        batch_errors.push(format!(
+            "Batch too small: {} unique sector(s) submitted, minimum required is {} (policy: min_sectors={}, min_open_fraction={:.0}%, open_sectors={:?})",
+            seen_sectors.len(),
+            required_min,
+            policy.min_sectors,
+            policy.min_open_fraction * 100.0,
+            policy.open_sectors
+        ));
+    }
+
+    let all_shards_ok = !shard_reports.is_empty() && shard_reports.iter().all(|r| r.passed);
+    let passed = batch_errors.is_empty() && all_shards_ok;
+
+    Ok(ContributionBatchReport {
+        passed,
+        shards_submitted: shard_dirs.len(),
+        unique_sectors: seen_sectors.len(),
+        required_min_sectors: required_min,
+        min_epochs_per_sector: policy.min_epochs_per_sector,
+        total_bytes,
+        batch_errors,
+        shard_reports,
+    })
+}
+
+/// Re-runs offline planet/variability detection (`reanalyze_archive`) across every verified
+/// `RCE3` archive with ZERO NASA downloads, sweeps scratch temp files, and rebuilds
+/// `inventory/community_inventory.json` stamped with the latest `DETECTION_ALGORITHM_VERSION`.
+pub fn reanalyze_inventory_shards(
+    scan_dirs: &[PathBuf],
+    out_path: &Path,
+) -> io::Result<ReanalyzeInventoryReport> {
+    let t0 = std::time::Instant::now();
+    let canonical_profile = ExtractionProfile::default();
+    let canonical_digest = canonical_profile.digest();
+    let mut shards_reanalyzed = 0usize;
+    let mut scratch_bytes_freed = 0u64;
+
+    let mut archive_dirs: Vec<PathBuf> = Vec::new();
+    for root in scan_dirs {
+        if !root.exists() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            if d.join("manifest.json").exists() {
+                archive_dirs.push(d);
+                continue;
+            }
+            if let Ok(rd) = fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+    archive_dirs.sort();
+
+    let re_cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        ..Default::default()
+    };
+    for arc_dir in &archive_dirs {
+        scratch_bytes_freed += cleanup_archive_scratch(arc_dir).unwrap_or(0);
+        let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
+            continue;
+        };
+        let Ok(manifest) = arc.load_manifest() else {
+            continue;
+        };
+        if manifest.profile_digest != canonical_digest {
+            continue;
+        }
+        let has_valid_receipt = fs::read(arc_dir.join("verification.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
+            .is_some_and(|r| {
+                r.replay_passed
+                    && r.epochs_replayed > 0
+                    && r.profile_digest == canonical_digest
+                    && !r.catalog_digest.is_empty()
+                    && r.catalog_digest == manifest.catalog_digest
+                    && !r.snapshot_digest.is_empty()
+                    && r.snapshot_digest == manifest.snapshot_digest
+            });
+        if !has_valid_receipt {
+            continue;
+        }
+        if reanalyze_archive(&arc, &re_cfg).is_ok() {
+            shards_reanalyzed += 1;
+        }
+    }
+
+    let inventory = build_community_inventory(scan_dirs, out_path)?;
+    Ok(ReanalyzeInventoryReport {
+        detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
+        profile_version: canonical_profile.algorithm_version,
+        shards_reanalyzed,
+        scratch_bytes_freed,
+        elapsed_sec: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        inventory,
+    })
+}
+
 fn region_meta_for_sector(
     sector_id: &str,
 ) -> (&'static str, &'static str, Option<u32>, Option<u32>) {
@@ -824,6 +1071,7 @@ pub fn build_community_inventory(
                 profile_digest: manifest.profile_digest.clone(),
                 catalog_digest: manifest.catalog_digest.clone(),
                 snapshot_digest: manifest.snapshot_digest.clone(),
+                detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
                 trust_tier: receipt.trust_tier.clone(),
                 contributors: Vec::new(),
                 shard_path: rel_path.clone(),
@@ -939,6 +1187,7 @@ pub fn build_community_inventory(
         repo: "kkollsga/roman-star-analyzer".to_string(),
         profile_version: canonical_profile.algorithm_version,
         profile_digest: canonical_digest,
+        detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
         updated_at: utc_iso_now(),
         total_sectors: sectors.len(),
         total_epochs,

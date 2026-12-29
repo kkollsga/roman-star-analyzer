@@ -99,6 +99,20 @@ impl ApertureChoice {
     }
 }
 
+/// Current offline planet/variability detection & vetting version stamped into inventories.
+/// Advancing this version triggers zero-redownload fleet reanalysis (`reanalyze-inventory`)
+/// across all verified `RCE3` shards without touching NASA STScI S3!
+pub const DETECTION_ALGORITHM_VERSION: &str = "det-v4-ofir128-veto";
+
+/// Canonical per-chip star catalog cap for GitHub-hosted community shards (~10 MB / 20 epochs,
+/// safely under GitHub's 100 MB file cap) so independent contributors produce bit-identical
+/// `catalog_digest`s on the same Roman WFI detector.
+pub const CANONICAL_MAX_STARS: usize = 10_000;
+
+fn default_max_stars_cap() -> usize {
+    CANONICAL_MAX_STARS
+}
+
 /// Versioned extraction profile bound into every v2 archive and shard via SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,12 +125,14 @@ pub struct ExtractionProfile {
     pub min_align_stars: usize,
     pub flux_unit: String,
     pub stamp_size: usize,
+    #[serde(default = "default_max_stars_cap")]
+    pub max_stars_cap: usize,
 }
 
 impl Default for ExtractionProfile {
     fn default() -> Self {
         Self {
-            algorithm_version: "roman-l2-v3-mjy-rce3".to_string(),
+            algorithm_version: "roman-l2-v4-mjy-rce3".to_string(),
             aperture_radii_px: [1.5, 2.5, 3.5],
             sky_annulus_px: [5.5, 8.0],
             dq_fatal_mask: 0x0000_0003,
@@ -124,6 +140,7 @@ impl Default for ExtractionProfile {
             min_align_stars: 15,
             flux_unit: "MJy/sr".to_string(),
             stamp_size: 15,
+            max_stars_cap: CANONICAL_MAX_STARS,
         }
     }
 }
