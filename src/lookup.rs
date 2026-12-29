@@ -1056,36 +1056,36 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
   }}
   * {{ box-sizing: border-box; }}
   body {{
-    margin: 0; padding: 20px; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    margin: 0; padding: 0; background: transparent; color: var(--foreground, #e6eefc);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif);
     line-height: 1.45;
   }}
-  .wrap {{ max-width: 1220px; margin: 0 auto; display: grid; gap: 16px; }}
+  .wrap {{ max-width: 1180px; margin: 0 auto; display: grid; gap: 12px; }}
   .hero {{
-    background: linear-gradient(135deg, #131d38 0%, #0f172a 100%);
-    border: 1px solid var(--border); border-radius: 14px; padding: 18px 22px;
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px; align-items: center;
+    background: var(--card, #131b31);
+    border: 1px solid var(--border, #253357); border-radius: var(--radius, 12px); padding: 14px 16px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: center;
   }}
-  .hero h1 {{ margin: 0 0 4px 0; font-size: 22px; letter-spacing: -0.01em; }}
-  .sub {{ color: var(--muted); font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .badges {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+  .hero h1 {{ margin: 0 0 3px 0; font-size: 19px; letter-spacing: -0.01em; }}
+  .sub {{ color: var(--muted-foreground, #8ea2c8); font-size: 12px; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }}
+  .badges {{ display: flex; flex-wrap: wrap; gap: 6px; }}
   .badge {{
-    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-    border: 1px solid var(--border); background: #0f172a;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    border: 1px solid var(--border, #253357); background: var(--secondary, #0f172a);
   }}
   .kpis {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px;
   }}
   .kpi {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+    background: var(--card, #131b31); border: 1px solid var(--border, #253357); border-radius: var(--radius, 10px); padding: 10px 12px;
   }}
-  .kpi .lbl {{ color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }}
-  .kpi .val {{ font-size: 18px; font-weight: 700; margin-top: 2px; }}
-  .kpi .hint {{ color: var(--muted); font-size: 11px; margin-top: 2px; }}
-  .grid2 {{ display: grid; grid-template-columns: 1.6fr 1fr; gap: 16px; }}
-  @media (max-width: 900px) {{ .grid2 {{ grid-template-columns: 1fr; }} }}
+  .kpi .lbl {{ color: var(--muted-foreground, #8ea2c8); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; }}
+  .kpi .val {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
+  .kpi .hint {{ color: var(--muted-foreground, #8ea2c8); font-size: 11px; margin-top: 2px; }}
+  .grid2 {{ display: grid; grid-template-columns: 1.45fr 1fr; gap: 12px; }}
+  @media (max-width: 620px) {{ .grid2 {{ grid-template-columns: 1fr; }} }}
   .card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
+    background: var(--card, #131b31); border: 1px solid var(--border, #253357); border-radius: var(--radius, 12px); padding: 14px 16px;
   }}
   .card-hdr {{
     display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
@@ -1381,14 +1381,18 @@ function drawStamps() {{
     const cv = document.getElementById('st' + idx);
     const ctx = cv.getContext('2d');
     const arr = p[1], sz = D.stampSize;
-    const mn = Math.min(...arr), mx = Math.max(...arr) || 1;
+    const sorted = [...arr].sort((a, b) => a - b);
+    const p10 = sorted[Math.floor(sorted.length * 0.10)] ?? 0;
+    const p99 = sorted[Math.floor(sorted.length * 0.99)] ?? 1;
+    const span = Math.max(p99 - p10, 1e-6);
     const img = ctx.createImageData(sz, sz);
     for (let i = 0; i < arr.length; i++) {{
-      const t = Math.max(0, Math.min(1, (arr[i] - mn) / Math.max(mx - mn, 1e-6)));
-      const g = Math.floor(Math.pow(t, 0.55) * 255);
-      img.data[i*4] = Math.floor(g * 0.7);
-      img.data[i*4+1] = g;
-      img.data[i*4+2] = Math.min(255, g + 35);
+      const norm = Math.max(0, (arr[i] - p10) / span);
+      const t = Math.min(1, Math.asinh(norm * 8) / Math.asinh(8));
+      const g = Math.floor(t * 255);
+      img.data[i*4] = Math.floor(t * 140);
+      img.data[i*4+1] = Math.min(255, Math.floor(g * 0.95));
+      img.data[i*4+2] = Math.min(255, Math.floor(t * 255 + 25));
       img.data[i*4+3] = 255;
     }}
     ctx.putImageData(img, 0, 0);
