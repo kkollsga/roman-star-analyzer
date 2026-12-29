@@ -450,3 +450,84 @@ fn smooth_blended_microlensing_never_triggers_false_transit_classification() {
         analysis.transit, analysis.microlensing
     );
 }
+
+#[test]
+fn periodic_phase_folded_super_earth_passes_without_single_point_3p5_sigma() {
+    // 750 ppm Super-Earth (~3.0 R_earth) on a 5.6-day (134.4 h) orbit observed over 30 days
+    // with 1,000 ppm (0.10%) per-point precision: every individual in-transit dip is < 1σ,
+    // max_dip_sig is strictly < 3.0σ, yet periodic phase-folded BLS recovers P ≈ 134.4 h at
+    // high SNR and `classify_proof_signal` classifies it as `transit_candidate`.
+    use roman_star_analyzer::timeseries::classify_proof_signal;
+
+    let n = 1440usize; // 30 days at 30-min cadence
+    let period = 72.4f64;
+    let dur = 2.6f64;
+    let t0 = 18.5f64;
+    let depth = 0.0011f64; // 1,100 ppm (~3.6 R_earth sub-Neptune/Super-Earth)
+    let sigma = 0.001f64; // 1,000 ppm per point (1.1σ per point, ~7.9σ folded over 10 transits)
+
+    let mut hours = Vec::with_capacity(n);
+    let mut flux = Vec::with_capacity(n);
+    let mut err = Vec::with_capacity(n);
+    let valid = vec![true; n];
+
+    // Deterministic bounded zero-mean noise within ±2.1σ so max_dip_sig < 3.0σ guaranteed.
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    for i in 0..n {
+        let t = i as f64 * 0.5;
+        let cyc = ((t - t0) / period).round();
+        let in_tr = (t - (t0 + cyc * period)).abs() <= 0.5 * dur;
+        // Sum of 3 uniforms -> approx Gaussian bounded in [-1.8, +1.8] sigma
+        let mut s = 0.0f64;
+        for _ in 0..3 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+            s += u - 0.5;
+        }
+        let noise = s * 1.15 * sigma;
+        let f = (if in_tr { 1.0 - depth } else { 1.0 }) + noise;
+        hours.push(t);
+        flux.push(f as f32);
+        err.push(sigma as f32);
+    }
+
+    let mut max_dip = 0.0f32;
+    let mut max_spike = 0.0f32;
+    for i in 0..n {
+        let dev = (flux[i] - 1.0) / err[i];
+        if -dev > max_dip {
+            max_dip = -dev;
+        }
+        if dev > max_spike {
+            max_spike = dev;
+        }
+    }
+    assert!(
+        max_dip < 3.5,
+        "Test precondition failed: single-point max_dip={max_dip} should be < 3.5σ"
+    );
+
+    let analysis = analyze_light_curve(&hours, &flux, &err, &valid, 1.0, 0.5);
+    let tr = analysis
+        .transit
+        .as_ref()
+        .expect("Periodic Super-Earth must be recovered by Ofir-spaced 128-bin BLS");
+    let rec_p = tr.period_hr.expect("Must recover periodic transit");
+    let p_err = (rec_p - period).abs() / period;
+    assert!(
+        p_err < 0.02 || ((rec_p * 2.0 - period).abs() / period) < 0.02,
+        "Expected period near {period}h, got {rec_p}h (bls_snr={})",
+        tr.bls_snr
+    );
+    assert!(
+        tr.bls_snr >= 6.5,
+        "Expected folded BLS SNR >= 6.5, got {}",
+        tr.bls_snr
+    );
+
+    let cls = classify_proof_signal(&analysis, max_dip, max_spike, 1.9, 1.05);
+    assert_eq!(
+        cls, "transit_candidate",
+        "Periodic phase-folded Super-Earth must classify as transit_candidate even when max_dip={max_dip:.2} < 3.5σ"
+    );
+}

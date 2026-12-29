@@ -650,3 +650,230 @@ fn dia_lanczos3_subpixel_dither_accuracy_and_explicit_flag() {
         );
     }
 }
+
+#[test]
+fn reanalyze_separate_queues_and_epoch_systematics_veto() {
+    // 1. Separate shallow-transit queue test:
+    //    80 stars: stars 0..15 are deep 35% eclipsing binaries, star 15 is a clean shallow 1.8%
+    //    transit on epochs 12..=14, stars 16..80 are quiet. With `top_candidates = 12`, star 15
+    //    MUST survive in the top 12 Proof Packets via the dedicated shallow-transit queue!
+    let n_stars = 80usize;
+    let n_epochs = 24usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|i| ArchiveStar {
+            id: i,
+            x_ref: 60.0 + (i % 10) as f64 * 120.0,
+            y_ref: 60.0 + (i / 10) as f64 * 120.0,
+            ra_deg: Some(268.0 + i as f64 * 0.001),
+            dec_deg: Some(-29.0 - i as f64 * 0.001),
+            ref_flux_r15: 1600.0,
+            ref_flux_r25: 2000.0,
+            ref_flux_r35: 2100.0,
+            ref_snr: 180.0,
+            fwhm_px: 2.1,
+            sharpness: 0.72,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+
+    let dir_q = PathBuf::from(format!("/tmp/roman_queue_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_q);
+    let arc_q = RomanArchive::open_or_create(&dir_q).unwrap();
+    let cat_digest = arc_q.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        extraction_profile: profile.clone(),
+        profile_digest: profile.digest(),
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".to_string()),
+        detector: Some("WFI01".to_string()),
+        ra_v1: Some(268.0),
+        dec_v1: Some(-29.0),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: (0.11f64 / 3600.0).to_radians().powi(2),
+        stamp_size: STAMP_SIZE,
+        master_obs_id: "q_ep_000".to_string(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 1_000_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..n_epochs {
+        let mut recs = Vec::with_capacity(n_stars);
+        for si in 0..n_stars {
+            let mult = if si < 15 && (ei == 4 || ei == 5 || ei == 18 || ei == 19) {
+                0.65 // deep 35% eclipsing binary
+            } else if si == 15 && (12..=14).contains(&ei) {
+                0.982 // shallow 1.8% unblended planet transit
+            } else if si == 16 && (7..=9).contains(&ei) {
+                0.965 // 3.5% in r25 (diluted by bright neighbor!), but 7.5% in r15 -> BLENDED_BINARY
+            } else {
+                1.0
+            };
+            let mult_r15 = if si == 16 && (7..=9).contains(&ei) {
+                0.925
+            } else {
+                mult
+            };
+            recs.push(RawStarEpoch {
+                flux_r15: 1600.0 * mult_r15,
+                flux_r25: 2000.0 * mult,
+                flux_r35: 2100.0 * mult,
+                err_r15: 2.0,
+                err_r25: 2.5,
+                err_r35: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 0.4,
+                dx_px: 0.01,
+                dy_px: -0.01,
+                flags: clean_flags(),
+                ..Default::default()
+            });
+        }
+        let obs_id = format!("q_ep_{ei:03}");
+        let (epoch_file, payload_sha256, artifact_sha256) =
+            arc_q.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("sim://{obs_id}.asdf"),
+            start_time: format!("2027-06-01T{:02}:00:00.000", ei),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".to_string()),
+            detector: Some("WFI01".to_string()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 100_000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file,
+            payload_sha256,
+            artifact_sha256,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.05,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc_q.save_manifest(&mut manifest).unwrap();
+
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 12,
+        min_chi2_red: 4.0,
+        sys_floor_frac: 0.002,
+        export_csv: false,
+    };
+    let (_sum_q, packets_q) = reanalyze_archive(&arc_q, &cfg).expect("reanalyze queue archive");
+    let shallow_pkt = packets_q
+        .iter()
+        .find(|p| p.star_id == 15)
+        .expect("Shallow 1.8% transit star #15 MUST survive in top-12 via shallow-transit queue behind 15 deep binaries");
+    assert_eq!(shallow_pkt.classification, "transit_candidate");
+    assert_eq!(shallow_pkt.vetting_status, "PASS");
+    let blended_pkt = packets_q
+        .iter()
+        .find(|p| p.star_id == 16)
+        .expect("Diluted binary #16 should be surfaced and vetoed");
+    assert_eq!(
+        blended_pkt.vetting_status, "BLENDED_BINARY",
+        "Diluted binary with 3.5% r25 depth and 7.5% r15 depth MUST be vetoed as BLENDED_BINARY"
+    );
+    let _ = fs::remove_dir_all(&dir_q);
+
+    // 2. Chip-wide epoch-systematics veto test:
+    //    80 stars where 8 stars (10% >= 3.5% threshold) dip together by 2.2% on epochs 8..=10.
+    //    All resulting transit candidates on epochs 8..=10 MUST receive `EPOCH_SYSTEMATIC`!
+    let dir_s = PathBuf::from(format!("/tmp/roman_sys_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_s);
+    let arc_s = RomanArchive::open_or_create(&dir_s).unwrap();
+    let cat_digest_s = arc_s.save_catalog(&catalog).unwrap();
+    let mut manifest_s = manifest.clone();
+    manifest_s.catalog_digest = cat_digest_s;
+    manifest_s.epochs.clear();
+    for ei in 0..n_epochs {
+        let mut recs = Vec::with_capacity(n_stars);
+        for si in 0..n_stars {
+            let mult = if si < 8 && (8..=10).contains(&ei) {
+                0.978 // 8/80 = 10% chip-wide systematic dip on epochs 8..=10
+            } else {
+                1.0
+            };
+            recs.push(RawStarEpoch {
+                flux_r15: 1600.0 * mult,
+                flux_r25: 2000.0 * mult,
+                flux_r35: 2100.0 * mult,
+                err_r15: 2.0,
+                err_r25: 2.5,
+                err_r35: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 0.4,
+                dx_px: 0.01,
+                dy_px: -0.01,
+                flags: clean_flags(),
+                ..Default::default()
+            });
+        }
+        let obs_id = format!("s_ep_{ei:03}");
+        let (epoch_file, payload_sha256, artifact_sha256) =
+            arc_s.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest_s.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("sim://{obs_id}.asdf"),
+            start_time: format!("2027-06-01T{:02}:00:00.000", ei),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".to_string()),
+            detector: Some("WFI01".to_string()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 100_000,
+            input_sha256: format!("{:064x}", ei + 100),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file,
+            payload_sha256,
+            artifact_sha256,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.05,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc_s.save_manifest(&mut manifest_s).unwrap();
+
+    let (_sum_s, packets_s) =
+        reanalyze_archive(&arc_s, &cfg).expect("reanalyze systematic archive");
+    assert!(!packets_s.is_empty());
+    assert!(
+        packets_s
+            .iter()
+            .filter(|p| p.classification == "transit_candidate")
+            .all(|p| p.vetting_status == "EPOCH_SYSTEMATIC"),
+        "All chip-wide systematic transit candidates must be vetoed as EPOCH_SYSTEMATIC, got: {:?}",
+        packets_s
+            .iter()
+            .map(|p| (p.star_id, &p.classification, &p.vetting_status))
+            .collect::<Vec<_>>()
+    );
+    let _ = fs::remove_dir_all(&dir_s);
+}

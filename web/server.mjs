@@ -519,20 +519,32 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const PLANET_TRANSIT_REGIMES = new Set(['terrestrial', 'sub_neptune', 'neptune', 'jupiter']);
   const maxDipSig = Number(pkt.maxDipSigma || 0);
   const maxSpikeSig = Number(pkt.maxSpikeSigma || 0);
-  const isBrighteningDominated = maxSpikeSig > maxDipSig * 1.25 && maxDipSig < 3.5;
-  const hasPlanetTransitRegime = Boolean(
-    hasCleanData &&
-      !isBrighteningDominated &&
-      transit &&
-      PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) &&
-      Number(transit.blsSnr || 0) >= 6.0
-  );
+  const isVettedPass = !pkt.vettingStatus || pkt.vettingStatus === 'PASS';
   const hasCleanLensFit = Boolean(
     hasCleanData &&
       micro &&
       Number(micro.aMax || 1) >= 1.05 &&
       Number(micro.deltaChi2 || 0) >= 25.0 &&
       Number(micro.outsideChi2Red ?? 99) <= 3.0
+  );
+  const isPeriodicFoldedTransit = Boolean(
+    transit &&
+      Number(transit.periodHr || 0) > 0 &&
+      Number(transit.validInTransit || 0) >= 4 &&
+      Number(transit.blsSnr || 0) >= 6.5 &&
+      !hasCleanLensFit &&
+      maxSpikeSig < 4.5 &&
+      maxDipSig >= 1.5 &&
+      maxSpikeSig <= maxDipSig * 1.5
+  );
+  const isBrighteningDominated = !isPeriodicFoldedTransit && maxSpikeSig > maxDipSig * 1.25 && maxDipSig < 3.5;
+  const hasPlanetTransitRegime = Boolean(
+    hasCleanData &&
+      isVettedPass &&
+      !isBrighteningDominated &&
+      transit &&
+      PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) &&
+      Number(transit.blsSnr || 0) >= 6.0
   );
   // A single-lens Paczyński brightening alone is NOT planetary evidence — planetary microlensing
   // requires a coherent multi-epoch planetary caustic anomaly (`anomalyDurationHr` present)!
@@ -656,9 +668,11 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   }
 
   // Strictly require vetted planetary transit OR coherent planetary microlensing anomaly for `isPlanetCandidate`
-  // (NEVER all-DQ-invalid packets, plain single-lens brightening, isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
+  // (NEVER all-DQ-invalid packets, EPOCH_SYSTEMATIC/centroid-failed packets, plain single-lens brightening,
+  // isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
   const isPlanetCandidate =
     hasCleanData &&
+    isVettedPass &&
     (detectionTier === 'confirmed_planet' ||
       (detectionTier === 'candidate' &&
         !isKnownVariable &&
@@ -1658,7 +1672,11 @@ const server = http.createServer((req, res) => {
           rej.streamRole = 'rejected';
           rej.vettingReason = pkt.vettingStatus === 'CHECK_CENTROID'
             ? `Rejected · star center shifted (${rej.algoMetrics.centroidShiftPx} px)`
-            : `Rejected · ${pkt.vettingStatus}`;
+            : pkt.vettingStatus === 'EPOCH_SYSTEMATIC'
+              ? 'Rejected · chip-wide epoch systematic (correlated dip across multiple stars)'
+              : pkt.vettingStatus === 'BLENDED_BINARY'
+                ? 'Rejected · diluted eclipsing binary (deeper eclipse in tight PSF/r15 core)'
+                : `Rejected · ${pkt.vettingStatus}`;
           rejectedImpostors.push(rej);
         }
 

@@ -1183,6 +1183,7 @@ pub fn reanalyze_archive(
 
     let hours_vec: Vec<f64> = epoch_metas.iter().map(|e| e.hours_since_start).collect();
 
+    #[derive(Clone)]
     struct StarScore {
         si: usize,
         chi2_red: f32,
@@ -1191,6 +1192,7 @@ pub fn reanalyze_archive(
         max_dip_sig: f32,
         max_spike_sig: f32,
         bls_screen_snr: f32,
+        bls_screen_depth: f32,
         med_f: f32,
         med_mag: f32,
         min_ep: usize,
@@ -1207,6 +1209,8 @@ pub fn reanalyze_archive(
 
     let mut rel_buf = vec![1.0f32; n_epochs];
     let mut err_buf = vec![0.01f32; n_epochs];
+    let mut epoch_clean_cnt = vec![0usize; n_epochs];
+    let mut epoch_dip_cnt = vec![0usize; n_epochs];
 
     for si in 0..n_stars {
         let mut clean_fluxes: Vec<f32> = (0..n_epochs)
@@ -1264,6 +1268,12 @@ pub fn reanalyze_archive(
                 continue;
             }
             let dev = (f - med_f) / sig;
+            if catalog[si].ref_snr >= 25.0 {
+                epoch_clean_cnt[ei] += 1;
+                if dev <= -2.5 {
+                    epoch_dip_cnt[ei] += 1;
+                }
+            }
             chi2 += (dev as f64) * (dev as f64);
             n_good += 1;
             if -dev > max_dip_sig {
@@ -1293,11 +1303,13 @@ pub fn reanalyze_archive(
 
         // Screen shallow periodic transits even when overall chi2_red is modest!
         let mut bls_screen_snr = 0.0f32;
+        let mut bls_screen_depth = 0.0f32;
         if catalog[si].ref_snr >= 25.0 && (max_dip_sig >= 2.5 || chi2_red >= 1.8) && n_good >= 6 {
             if let Some((snr, depth)) =
                 fast_bls_screen(&hours_vec, &rel_buf, &err_buf, &clean_table[si])
             {
                 bls_screen_snr = snr;
+                bls_screen_depth = depth;
                 if snr >= 6.0 && depth < 0.05 {
                     transit_candidates_found += 1;
                 }
@@ -1315,6 +1327,7 @@ pub fn reanalyze_archive(
                 max_dip_sig,
                 max_spike_sig,
                 bls_screen_snr,
+                bls_screen_depth,
                 med_f,
                 med_mag,
                 min_ep,
@@ -1335,6 +1348,16 @@ pub fn reanalyze_archive(
         (rms_pool[rms_pool.len() / 2] * 100.0).round() / 100.0
     };
 
+    // Flag chip-wide systematic dip epochs: in Gaussian noise only 0.62% of stars dip <= -2.5σ
+    // on any given epoch; >= 3.5% dipping simultaneously across >= 50 clean stars is a >5.5x
+    // chip-wide systematic (background/zeropoint/persistence artifact).
+    let epoch_sys_dip: Vec<bool> = (0..n_epochs)
+        .map(|ei| {
+            epoch_clean_cnt[ei] >= 50
+                && (epoch_dip_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.035
+        })
+        .collect();
+
     star_scores.sort_by(|a, b| {
         let smooth_a = 1.0 / a.eta.clamp(0.15, 2.5);
         let smooth_b = 1.0 / b.eta.clamp(0.15, 2.5);
@@ -1348,7 +1371,67 @@ pub fn reanalyze_archive(
     });
     let variable_candidates_found = star_scores.len();
 
-    let top_scores: Vec<StarScore> = star_scores.into_iter().take(cfg.top_candidates).collect();
+    // Separate balanced candidate queues so shallow planet-depth transits (<= 4.2% depth) and
+    // smooth brightenings/microlensing events are NEVER buried behind deep eclipsing binaries!
+    let mut picked = HashSet::<usize>::new();
+    let mut top_scores: Vec<StarScore> = Vec::with_capacity(cfg.top_candidates);
+
+    let shallow_quota = (cfg.top_candidates / 3).max(2).min(cfg.top_candidates);
+    let mut shallow_idx: Vec<usize> = (0..star_scores.len())
+        .filter(|&i| {
+            let s = &star_scores[i];
+            s.bls_screen_snr >= 5.5
+                && s.bls_screen_depth > 0.0
+                && s.bls_screen_depth <= 0.042
+                && s.amp_mag <= 0.08
+                && s.max_dip_sig >= s.max_spike_sig * 0.75
+        })
+        .collect();
+    shallow_idx.sort_by(|&a, &b| {
+        star_scores[b]
+            .bls_screen_snr
+            .total_cmp(&star_scores[a].bls_screen_snr)
+            .then(star_scores[a].amp_mag.total_cmp(&star_scores[b].amp_mag))
+            .then(star_scores[a].si.cmp(&star_scores[b].si))
+    });
+    for i in shallow_idx.into_iter().take(shallow_quota) {
+        if picked.insert(star_scores[i].si) {
+            top_scores.push(star_scores[i].clone());
+        }
+    }
+
+    let micro_quota = (cfg.top_candidates / 4)
+        .max(2)
+        .min(cfg.top_candidates.saturating_sub(top_scores.len()));
+    let mut micro_idx: Vec<usize> = (0..star_scores.len())
+        .filter(|&i| {
+            let s = &star_scores[i];
+            !picked.contains(&s.si)
+                && s.max_spike_sig >= 4.0
+                && s.max_spike_sig > s.max_dip_sig * 1.15
+                && s.eta < 1.35
+        })
+        .collect();
+    micro_idx.sort_by(|&a, &b| {
+        let sa = star_scores[a].max_spike_sig / star_scores[a].eta.clamp(0.15, 2.5);
+        let sb = star_scores[b].max_spike_sig / star_scores[b].eta.clamp(0.15, 2.5);
+        sb.total_cmp(&sa)
+            .then(star_scores[a].si.cmp(&star_scores[b].si))
+    });
+    for i in micro_idx.into_iter().take(micro_quota) {
+        if picked.insert(star_scores[i].si) {
+            top_scores.push(star_scores[i].clone());
+        }
+    }
+
+    for sc in star_scores {
+        if top_scores.len() >= cfg.top_candidates {
+            break;
+        }
+        if picked.insert(sc.si) {
+            top_scores.push(sc);
+        }
+    }
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
 
     // Load 15x15 cutouts ONLY for the selected top candidates when stamp cubes are archived.
@@ -1578,6 +1661,164 @@ pub fn reanalyze_archive(
             stamp_max,
             stamp_diff,
         });
+    }
+
+    // Epoch-systematics veto pass on fitted transit candidates:
+    // 1. Veto any transit candidate whose in-transit epochs fall >= 75% on chip-wide systematic
+    //    dip epochs (`epoch_sys_dip`), and
+    // 2. Veto pairs of unrelated transit candidates that share >= 2 identical in-transit epochs
+    //    AND exhibit strong chip-correlated light curves (Pearson r >= 0.65).
+    let packet_in_tr_epochs: Vec<Vec<usize>> = packets
+        .iter()
+        .map(|p| {
+            if let Some(ref tr) = p.planet_analysis.transit {
+                let f_out = tr.model_rel_flux.iter().copied().fold(0.0f32, f32::max);
+                p.light_curve
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ei, pt)| {
+                        pt.dq_clean
+                            && tr
+                                .model_rel_flux
+                                .get(ei)
+                                .is_some_and(|&m| f_out > 0.0 && m < f_out * 0.99985)
+                    })
+                    .map(|(ei, _)| ei)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    let mut sys_vetoed = vec![false; packets.len()];
+    for (pi, p) in packets.iter().enumerate() {
+        if p.classification != "transit_candidate" {
+            continue;
+        }
+        let in_eps = &packet_in_tr_epochs[pi];
+        if !in_eps.is_empty() {
+            let n_sys = in_eps
+                .iter()
+                .filter(|&&ei| epoch_sys_dip.get(ei).copied().unwrap_or(false))
+                .count();
+            if n_sys * 4 >= in_eps.len() * 3 {
+                sys_vetoed[pi] = true;
+            }
+        }
+    }
+    for i in 0..packets.len() {
+        if packets[i].classification != "transit_candidate" || packet_in_tr_epochs[i].len() < 2 {
+            continue;
+        }
+        for j in (i + 1)..packets.len() {
+            if packets[j].classification != "transit_candidate" || packet_in_tr_epochs[j].len() < 2
+            {
+                continue;
+            }
+            let shared = packet_in_tr_epochs[i]
+                .iter()
+                .filter(|ep| packet_in_tr_epochs[j].contains(ep))
+                .count();
+            if shared >= 2
+                && (shared * 2 >= packet_in_tr_epochs[i].len()
+                    || shared * 2 >= packet_in_tr_epochs[j].len())
+            {
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for (a, b) in packets[i]
+                    .light_curve
+                    .iter()
+                    .zip(packets[j].light_curve.iter())
+                {
+                    if a.dq_clean && b.dq_clean {
+                        xs.push(a.rel_flux as f64);
+                        ys.push(b.rel_flux as f64);
+                    }
+                }
+                if xs.len() >= 6 {
+                    let mx = xs.iter().sum::<f64>() / xs.len() as f64;
+                    let my = ys.iter().sum::<f64>() / ys.len() as f64;
+                    let mut num = 0.0;
+                    let mut vx = 0.0;
+                    let mut vy = 0.0;
+                    for (&x, &y) in xs.iter().zip(ys.iter()) {
+                        let dx = x - mx;
+                        let dy = y - my;
+                        num += dx * dy;
+                        vx += dx * dx;
+                        vy += dy * dy;
+                    }
+                    let denom = (vx * vy).sqrt();
+                    if denom > 1e-12 && (num / denom) >= 0.65 {
+                        sys_vetoed[i] = true;
+                        sys_vetoed[j] = true;
+                    }
+                }
+            }
+        }
+    }
+    for (pi, &is_sys) in sys_vetoed.iter().enumerate() {
+        if is_sys && packets[pi].vetting_status == "PASS" {
+            packets[pi].vetting_status = "EPOCH_SYSTEMATIC".to_string();
+        }
+    }
+
+    // Multi-aperture dilution check (blended eclipsing binary veto):
+    // In crowded Roman fields, a 6-15% eclipsing binary diluted by a bright neighbor inside r=2.5px
+    // can mimic a 3-4% Hot Jupiter transit. Compare the exact in-transit vs out-of-transit depth
+    // inside the tighter `r15` core and `PSF` fit; if the undiluted core depth exceeds 4.5%
+    // (> 23 R_earth -> stellar companion), flag as `BLENDED_BINARY`.
+    for (pi, pkt) in packets.iter_mut().enumerate() {
+        if pkt.classification != "transit_candidate" || pkt.vetting_status != "PASS" {
+            continue;
+        }
+        let in_eps = &packet_in_tr_epochs[pi];
+        if in_eps.len() < 2 {
+            continue;
+        }
+        let si = pkt.star_id;
+        if si >= n_stars {
+            continue;
+        }
+        let core_depth = |use_psf: bool| -> Option<f64> {
+            let mut in_vals = Vec::new();
+            let mut out_vals = Vec::new();
+            for ei in 0..n_epochs {
+                let r = &loaded_epochs[ei][si];
+                let ok = if use_psf {
+                    r.dq_clean(ApertureChoice::Psf) && r.flux_psf.is_finite() && r.flux_psf > 0.0
+                } else {
+                    r.dq_clean(ApertureChoice::R15) && r.flux_r15.is_finite() && r.flux_r15 > 0.0
+                };
+                if !ok {
+                    continue;
+                }
+                let f = (if use_psf { r.flux_psf } else { r.flux_r15 } * zp_scales[ei]) as f64;
+                if in_eps.contains(&ei) {
+                    in_vals.push(f);
+                } else {
+                    out_vals.push(f);
+                }
+            }
+            if in_vals.len() < 2 || out_vals.len() < 4 {
+                return None;
+            }
+            in_vals.sort_by(|a, b| a.total_cmp(b));
+            out_vals.sort_by(|a, b| a.total_cmp(b));
+            let med_in = in_vals[in_vals.len() / 2];
+            let med_out = out_vals[out_vals.len() / 2];
+            if med_out > 0.0 {
+                Some((med_out - med_in) / med_out)
+            } else {
+                None
+            }
+        };
+        let d_psf = core_depth(true).unwrap_or(0.0);
+        let d_r15 = core_depth(false).unwrap_or(0.0);
+        if d_psf > 0.045 || d_r15 > 0.045 {
+            pkt.vetting_status = "BLENDED_BINARY".to_string();
+        }
     }
 
     let analysis_dir = archive.analysis_dir();
@@ -1929,10 +2170,25 @@ pub fn classify_proof_signal(
         }
     }
 
-    // Require genuine downward dip significance below median baseline for transit/eclipse classification!
-    let genuine_dip = max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75;
-    if genuine_dip {
-        if let Some(ref tr) = planet_analysis.transit {
+    // Transit / eclipsing-binary classification:
+    // - Single-event dips (`period_hr.is_none()`) strictly require a genuine single-point
+    //   downward excursion (`max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75`)
+    //   so bright flares or smooth brightenings never trigger fake transits.
+    // - Periodic phase-folded transits (`period_hr.is_some()`) stack multiple shallow transits
+    //   (e.g., 400-1200 ppm Super-Earths in 1,000 ppm per-point noise where no single epoch
+    //   reaches 3.5σ). Allow them when >= 4 valid in-transit epochs fold coherently to
+    //   `bls_snr >= 6.5` AND there is no clean microlensing fit and no strong brightening
+    //   excursion (`max_spike_sig < 4.5 && max_dip_sig >= 1.5 && max_spike_sig <= max_dip_sig * 1.5`).
+    let genuine_single_dip = max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75;
+    if let Some(ref tr) = planet_analysis.transit {
+        let periodic_folded_transit = tr.period_hr.is_some()
+            && tr.valid_in_transit >= 4
+            && tr.bls_snr >= 6.5
+            && clean_micro.is_none()
+            && max_spike_sig < 4.5
+            && max_dip_sig >= 1.5
+            && max_spike_sig <= max_dip_sig * 1.5;
+        if genuine_single_dip || periodic_folded_transit {
             if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
                 return "transit_candidate";
             }

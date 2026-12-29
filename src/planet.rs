@@ -211,7 +211,7 @@ pub fn fit_transit_bls(
         rel_err,
         valid,
         assumed_host_r_sun,
-        4_000,
+        10_000,
         true,
     )
 }
@@ -282,6 +282,7 @@ fn fit_transit_bls_impl(
     let mut best_f_out = 1.0f64;
     let mut best_n_in = 0usize;
     let mut best_odd_even: Option<f64> = None;
+    let mut best_odd_even_sig: f64 = 0.0;
 
     // 1. Single-transit O(m) sliding-window scan across physically meaningful transit durations (0.4h .. min(12h, 0.35*span)).
     let max_single_dur = (span * 0.35).clamp(0.4, 12.0);
@@ -343,15 +344,51 @@ fn fit_transit_bls_impl(
     }
 
     // 2. Periodic phase-binned BLS scan when span >= 6 hours (at least 2 independent transits).
+    // Uses Ofir (2014) Keplerian-optimal non-uniform frequency sampling (`df(f) ∝ q_min(f) / T`)
+    // and 128 phase bins so narrow 1.5-3.5h Super-Earth transits on 3-15 day orbits are never
+    // smeared out by uniform high-frequency-dominated grids!
     if span >= 6.0 && m >= 10 {
         let p_min = 3.0f64;
         let p_max = (span / 1.85).max(p_min + 0.1);
         let f_min = 1.0 / p_max;
         let f_max = 1.0 / p_min;
-        // Scale frequency spacing with baseline and minimum duty cycle so 7–30 day baselines don't miss narrow transits!
-        let df_ideal = 0.25 * 0.035 / span;
-        let n_freq = (((f_max - f_min) / df_ideal).ceil() as usize).clamp(80, max_freq_trials);
-        const N_BINS: usize = 64;
+
+        let q_min_at = |f: f64| -> f64 { (0.016 * (f * 24.0).powf(2.0 / 3.0)).clamp(0.007, 0.12) };
+        let build_freq_grid = |scale: f64| -> Vec<f64> {
+            let mut grid = Vec::with_capacity(max_freq_trials.min(12_000));
+            let mut f = f_min;
+            while f <= f_max && grid.len() < max_freq_trials {
+                grid.push(f);
+                let df = (scale * q_min_at(f) / span).max(1e-6);
+                f += df;
+            }
+            if grid.last().copied().unwrap_or(0.0) < f_max - 1e-9 && grid.len() < max_freq_trials {
+                grid.push(f_max);
+            }
+            grid
+        };
+        // Estimate natural step count with oversample=0.35; if it exceeds `max_freq_trials`,
+        // stretch uniformly in Keplerian phase space so `[f_min, f_max]` is covered end-to-end.
+        let natural_steps = {
+            let mut cnt = 0usize;
+            let mut f = f_min;
+            while f <= f_max {
+                cnt += 1;
+                f += (0.35 * q_min_at(f) / span).max(1e-6);
+                if cnt > 200_000 {
+                    break;
+                }
+            }
+            cnt
+        };
+        let scale = if natural_steps <= max_freq_trials {
+            0.35
+        } else {
+            0.35 * (natural_steps as f64 / (max_freq_trials.saturating_sub(2).max(1)) as f64)
+        };
+        let freq_grid = build_freq_grid(scale);
+
+        const N_BINS: usize = 128;
         let mut bin_w = [0.0f64; N_BINS];
         let mut bin_wf = [0.0f64; N_BINS];
         let mut bin_cnt = [0usize; N_BINS];
@@ -365,6 +402,7 @@ fn fit_transit_bls_impl(
                              best_f_out: &mut f64,
                              best_n_in: &mut usize,
                              best_odd_even: &mut Option<f64>,
+                             best_odd_even_sig: &mut f64,
                              req_boost: f64| {
             let p = 1.0 / freq;
             bin_w.fill(0.0);
@@ -379,8 +417,8 @@ fn fit_transit_bls_impl(
                 bin_cnt[b] += 1;
             }
 
-            // Test transit duty cycles q in [1.6%, 16%] -> 1..=10 phase bins.
-            for width_bins in [1usize, 2, 3, 5, 7, 10] {
+            // Test transit duty cycles q in [0.78%, 14.1%] -> 1..=18 phase bins.
+            for width_bins in [1usize, 2, 3, 5, 8, 12, 18] {
                 let mut w_in = 0.0f64;
                 let mut wf_in = 0.0f64;
                 let mut cnt_in = 0usize;
@@ -405,7 +443,7 @@ fn fit_transit_bls_impl(
                                         let t0 = vt[0]
                                             + p * ((start_b as f64 + 0.5 * width_bins as f64)
                                                 / N_BINS as f64);
-                                        let (n_cycles, odd_even) = verify_periodic_cycles(
+                                        let (n_cycles, odd_even, oe_sig) = verify_periodic_cycles(
                                             &vt, &vf, &vw, t0, p, dur, f_out,
                                         );
                                         if n_cycles >= 2 {
@@ -417,6 +455,7 @@ fn fit_transit_bls_impl(
                                             *best_f_out = f_out;
                                             *best_n_in = cnt_in;
                                             *best_odd_even = odd_even;
+                                            *best_odd_even_sig = oe_sig;
                                         }
                                     }
                                 }
@@ -431,9 +470,7 @@ fn fit_transit_bls_impl(
             }
         };
 
-        let df_step = (f_max - f_min) / (n_freq - 1).max(1) as f64;
-        for fi in 0..n_freq {
-            let freq = f_min + df_step * fi as f64;
+        for &freq in &freq_grid {
             let req_boost = if best_period.is_some() { 1.0 } else { 1.03 };
             eval_freq(
                 freq,
@@ -445,6 +482,7 @@ fn fit_transit_bls_impl(
                 &mut best_f_out,
                 &mut best_n_in,
                 &mut best_odd_even,
+                &mut best_odd_even_sig,
                 req_boost,
             );
         }
@@ -453,9 +491,10 @@ fn fit_transit_bls_impl(
         if refine_local {
             if let Some(p0) = best_period {
                 let f0 = 1.0 / p0;
-                let half_win = (df_step * 1.5).max(1e-5);
-                for ri in 0..=24 {
-                    let frac = (ri as f64 / 24.0) * 2.0 - 1.0;
+                let df_local = (scale * q_min_at(f0) / span).max(1e-6);
+                let half_win = (df_local * 2.0).max(1e-5);
+                for ri in 0..=32 {
+                    let frac = (ri as f64 / 32.0) * 2.0 - 1.0;
                     let f_try = (f0 + frac * half_win).clamp(f_min, f_max);
                     eval_freq(
                         f_try,
@@ -467,6 +506,7 @@ fn fit_transit_bls_impl(
                         &mut best_f_out,
                         &mut best_n_in,
                         &mut best_odd_even,
+                        &mut best_odd_even_sig,
                         1.0,
                     );
                 }
@@ -515,8 +555,9 @@ fn fit_transit_bls_impl(
             }
         }
     }
-    let odd_even_binary =
-        secondary_eclipse_binary || best_odd_even.is_some_and(|oe| oe < 0.5 || oe > 2.0);
+    let odd_even_binary = secondary_eclipse_binary
+        || (best_odd_even.is_some_and(|oe| !(0.5..=2.0).contains(&oe))
+            && (best_odd_even_sig >= 3.5 || best_depth >= 0.015));
     let regime = if odd_even_binary || est_radius_earth > 22.0 {
         "eclipsing_binary"
     } else if est_radius_earth < 1.6 {
@@ -592,7 +633,7 @@ fn verify_periodic_cycles(
     p: f64,
     dur: f64,
     f_out: f64,
-) -> (usize, Option<f64>) {
+) -> (usize, Option<f64>, f64) {
     let mut last_cycle = i64::MIN;
     let mut distinct_cycles = 0usize;
     let mut w_even = 0.0f64;
@@ -619,20 +660,21 @@ fn verify_periodic_cycles(
         }
     }
 
-    let odd_even = if w_even > 0.0 && w_odd > 0.0 {
+    let (odd_even, odd_even_sig) = if w_even > 0.0 && w_odd > 0.0 {
         let de = (wd_even / w_even).abs();
         let do_ = (wd_odd / w_odd).abs();
         let hi = de.max(do_);
+        let sig_diff = (de - do_).abs() * f_out / ((1.0 / w_even) + (1.0 / w_odd)).sqrt();
         if hi > 1e-5 {
-            Some(de.min(do_) / hi)
+            (Some(de.min(do_) / hi), sig_diff)
         } else {
-            None
+            (None, 0.0)
         }
     } else {
-        None
+        (None, 0.0)
     };
 
-    (distinct_cycles, odd_even)
+    (distinct_cycles, odd_even, odd_even_sig)
 }
 
 /// Deterministic median Chen & Kipping (2017) mass-radius scaling (exploratory only).
