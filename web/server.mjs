@@ -153,6 +153,8 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const novelty = String(regEntry?.noveltyStatus || '');
   const vsxName = regEntry?.vsx?.name || null;
   const gaiaId = regEntry?.gaiaDr3?.sourceId || null;
+  const confirmedPlanet = regEntry?.confirmedExoplanet || regEntry?.nasaExoplanet || null;
+  const confirmedPlanetName = confirmedPlanet?.name || null;
   const amp = Number(pkt.amplitudeMag || 0);
   const transit = pkt.planetAnalysis?.transit || null;
   const micro = pkt.planetAnalysis?.microlensing || null;
@@ -160,45 +162,67 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   // Honest catalog status (never overclaim!)
   let catalogLabel = 'No catalog match yet';
   let catalogDetail = 'No existing catalog match was found at this position yet.';
-  if (vsxName) {
-    catalogLabel = 'Known variable star';
-    catalogDetail = `Previously recorded as ${vsxName}.`;
+  if (confirmedPlanetName) {
+    catalogLabel = `Confirmed exoplanet (${confirmedPlanetName})`;
+    catalogDetail = `Independently re-detected previously confirmed exoplanet ${confirmedPlanetName} in our Roman data.`;
+  } else if (vsxName) {
+    catalogLabel = `Known system (${vsxName})`;
+    catalogDetail = `Independently re-detected previously cataloged system ${vsxName}.`;
   } else if (gaiaId) {
-    catalogLabel = 'Known star';
-    catalogDetail = `Matched in the Gaia star map (ID ${gaiaId}).`;
+    catalogLabel = `Gaia DR3 ${gaiaId}`;
+    catalogDetail = `Cross-matched to Gaia DR3 source ${gaiaId} (not in VSX variable catalog).`;
   }
 
-  // Honest signal interpretation
-  let signalBadge = 'Interesting starlight change';
+  // Strict honest detection tier (OUR data only — never overclaim!)
+  let detectionTier = 'candidate'; // 'confirmed_planet' | 'known_system_redetected' | 'candidate'
+  let signalBadge = 'Candidate signal (unconfirmed)';
   let headline = 'A distant star changed brightness.';
-  let summary = 'Its brightness shifted across Roman’s pictures, making it worth a closer look.';
+  let summary = 'Measured across our Roman F146 exposures. Follow-up observations are required to determine the cause.';
   let kind = 'variable';
 
-  if (cls === 'microlensing_candidate' || (micro && micro.aMax >= 1.15 && pkt.maxSpikeSigma >= 6)) {
-    signalBadge = 'Possible planet signal';
+  if (confirmedPlanetName) {
+    detectionTier = 'confirmed_planet';
+    signalBadge = 'Confirmed planet re-detected · WIN';
+    headline = `Independently re-detected ${confirmedPlanetName}`;
+    summary = `Our Roman multi-epoch pipeline independently recovered the previously confirmed exoplanet ${confirmedPlanetName}.`;
+    kind = transit ? 'transit' : 'microlensing';
+  } else if (cls === 'microlensing_candidate' || (micro && micro.aMax >= 1.15 && pkt.maxSpikeSigma >= 6)) {
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Lensing candidate (unconfirmed)';
     headline = 'A distant star briefly grew brighter.';
-    summary = 'A passing object may have bent its light toward us like a cosmic magnifying glass.';
+    summary = 'Measured brightening in our Roman F146 exposures. Could be gravitational microlensing or stellar variability — unconfirmed.';
     kind = 'microlensing';
   } else if (cls === 'transit_candidate' || (transit && transit.regime === 'planet_candidate')) {
-    signalBadge = 'Possible planet signal';
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Transit candidate (unconfirmed)';
     headline = 'A distant star briefly grew dimmer.';
-    summary = 'Something passing in front of this star may have blocked a tiny sliver of its light.';
+    summary = 'Measured brightness dip in our Roman F146 exposures. Additional transits are required to confirm a planet.';
     kind = 'transit';
   } else if (cls === 'eclipsing_binary') {
-    signalBadge = vsxName ? 'Known variable star' : 'Possible twin-star eclipse';
-    headline = 'A star dipped sharply and came right back.';
-    summary = 'This looks like two stars circling each other, briefly blocking each other’s light.';
+    signalBadge = vsxName ? 'Known eclipsing binary (re-detected)' : 'Eclipsing candidate (unconfirmed)';
+    headline = vsxName
+      ? `Re-detected known eclipsing binary ${vsxName}`
+      : 'A star dipped sharply and returned to baseline.';
+    summary = vsxName
+      ? `Our Roman F146 pipeline independently re-detected the known eclipsing system ${vsxName}.`
+      : 'Consistent with two stars eclipsing each other — unconfirmed candidate.';
     kind = 'eclipse';
   } else if (pkt.maxSpikeSigma > pkt.maxDipSigma) {
-    signalBadge = 'Brief brightening';
-    headline = 'A distant star brightened during the watch.';
-    summary = 'Its starlight rose above normal levels across several consecutive telescope pictures.';
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Brightening candidate (unconfirmed)';
+    headline = 'A distant star brightened across exposures.';
+    summary = 'Measured flux increase above baseline across consecutive Roman exposures — cause unconfirmed.';
     kind = 'brightening';
   } else if (amp > 0.15) {
-    signalBadge = vsxName ? 'Known variable star' : 'Changing starlight';
-    headline = 'This star gently pulses in brightness.';
-    summary = 'Some stars naturally breathe brighter and dimmer over hours or days.';
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Variable candidate (unconfirmed)';
+    headline = vsxName
+      ? `Re-detected known variable ${vsxName}`
+      : 'This star varied in brightness across exposures.';
+    summary = vsxName
+      ? `Our Roman F146 pipeline independently re-detected the cataloged variable ${vsxName}.`
+      : 'Measured brightness variation in our Roman exposures — cause unconfirmed.';
     kind = 'pulsing';
+  }
+
+  if (!confirmedPlanetName && vsxName) {
+    detectionTier = 'known_system_redetected';
   }
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
@@ -239,8 +263,9 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const hasNativeCutout = archiveName === 'gbtds_f1_wfi01' && fs.existsSync(ROMAN_IMAGE_DB_DIR);
 
   const candidateId = regEntry?.candidateId || `Star #${pkt.starId}`;
-  const friendlyName = vsxName ? `${vsxName}` : candidateId;
+  const friendlyName = confirmedPlanetName || vsxName || candidateId;
   const priority =
+    (confirmedPlanetName ? 300 : 0) +
     (kind === 'microlensing' ? 100 : kind === 'transit' ? 90 : kind === 'brightening' ? 60 : 30) +
     (novelty === 'NOVEL_CANDIDATE' ? 20 : 0) +
     (hasNativeCutout ? 18 : 0) +
@@ -283,6 +308,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     hasNativeCutout,
     candidateId,
     friendlyName,
+    detectionTier,
     signalBadge,
     catalogLabel,
     catalogDetail,
@@ -301,6 +327,10 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       : 0,
     raDeg: Number(pkt.raDeg || 0),
     decDeg: Number(pkt.decDeg || 0),
+    medianAbMag: Number.isFinite(Number(pkt.medianAbMag)) ? Math.round(Number(pkt.medianAbMag) * 100) / 100 : null,
+    gaiaId: gaiaId ? String(gaiaId) : null,
+    vsxName: vsxName || null,
+    confirmedPlanet: confirmedPlanet || null,
     lightCurve,
     stampSize,
     stamp,
@@ -334,11 +364,17 @@ function loadRegionCandidates(region) {
     }
   }
   items.sort((a, b) => b.priority - a.priority);
+  const confirmedPlanetCount = items.filter((i) => i.detectionTier === 'confirmed_planet').length;
+  const knownRedetectedCount = items.filter((i) => i.detectionTier === 'known_system_redetected').length;
+  const candidateCount = items.filter((i) => i.detectionTier === 'candidate').length;
   return {
     regionId: region.id,
     regionName: region.name,
     totalStarsChecked,
     totalSignals: items.length,
+    confirmedPlanetCount,
+    knownRedetectedCount,
+    candidateCount,
     candidates: items.slice(0, 18),
   };
 }
@@ -737,21 +773,16 @@ const server = http.createServer((req, res) => {
     const gy = Number(parsed.searchParams.get('gy'));
     const u = Number.isFinite(gx) ? (gx + 0.5) / 20 : 0.5;
     const v = Number.isFinite(gy) ? (gy + 0.5) / 22 : 0.78;
-    // Honest regional footprint check: Heart of the Milky Way (Galactic Bulge) spans the golden core (u in [0.35, 0.68], v in [0.64, 0.92])
+    // Strictly report ONLY our own downloaded Roman multi-epoch archives!
     const inBulgeRegion = u >= 0.35 && u <= 0.68 && v >= 0.64 && v <= 0.92;
-    const worlds = safeReadJson(KNOWN_EXOPLANETS_PATH) || [];
-    const nearbyWorlds = worlds
-      .map((w) => ({ world: w, dist: Math.hypot(w.u - u, w.v - v) }))
-      .filter((x) => x.dist <= 0.14)
-      .sort((a, b) => a.dist - b.dist)
-      .map((x) => x.world);
+    const bulgeInfo = getRegionInfo(PLANET_REGIONS[0]);
+    const lmcInfo = getRegionInfo(PLANET_REGIONS[1]);
 
     sendJson(res, 200, {
-      coverage: inBulgeRegion ? 'regional' : 'none',
-      regionId: inBulgeRegion ? 'milky-way-heart' : null,
-      regionInfo: inBulgeRegion ? getRegionInfo(PLANET_REGIONS[0]) : null,
-      nearbyWorlds,
-      allWorlds: worlds,
+      coverage: inBulgeRegion && bulgeInfo.available ? 'surveyed' : 'single_epoch_only',
+      regionId: inBulgeRegion && bulgeInfo.available ? 'milky-way-heart' : null,
+      regionInfo: inBulgeRegion && bulgeInfo.available ? bulgeInfo : null,
+      availableRegions: [bulgeInfo, lmcInfo].filter((r) => r.available),
     });
     return;
   }
@@ -874,6 +905,9 @@ const server = http.createServer((req, res) => {
       regionName: analyzed.regionName,
       totalStarsChecked: analyzed.totalStarsChecked,
       totalSignals: analyzed.totalSignals,
+      confirmedPlanetCount: analyzed.confirmedPlanetCount,
+      knownRedetectedCount: analyzed.knownRedetectedCount,
+      candidateCount: analyzed.candidateCount,
       timeSteps,
       queue,
     });

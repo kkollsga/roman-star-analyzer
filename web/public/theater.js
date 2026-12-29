@@ -1,10 +1,10 @@
 /**
- * Planet Scan — 4-Stage Live Research Pipeline
+ * Planet Scan — 4-Stage Real Roman Research Pipeline (Strictly Our Data Only)
  *
- * Stage 1: Live Time-Step Exposure Download Bars (RCI1 image DB & RCTS1 timestamps)
- * Stage 2: 6-Star Simultaneous Live Time-Lapse Video Assembly & Real-Time Discoveries
- * Stage 3: "✦ PLANET DETECTED" Lock-On Highlight
- * Stage 4: Pop-Out Joint Orbit + Planet Size Scale + Assembled Star Video + Found Data
+ * Stage 1: Real Roman F146 Time-Step Exposure Stack (RCI1 image DB & RCTS1 timestamps)
+ * Stage 2: 6-Bay Isolated Single-Star Video Assembly & Live Candidate Triage
+ * Stage 3: Strict Three-Tier Spotlight (Confirmed Planet Win / Known System Re-Detected / Unconfirmed Candidate)
+ * Stage 4: Pop-Out Research Card with Isolated Star Video, Real Roman Light Curve, & Verified Telemetry
  */
 
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -114,6 +114,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const popoutLcSvg = document.getElementById('popout-lc-svg');
   const popoutSizeCompare = document.getElementById('popout-size-compare');
   const popoutFacts = document.getElementById('popout-facts');
+  const popoutSizeLabel = document.getElementById('popout-size-label');
+  const popoutOrbitCaption = document.getElementById('popout-orbit-caption');
   const popoutContinueBtn = document.getElementById('popout-continue-btn');
   const popoutInspectBtn = document.getElementById('popout-inspect-btn');
 
@@ -147,6 +149,10 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     recentLog: [],
     statsAnalyzed: 0,
     statsQuiet: 0,
+    statsRejected: 0,
+    statsCandidates: 0,
+    statsKnownRedetected: 0,
+    statsConfirmedWins: 0,
     statsFlagged: 0,
     statsTotalDisplay: 20000,
     focusedBayItem: null,
@@ -212,18 +218,111 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       startLoop();
     });
 
-    // Fetch coverage + real Roman time-step stream immediately in parallel!
-    const [covResp, streamResp] = await Promise.all([
-      fetch(`/api/planets/coverage?gx=${cell.gx}&gy=${cell.gy}`).catch(() => null),
-      fetch('/api/planets/star-stream?sector=milky-way-heart').catch(() => null),
-    ]);
+    // Fetch strict coverage for OUR real downloaded Roman multi-epoch archives only!
+    const covResp = await fetch(`/api/planets/coverage?gx=${cell.gx}&gy=${cell.gy}`).catch(() => null);
     if (!t.open) return;
+    t.coverage = covResp && covResp.ok ? await covResp.json() : { coverage: 'single_epoch_only', availableRegions: [] };
 
-    t.coverage = covResp && covResp.ok ? await covResp.json() : { coverage: 'none', nearbyWorlds: [], allWorlds: [] };
-    t.streamData = streamResp && streamResp.ok ? await streamResp.json() : { timeSteps: [], queue: [], totalStarsChecked: 20000 };
-    t.activeRegionId = t.coverage.regionId || 'milky-way-heart';
+    if (t.coverage.coverage === 'surveyed' && t.coverage.regionId) {
+      await loadAndStartRomanScan(t.coverage.regionId);
+    } else {
+      // Strictly honest: this tile only has 1 panorama epoch on disk — 0 planet detections!
+      enterSingleEpochHonestView(cell);
+    }
+  }
 
+  async function loadAndStartRomanScan(regionId) {
+    t.activeRegionId = regionId;
+    const streamResp = await fetch(`/api/planets/star-stream?sector=${encodeURIComponent(regionId)}`).catch(() => null);
+    if (!t.open) return;
+    t.streamData = streamResp && streamResp.ok
+      ? await streamResp.json()
+      : { timeSteps: [], queue: [], totalStarsChecked: 0 };
     startStage1Downloads();
+  }
+
+  function enterSingleEpochHonestView(cell) {
+    stopAllAsync();
+    t.mode = 'noTimeSeries';
+    t.discoveries = [];
+    t.recentLog = [];
+    t.statsAnalyzed = Number(cell.stars || 0);
+    t.statsQuiet = 0;
+    t.statsFlagged = 0;
+    t.statsConfirmedWins = 0;
+
+    const patchTitle = t.contextLabel || `Sky Tile (${cell.gx + 1}, ${cell.gy + 1})`;
+    kickerEl.textContent = `${patchTitle.toUpperCase()} · SINGLE-EPOCH TILE ONLY`;
+    headlineEl.textContent = 'No planet detections in this tile';
+    subcopyEl.textContent = `We counted ${Number(cell.stars || 0).toLocaleString()} stars in this single Milky Way snapshot, but we have not downloaded multi-epoch Roman time-series exposures for this patch yet.`;
+    stageDownloadsEl.hidden = true;
+    stageMultistarEl.hidden = true;
+    romanBoxEl.hidden = true;
+    algoFilmBarEl.hidden = true;
+    modeTabsEl.hidden = true;
+    peakCalloutEl.hidden = true;
+    scanLivePill.hidden = true;
+    stageBadgeEl.hidden = false;
+    stageBadgeEl.textContent = '1 epoch on disk · Multi-epoch time steps required for planet search';
+    stageEl.classList.add('photo-focus');
+    timelineEl.hidden = true;
+
+    intuitionEl.innerHTML = `
+      <div class="intuition-cell">
+        <span class="intuition-label">Stars Counted (Our Data)</span>
+        <span class="intuition-val">${Number(cell.stars || 0).toLocaleString()}</span>
+        <span class="intuition-sub">Single-epoch Milky Way scan</span>
+      </div>
+      <div class="intuition-cell">
+        <span class="intuition-label">Planet Candidates</span>
+        <span class="intuition-val">0 detected</span>
+        <span class="intuition-sub">Needs ≥ 2 time-step exposures</span>
+      </div>
+      <div class="intuition-cell">
+        <span class="intuition-label">Confirmed Wins</span>
+        <span class="intuition-val">0</span>
+        <span class="intuition-sub">No multi-epoch archive for this tile</span>
+      </div>
+    `;
+
+    panelTitleEl.textContent = patchTitle;
+    panelBodyEl.innerHTML = '';
+
+    const pill = document.createElement('span');
+    pill.className = 'coverage-pill known';
+    pill.textContent = '1 image epoch on disk · 0 detections';
+    panelBodyEl.appendChild(pill);
+
+    const msg = document.createElement('p');
+    msg.className = 'sheet-intro';
+    msg.textContent = 'To avoid showing outside catalog data as our own detections, we only report planet candidates where we have analyzed real multi-epoch telescope exposures.';
+    panelBodyEl.appendChild(msg);
+
+    const jump = document.createElement('div');
+    jump.className = 'jump-box';
+    jump.innerHTML = `
+      <strong>Run planet scan on our real multi-epoch Roman archives</strong>
+      <p>We currently have multi-epoch Roman Space Telescope F146 exposures &amp; RCI1 image databases ready for two sky regions:</p>
+      <button type="button" class="btn btn-primary full-width" id="honest-bulge-btn">Scan Heart of the Milky Way (16 epochs · 20,000 stars) →</button>
+      <button type="button" class="btn btn-subtle full-width" id="honest-lmc-btn">Scan Large Magellanic Cloud (20 epochs · 10,000 stars) →</button>
+    `;
+    panelBodyEl.appendChild(jump);
+
+    jump.querySelector('#honest-bulge-btn').addEventListener('click', () => {
+      const bulgeCell = getTileByGrid(10, 17);
+      if (bulgeCell) {
+        t.tile = bulgeCell;
+        tileBgImg.src = `/api/tile-image/${bulgeCell.sampleCol}/${bulgeCell.sampleRow}`;
+        animateCameraTo((bulgeCell.gx + 0.5) / GRID_COLS + 0.08, (bulgeCell.gy + 0.5) / GRID_ROWS, 2.2, 760);
+      }
+      t.contextLabel = 'The heart of the Milky Way';
+      loadAndStartRomanScan('milky-way-heart');
+    });
+
+    jump.querySelector('#honest-lmc-btn').addEventListener('click', () => {
+      t.contextLabel = 'Large Magellanic Cloud';
+      loadAndStartRomanScan('lmc');
+    });
   }
 
   function close() {
@@ -257,19 +356,22 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.recentLog = [];
     t.statsAnalyzed = 0;
     t.statsQuiet = 0;
+    t.statsRejected = 0;
+    t.statsCandidates = 0;
+    t.statsKnownRedetected = 0;
+    t.statsConfirmedWins = 0;
     t.statsFlagged = 0;
     t.scanComplete = false;
     t.scanPaused = false;
     t.autoPoppedOnce = false;
 
-    const patchTitle = t.contextLabel || 'The heart of the Milky Way';
-    const isRomanPatch = t.coverage?.coverage === 'regional';
+    const patchTitle = t.contextLabel || t.streamData?.regionName || 'The heart of the Milky Way';
+    const steps = (t.streamData?.timeSteps || []).slice(0, 16);
+    const maxHours = steps.length ? steps[steps.length - 1].hours : 0;
 
-    kickerEl.textContent = `${patchTitle.toUpperCase()} · STAGE 1 OF 3`;
-    headlineEl.textContent = 'Downloading time-step exposures';
-    subcopyEl.textContent = isRomanPatch
-      ? 'Loading 16 aligned Roman F146 exposures from the RCI1 image database & RCTS1 time-series archive.'
-      : 'Syncing patch star catalog with the separate RCI1 multi-epoch Roman image database to assemble star time-lapse frames.';
+    kickerEl.textContent = `${patchTitle.toUpperCase()} · STAGE 1 OF 3 · OUR ROMAN ARCHIVE`;
+    headlineEl.textContent = 'Loading Roman time-step exposures';
+    subcopyEl.textContent = `Staging ${steps.length} aligned Roman Space Telescope F146 exposures (${maxHours.toFixed(2)}h baseline) from our RCI1 image database & RCTS1 archive.`;
     stageBadgeEl.hidden = true;
     modeTabsEl.hidden = true;
     romanBoxEl.hidden = true;
@@ -282,20 +384,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     panelTitleEl.textContent = patchTitle;
     timelineYLabel.textContent = 'Exposure Stack Progress';
-    timelineXLabel.textContent = 'T + 0.00h to T + 5.42h';
+    timelineXLabel.textContent = `T + 0.00h to T + ${maxHours.toFixed(2)}h`;
     timelineLegend.innerHTML = '<span><i class="leg-dot"></i>RCI1 image frames ready</span>';
 
-    // Use the ACTUAL real time-step exposures from Roman manifest.json!
-    const steps = (t.streamData?.timeSteps || []).slice(0, 12);
-    if (steps.length === 0) {
-      for (let i = 0; i < 10; i++) {
-        steps.push({ index: i + 1, obsId: `roman_ep_${i + 1}`, hours: +(i * 0.45).toFixed(2), rawMb: 259, filter: 'F146' });
-      }
-    }
     t.timeSteps = steps;
     t.dlProgress = new Array(steps.length).fill(0);
 
-    dlTitleEl.textContent = `Loading ${steps.length} telescope time steps from RCI1 image DB…`;
+    dlTitleEl.textContent = `Loading ${steps.length} Roman F146 time steps from RCI1 image DB…`;
     dlPctEl.textContent = '0%';
     dlOverallFillEl.style.width = '0%';
 
@@ -403,74 +498,19 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     stageMultistarEl.hidden = false;
     stageBadgeEl.hidden = true;
 
-    const patchTitle = t.contextLabel || 'The heart of the Milky Way';
-    const isAlphaPatch = (t.coverage?.nearbyWorlds || []).length > 0 && t.coverage?.coverage !== 'regional';
-    t.statsTotalDisplay = isAlphaPatch
-      ? Number(t.tile?.stars || 105581)
-      : Number(t.streamData?.totalStarsChecked || 20000);
+    const patchTitle = t.contextLabel || t.streamData?.regionName || 'The heart of the Milky Way';
+    t.statsTotalDisplay = Number(t.streamData?.totalStarsChecked || 0);
+    const epochCount = (t.timeSteps || []).length || 16;
 
-    kickerEl.textContent = `${patchTitle.toUpperCase()} · STAGE 2 OF 3`;
-    headlineEl.textContent = 'Assembling star videos & hunting planets';
-    subcopyEl.textContent = 'Building frame-by-frame videos for multiple stars at once from the RCI1 image database and testing every light curve in real time.';
-    timelineYLabel.textContent = 'Live Active Star Light Curve';
-    timelineXLabel.textContent = 'Time step 1 → 16';
-    timelineLegend.innerHTML = '<span><i class="leg-dot"></i>Measured brightness</span><span><i class="leg-line"></i>Planet test curve</span>';
+    kickerEl.textContent = `${patchTitle.toUpperCase()} · STAGE 2 OF 3 · OUR ROMAN DATA ONLY`;
+    headlineEl.textContent = 'Assembling isolated star videos & vetting signals';
+    subcopyEl.textContent = `Inspecting real Roman F146 targets from our ${t.statsTotalDisplay.toLocaleString()}-star archive (${epochCount} time steps) with neighboring stars stripped.`;
+    timelineYLabel.textContent = 'Live Roman Star Light Curve';
+    timelineXLabel.textContent = `Time step 1 → ${epochCount}`;
+    timelineLegend.innerHTML = '<span><i class="leg-dot"></i>Measured Roman F146 flux</span><span><i class="leg-line"></i>Fitted test curve</span>';
 
-    // Assemble unified star-by-star queue:
-    // On Alpha Centauri patch, weave the tile's actual brightest stars + Proxima Centauri b + Roman reference signals!
-    const baseQueue = (t.streamData?.queue || []).map((item) => ({ ...item }));
-    if (isAlphaPatch) {
-      const world = t.coverage.nearbyWorlds[0];
-      const tileStars = (t.tile?.topStars || []).slice(0, 8).map((d, i) => {
-        const hrs = (t.timeSteps || []).map((s) => s.hours);
-        const lc = (hrs.length ? hrs : [0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.4, 2.8, 3.2, 3.6, 4.0, 4.4]).map((h, k) => ({
-          hours: h,
-          relFlux: 1.0 + Math.sin(k * 1.7 + i) * 0.008,
-          modelFlux: 1.0,
-          clean: true,
-        }));
-        return {
-          id: `tile-s-${i + 1}`,
-          starId: 1000 + i,
-          friendlyName: `${patchTitle.split(' ')[0]} #${String(i + 1).padStart(2, '0')}`,
-          streamRole: 'quiet',
-          scatterPct: 0.8,
-          colorHex: STAR_COLORS[d.c] || '#FFF7EA',
-          cropU: clamp01((d.u - t.tile.gx / GRID_COLS) * GRID_COLS),
-          cropV: clamp01((d.v - t.tile.gy / GRID_ROWS) * GRID_ROWS),
-          lightCurve: lc,
-          epochCount: lc.length,
-          spanHours: lc[lc.length - 1].hours,
-        };
-      });
-
-      // Insert confirmed Proxima Centauri b cleanly as the star-video discovery right after the first quiet stars!
-      const worldLc = Array.from({ length: 16 }, (_, k) => {
-        const phase = k / 15;
-        return {
-          hours: +(phase * world.periodDays * 24).toFixed(1),
-          relFlux: 1.0 + Math.sin(phase * Math.PI * 2) * 0.025,
-          modelFlux: 1.0 + Math.sin(phase * Math.PI * 2) * 0.025,
-          clean: true,
-        };
-      });
-      const worldTarget = {
-        id: `world-${world.id}`,
-        starId: 0,
-        friendlyName: world.hostName,
-        streamRole: 'worldMatch',
-        world,
-        colorHex: world.starColor || '#F3AA8E',
-        cropU: 0.42,
-        cropV: 0.52,
-        lightCurve: worldLc,
-        epochCount: 16,
-        spanHours: world.periodDays * 24,
-      };
-      t.scanQueue = [...tileStars.slice(0, 4), worldTarget, ...tileStars.slice(4), ...baseQueue.slice(0, 18)];
-    } else {
-      t.scanQueue = baseQueue;
-    }
+    // Strictly OUR real Roman multi-epoch queue only — zero outside catalog padding!
+    t.scanQueue = (t.streamData?.queue || []).map((item) => ({ ...item }));
 
     t.nextQueueIdx = 0;
     t.bays = [];
@@ -522,9 +562,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     };
     el.addEventListener('click', () => {
       if (!bay.item) return;
-      if (bay.item.streamRole === 'worldMatch') {
-        openPlanetPopout({ kind: 'world', data: bay.item.world, starItem: bay.item });
-      } else if (bay.item.streamRole === 'candidate') {
+      if (bay.item.streamRole === 'candidate') {
         openPlanetPopout({ kind: 'signal', data: bay.item, starItem: bay.item });
       }
     });
@@ -541,7 +579,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     bay.progress = initialProgress;
     bay.holdMs = 0;
     bay.finished = false;
-    bay.el.classList.remove('detected', 'rejected');
+    bay.el.classList.remove('detected', 'win', 'rejected');
     bay.nameEl.textContent = item.friendlyName;
     bay.frameEl.textContent = `Assembling video · 1 / ${item.epochCount || 16}`;
     bay.badgeEl.className = 'ms-bay-badge quiet';
@@ -579,7 +617,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         const loopFrame = Math.floor((bay.holdMs / 160) % totalFrames);
         drawBayStarFrame(bay, item, loopFrame, totalFrames);
 
-        const holdLimit = item.streamRole === 'candidate' || item.streamRole === 'worldMatch' ? 2400 : 700;
+        const holdLimit = item.streamRole === 'candidate' ? 2400 : 700;
         if (bay.holdMs >= holdLimit / t.scanSpeed) {
           if (t.nextQueueIdx < t.scanQueue.length) {
             assignNextStarToBay(bay, 0);
@@ -588,19 +626,21 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       }
     }
 
-    // Update overall scan progress bar
-    const completedTotal = t.statsQuiet + t.statsFlagged;
+    // Update overall scan progress bar (strictly honest counters!)
+    const completedTotal = t.statsQuiet + t.statsRejected + t.statsFlagged;
     const pct = Math.min(100, Math.round((completedTotal / Math.max(1, t.scanQueue.length)) * 100));
     msOverallFillEl.style.width = `${pct}%`;
-    msProgressTextEl.textContent = `${pct}% · ${t.statsAnalyzed.toLocaleString()} stars`;
-    msStatusTextEl.textContent = `Assembling star videos · ${t.statsFlagged} real-time ${t.statsFlagged === 1 ? 'discovery' : 'discoveries'}`;
-    scanLiveLabel.textContent = `Scanning · ${pct}% · ${t.statsFlagged} detected`;
+    msProgressTextEl.textContent = `${pct}% · ${completedTotal} / ${t.scanQueue.length} live (${t.statsTotalDisplay.toLocaleString()} archive)`;
+    msStatusTextEl.textContent = `${t.statsCandidates} candidates · ${t.statsKnownRedetected} re-detected · ${t.statsConfirmedWins} confirmed planets`;
+    scanLiveLabel.textContent = `Scanning · ${pct}% · ${t.statsCandidates} cand · ${t.statsConfirmedWins} wins`;
 
     if (!anyActive || completedTotal >= t.scanQueue.length) {
       t.scanComplete = true;
       msOverallFillEl.style.width = '100%';
-      msProgressTextEl.textContent = `100% · ${t.statsTotalDisplay.toLocaleString()} stars`;
-      headlineEl.textContent = `Scan complete · ${t.statsFlagged} ${t.statsFlagged === 1 ? 'planet signal' : 'signals'} detected`;
+      msProgressTextEl.textContent = `100% · ${t.statsTotalDisplay.toLocaleString()} Roman stars`;
+      headlineEl.textContent = t.statsConfirmedWins > 0
+        ? `Scan complete · ${t.statsConfirmedWins} confirmed planet ${t.statsConfirmedWins === 1 ? 'win' : 'wins'}`
+        : `Scan complete · ${t.statsCandidates} candidates · ${t.statsKnownRedetected} known systems re-detected`;
       syncScanControls();
       renderPanel();
     }
@@ -608,46 +648,59 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function handleBayFinished(bay, item) {
     t.focusedBayItem = item;
-    const completedSoFar = t.statsQuiet + t.statsFlagged + 1;
-    t.statsAnalyzed = Math.min(
-      t.statsTotalDisplay,
-      Math.round((completedSoFar / Math.max(1, t.scanQueue.length)) * t.statsTotalDisplay)
-    );
+    const completedSoFar = t.statsQuiet + t.statsRejected + t.statsFlagged + 1;
+    t.statsAnalyzed = completedSoFar;
 
-    if (item.streamRole === 'worldMatch' && item.world) {
+    if (item.streamRole === 'candidate') {
       t.statsFlagged += 1;
-      bay.el.classList.add('detected');
-      bay.badgeEl.className = 'ms-bay-badge';
-      bay.badgeEl.textContent = `✦ PLANET DETECTED · ${item.world.name}`;
-      const disc = { kind: 'world', data: item.world, starItem: item, priority: 200 };
-      t.discoveries.unshift(disc);
-      t.recentLog.unshift({
-        role: 'finding',
-        name: item.world.name,
-        status: `✦ PLANET DETECTED · ${item.world.sizeCompare}`,
-        pop: disc,
-      });
-      queueSpotlight(disc);
-    } else if (item.streamRole === 'candidate') {
-      t.statsFlagged += 1;
-      bay.el.classList.add('detected');
-      bay.badgeEl.className = 'ms-bay-badge';
+      const tier = item.detectionTier || 'candidate';
       const pctStr = item.isDip ? `−${item.peakPctChange}% dip` : `+${item.peakPctChange || item.amplitudePct}% peak`;
-      bay.badgeEl.textContent = `✦ POSSIBLE PLANET · ${pctStr}`;
       const disc = { kind: 'signal', data: item, starItem: item, priority: item.priority || 100 };
       t.discoveries.unshift(disc);
-      t.recentLog.unshift({
-        role: 'finding',
-        name: item.friendlyName,
-        status: `✦ DETECTED (${pctStr})`,
-        pop: disc,
-      });
-      // Only spotlight the top most interesting candidates during the scan!
-      if (t.spotlightQueue.length + (t.activeSpotlight ? 1 : 0) < 4) {
+
+      if (tier === 'confirmed_planet') {
+        t.statsConfirmedWins += 1;
+        bay.el.classList.add('detected', 'win');
+        bay.badgeEl.className = 'ms-bay-badge win';
+        bay.badgeEl.textContent = `★ CONFIRMED PLANET WIN · ${pctStr}`;
+        t.recentLog.unshift({
+          role: 'win',
+          name: item.friendlyName,
+          status: `★ CONFIRMED PLANET WIN (${pctStr})`,
+          pop: disc,
+        });
         queueSpotlight(disc);
+      } else if (tier === 'known_system_redetected') {
+        t.statsKnownRedetected += 1;
+        bay.el.classList.add('detected', 'win');
+        bay.badgeEl.className = 'ms-bay-badge win';
+        bay.badgeEl.textContent = `✓ KNOWN SYSTEM RE-DETECTED · ${pctStr}`;
+        t.recentLog.unshift({
+          role: 'win',
+          name: item.friendlyName,
+          status: `✓ RE-DETECTED (${pctStr})`,
+          pop: disc,
+        });
+        if (t.spotlightQueue.length + (t.activeSpotlight ? 1 : 0) < 4) {
+          queueSpotlight(disc);
+        }
+      } else {
+        t.statsCandidates += 1;
+        bay.el.classList.add('detected');
+        bay.badgeEl.className = 'ms-bay-badge';
+        bay.badgeEl.textContent = `✦ CANDIDATE (UNCONFIRMED) · ${pctStr}`;
+        t.recentLog.unshift({
+          role: 'finding',
+          name: item.friendlyName,
+          status: `✦ CANDIDATE (${pctStr})`,
+          pop: disc,
+        });
+        if (t.spotlightQueue.length + (t.activeSpotlight ? 1 : 0) < 4) {
+          queueSpotlight(disc);
+        }
       }
     } else if (item.streamRole === 'rejected') {
-      t.statsQuiet += 1;
+      t.statsRejected += 1;
       bay.el.classList.add('rejected');
       bay.badgeEl.className = 'ms-bay-badge rejected';
       bay.badgeEl.textContent = `Rejected · center shifted`;
@@ -710,10 +763,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     c.restore();
 
     // Subtle flux-responsive outer glow strictly from this isolated star
-    const isHit = item?.streamRole === 'candidate' || item?.streamRole === 'worldMatch';
+    const isHit = item?.streamRole === 'candidate';
+    const isWin = isHit && (item?.detectionTier === 'confirmed_planet' || item?.detectionTier === 'known_system_redetected');
     const haloR = Math.max(8, Math.min(s * 0.36, s * (0.20 + (flux - 1.0) * 0.30)));
     const halo = c.createRadialGradient(cx, cy, 1, cx, cy, haloR);
-    halo.addColorStop(0, isHit ? 'rgba(255, 240, 214, 0.42)' : 'rgba(183, 216, 255, 0.26)');
+    halo.addColorStop(0, isWin ? 'rgba(124, 226, 178, 0.44)' : isHit ? 'rgba(255, 240, 214, 0.42)' : 'rgba(183, 216, 255, 0.26)');
     halo.addColorStop(1, 'rgba(6, 8, 13, 0)');
     c.fillStyle = halo;
     c.beginPath();
@@ -722,7 +776,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     // Minimalist frame progress hairline along bottom
     if (showProgressFrac >= 0) {
-      c.fillStyle = isHit ? '#F4D9AC' : '#B7D8FF';
+      c.fillStyle = isWin ? '#7CE2B2' : isHit ? '#F4D9AC' : '#B7D8FF';
       c.fillRect(0, s - 2.5, s * clamp01(showProgressFrac), 2.5);
     }
   }
@@ -751,8 +805,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const y = 30 - ((p.relFlux - minF) / Math.max(0.02, maxF - minF)) * 24;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
-    const isHit = item.streamRole === 'candidate' || item.streamRole === 'worldMatch';
-    const col = isHit ? '#F4D9AC' : item.streamRole === 'rejected' ? '#F3AA8E' : '#B7D8FF';
+    const isHit = item.streamRole === 'candidate';
+    const isWin = isHit && (item.detectionTier === 'confirmed_planet' || item.detectionTier === 'known_system_redetected');
+    const col = isWin ? '#7CE2B2' : isHit ? '#F4D9AC' : item.streamRole === 'rejected' ? '#F3AA8E' : '#B7D8FF';
     const last = coords[coords.length - 1].split(',');
     bay.sparkEl.innerHTML = `
       <polyline fill="none" stroke="${col}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" points="${coords.join(' ')}" />
@@ -778,16 +833,23 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.spotlightPhase = 0;
     msSpotlightEl.hidden = false;
 
-    if (disc.kind === 'world') {
-      spotBadgeEl.textContent = '✦ PLANET DETECTED';
-      spotTitleEl.textContent = disc.data.name;
-      spotMetaEl.textContent = `${disc.data.sizeCompare} · ${disc.data.periodText} joint orbit · ${disc.data.distanceLy}`;
-    } else {
-      const s = disc.data;
-      const pctStr = s.isDip ? `−${s.peakPctChange}% dip` : `+${s.peakPctChange || s.amplitudePct}% brightening`;
-      spotBadgeEl.textContent = '✦ POSSIBLE PLANET DETECTED';
+    const s = disc.data;
+    const tier = s.detectionTier || 'candidate';
+    const pctStr = s.isDip ? `−${s.peakPctChange}% dip` : `+${s.peakPctChange || s.amplitudePct}% brightening`;
+    msSpotlightEl.classList.toggle('win', tier === 'confirmed_planet' || tier === 'known_system_redetected');
+
+    if (tier === 'confirmed_planet') {
+      spotBadgeEl.textContent = '★ CONFIRMED PLANET RE-DETECTED · WIN';
       spotTitleEl.textContent = s.friendlyName;
-      spotMetaEl.textContent = `${pctStr} · ${s.epochCount} Roman time steps · ${s.catalogLabel}`;
+      spotMetaEl.textContent = `${pctStr} · ${s.epochCount} Roman F146 epochs · Independently recovered in our data`;
+    } else if (tier === 'known_system_redetected') {
+      spotBadgeEl.textContent = '✓ KNOWN SYSTEM RE-DETECTED · VERIFICATION WIN';
+      spotTitleEl.textContent = s.friendlyName;
+      spotMetaEl.textContent = `${pctStr} · ${s.epochCount} Roman F146 epochs · ${s.catalogLabel}`;
+    } else {
+      spotBadgeEl.textContent = '✦ CANDIDATE SIGNAL · UNCONFIRMED';
+      spotTitleEl.textContent = s.friendlyName;
+      spotMetaEl.textContent = `${pctStr} · ${s.epochCount} Roman F146 epochs · ${s.catalogLabel}`;
     }
   }
 
@@ -856,33 +918,43 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function renderIntuitionForActiveBay(item) {
     if (!item) return;
-    const isWorld = item.streamRole === 'worldMatch' && item.world;
     const isCand = item.streamRole === 'candidate';
+    const tier = item.detectionTier || 'candidate';
+    const statusLabel = !isCand
+      ? (item.streamRole === 'rejected' ? 'Rejected (impostor)' : 'Quiet baseline star')
+      : tier === 'confirmed_planet'
+        ? '★ Confirmed planet win'
+        : tier === 'known_system_redetected'
+          ? '✓ Known system re-detected'
+          : '✦ Unconfirmed candidate';
+    const statusSub = !isCand
+      ? (item.streamRole === 'rejected' ? 'Sub-pixel center shifted' : `Steady within ±${item.scatterPct || 0.9}%`)
+      : (item.isDip ? `−${item.peakPctChange}% measured dip` : `+${item.peakPctChange || item.amplitudePct}% measured brightening`);
+    const statusColor = isCand
+      ? (tier === 'confirmed_planet' || tier === 'known_system_redetected' ? '#7CE2B2' : 'var(--accent-bright)')
+      : 'var(--primary)';
+
     intuitionEl.innerHTML = `
       <div class="intuition-cell">
-        <span class="intuition-label">Latest Assembled Video</span>
-        <span class="intuition-val">${escapeHtml(isWorld ? item.world.name : item.friendlyName)}</span>
-        <span class="intuition-sub">${item.epochCount || 16} frames assembled from image DB</span>
+        <span class="intuition-label">Latest Isolated Star Video</span>
+        <span class="intuition-val">${escapeHtml(item.friendlyName)}</span>
+        <span class="intuition-sub">${item.epochCount || 16} F146 frames · neighbors stripped</span>
       </div>
       <div class="intuition-cell">
-        <span class="intuition-label">Real-Time Status</span>
-        <span class="intuition-val" style="color:${isWorld || isCand ? 'var(--accent-bright)' : 'var(--primary)'};">${
-          isWorld ? '✦ Planet detected' : isCand ? '✦ Signal detected' : 'Quiet star'
-        }</span>
-        <span class="intuition-sub">${
-          isWorld ? item.world.sizeCompare : isCand ? (item.isDip ? `−${item.peakPctChange}% brightness dip` : `+${item.peakPctChange || item.amplitudePct}% brightening`) : `Flat within ±${item.scatterPct || 0.9}%`
-        }</span>
+        <span class="intuition-label">Pipeline Classification</span>
+        <span class="intuition-val" style="color:${statusColor};">${statusLabel}</span>
+        <span class="intuition-sub">${escapeHtml(statusSub)}</span>
       </div>
       <div class="intuition-cell">
-        <span class="intuition-label">Total Discoveries</span>
-        <span class="intuition-val">${t.statsFlagged} flagged</span>
-        <span class="intuition-sub">${t.statsAnalyzed.toLocaleString()} stars scanned so far</span>
+        <span class="intuition-label">Our Roman Results</span>
+        <span class="intuition-val">${t.statsCandidates} cand · ${t.statsConfirmedWins} wins</span>
+        <span class="intuition-sub">${t.statsKnownRedetected} known systems verified · ${t.statsTotalDisplay.toLocaleString()} archive</span>
       </div>
     `;
   }
 
   // -------------------------------------------------------------------------
-  // STAGE 3 & 4: Pop-Out "Planet Detected" Joint Orbit + Size Scale + Data Card!
+  // STAGE 3 & 4: Pop-Out Research Verification & Candidate Card (Strictly Our Data!)
   // -------------------------------------------------------------------------
   function openPlanetPopout(pop) {
     t.popoutOpen = true;
@@ -890,53 +962,67 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.popoutPhase = 0.08;
     popoutBackdrop.hidden = false;
 
-    const isWorld = pop.kind === 'world';
     const d = pop.data;
+    const tier = d.detectionTier || 'candidate';
+    const isWin = tier === 'confirmed_planet' || tier === 'known_system_redetected';
+    popoutBadge.classList.toggle('win', isWin);
 
-    if (isWorld) {
-      popoutBadge.textContent = '✦ PLANET DETECTED';
-      popoutName.textContent = d.name;
-      popoutSub.textContent = `Joint orbit around ${d.hostName} · ${d.tagline}`;
-      popoutHonestTag.textContent = `Confirmed exoplanet (${d.discoveryYear})`;
+    const dir = d.isDip ? 'dimmer' : 'brighter';
+    const raStr = Number.isFinite(d.raDeg) && d.raDeg !== 0 ? d.raDeg.toFixed(5) + '°' : '—';
+    const decStr = Number.isFinite(d.decDeg) && d.decDeg !== 0 ? d.decDeg.toFixed(5) + '°' : '—';
+    const magStr = d.medianAbMag ? `AB ${d.medianAbMag}` : 'Measured F146';
 
-      // Visual Planet Size Scale: Earth vs This Planet vs Jupiter!
-      renderSizeComparison(d.name, d.radiusEarth, d.sizeCompare, false);
-
-      // What data we found
-      popoutFacts.innerHTML = `
-        <div class="fact-row"><span class="label">Host star</span><span class="value">${escapeHtml(d.hostName)}</span></div>
-        <div class="fact-row"><span class="label">Orbital period</span><span class="value">${escapeHtml(d.periodText)} (${escapeHtml(d.orbitalAu)})</span></div>
-        <div class="fact-row"><span class="label">Estimated mass</span><span class="value">${escapeHtml(d.massText)}</span></div>
-        <div class="fact-row"><span class="label">Detection method</span><span class="value">${escapeHtml(d.method)}</span></div>
-        <div class="fact-row"><span class="label">Distance from Earth</span><span class="value">${escapeHtml(d.distanceLy)}</span></div>
-      `;
-    } else {
-      // Real Roman Space Telescope candidate signal!
-      const isLens = d.kind === 'microlensing' || d.kind === 'brightening';
-      popoutBadge.textContent = '✦ POSSIBLE PLANET SIGNAL DETECTED';
+    if (tier === 'confirmed_planet' && d.confirmedPlanet) {
+      const cp = d.confirmedPlanet;
+      popoutBadge.textContent = '★ CONFIRMED PLANET RE-DETECTED · WIN';
       popoutName.textContent = d.friendlyName;
       popoutSub.textContent = d.headline;
-      popoutHonestTag.textContent = d.isKnownVariable ? 'Known variable · Roman F146' : 'Candidate · Needs follow-up';
-
-      // Honest size scale (Earth vs Candidate estimate vs Jupiter)
-      const estRe = d.kind === 'transit' ? 3.2 : d.kind === 'eclipse' ? 14.0 : 2.6;
-      const estLabel = isLens
-        ? 'Unconfirmed mass (gravity lens)'
-        : d.kind === 'eclipse'
-          ? 'Stellar-sized companion'
-          : 'Estimated sub-Neptune scale';
-      renderSizeComparison('Candidate', estRe, estLabel, true);
-
-      const dir = d.isDip ? 'dimmer' : 'brighter';
-      popoutFacts.innerHTML = `
-        <div class="fact-row"><span class="label">Signal measured</span><span class="value">${d.peakPctChange || d.amplitudePct}% ${dir}</span></div>
-        <div class="fact-row"><span class="label">Roman frames</span><span class="value">${d.epochCount} time steps · ${d.spanHours}h span</span></div>
-        <div class="fact-row"><span class="label">Center stability</span><span class="value">${d.algoMetrics?.centroidShiftPx ?? 0.16} px shift (steady)</span></div>
-        <div class="fact-row"><span class="label">Catalog match</span><span class="value">${escapeHtml(d.catalogLabel)}</span></div>
+      popoutHonestTag.textContent = 'Confirmed real discovery · Re-detected';
+      if (popoutOrbitCaption) popoutOrbitCaption.textContent = 'Joint orbit around shared center of mass';
+      if (popoutSizeLabel) popoutSizeLabel.textContent = 'Confirmed planet size';
+      renderSizeComparison(d.friendlyName, Number(cp.radiusEarth || 1.2), cp.sizeCompare || 'Confirmed radius', false);
+    } else if (tier === 'known_system_redetected') {
+      popoutBadge.textContent = '✓ KNOWN SYSTEM RE-DETECTED · VERIFICATION WIN';
+      popoutName.textContent = d.friendlyName;
+      popoutSub.textContent = d.headline;
+      popoutHonestTag.textContent = 'Real cataloged system · Re-detected in Roman';
+      if (popoutOrbitCaption) popoutOrbitCaption.textContent = 'Model illustration · Eclipsing / variable system';
+      if (popoutSizeLabel) popoutSizeLabel.textContent = 'Verification status (not a planet)';
+      popoutSizeCompare.innerHTML = `
+        <div class="popout-honest-box win">
+          <strong>Pipeline Verification Win</strong>
+          <p>Our Roman F146 detector independently recovered <b>${escapeHtml(d.vsxName || d.friendlyName)}</b> without using prior catalogs. This validates sensitivity on real astrophysical signals — not a planet detection.</p>
+        </div>
       `;
-      if (d.hasNativeCutout) prefetchCutout(d);
+    } else {
+      popoutBadge.textContent = '✦ CANDIDATE SIGNAL · UNCONFIRMED';
+      popoutName.textContent = d.friendlyName;
+      popoutSub.textContent = d.headline;
+      popoutHonestTag.textContent = 'Unconfirmed candidate · Needs follow-up';
+      if (popoutOrbitCaption) popoutOrbitCaption.textContent = 'Hypothesis model · Unconfirmed candidate';
+      if (popoutSizeLabel) popoutSizeLabel.textContent = 'Planet size / mass status';
+      popoutSizeCompare.innerHTML = `
+        <div class="popout-honest-box">
+          <strong>Unconfirmed — No Planet Size Claimed</strong>
+          <p>A ${d.peakPctChange || d.amplitudePct}% ${dir} excursion was measured in ${d.epochCount} Roman F146 exposures (${d.spanHours}h). Additional epochs or radial-velocity follow-up are required before claiming a planet or estimating its radius.</p>
+        </div>
+      `;
     }
 
+    const fitMetric = d.kind === 'microlensing' || d.kind === 'brightening'
+      ? `A_max ${d.algoMetrics?.lensAMax ?? '—'} (Δχ² ${d.algoMetrics?.lensDeltaChi2 ?? '—'})`
+      : `BLS SNR ${d.algoMetrics?.blsSnr ?? '—'} (depth ${d.algoMetrics?.blsDepthPct ?? '—'}%)`;
+
+    popoutFacts.innerHTML = `
+      <div class="fact-row"><span class="label">Measured Roman flux</span><span class="value">${d.peakPctChange || d.amplitudePct}% ${dir} (${magStr})</span></div>
+      <div class="fact-row"><span class="label">Coordinates (ICRS)</span><span class="value">${raStr}, ${decStr}</span></div>
+      <div class="fact-row"><span class="label">Roman F146 coverage</span><span class="value">${d.epochCount} epochs · ${d.spanHours}h · ${escapeHtml(d.archiveName)}</span></div>
+      <div class="fact-row"><span class="label">Astrometric vetting</span><span class="value">${d.algoMetrics?.centroidShiftPx ?? '—'} px shift (${escapeHtml(d.algoMetrics?.vettingStatus || 'PASS')})</span></div>
+      <div class="fact-row"><span class="label">Model fit</span><span class="value">${escapeHtml(fitMetric)}</span></div>
+      <div class="fact-row"><span class="label">Catalog cross-match</span><span class="value">${escapeHtml(d.catalogLabel)}</span></div>
+    `;
+
+    if (d.hasNativeCutout) prefetchCutout(d);
     drawPopoutLightCurve(pop.starItem?.lightCurve || []);
     syncScanControls();
   }
@@ -1207,7 +1293,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   function renderPanel() {
     panelBodyEl.innerHTML = '';
 
-    const completed = t.statsQuiet + t.statsFlagged;
+    const completed = t.statsQuiet + t.statsRejected + t.statsFlagged;
     const pct = t.mode === 'downloading'
       ? Math.round(t.dlProgress.reduce((a, b) => a + b, 0) / Math.max(1, t.dlProgress.length))
       : t.scanQueue.length > 0 ? Math.min(100, Math.round((completed / t.scanQueue.length) * 100)) : 0;
@@ -1215,26 +1301,26 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const pill = document.createElement('span');
     pill.className = 'coverage-pill roman';
     pill.textContent = t.mode === 'downloading'
-      ? '↓ Loading RCI1 time-step stack'
+      ? '↓ Loading Roman F146 time-step stack'
       : t.scanComplete
-        ? '✓ Scan complete'
-        : '✦ Live multi-star planet search';
+        ? `✓ Roman archive vetted (${t.statsTotalDisplay.toLocaleString()} stars)`
+        : `✦ Live Roman F146 triage (${t.statsTotalDisplay.toLocaleString()} stars)`;
     panelBodyEl.appendChild(pill);
 
     const statsGrid = document.createElement('div');
     statsGrid.className = 'research-stats-grid';
     statsGrid.innerHTML = `
-      <div class="research-stat-box">
-        <span class="research-stat-val">${t.statsAnalyzed.toLocaleString()}</span>
-        <span class="research-stat-lbl">Stars scanned</span>
-      </div>
-      <div class="research-stat-box">
-        <span class="research-stat-val">${t.statsQuiet}</span>
-        <span class="research-stat-lbl">Quiet</span>
-      </div>
       <div class="research-stat-box accent">
-        <span class="research-stat-val">${t.statsFlagged}</span>
-        <span class="research-stat-lbl">Detected</span>
+        <span class="research-stat-val">${t.statsCandidates}</span>
+        <span class="research-stat-lbl">Candidates</span>
+      </div>
+      <div class="research-stat-box win">
+        <span class="research-stat-val">${t.statsKnownRedetected}</span>
+        <span class="research-stat-lbl">Re-detected</span>
+      </div>
+      <div class="research-stat-box ${t.statsConfirmedWins > 0 ? 'win' : ''}">
+        <span class="research-stat-val">${t.statsConfirmedWins}</span>
+        <span class="research-stat-lbl">Confirmed planets</span>
       </div>
     `;
     panelBodyEl.appendChild(statsGrid);
@@ -1254,36 +1340,33 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       panelBodyEl.appendChild(backScanBtn);
     }
 
-    // Real-Time Discoveries List
+    // Real-Time Roman Signals List (strictly tiered!)
     if (t.discoveries.length > 0) {
       const lbl = document.createElement('div');
       lbl.className = 'signal-group-label';
-      lbl.textContent = `Real-time discoveries (${t.discoveries.length})`;
+      lbl.textContent = `Flagged in our Roman data (${t.discoveries.length})`;
       panelBodyEl.appendChild(lbl);
 
       for (const disc of t.discoveries) {
+        const s = disc.data;
+        const tier = s.detectionTier || 'candidate';
+        const pctStr = s.isDip ? `−${s.peakPctChange}% dip` : `+${s.peakPctChange || s.amplitudePct}% peak`;
         const row = document.createElement('button');
         row.type = 'button';
-        row.className = 'signal-row active';
-        if (disc.kind === 'world') {
-          row.innerHTML = `
-            <div class="signal-row-info">
-              <div class="signal-row-title">✦ ${escapeHtml(disc.data.name)}</div>
-              <div class="signal-row-sub">Planet detected · ${escapeHtml(disc.data.sizeCompare)} · Click for orbit</div>
-            </div>
-            <span style="color:var(--accent-bright); font-size:15px;">›</span>
-          `;
-        } else {
-          const s = disc.data;
-          const pctStr = s.isDip ? `−${s.peakPctChange}% dip` : `+${s.peakPctChange || s.amplitudePct}% peak`;
-          row.innerHTML = `
-            <div class="signal-row-info">
-              <div class="signal-row-title">✦ ${escapeHtml(s.friendlyName)}</div>
-              <div class="signal-row-sub">Possible planet · ${escapeHtml(pctStr)} · Click for orbit</div>
-            </div>
-            ${buildMiniSparklineSvg(s.lightCurve)}
-          `;
-        }
+        row.className = `signal-row active${tier === 'confirmed_planet' || tier === 'known_system_redetected' ? ' win' : ''}`;
+        const icon = tier === 'confirmed_planet' ? '★' : tier === 'known_system_redetected' ? '✓' : '✦';
+        const subPrefix = tier === 'confirmed_planet'
+          ? 'Confirmed planet WIN'
+          : tier === 'known_system_redetected'
+            ? 'Known system re-detected'
+            : 'Candidate (unconfirmed)';
+        row.innerHTML = `
+          <div class="signal-row-info">
+            <div class="signal-row-title">${icon} ${escapeHtml(s.friendlyName)}</div>
+            <div class="signal-row-sub">${subPrefix} · ${escapeHtml(pctStr)}</div>
+          </div>
+          ${buildMiniSparklineSvg(s.lightCurve)}
+        `;
         row.addEventListener('click', () => openPlanetPopout(disc));
         panelBodyEl.appendChild(row);
       }
@@ -1483,8 +1566,14 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const yNorm = mapY(1.0);
       const pathPts = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.hours).toFixed(1)} ${mapY(p.modelFlux ?? p.relFlux).toFixed(1)}`).join(' ');
       const dots = pts.map((p) => `<circle cx="${mapX(p.hours).toFixed(1)}" cy="${mapY(p.relFlux).toFixed(1)}" r="3.4" fill="#FFF0D6" />`).join('');
-      const isHit = active.streamRole === 'candidate' || active.streamRole === 'worldMatch';
-      readoutEl.textContent = `${active.friendlyName} · ${isHit ? '✦ Planet signal flagged' : `Quiet (±${active.scatterPct || 0.9}%)`}`;
+      const isHit = active.streamRole === 'candidate';
+      const tier = active.detectionTier || 'candidate';
+      const hitText = tier === 'confirmed_planet'
+        ? '★ Confirmed planet WIN'
+        : tier === 'known_system_redetected'
+          ? '✓ Known system re-detected'
+          : '✦ Unconfirmed candidate';
+      readoutEl.textContent = `${active.friendlyName} · ${isHit ? hitText : `Quiet (±${active.scatterPct || 0.9}%)`}`;
       timelineSvg.innerHTML = `
         <line x1="${padL}" y1="${yNorm.toFixed(1)}" x2="${W - padR}" y2="${yNorm.toFixed(1)}" stroke="rgba(255,255,255,0.12)" stroke-dasharray="4 4" />
         <text x="${padL - 8}" y="${(yNorm + 4).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="11">Normal</text>

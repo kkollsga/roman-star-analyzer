@@ -346,14 +346,14 @@
             </div>
             <div class="progress-track" style="height:5px;"><div id="ms-overall-fill" class="progress-fill"></div></div>
 
-            <!-- Inline Non-Blocking Spotlight for Top Most Interesting Detections (shares progress bar!) -->
+            <!-- Inline Non-Blocking Spotlight for Top Roman Signals (shares progress bar) -->
             <div id="ms-spotlight" class="ms-spotlight" hidden>
               <canvas id="spot-star-canvas" class="spot-star-canvas" width="56" height="56"></canvas>
               <canvas id="spot-orbit-canvas" class="spot-orbit-canvas" width="128" height="62"></canvas>
               <div class="spot-info">
-                <div id="spot-badge" class="spot-badge">✦ PLANET DETECTED</div>
-                <div id="spot-title" class="spot-title">Proxima Centauri b</div>
-                <div id="spot-meta" class="spot-meta">~1.1× Earth · 11.2d orbit · 4.24 ly</div>
+                <div id="spot-badge" class="spot-badge">✦ CANDIDATE SIGNAL · UNCONFIRMED</div>
+                <div id="spot-title" class="spot-title">Awaiting Roman target</div>
+                <div id="spot-meta" class="spot-meta">Roman Space Telescope F146 multi-epoch photometry</div>
               </div>
               <button id="spot-details-btn" class="btn btn-subtle" type="button" style="height:34px; min-height:34px; padding:0 12px; font-size:12.5px;">Details ›</button>
             </div>
@@ -417,53 +417,53 @@
       </aside>
     </div>
 
-    <!-- Stage 3 & 4: Pop-Out "Planet Detected" Joint Orbit + Size Scale + Found Data Card -->
+    <!-- Stage 3 & 4: Pop-Out Research Verification & Candidate Card -->
     <div id="planet-popout-backdrop" class="popout-backdrop" hidden>
-      <article id="planet-popout" class="popout-card glass" role="dialog" aria-label="Planet detection summary">
+      <article id="planet-popout" class="popout-card glass" role="dialog" aria-label="Roman signal details">
         <div class="popout-top">
-          <span id="popout-badge" class="popout-badge">✦ PLANET DETECTED</span>
-          <button id="popout-close-btn" class="icon-btn" type="button" aria-label="Close discovery card">
+          <span id="popout-badge" class="popout-badge">✦ CANDIDATE SIGNAL · UNCONFIRMED</span>
+          <button id="popout-close-btn" class="icon-btn" type="button" aria-label="Close signal card">
             <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
           </button>
         </div>
 
         <div class="popout-title-row">
           <div>
-            <h2 id="popout-name" class="popout-name">Proxima Centauri b</h2>
-            <p id="popout-sub" class="popout-sub">Joint orbit around its host star</p>
+            <h2 id="popout-name" class="popout-name">Roman F146 Target</h2>
+            <p id="popout-sub" class="popout-sub">Measured multi-epoch Roman Space Telescope signal</p>
           </div>
-          <span id="popout-honest-tag" class="popout-honest-tag">Confirmed exoplanet</span>
+          <span id="popout-honest-tag" class="popout-honest-tag">Unconfirmed candidate</span>
         </div>
 
         <div class="popout-body-grid">
-          <!-- Left: Live Joint Orbit Animation + Assembled Star Video -->
+          <!-- Left: Model Orbit Illustration + Isolated Single-Star Video -->
           <div class="popout-visual-col">
             <div class="popout-orbit-box">
               <canvas id="popout-orbit-canvas" width="420" height="240"></canvas>
               <div class="popout-orbit-caption">
-                <span>Joint orbit around shared center of mass</span>
-                <span id="popout-orbit-timer">Day 0.0</span>
+                <span id="popout-orbit-caption">Hypothesis model · Unconfirmed candidate</span>
+                <span id="popout-orbit-timer">T + 0.0h</span>
               </div>
             </div>
 
             <div class="popout-star-strip">
               <canvas id="popout-star-video" class="popout-star-video" width="76" height="76"></canvas>
               <div class="popout-star-meta">
-                <div id="popout-video-title" class="popout-video-title">Assembled star time-lapse · Frame 1 / 16</div>
+                <div id="popout-video-title" class="popout-video-title">Isolated star video (neighbors stripped) · Frame 1 / 16</div>
                 <svg id="popout-lc-svg" class="popout-lc-svg" viewBox="0 0 280 42" preserveAspectRatio="none"></svg>
               </div>
             </div>
           </div>
 
-          <!-- Right: Planet Size Comparison + What Data We Found -->
+          <!-- Right: Scientific Status + Measured Roman Data -->
           <div class="popout-info-col">
             <div class="popout-section">
-              <div class="popout-section-label">Estimated planet size</div>
+              <div id="popout-size-label" class="popout-section-label">Scientific status</div>
               <div id="popout-size-compare" class="popout-size-compare"></div>
             </div>
 
             <div class="popout-section">
-              <div class="popout-section-label">What data we found</div>
+              <div class="popout-section-label">Measured Roman data</div>
               <div id="popout-facts" class="popout-facts"></div>
             </div>
 

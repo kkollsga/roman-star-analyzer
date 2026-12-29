@@ -1408,6 +1408,11 @@ body.theater-mode #theater-view {
   border-color: rgba(244, 217, 172, 0.32);
 }
 
+.research-stat-box.win {
+  background: rgba(94, 216, 159, 0.12);
+  border-color: rgba(124, 226, 178, 0.36);
+}
+
 .research-stat-val {
   font-size: 18px;
   line-height: 22px;
@@ -1418,6 +1423,10 @@ body.theater-mode #theater-view {
 
 .research-stat-box.accent .research-stat-val {
   color: var(--accent-bright);
+}
+
+.research-stat-box.win .research-stat-val {
+  color: #7CE2B2;
 }
 
 .research-stat-lbl {
@@ -1449,6 +1458,12 @@ body.theater-mode #theater-view {
   background: rgba(244, 217, 172, 0.11);
   border: 1px solid rgba(244, 217, 172, 0.28);
   color: var(--primary);
+}
+
+.log-entry.win {
+  background: rgba(94, 216, 159, 0.13);
+  border: 1px solid rgba(124, 226, 178, 0.36);
+  color: #D9FCEB;
 }
 
 .log-entry.rejected {
@@ -2305,6 +2320,15 @@ body.theater-mode .theater-panel {
   animation: popScaleIn 340ms var(--ease-spring);
 }
 
+.ms-spotlight.win {
+  background: linear-gradient(90deg, rgba(94, 216, 159, 0.18) 0%, rgba(28, 36, 38, 0.82) 100%);
+  border-color: rgba(124, 226, 178, 0.52);
+}
+
+.ms-spotlight.win .spot-badge {
+  color: #7CE2B2;
+}
+
 .ms-spotlight[hidden] {
   display: none;
 }
@@ -2378,6 +2402,22 @@ body.theater-mode .theater-panel {
   border-color: rgba(244, 217, 172, 0.62);
   box-shadow: 0 0 26px rgba(244, 217, 172, 0.16);
   cursor: pointer;
+}
+
+.ms-bay.win {
+  background: rgba(94, 216, 159, 0.13);
+  border-color: rgba(124, 226, 178, 0.58);
+  box-shadow: 0 0 26px rgba(94, 216, 159, 0.16);
+  cursor: pointer;
+}
+
+.ms-bay-badge.win {
+  color: #7CE2B2;
+}
+
+.signal-row.win {
+  border-color: rgba(124, 226, 178, 0.42);
+  background: rgba(94, 216, 159, 0.10);
 }
 
 .ms-bay.rejected {
@@ -2510,6 +2550,35 @@ body.theater-mode .theater-panel {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.popout-badge.win {
+  background: #67DBA4;
+  color: #091710;
+}
+
+.popout-honest-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+}
+
+.popout-honest-box strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-bright);
+}
+
+.popout-honest-box.win strong {
+  color: #7CE2B2;
+}
+
+.popout-honest-box p {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--secondary);
 }
 
 .popout-title-row {
