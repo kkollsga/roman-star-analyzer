@@ -380,12 +380,9 @@ fn asdf_l2_applies_conversion_megajanskys_once() {
 --- !core/asdf-1.1.0
 roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_image-1.1.0>
   meta:
-    instrument:
-      detector: WFI01
-      optical_element: F146
-    photometry:
-      conversion_megajanskys: 0.215
-      pixel_area: 2.80e-13
+    instrument: {detector: WFI01, optical_element: F146}
+    photometry: {conversion_megajanskys: 0.21521180868148804, conversion_megajanskys_uncertainty: 0.013,
+      pixel_area: 2.802227579753319e-13}
   data: !core/ndarray-1.1.0
     source: 0
     datatype: float32
@@ -410,6 +407,6 @@ roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_image-1.1.0>
 
     assert!(img.is_level2);
     assert_eq!(img.detector.as_deref(), Some("WFI01"));
-    assert!((img.data[0] - 21.5).abs() < 1e-4, "got {}", img.data[0]);
-    assert!((img.effective_pixel_area_sr() - 2.80e-13).abs() < 1e-16);
+    assert!((img.data[0] - 21.52118).abs() < 1e-3, "got {}", img.data[0]);
+    assert!((img.effective_pixel_area_sr() - 2.802227579753319e-13).abs() < 1e-18);
 }

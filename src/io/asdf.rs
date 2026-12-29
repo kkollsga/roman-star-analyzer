@@ -796,14 +796,11 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                 }
             }
         }
-        if conversion_megajanskys.is_none() && trimmed.starts_with("conversion_megajanskys:") {
-            conversion_megajanskys = trimmed["conversion_megajanskys:".len()..]
-                .trim()
-                .parse::<f64>()
-                .ok();
+        if conversion_megajanskys.is_none() {
+            conversion_megajanskys = extract_yaml_f64(trimmed, "conversion_megajanskys:");
         }
-        if pixel_area_sr.is_none() && trimmed.starts_with("pixel_area:") {
-            pixel_area_sr = trimmed["pixel_area:".len()..].trim().parse::<f64>().ok();
+        if pixel_area_sr.is_none() {
+            pixel_area_sr = extract_yaml_f64(trimmed, "pixel_area:");
         }
         if detector.is_none() {
             if let Some(idx) = trimmed.find("detector:") {
@@ -914,6 +911,20 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         wcs,
         arrays,
     }
+}
+
+fn extract_yaml_f64(trimmed: &str, key_with_colon: &str) -> Option<f64> {
+    let idx = trimmed.find(key_with_colon)?;
+    // Ensure key boundary (start of line, whitespace, '{', or ',') so partial suffixes don't match.
+    if idx > 0 {
+        let prev = trimmed.as_bytes()[idx - 1];
+        if !matches!(prev, b' ' | b'\t' | b'{' | b',') {
+            return None;
+        }
+    }
+    let after = trimmed[idx + key_with_colon.len()..].trim();
+    let val = after.split([',', '}']).next()?.trim();
+    val.parse::<f64>().ok()
 }
 
 fn parse_f64_pair(s: &str) -> Option<[f64; 2]> {
