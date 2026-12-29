@@ -1,10 +1,10 @@
 use crate::archive::{ApertureChoice, ArchiveStar, RawStarEpoch, RomanArchive};
 use crate::planet::{analyze_light_curve, PlanetAnalysis};
 use crate::registry::{
-    angular_sep_arcsec, classify_host_star, classify_novelty, compute_sky_coords_3d,
-    format_candidate_id, format_sexagesimal_j2000, parse_coordinate_query,
-    query_catalogs_for_coord, resolve_external_id, CandidateRegistry, CandidateRegistryEntry,
-    GaiaMatch, SkyCoords3D, TwoMassMatch, VsxMatch,
+    classify_host_star, classify_novelty, compute_sky_coords_3d, format_candidate_id,
+    format_sexagesimal_j2000, parse_coordinate_query, query_catalogs_for_coord,
+    resolve_external_id, CandidateRegistry, CandidateRegistryEntry, GaiaMatch, SkyCoords3D,
+    TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{ComparisonStarCurve, ProofPacket};
 use serde::{Deserialize, Serialize};
@@ -180,26 +180,19 @@ pub fn lookup_object(
     let matched = resolve_in_archives(&archives, q_trim, cfg)?;
     let arc = RomanArchive::open_existing(&matched.archive_path)?;
     let manifest = arc.load_manifest()?;
-    let catalog = arc.load_catalog()?;
 
-    let star = catalog
-        .iter()
-        .find(|s| s.id == matched.star_id)
-        .or_else(|| catalog.get(matched.star_id))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "Star #{} not found in catalog of {}",
-                    matched.star_id,
-                    matched.archive_path.display()
-                ),
-            )
-        })?;
-    let star_idx = catalog
-        .iter()
-        .position(|s| s.id == star.id)
-        .unwrap_or(star.id);
+    // Fast random-access lookup of the single target star (avoids full-catalog decode on RCC1).
+    let star = arc.find_star_by_id(matched.star_id)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Star #{} not found in catalog of {}",
+                matched.star_id,
+                matched.archive_path.display()
+            ),
+        )
+    })?;
+    let star_idx = star.id;
 
     let ra_deg = star.ra_deg.unwrap_or(0.0);
     let dec_deg = star.dec_deg.unwrap_or(0.0);
@@ -425,8 +418,21 @@ pub fn lookup_object(
         } else {
             "BLEND_WARNING".to_string()
         };
-        let comps =
-            extract_nearby_comparison_stars(&catalog, star, &epoch_records, &zp_r25, sr_per_px);
+        let nearby_pool: Vec<ArchiveStar> =
+            if let (Some(ra), Some(dec)) = (star.ra_deg, star.dec_deg) {
+                arc.cone_search_catalog(ra, dec, 45.0)
+                    .map(|hits| hits.into_iter().map(|(s, _)| s).collect())
+                    .unwrap_or_default()
+            } else {
+                arc.load_catalog().unwrap_or_default()
+            };
+        let comps = extract_nearby_comparison_stars(
+            &nearby_pool,
+            &star,
+            &epoch_records,
+            &zp_r25,
+            sr_per_px,
+        );
         let (s_sz, s_ref, s_min, s_max, s_diff) = extract_stamps_for_star(
             &arc,
             &accepted_epochs,
@@ -628,10 +634,7 @@ fn resolve_in_archives(
             let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
                 continue;
             };
-            let Ok(cat) = arc.load_catalog() else {
-                continue;
-            };
-            if !cat.iter().any(|s| s.id == sid) {
+            if arc.find_star_by_id(sid).ok().flatten().is_none() {
                 continue;
             }
             if fallback.is_none() {
@@ -727,19 +730,11 @@ fn cone_search_archives(
         let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
             continue;
         };
-        let Ok(cat) = arc.load_catalog() else {
+        let Ok(hits) = arc.cone_search_catalog(ra_deg, dec_deg, radius_arcsec) else {
             continue;
         };
-        for s in &cat {
-            let (Some(ra), Some(dec)) = (s.ra_deg, s.dec_deg) else {
-                continue;
-            };
-            // Quick declination filter before great-circle distance.
-            if (dec - dec_deg).abs() * 3600.0 > radius_arcsec + 1.0 {
-                continue;
-            }
-            let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
-            if sep <= radius_arcsec && best.as_ref().is_none_or(|b| sep < b.match_sep_arcsec) {
+        if let Some((s, sep)) = hits.into_iter().next() {
+            if best.as_ref().is_none_or(|b| sep < b.match_sep_arcsec) {
                 best = Some(MatchedTarget {
                     archive_path: arc_dir.clone(),
                     star_id: s.id,
@@ -849,22 +844,23 @@ fn extract_nearby_comparison_stars(
         .iter()
         .enumerate()
         .filter(|(_, s)| s.id != target.id && !s.is_extended && s.ref_flux_r25 > 0.0)
-        .map(|(idx, s)| {
+        .map(|(pos, s)| {
             let d = (s.x_ref - target.x_ref).hypot(s.y_ref - target.y_ref);
-            (idx, d)
+            (pos, d)
         })
         .filter(|&(_, d)| (15.0..=400.0).contains(&d))
         .collect();
     neighbors.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     let mut out = Vec::new();
-    for (idx, dist_px) in neighbors.into_iter().take(40) {
-        let s = &catalog[idx];
+    for (pos, dist_px) in neighbors.into_iter().take(40) {
+        let s = &catalog[pos];
+        let star_idx = s.id;
         let fluxes: Vec<f32> = epoch_records
             .iter()
             .enumerate()
             .map(|(ei, recs)| {
-                recs.get(idx)
+                recs.get(star_idx)
                     .map(|r| r.flux_r25 * zp_r25[ei] as f32)
                     .unwrap_or(0.0)
             })

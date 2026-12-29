@@ -389,9 +389,19 @@ pub fn build_canonical_catalog(
             fs::create_dir_all(parent)?;
         }
     }
-    let json = serde_json::to_vec(&catalog).map_err(io::Error::other)?;
-    let digest = crate::archive::sha256_hex(&json);
-    fs::write(out_path, &json)?;
+    let is_rcc1 = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rcc1"));
+    let out_bytes = if is_rcc1 {
+        let (rcc, _) =
+            crate::catalog::encode_rcc1(&catalog, crate::catalog::RCC1_DEFAULT_BLOCK_STARS)?;
+        rcc
+    } else {
+        serde_json::to_vec(&catalog).map_err(io::Error::other)?
+    };
+    let digest = crate::archive::sha256_hex(&out_bytes);
+    fs::write(out_path, &out_bytes)?;
 
     let stars_with_sky_coords = catalog
         .iter()

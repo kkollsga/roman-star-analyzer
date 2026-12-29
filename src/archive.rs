@@ -1,3 +1,8 @@
+use crate::catalog::{
+    decode_rcc1_bytes, encode_rcc1, CatalogPackReport, RccReader, RCC1_DEFAULT_BLOCK_STARS,
+    RCC1_MAGIC,
+};
+use crate::registry::angular_sep_arcsec;
 use crate::timeseries::Affine2D;
 use lz4_flex::{compress_prepend_size, decompress_size_prepended};
 use serde::{Deserialize, Serialize};
@@ -536,7 +541,22 @@ impl RomanArchive {
         write_atomic(&self.root.join("manifest.json"), &json)
     }
 
+    /// Returns the active catalog file path (`catalog.rcc1` if present, otherwise legacy `catalog.json`).
+    pub fn catalog_path(&self) -> PathBuf {
+        let rcc = self.root.join("catalog.rcc1");
+        if rcc.exists() {
+            rcc
+        } else {
+            self.root.join("catalog.json")
+        }
+    }
+
     pub fn load_catalog(&self) -> io::Result<Vec<ArchiveStar>> {
+        let rcc_path = self.root.join("catalog.rcc1");
+        if rcc_path.exists() {
+            let mut reader = RccReader::open(&rcc_path)?;
+            return reader.load_all();
+        }
         let path = self.root.join("catalog.json");
         let md = fs::metadata(&path)?;
         if md.len() > 256 * 1024 * 1024 {
@@ -550,26 +570,151 @@ impl RomanArchive {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("catalog.json: {e}")))
     }
 
-    /// Saves `catalog.json` atomically and returns its canonical SHA-256 hex digest.
+    /// Saves `catalog.rcc1` (spatially indexed LZ4 binary catalog) atomically and returns its SHA-256 digest.
     pub fn save_catalog(&self, stars: &[ArchiveStar]) -> io::Result<String> {
-        let json = serde_json::to_vec(stars).map_err(io::Error::other)?;
-        let digest = sha256_hex(&json);
-        write_atomic(&self.root.join("catalog.json"), &json)?;
+        let (rcc_bytes, _payload_sha) = encode_rcc1(stars, RCC1_DEFAULT_BLOCK_STARS)?;
+        let digest = sha256_hex(&rcc_bytes);
+        write_atomic(&self.root.join("catalog.rcc1"), &rcc_bytes)?;
+        let legacy = self.root.join("catalog.json");
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
         Ok(digest)
     }
 
-    /// Copies an externally published canonical `catalog.json` into this archive and returns `(stars, digest)`.
+    /// Sub-millisecond spatial cone search using `RCC1` block seeking when available,
+    /// falling back to scanning legacy `catalog.json`.
+    pub fn cone_search_catalog(
+        &self,
+        ra_deg: f64,
+        dec_deg: f64,
+        radius_arcsec: f64,
+    ) -> io::Result<Vec<(ArchiveStar, f64)>> {
+        let rcc_path = self.root.join("catalog.rcc1");
+        if rcc_path.exists() {
+            let mut reader = RccReader::open(&rcc_path)?;
+            let (hits, _blocks) = reader.cone_search(ra_deg, dec_deg, radius_arcsec)?;
+            return Ok(hits);
+        }
+        let cat = self.load_catalog()?;
+        let mut hits = Vec::new();
+        for s in cat {
+            let (Some(ra), Some(dec)) = (s.ra_deg, s.dec_deg) else {
+                continue;
+            };
+            if (dec - dec_deg).abs() * 3600.0 > radius_arcsec + 1.0 {
+                continue;
+            }
+            let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
+            if sep <= radius_arcsec {
+                hits.push((s, sep));
+            }
+        }
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(hits)
+    }
+
+    /// Looks up a single star by `star_id` using `RCC1` ID-range pruning when available.
+    pub fn find_star_by_id(&self, star_id: usize) -> io::Result<Option<ArchiveStar>> {
+        let rcc_path = self.root.join("catalog.rcc1");
+        if rcc_path.exists() {
+            let mut reader = RccReader::open(&rcc_path)?;
+            return reader.find_by_id(star_id);
+        }
+        let cat = self.load_catalog()?;
+        Ok(cat.into_iter().find(|s| s.id == star_id))
+    }
+
+    /// Migrates an existing `catalog.json` archive in-place to spatially indexed `catalog.rcc1`,
+    /// updating `catalogDigest`, `snapshotDigest`, and `archiveBytesTotal` in `manifest.json`.
+    pub fn pack_catalog_to_rcc1(&self, keep_json: bool) -> io::Result<CatalogPackReport> {
+        let json_path = self.root.join("catalog.json");
+        let rcc_path = self.root.join("catalog.rcc1");
+        if !json_path.exists() {
+            if rcc_path.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Archive {} already uses catalog.rcc1", self.root.display()),
+                ));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("No catalog.json found in {}", self.root.display()),
+            ));
+        }
+
+        let json_bytes = fs::read(&json_path)?;
+        let stars: Vec<ArchiveStar> = serde_json::from_slice(&json_bytes).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("catalog.json: {e}"))
+        })?;
+        let (rcc_bytes, payload_sha256) = encode_rcc1(&stars, RCC1_DEFAULT_BLOCK_STARS)?;
+        let catalog_digest = sha256_hex(&rcc_bytes);
+
+        // Verify exact star-count & round-trip integrity before replacing catalog.json.
+        let decoded = decode_rcc1_bytes(&rcc_bytes)?;
+        if decoded.len() != stars.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCC1 round-trip star count mismatch",
+            ));
+        }
+
+        write_atomic(&rcc_path, &rcc_bytes)?;
+        if !keep_json {
+            let _ = fs::remove_file(&json_path);
+        }
+
+        let mut manifest = self.load_manifest()?;
+        manifest.catalog_digest = catalog_digest.clone();
+        self.save_manifest(&mut manifest)?;
+
+        let block_count = if stars.is_empty() {
+            0
+        } else {
+            stars.len().div_ceil(RCC1_DEFAULT_BLOCK_STARS)
+        };
+        let rcc_len = rcc_bytes.len() as u64;
+        let json_len = json_bytes.len() as u64;
+        Ok(CatalogPackReport {
+            input_path: json_path.display().to_string(),
+            output_path: rcc_path.display().to_string(),
+            star_count: stars.len(),
+            block_count,
+            json_bytes: json_len,
+            rcc1_bytes: rcc_len,
+            bytes_per_star: if stars.is_empty() {
+                0.0
+            } else {
+                ((rcc_len as f64 / stars.len() as f64) * 100.0).round() / 100.0
+            },
+            compression_ratio: if rcc_len > 0 {
+                ((json_len as f64 / rcc_len as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            },
+            catalog_digest,
+            payload_sha256,
+        })
+    }
+
+    /// Copies an externally published canonical catalog (`.rcc1` or legacy `.json`) into this archive
+    /// and returns `(stars, digest)`.
     pub fn install_canonical_catalog(
         &self,
         catalog_path: &Path,
     ) -> io::Result<(Vec<ArchiveStar>, String)> {
         let bytes = fs::read(catalog_path)?;
-        let stars: Vec<ArchiveStar> = serde_json::from_slice(&bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid canonical catalog {}: {e}", catalog_path.display()),
-            )
-        })?;
+        let is_rcc1 = bytes.len() >= 4 && &bytes[0..4] == RCC1_MAGIC;
+        let stars: Vec<ArchiveStar> = if is_rcc1 {
+            decode_rcc1_bytes(&bytes)?
+        } else {
+            serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid canonical catalog {}: {e}", catalog_path.display()),
+                )
+            })?
+        };
         if stars.is_empty() || stars.len() > MAX_STARS_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -577,7 +722,13 @@ impl RomanArchive {
             ));
         }
         let digest = sha256_hex(&bytes);
-        write_atomic(&self.root.join("catalog.json"), &bytes)?;
+        if is_rcc1 {
+            write_atomic(&self.root.join("catalog.rcc1"), &bytes)?;
+            let _ = fs::remove_file(self.root.join("catalog.json"));
+        } else {
+            write_atomic(&self.root.join("catalog.json"), &bytes)?;
+            let _ = fs::remove_file(self.root.join("catalog.rcc1"));
+        }
         Ok((stars, digest))
     }
 
@@ -643,39 +794,66 @@ impl RomanArchive {
         let manifest = self.load_manifest()?;
         let mut errors = Vec::new();
 
-        // 1. Verify catalog.json & catalog_digest.
-        let cat_path = self.root.join("catalog.json");
-        let cat_bytes = match fs::read(&cat_path) {
-            Ok(b) => b,
+        // 1. Verify catalog (`catalog.rcc1` or legacy `catalog.json`) & `catalog_digest`.
+        let rcc_path = self.root.join("catalog.rcc1");
+        let json_path = self.root.join("catalog.json");
+        let (cat_path, is_rcc1) = if rcc_path.exists() {
+            (rcc_path, true)
+        } else {
+            (json_path, false)
+        };
+        let actual_cat_digest = match sha256_file(&cat_path) {
+            Ok(d) => d,
             Err(e) => {
-                errors.push(format!("Missing catalog.json: {e}"));
-                Vec::new()
+                errors.push(format!("Missing catalog {}: {e}", cat_path.display()));
+                String::new()
             }
         };
-        let actual_cat_digest = sha256_hex(&cat_bytes);
-        let catalog_digest_ok =
-            manifest.catalog_digest.is_empty() || actual_cat_digest == manifest.catalog_digest;
-        if !catalog_digest_ok {
+        let catalog_digest_ok = !actual_cat_digest.is_empty()
+            && (manifest.catalog_digest.is_empty() || actual_cat_digest == manifest.catalog_digest);
+        if !catalog_digest_ok && !actual_cat_digest.is_empty() {
             errors.push(format!(
                 "catalog_digest mismatch: manifest={} actual={}",
                 manifest.catalog_digest, actual_cat_digest
             ));
         }
 
-        let catalog_len = match serde_json::from_slice::<Vec<ArchiveStar>>(&cat_bytes) {
-            Ok(stars) => {
-                if stars.len() != manifest.master_stars_count {
-                    errors.push(format!(
-                        "catalog length {} != manifest.masterStarsCount {}",
-                        stars.len(),
-                        manifest.master_stars_count
-                    ));
+        let catalog_len = if actual_cat_digest.is_empty() {
+            0
+        } else if is_rcc1 {
+            match RccReader::open(&cat_path).and_then(|mut r| r.verify_integrity()) {
+                Ok(n) => {
+                    if n != manifest.master_stars_count {
+                        errors.push(format!(
+                            "catalog length {n} != manifest.masterStarsCount {}",
+                            manifest.master_stars_count
+                        ));
+                    }
+                    n
                 }
-                stars.len()
+                Err(e) => {
+                    errors.push(format!("Invalid catalog.rcc1: {e}"));
+                    0
+                }
             }
-            Err(e) => {
-                errors.push(format!("Invalid catalog.json: {e}"));
-                0
+        } else {
+            match fs::read(&cat_path).and_then(|b| {
+                serde_json::from_slice::<Vec<ArchiveStar>>(&b).map_err(io::Error::other)
+            }) {
+                Ok(stars) => {
+                    if stars.len() != manifest.master_stars_count {
+                        errors.push(format!(
+                            "catalog length {} != manifest.masterStarsCount {}",
+                            stars.len(),
+                            manifest.master_stars_count
+                        ));
+                    }
+                    stars.len()
+                }
+                Err(e) => {
+                    errors.push(format!("Invalid catalog.json: {e}"));
+                    0
+                }
             }
         };
 
@@ -841,7 +1019,7 @@ impl RomanArchive {
 
     pub fn compute_archive_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for name in ["manifest.json", "catalog.json"] {
+        for name in ["manifest.json", "catalog.rcc1", "catalog.json"] {
             if let Ok(md) = fs::metadata(self.root.join(name)) {
                 total += md.len();
             }
@@ -953,8 +1131,13 @@ pub fn merge_archives(target_dir: &Path, source_dirs: &[PathBuf]) -> io::Result<
             }
         } else {
             // Initialize target archive from the first valid source's canonical catalog & header.
-            let cat_bytes = fs::read(src.root().join("catalog.json"))?;
-            write_atomic(&target.root().join("catalog.json"), &cat_bytes)?;
+            let src_cat = src.catalog_path();
+            let cat_name = src_cat
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("catalog.rcc1");
+            let cat_bytes = fs::read(&src_cat)?;
+            write_atomic(&target.root().join(cat_name), &cat_bytes)?;
             let mut init = sm.clone();
             init.epochs.clear();
             init.raw_bytes_ingested_total = 0;

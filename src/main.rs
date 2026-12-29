@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use roman_star_analyzer::archive::{merge_archives, ApertureChoice, RomanArchive};
+use roman_star_analyzer::catalog::pack_json_catalog_file;
 use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
@@ -152,19 +153,39 @@ enum Commands {
         stars_per_bin: usize,
     },
 
-    /// Build a canonical, SHA-256-fingerprinted `catalog.json` from a reference L2 `.asdf` frame
+    /// Build a canonical, SHA-256-fingerprinted catalog (`.rcc1` binary or `.json`) from a reference L2 `.asdf` frame
     /// so independent contributors can extract mergeable disjoint epoch slices
     CatalogBuild {
         /// Reference Roman L2 `.asdf` URL or local path
         source: String,
 
-        /// Output path for the canonical `catalog.json`
+        /// Output path for the canonical catalog (`.rcc1` for spatial binary, `.json` for legacy JSON)
         #[arg(long)]
         out: PathBuf,
 
         /// Maximum number of stars to include in the canonical catalog
         #[arg(long, default_value_t = 10_000)]
         max_stars: usize,
+    },
+
+    /// Pack a `catalog.json` (either inside an existing archive or a standalone file) into
+    /// a spatially indexed, byte-transposed LZ4 binary `catalog.rcc1` (~10-14x smaller, <1 ms cone search)
+    CatalogPack {
+        /// Existing archive directory containing `catalog.json` to migrate in-place to `catalog.rcc1`
+        #[arg(long)]
+        archive: Option<PathBuf>,
+
+        /// Standalone `catalog.json` file to pack (used with `--out`)
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Output `.rcc1` path (used with `--input`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Keep the original `catalog.json` alongside `catalog.rcc1` when migrating an archive
+        #[arg(long, default_value_t = false)]
+        keep_json: bool,
     },
 
     /// Incrementally stream Roman L2 `.asdf` exposures into a verifiable v2 condensed archive
@@ -703,6 +724,33 @@ fn main() {
                 eprintln!("Catalog build failed: {e}");
                 std::process::exit(1);
             });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+
+        Commands::CatalogPack {
+            archive,
+            input,
+            out,
+            keep_json,
+        } => {
+            let report = if let Some(arc_dir) = archive {
+                let arc = RomanArchive::open_existing(&arc_dir).unwrap_or_else(|e| {
+                    eprintln!("Failed to open archive: {e}");
+                    std::process::exit(1);
+                });
+                arc.pack_catalog_to_rcc1(keep_json).unwrap_or_else(|e| {
+                    eprintln!("Catalog pack failed: {e}");
+                    std::process::exit(1);
+                })
+            } else if let (Some(inp), Some(out_p)) = (input, out) {
+                pack_json_catalog_file(&inp, &out_p).unwrap_or_else(|e| {
+                    eprintln!("Catalog pack failed: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                eprintln!("Specify either `--archive <dir>` or both `--input <catalog.json> --out <catalog.rcc1>`");
+                std::process::exit(1);
+            };
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
 
