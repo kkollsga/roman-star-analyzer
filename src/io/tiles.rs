@@ -14,11 +14,7 @@ pub struct TileCoord {
 
 /// Discovers available JPEG tiles in raster `(row, col)` order, supporting both
 /// sharded (`r000/0_0.jpg`) and flat (`0_0.jpg`) DeepZoom directory layouts.
-pub fn list_available_tiles(
-    dir: &Path,
-    geom: &MosaicGeometry,
-    limit: usize,
-) -> Vec<TileCoord> {
+pub fn list_available_tiles(dir: &Path, geom: &MosaicGeometry, limit: usize) -> Vec<TileCoord> {
     let cols = geom.cols();
     let rows = geom.rows();
     let cap = if limit > 0 {

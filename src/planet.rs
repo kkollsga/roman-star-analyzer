@@ -124,7 +124,8 @@ pub fn analyze_light_curve(
                 )
             }
         }
-        _ => "Stellar variability / baseline scatter (no high-significance planet model fit).".to_string(),
+        _ => "Stellar variability / baseline scatter (no high-significance planet model fit)."
+            .to_string(),
     };
 
     PlanetAnalysis {

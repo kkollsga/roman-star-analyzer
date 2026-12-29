@@ -1,9 +1,13 @@
 [package]
 name = "roman-star-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "High-performance star counting and photometric analysis engine for Nancy Grace Roman Space Telescope mosaics and ASDF science frames"
+description = "High-performance star counting, PSF-subtraction photometry, condensed L2 time-series archiving, and exoplanet transit/microlensing analysis for the Nancy Grace Roman Space Telescope"
 license = "MIT"
+readme = "README.md"
+keywords = ["astronomy", "roman", "exoplanets", "photometry", "asdf"]
+categories = ["science", "command-line-utilities"]
+exclude = ["data/", "out/", ".DS_Store"]
 
 [lib]
 name = "roman_star_analyzer"

@@ -1,6 +1,8 @@
 use roman_star_analyzer::config::{Preset, TileBounds};
 use roman_star_analyzer::detect::peaks::sort_u64_radix_64;
-use roman_star_analyzer::detect::{detect_stars_linear, detect_stars_rgb, LinearDetectConfig, Scratch};
+use roman_star_analyzer::detect::{
+    detect_stars_linear, detect_stars_rgb, LinearDetectConfig, Scratch,
+};
 use roman_star_analyzer::io::asdf::AsdfWcs;
 
 fn paint_gaussian_star_rgb(
@@ -139,7 +141,11 @@ fn detects_subpixel_centroids_and_deblends_faint_companion() {
     };
     let out = detect_stars_linear(&flux, Some(&err), None, None, w, h, cfg);
 
-    assert!(out.stars.len() >= 3, "expected primary + faint companion + isolated star, got {}", out.stars.len());
+    assert!(
+        out.stars.len() >= 3,
+        "expected primary + faint companion + isolated star, got {}",
+        out.stars.len()
+    );
 
     // Verify sub-pixel centroid accuracy on the isolated star (110.4, 90.3).
     let iso = out

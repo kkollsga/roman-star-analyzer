@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod config;
 pub mod detect;
 pub mod io;
@@ -260,8 +261,7 @@ fn decode_tiles_parallel(
                                 let mut rgb = Vec::new();
                                 if let Some((w, h)) = dec.decode_rgb(jpg, &mut rgb) {
                                     rgb.truncate(w * h * 3);
-                                    let bounds =
-                                        TileBounds::from_tile(tc.col, tc.row, w, h, geom);
+                                    let bounds = TileBounds::from_tile(tc.col, tc.row, w, h, geom);
                                     local.push((
                                         start + idx,
                                         DecodedTile {

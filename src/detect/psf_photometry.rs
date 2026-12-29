@@ -104,16 +104,7 @@ pub fn detect_and_measure_linear(
 
     // Step 3: Pass 1 detection on matched-filter smoothed residual with per-pixel `err`.
     let pass1_raw = find_peaks_on_residual(
-        &residual,
-        &valid,
-        err,
-        &cell_rms,
-        w,
-        h,
-        grid_cols,
-        grid_rows,
-        cfg,
-        None,
+        &residual, &valid, err, &cell_rms, w, h, grid_cols, grid_rows, cfg, None,
     );
 
     // Step 4: Build empirical 11x11 Roman PSF from clean, isolated, high-SNR Pass-1 stars.
@@ -140,22 +131,8 @@ pub fn detect_and_measure_linear(
 
     for cand in &pass1_sorted {
         let star = measure_star(
-            &clean,
-            &residual,
-            &valid,
-            err,
-            &cell_bg,
-            &cell_rms,
-            wcs,
-            pixel_sr,
-            &psf_stamp,
-            w,
-            h,
-            grid_cols,
-            grid_rows,
-            cand,
-            1,
-            false,
+            &clean, &residual, &valid, err, &cell_bg, &cell_rms, wcs, pixel_sr, &psf_stamp, w, h,
+            grid_cols, grid_rows, cand, 1, false,
         );
         if do_subtract && star.psf_flux > 0.0 {
             subtract_psf_bilinear(
@@ -295,7 +272,9 @@ pub fn run_completeness_test(
 
         let mut injected_pos = Vec::with_capacity(stars_per_bin);
         for _ in 0..stars_per_bin {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let pick = (rng >> 33) as usize % valid_coords.len();
             let (ix, iy) = valid_coords[pick];
             let sub_dx = ((rng & 0xFF) as f64 / 255.0) - 0.5;
@@ -436,10 +415,7 @@ fn estimate_background_grid(
                 for dx in -1isize..=1 {
                     let ny = gy as isize + dy;
                     let nx = gx as isize + dx;
-                    if ny >= 0
-                        && nx >= 0
-                        && (ny as usize) < grid_rows
-                        && (nx as usize) < grid_cols
+                    if ny >= 0 && nx >= 0 && (ny as usize) < grid_rows && (nx as usize) < grid_cols
                     {
                         let nidx = ny as usize * grid_cols + nx as usize;
                         if cell_rms[nidx].is_finite() {
@@ -740,8 +716,8 @@ fn gaussian_psf(sigma: f32) -> [f32; PSF_SIZE * PSF_SIZE] {
         for dx in -(PSF_HALF as isize)..=(PSF_HALF as isize) {
             let r2 = (dx * dx + dy * dy) as f32;
             let v = (-r2 * inv2s2).exp();
-            stamp[(dy + PSF_HALF as isize) as usize * PSF_SIZE + (dx + PSF_HALF as isize) as usize] =
-                v;
+            stamp[(dy + PSF_HALF as isize) as usize * PSF_SIZE
+                + (dx + PSF_HALF as isize) as usize] = v;
             sum += v;
         }
     }
@@ -824,8 +800,18 @@ fn measure_star(
             }
         }
     }
-    let x_sub = px as f64 + if sum_w > 0.0 { (sum_dx / sum_w).clamp(-0.5, 0.5) } else { 0.0 };
-    let y_sub = py as f64 + if sum_w > 0.0 { (sum_dy / sum_w).clamp(-0.5, 0.5) } else { 0.0 };
+    let x_sub = px as f64
+        + if sum_w > 0.0 {
+            (sum_dx / sum_w).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+    let y_sub = py as f64
+        + if sum_w > 0.0 {
+            (sum_dy / sum_w).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
 
     // 2. Local background from bilinear grid + refined local annulus (r in [5, 7]).
     let base_bg = sample_bilinear_grid(cell_bg, grid_cols, grid_rows, px, py);
@@ -874,7 +860,11 @@ fn measure_star(
         }
     }
 
-    let psf_flux = if den > 0.0 { (num / den) as f32 } else { ap_flux as f32 };
+    let psf_flux = if den > 0.0 {
+        (num / den) as f32
+    } else {
+        ap_flux as f32
+    };
     let flux_err = if den > 0.0 {
         (1.0 / den).sqrt() as f32
     } else {
@@ -940,7 +930,11 @@ fn measure_star(
     let fwhm_px = (2.0 * hwhm).clamp(1.0, 10.0);
 
     // Calibrated AB magnitude from PSF flux (fallback to aperture flux).
-    let best_flux = if psf_flux > 0.0 { psf_flux as f64 } else { ap_flux };
+    let best_flux = if psf_flux > 0.0 {
+        psf_flux as f64
+    } else {
+        ap_flux
+    };
     let ab_mag = if best_flux > 0.0 {
         let flux_jy = best_flux * 1e6 * pixel_sr;
         if flux_jy > 0.0 {

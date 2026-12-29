@@ -588,7 +588,9 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
 
 fn parse_f64_pair(s: &str) -> Option<[f64; 2]> {
     let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut vals = inner.split(',').filter_map(|v| v.trim().parse::<f64>().ok());
+    let mut vals = inner
+        .split(',')
+        .filter_map(|v| v.trim().parse::<f64>().ok());
     Some([vals.next()?, vals.next()?])
 }
 

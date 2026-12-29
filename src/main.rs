@@ -1,12 +1,13 @@
 use clap::{Parser, Subcommand};
+use roman_star_analyzer::archive::{ApertureChoice, RomanArchive};
 use roman_star_analyzer::config::Preset;
-use roman_star_analyzer::detect::{
-    detect_stars_linear, run_completeness_test, LinearDetectConfig,
-};
+use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
 use roman_star_analyzer::stats::{write_linear_stars_csv, write_tiles_csv, LinearFrameSummary};
-use roman_star_analyzer::timeseries::ingest_l2_series;
+use roman_star_analyzer::timeseries::{
+    ingest_l2_series, reanalyze_archive, IngestConfig, ReanalyzeConfig,
+};
 use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -148,24 +149,75 @@ enum Commands {
         stars_per_bin: usize,
     },
 
-    /// Stream Roman L2 `.asdf` exposures (S3 URLs or local files), extract forced PSF light curves,
-    /// discard raw files, and save self-contained Candidate Proof Packets
+    /// Incrementally stream Roman L2 `.asdf` exposures into a condensed archive (`manifest.json` +
+    /// LZ4 multi-aperture epochs + optional float16 stamp cubes), skipping already-processed obs IDs
     IngestL2 {
-        /// Output directory for `run_summary.json`, `lightcurves.csv`, and `proof_packets.json`
-        #[arg(long)]
-        out: PathBuf,
+        /// Condensed archive directory (also accepts `--out`)
+        #[arg(long, alias = "out")]
+        archive: PathBuf,
+
+        /// Maximum number of bright stars tracked in the master catalog (set on epoch 0)
+        #[arg(long, default_value_t = 4000)]
+        max_stars: usize,
+
+        /// Aperture for initial analysis (`r15`, `r25`, or `r35`; all 3 are always archived)
+        #[arg(long, default_value = "r25")]
+        aperture: String,
 
         /// Maximum number of top variable/transit/lens Proof Packets to save
         #[arg(long, default_value_t = 12)]
         top_candidates: usize,
 
+        /// Skip archiving `15x15` float16 postage-stamp cubes (ultra-compact ~2,300x mode)
+        #[arg(long, default_value_t = false)]
+        no_stamps: bool,
+
         /// Keep downloaded raw `.asdf` files instead of discarding after extraction
         #[arg(long, default_value_t = false)]
         keep_raw: bool,
 
-        /// List of S3 URLs or local `.asdf` paths in chronological order
+        /// List of S3 URLs or local `.asdf` paths to ingest (duplicates already in manifest are skipped)
         #[arg(required = true)]
         sources: Vec<String>,
+    },
+
+    /// Inspect a condensed Roman L2 archive: list every processed exposure, time span, and compression
+    Status {
+        /// Path to a condensed archive directory created by `ingest-l2`
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Print a compact human-readable table instead of JSON
+        #[arg(long, default_value_t = false)]
+        table: bool,
+    },
+
+    /// Re-run zeropointing, variability vetting, BLS transit & Paczyński microlensing detection,
+    /// and Proof Packet generation completely offline from a condensed archive (zero S3 fetches)
+    Reanalyze {
+        /// Path to a condensed archive directory created by `ingest-l2`
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Aperture to analyze (`r15`, `r25`, or `r35`)
+        #[arg(long, default_value = "r25")]
+        aperture: String,
+
+        /// Maximum number of top variable/transit/lens Proof Packets to save
+        #[arg(long, default_value_t = 12)]
+        top_candidates: usize,
+
+        /// Minimum reduced chi-squared variability threshold
+        #[arg(long, default_value_t = 4.0)]
+        min_chi2: f32,
+
+        /// Systematic photometric noise floor in percent (default: 0.6%)
+        #[arg(long, default_value_t = 0.6)]
+        sys_floor_pct: f32,
+
+        /// Skip writing flat `analysis/lightcurves.csv` (faster for very large archives)
+        #[arg(long, default_value_t = false)]
+        no_csv: bool,
     },
 }
 
@@ -222,13 +274,13 @@ fn main() {
             let n_threads = default_threads(threads);
             let collect = export_csv.is_some();
 
-            let (summary, mut records) =
-                run_tile_mosaic(&dir, preset, n_threads, limit, collect, analytics).unwrap_or_else(
-                    |e| {
-                        eprintln!("Error: {e}");
-                        std::process::exit(1);
-                    },
-                );
+            let (summary, mut records) = run_tile_mosaic(
+                &dir, preset, n_threads, limit, collect, analytics,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
 
             if let Some(csv_path) = export_csv {
                 if let Err(e) = write_tiles_csv(&csv_path, &mut records) {
@@ -516,16 +568,116 @@ fn main() {
         }
 
         Commands::IngestL2 {
-            out,
+            archive,
+            max_stars,
+            aperture,
             top_candidates,
+            no_stamps,
             keep_raw,
             sources,
         } => {
-            let (summary, _packets) = ingest_l2_series(&sources, &out, top_candidates, keep_raw)
-                .unwrap_or_else(|e| {
+            let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
+                eprintln!("Unknown aperture '{aperture}' (use r15, r25, or r35)");
+                std::process::exit(1);
+            });
+            let cfg = IngestConfig {
+                max_stars,
+                store_stamps: !no_stamps,
+                keep_raw,
+                reanalyze: ReanalyzeConfig {
+                    aperture: ap,
+                    top_candidates,
+                    ..Default::default()
+                },
+            };
+            let (summary, _packets) =
+                ingest_l2_series(&sources, &archive, &cfg).unwrap_or_else(|e| {
                     eprintln!("L2 ingest failed: {e}");
                     std::process::exit(1);
                 });
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        }
+
+        Commands::Status { archive, table } => {
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let report = arc.status_report().unwrap_or_else(|e| {
+                eprintln!("Failed to read archive status: {e}");
+                std::process::exit(1);
+            });
+            if table {
+                println!(
+                    "Archive: {} (schema v{}, extractor v{})",
+                    report.archive_dir, report.schema_version, report.extractor_version
+                );
+                println!(
+                    "Filter: {} | Stars: {} | Epochs: {} | Span: {:.2}h ({:.2}d) | Stamps: {}",
+                    report.filter.as_deref().unwrap_or("unknown"),
+                    report.master_stars_count,
+                    report.epochs_ingested,
+                    report.time_span_hours,
+                    report.time_span_days,
+                    if report.stamps_archived {
+                        "yes (15x15 f16)"
+                    } else {
+                        "no"
+                    }
+                );
+                println!(
+                    "Storage: {:.2} GB raw -> {:.2} MB archived ({:.1}x compression)\n",
+                    report.raw_bytes_ingested_total as f64 / 1e9,
+                    report.archive_bytes_total as f64 / 1e6,
+                    report.compression_ratio
+                );
+                println!(
+                    "{:<4} {:<44} {:<20} {:>7} {:>8} {:>7}",
+                    "#", "obs_id", "start_time", "t(h)", "rms(px)", "zp_r25"
+                );
+                for (i, ep) in report.epochs.iter().enumerate() {
+                    println!(
+                        "{:<4} {:<44} {:<20} {:>7.2} {:>8.3} {:>7.4}",
+                        i,
+                        ep.obs_id,
+                        &ep.start_time[..ep.start_time.len().min(19)],
+                        ep.hours_since_start,
+                        ep.align_rms_px,
+                        ep.zeropoint_r25_est
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            }
+        }
+
+        Commands::Reanalyze {
+            archive,
+            aperture,
+            top_candidates,
+            min_chi2,
+            sys_floor_pct,
+            no_csv,
+        } => {
+            let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
+                eprintln!("Unknown aperture '{aperture}' (use r15, r25, or r35)");
+                std::process::exit(1);
+            });
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let cfg = ReanalyzeConfig {
+                aperture: ap,
+                top_candidates,
+                min_chi2_red: min_chi2,
+                sys_floor_frac: (sys_floor_pct / 100.0).max(0.0005),
+                export_csv: !no_csv,
+            };
+            let (summary, _packets) = reanalyze_archive(&arc, &cfg).unwrap_or_else(|e| {
+                eprintln!("Reanalysis failed: {e}");
+                std::process::exit(1);
+            });
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
     }

@@ -32,7 +32,10 @@ fn affine2d_recovers_rotation_scale_and_shift() {
         sum_sq += (px - tx).powi(2) + (py - ty).powi(2);
     }
     let rms = (sum_sq / pairs.len() as f64).sqrt();
-    assert!(rms < 1e-9, "Expected near-exact affine recovery, got RMS={rms}");
+    assert!(
+        rms < 1e-9,
+        "Expected near-exact affine recovery, got RMS={rms}"
+    );
 }
 
 #[test]
@@ -52,12 +55,20 @@ fn bls_recovers_periodic_hot_jupiter_transit() {
         let cycle = ((t - t0) / period).round();
         let in_tr = (t - (t0 + cycle * period)).abs() <= 0.5 * dur;
         hours.push(t);
-        flux.push(if in_tr { (1.0 - true_depth) as f32 } else { 1.0 });
+        flux.push(if in_tr {
+            (1.0 - true_depth) as f32
+        } else {
+            1.0
+        });
         err.push(0.0012);
     }
 
     let fit = fit_transit_bls(&hours, &flux, &err, 1.0).expect("should detect Hot Jupiter transit");
-    assert!(fit.bls_snr >= 10.0, "Expected high SNR, got {}", fit.bls_snr);
+    assert!(
+        fit.bls_snr >= 10.0,
+        "Expected high SNR, got {}",
+        fit.bls_snr
+    );
     assert!(
         (fit.depth - true_depth).abs() < 0.002,
         "Depth mismatch: got {}, expected ~{}",
@@ -70,7 +81,10 @@ fn bls_recovers_periodic_hot_jupiter_transit() {
         fit.est_radius_jupiter
     );
     assert_eq!(fit.regime, "jupiter");
-    assert!(fit.period_hr.is_some(), "Expected periodic transit detection");
+    assert!(
+        fit.period_hr.is_some(),
+        "Expected periodic transit detection"
+    );
 }
 
 #[test]
@@ -122,7 +136,10 @@ fn paczynski_recovers_microlensing_and_planetary_caustic_anomaly() {
 #[test]
 fn quiet_flat_star_triggers_no_planet_claim() {
     let hours: Vec<f64> = (0..13).map(|i| i as f64 * 1.2).collect();
-    let flux = vec![1.000f32, 0.999, 1.001, 1.000, 0.998, 1.001, 1.000, 0.999, 1.001, 1.000, 0.999, 1.000, 1.001];
+    let flux = vec![
+        1.000f32, 0.999, 1.001, 1.000, 0.998, 1.001, 1.000, 0.999, 1.001, 1.000, 0.999, 1.000,
+        1.001,
+    ];
     let err = vec![0.005f32; 13];
     let analysis = analyze_light_curve(&hours, &flux, &err, 1.0, 0.5);
     assert!(analysis.transit.is_none());

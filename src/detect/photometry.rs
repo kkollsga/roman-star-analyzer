@@ -66,8 +66,7 @@ pub fn nms_and_classify_rgb(
         let p_u = (ry_u * w + x) * 3;
         let p_d = (ry_d * w + x) * 3;
 
-        let bg_r =
-            0.25 * (rgb[p_l] as f32 + rgb[p_r] as f32 + rgb[p_u] as f32 + rgb[p_d] as f32);
+        let bg_r = 0.25 * (rgb[p_l] as f32 + rgb[p_r] as f32 + rgb[p_u] as f32 + rgb[p_d] as f32);
         let bg_g = 0.25
             * (rgb[p_l + 1] as f32
                 + rgb[p_r + 1] as f32

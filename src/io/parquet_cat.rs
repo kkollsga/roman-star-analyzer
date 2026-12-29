@@ -39,20 +39,8 @@ pub fn load_parquet_catalog(path: &Path) -> io::Result<(ParquetCatalogSummary, V
         .collect();
 
     // Common Roman/photutils centroid column names in priority order.
-    let x_candidates = [
-        "x_centroid",
-        "x_psf",
-        "x_centroid_win",
-        "x",
-        "xcentroid",
-    ];
-    let y_candidates = [
-        "y_centroid",
-        "y_psf",
-        "y_centroid_win",
-        "y",
-        "ycentroid",
-    ];
+    let x_candidates = ["x_centroid", "x_psf", "x_centroid_win", "x", "xcentroid"];
+    let y_candidates = ["y_centroid", "y_psf", "y_centroid_win", "y", "ycentroid"];
 
     let x_col = x_candidates
         .iter()
@@ -77,9 +65,9 @@ pub fn load_parquet_catalog(path: &Path) -> io::Result<(ParquetCatalogSummary, V
 
     let mut stars = Vec::with_capacity(total_rows);
     if let (Some(xc), Some(yc)) = (x_col, y_col) {
-        let iter = reader
-            .get_row_iter(None)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Parquet iter: {e}")))?;
+        let iter = reader.get_row_iter(None).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("Parquet iter: {e}"))
+        })?;
 
         for row_res in iter {
             let row = row_res

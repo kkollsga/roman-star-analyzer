@@ -87,7 +87,9 @@ pub fn stream_psf_rgb(
     smooth: &mut [f32],
 ) -> usize {
     assert!(w >= 3 && h >= 3);
-    assert!(rgb.len() >= w * h * 3 && lum.len() >= w && psf.len() >= 3 * w && smooth.len() >= w * h);
+    assert!(
+        rgb.len() >= w * h * 3 && lum.len() >= w && psf.len() >= 3 * w && smooth.len() >= w * h
+    );
 
     let mut non_black = 0usize;
     let mut slot_a = w;
