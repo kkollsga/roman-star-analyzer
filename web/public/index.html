@@ -127,7 +127,7 @@
       <div id="hud-progress-fill" class="progress-fill"></div>
     </div>
 
-    <!-- Planet Discovery Mode Missing-Coverage Bar inside Bottom HUD -->
+    <!-- Planet Discovery Mode Missing-Coverage Bar & Batch ETA Controls inside Bottom HUD -->
     <div id="hud-planet-coverage" class="hud-planet-coverage" hidden>
       <div class="coverage-bar-shell" style="height:18px;">
         <div id="hud-planet-avail-zone" class="coverage-avail-zone" style="width:14%;">
@@ -136,6 +136,17 @@
         <div class="coverage-missing-zone">
           <span id="hud-planet-missing-lbl" class="coverage-missing-label">95.5% of Milky Way unscanned for planets (low-sat) · Awaiting multi-epoch Roman coverage</span>
         </div>
+      </div>
+
+      <div class="planet-batch-row">
+        <div class="batch-picker" role="group" aria-label="Number of random tiles to scan">
+          <span class="batch-label">Batch:</span>
+          <button type="button" class="batch-pill active" data-batch="1">1 tile</button>
+          <button type="button" class="batch-pill" data-batch="5">5</button>
+          <button type="button" class="batch-pill" data-batch="15">15</button>
+          <button type="button" class="batch-pill" data-batch="25">25</button>
+        </div>
+        <span id="hud-planet-eta" class="planet-eta-text">Est. ~0.7s / Roman tile · ~0.14s / check</span>
       </div>
     </div>
 
@@ -269,6 +280,21 @@
       <button id="star-prev-btn" class="link-btn" type="button">← Previous star</button>
       <button id="star-next-btn" class="link-btn" type="button">Next star →</button>
     </div>
+  </aside>
+
+  <!-- Full Discovery Ledger Floating Right-Hand Sheet (440px) -->
+  <aside id="discoveries-sheet" class="glass" role="dialog" aria-label="Full Discovery Database">
+    <div class="sheet-header">
+      <div>
+        <div class="theater-panel-kicker">Full Discovery Database</div>
+        <h2 class="sheet-heading">Planets &amp; Candidates</h2>
+      </div>
+      <button id="discoveries-close-btn" class="icon-btn" type="button" aria-label="Close Discovery Database">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+
+    <div id="discoveries-body" class="sheet-body"></div>
   </aside>
 
   <!-- Planet Hunter Right-Hand Floating Sheet (420px) -->

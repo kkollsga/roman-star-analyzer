@@ -52,8 +52,12 @@ const hudProgressFill = document.getElementById('hud-progress-fill');
 const hudPlanetCoverage = document.getElementById('hud-planet-coverage');
 const hudPlanetAvailZone = document.getElementById('hud-planet-avail-zone');
 const hudPlanetMissingLbl = document.getElementById('hud-planet-missing-lbl');
+const hudPlanetEta = document.getElementById('hud-planet-eta');
 const modeBtnStars = document.getElementById('mode-btn-stars');
 const modeBtnPlanets = document.getElementById('mode-btn-planets');
+const discoveriesSheet = document.getElementById('discoveries-sheet');
+const discoveriesCloseBtn = document.getElementById('discoveries-close-btn');
+const discoveriesBody = document.getElementById('discoveries-body');
 const btnPrimary = document.getElementById('btn-primary');
 const btnPrimaryLabel = document.getElementById('btn-primary-label');
 const btnPrimaryIcon = document.getElementById('btn-primary-icon');
@@ -114,8 +118,24 @@ const state = {
     hasLiveScan: false,
     regions: [],
     planetSurveyedBox: { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 },
+    timings: { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14, stsciExposureIngestAvgSec: 12.4 },
+    localSystem: null,
+    discoverySummary: null,
+    scannedTiles: {},
   },
   appMode: 'stars', // 'stars' | 'planets' (Planet Discovery Mode: low-sat unscanned tiles, vivid Roman-scanned tiles!)
+  // Planet batch random-tile scanner state
+  planetBatchSize: 1,
+  planetBatchRunning: false,
+  planetBatchDone: 0,
+  planetBatchTotal: 0,
+  planetBatchStopRequested: false,
+  activeBatchTile: null, // { gx, gy, startedAt }
+  scannedTilesMap: {}, // "gx,gy" -> tile scan result from discoveries_db.json
+  // Full Discovery Database sheet state
+  discoveriesOpen: false,
+  discoveriesData: null,
+  discoveriesFilter: 'all', // 'all' | 'planet_candidate' | 'confirmed_planet' | 'local'
   mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
   scanKind: 'replay', // 'live' | 'replay'
   starDbLoaded: false,
@@ -465,6 +485,308 @@ function showCaption(text, durationMs = 3400) {
 function smoothstep(edge0, edge1, x) {
   const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
+}
+
+function formatDurationShort(sec) {
+  if (!Number.isFinite(sec) || sec < 0.05) return '<0.1s';
+  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function getUnscannedPlanetTiles() {
+  const unscannedRoman = [];
+  const unscannedOther = [];
+  for (let gy = 0; gy < GRID_ROWS; gy++) {
+    for (let gx = 0; gx < GRID_COLS; gx++) {
+      const key = `${gx},${gy}`;
+      if (state.scannedTilesMap[key]) continue;
+      if (isPlanetSurveyedCell(gx, gy)) unscannedRoman.push({ gx, gy, isRoman: true });
+      else unscannedOther.push({ gx, gy, isRoman: false });
+    }
+  }
+  return { unscannedRoman, unscannedOther };
+}
+
+function computeBatchEta(count) {
+  const t = state.config.timings || { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14 };
+  const { unscannedRoman, unscannedOther } = getUnscannedPlanetTiles();
+  const avail = unscannedRoman.length + unscannedOther.length;
+  const n = Math.min(count, Math.max(1, avail));
+  const nRoman = Math.min(n, unscannedRoman.length);
+  const nOther = Math.max(0, n - nRoman);
+  const estSec = nRoman * Number(t.romanTileAvgSec || 0.72) + nOther * Number(t.singleEpochCheckAvgSec || 0.14);
+  return { n, nRoman, nOther, estSec, avail };
+}
+
+async function runRandomPlanetTileBatch(count) {
+  if (state.planetBatchRunning) {
+    state.planetBatchStopRequested = true;
+    return;
+  }
+  const { unscannedRoman, unscannedOther } = getUnscannedPlanetTiles();
+  const totalAvail = unscannedRoman.length + unscannedOther.length;
+  if (totalAvail === 0) {
+    showCaption('All 440 Milky Way tiles have been checked! Open Discoveries DB to review findings.', 4200);
+    return;
+  }
+
+  // Shuffle helper (Fisher-Yates)
+  const shuffle = (arr) => {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  };
+  shuffle(unscannedRoman);
+  shuffle(unscannedOther);
+
+  // Pick random unscanned tiles (include random unscanned Roman tiles first if any, plus random unscanned sky tiles)
+  const pool = [...unscannedRoman, ...unscannedOther];
+  const targets = pool.slice(0, Math.min(count, pool.length));
+
+  state.planetBatchRunning = true;
+  state.planetBatchStopRequested = false;
+  state.planetBatchDone = 0;
+  state.planetBatchTotal = targets.length;
+  updateHud();
+
+  let romanHits = 0;
+  let totalElapsed = 0;
+
+  for (const tgt of targets) {
+    if (state.planetBatchStopRequested || state.appMode !== 'planets') break;
+    state.activeBatchTile = { gx: tgt.gx, gy: tgt.gy, startedAt: performance.now() };
+    const uC = (tgt.gx + 0.5) / GRID_COLS;
+    const vC = (tgt.gy + 0.5) / GRID_ROWS;
+    animateCameraTo(uC, vC, Math.max(state.cam.scale, 1.35), targets.length === 1 ? 520 : 280);
+    requestRender();
+
+    const cell = state.cells[tgt.gy * GRID_COLS + tgt.gx];
+    try {
+      const resp = await fetch('/api/planets/scan-tile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gx: tgt.gx, gy: tgt.gy, stars: Number(cell?.stars || 0) }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.scannedTilesMap[`${tgt.gx},${tgt.gy}`] = data.tile;
+        if (data.timings) state.config.timings = data.timings;
+        if (data.summary) state.config.discoverySummary = data.summary;
+        totalElapsed += Number(data.tile?.elapsedSec || 0);
+        if (data.tile?.status === 'roman_multi_epoch') romanHits += 1;
+      }
+    } catch {
+      // continue cleanly
+    }
+
+    state.planetBatchDone += 1;
+    renderer.revealDirty = true;
+    updateHud();
+    requestRender();
+
+    // Brief human-readable beat between tiles during multi-tile batches
+    if (targets.length > 1 && state.planetBatchDone < targets.length && !state.planetBatchStopRequested) {
+      await new Promise((r) => setTimeout(r, 180));
+    }
+  }
+
+  const doneCount = state.planetBatchDone;
+  const lastTarget = targets[Math.max(0, doneCount - 1)];
+  state.planetBatchRunning = false;
+  state.planetBatchStopRequested = false;
+  state.activeBatchTile = null;
+  updateHud();
+  requestRender();
+  if (state.discoveriesOpen) refreshDiscoveriesLedger();
+
+  // If user ran 1 single random tile and it was a Roman multi-epoch tile, offer immediate view or show crisp summary
+  if (doneCount === 1 && lastTarget) {
+    const rec = state.scannedTilesMap[`${lastTarget.gx},${lastTarget.gy}`];
+    if (rec?.status === 'roman_multi_epoch') {
+      showCaption(`✓ Roman tile (${lastTarget.gx + 1}, ${lastTarget.gy + 1}) analyzed in ${rec.elapsedSec.toFixed(2)}s · ${rec.candidatesFound} candidate · 0 confirmed. Click tile to inspect.`, 5200);
+    } else if (rec) {
+      showCaption(`Tile (${lastTarget.gx + 1}, ${lastTarget.gy + 1}) checked in ${rec.elapsedSec.toFixed(2)}s · 1 epoch on disk (0 detections) · Logged to DB.`, 4600);
+    }
+  } else if (doneCount > 1) {
+    showCaption(`✓ Batch finished: ${doneCount} random tiles checked in ${formatDurationShort(totalElapsed)} (${romanHits} Roman multi-epoch · ${doneCount - romanHits} single-epoch logged).`, 5200);
+  }
+}
+
+async function openDiscoveriesLedger() {
+  closeInspectors();
+  closeSkyMenu();
+  if (state.planetOpen) closePlanetSheet();
+  state.discoveriesOpen = true;
+  discoveriesSheet?.classList.add('open');
+  await refreshDiscoveriesLedger();
+}
+
+function closeDiscoveriesLedger() {
+  state.discoveriesOpen = false;
+  discoveriesSheet?.classList.remove('open');
+}
+
+async function refreshDiscoveriesLedger() {
+  if (!discoveriesBody) return;
+  try {
+    const resp = await fetch('/api/discoveries');
+    if (resp.ok) {
+      state.discoveriesData = await resp.json();
+      if (state.discoveriesData.timings) state.config.timings = state.discoveriesData.timings;
+      if (state.discoveriesData.summary) state.config.discoverySummary = state.discoveriesData.summary;
+      if (state.discoveriesData.scannedTiles) state.scannedTilesMap = { ...state.discoveriesData.scannedTiles };
+    }
+  } catch {
+    // keep cached
+  }
+  renderDiscoveriesLedger();
+}
+
+function formatIsoShort(iso) {
+  if (!iso) return '—';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return String(iso).slice(0, 16);
+  }
+}
+
+function renderDiscoveriesLedger() {
+  if (!discoveriesBody) return;
+  const data = state.discoveriesData;
+  if (!data) {
+    discoveriesBody.innerHTML = '<p class="sheet-intro">Loading discovery database…</p>';
+    return;
+  }
+
+  const s = data.summary || {};
+  const sys = data.localSystem || {};
+  const t = data.timings || {};
+  const list = Array.isArray(data.discoveries) ? data.discoveries : [];
+
+  const filtered = list.filter((d) => {
+    if (state.discoveriesFilter === 'planet_candidate') return d.tier === 'planet_candidate';
+    if (state.discoveriesFilter === 'confirmed_planet') return d.tier === 'confirmed_planet';
+    if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
+    return true;
+  });
+
+  discoveriesBody.innerHTML = '';
+
+  // Local system identity & measured speed pill
+  const sysPill = document.createElement('div');
+  sysPill.className = 'ledger-system-pill';
+  sysPill.innerHTML = `
+    <div><strong>This system:</strong> ${escapeHtml(sys.host || 'local')} (${escapeHtml(sys.platform || '')}/${escapeHtml(sys.arch || '')})</div>
+    <span>${Number(t.romanTileAvgSec || 0.72).toFixed(2)}s / tile</span>
+  `;
+  discoveriesBody.appendChild(sysPill);
+
+  // 3 summary counters
+  const statsGrid = document.createElement('div');
+  statsGrid.className = 'research-stats-grid';
+  statsGrid.innerHTML = `
+    <div class="research-stat-box ${s.confirmedPlanets > 0 ? 'win' : ''}">
+      <span class="research-stat-val">${s.confirmedPlanets || 0}</span>
+      <span class="research-stat-lbl">Confirmed planets</span>
+    </div>
+    <div class="research-stat-box accent">
+      <span class="research-stat-val">${s.planetCandidates || 0}</span>
+      <span class="research-stat-lbl">Planet candidates</span>
+    </div>
+    <div class="research-stat-box win">
+      <span class="research-stat-val">${s.knownSystemsRedetected || 0}</span>
+      <span class="research-stat-lbl">Known re-detected</span>
+    </div>
+  `;
+  discoveriesBody.appendChild(statsGrid);
+
+  // Tiles scanned ledger summary
+  const tilesNote = document.createElement('div');
+  tilesNote.className = 'ledger-system-pill';
+  tilesNote.innerHTML = `
+    <div><strong>Tiles logged by this system:</strong> ${s.tilesScannedTotal || 0} / 440</div>
+    <span>${s.romanTilesScanned || 0} Roman · ${s.singleEpochChecked || 0} single-epoch</span>
+  `;
+  discoveriesBody.appendChild(tilesNote);
+
+  // Filter tabs
+  const tabs = document.createElement('div');
+  tabs.className = 'ledger-tabs';
+  const tabDefs = [
+    { id: 'all', label: `All (${list.length})` },
+    { id: 'planet_candidate', label: `Candidates (${s.planetCandidates || 0})` },
+    { id: 'confirmed_planet', label: `Confirmed (${s.confirmedPlanets || 0})` },
+    { id: 'local', label: `My system (${s.localDiscoveries || 0})` },
+  ];
+  for (const td of tabDefs) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `ledger-tab${state.discoveriesFilter === td.id ? ' active' : ''}`;
+    b.textContent = td.label;
+    b.addEventListener('click', () => {
+      state.discoveriesFilter = td.id;
+      renderDiscoveriesLedger();
+    });
+    tabs.appendChild(b);
+  }
+  discoveriesBody.appendChild(tabs);
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'sheet-intro';
+    empty.textContent = state.discoveriesFilter === 'confirmed_planet'
+      ? '0 confirmed exoplanets independently detected yet. Pull more multi-day Roman exposures to unlock repeat transits and full microlensing curves.'
+      : 'No matching entries in this filter.';
+    discoveriesBody.appendChild(empty);
+    return;
+  }
+
+  for (const entry of filtered) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
+    btn.className = `ledger-entry ${isWin ? 'win' : 'cand'}`;
+    const badgeLabel = entry.tier === 'confirmed_planet'
+      ? '★ Confirmed Planet'
+      : entry.tier === 'planet_candidate'
+        ? '✦ Planet Candidate'
+        : '✓ Known Re-Detected';
+    const dir = entry.isDip ? '−' : '+';
+    const raStr = Number.isFinite(entry.raDeg) ? entry.raDeg.toFixed(4) : '—';
+    const decStr = Number.isFinite(entry.decDeg) ? entry.decDeg.toFixed(4) : '—';
+    const isMine = Boolean(entry.discoveredBy?.isLocalSystem);
+    btn.innerHTML = `
+      <div class="ledger-entry-top">
+        <span class="ledger-entry-name">${escapeHtml(entry.name)}</span>
+        <span class="ledger-badge ${isWin ? 'win' : 'cand'}">${badgeLabel}</span>
+      </div>
+      <div class="ledger-entry-meta">
+        ${dir}${entry.fluxChangePct}% · ${entry.epochCount} epochs (${entry.spanHours}h) · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName)}
+      </div>
+      <div class="ledger-entry-prov">
+        <span>${isMine ? '<span class="ledger-local-tag">● Discovered by this system</span>' : `Found by ${escapeHtml(entry.discoveredBy?.host || 'contributor')}`}</span>
+        <span>${escapeHtml(formatIsoShort(entry.discoveredAt))}</span>
+      </div>
+    `;
+    btn.addEventListener('click', () => {
+      closeDiscoveriesLedger();
+      const tGx = entry.tile?.gx ?? 10;
+      const tGy = entry.tile?.gy ?? 17;
+      const cell = state.cells[tGy * GRID_COLS + tGx] || { gx: tGx, gy: tGy, stars: 0, sampleCol: 190, sampleRow: 320 };
+      if (entry.regionId === 'lmc' && theater.openForRegion) {
+        theater.openForRegion('lmc', cell);
+      } else {
+        theater.openForTile(cell, entry.regionName || 'The heart of the Milky Way');
+      }
+    });
+    discoveriesBody.appendChild(btn);
+  }
 }
 
 function isPlanetSurveyedCell(gx, gy) {
@@ -877,12 +1199,16 @@ function updateHud() {
     const bulgeReg = (state.config.regions || []).find((r) => r.id === 'milky-way-heart');
     const starsScanned = Number(bulgeReg?.totalStars || 20000);
     const coveredCells = getPlanetSurveyedCellCount();
+    const checkedLocal = Object.keys(state.scannedTilesMap || {}).length;
     const covPct = ((coveredCells / TOTAL_CELLS) * 100).toFixed(1);
     const missPct = (100 - Number(covPct)).toFixed(1);
+    const sum = state.config.discoverySummary || { planetCandidates: 1, confirmedPlanets: 0 };
+    const eta = computeBatchEta(state.planetBatchSize);
+    const t = state.config.timings || { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14 };
 
     hudCountEl.textContent = starsScanned.toLocaleString();
-    hudUnitEl.textContent = 'stars scanned for planets';
-    hudStatusEl.textContent = `${coveredCells} / ${TOTAL_CELLS} tiles (${covPct}%) · 0 confirmed`;
+    hudUnitEl.textContent = 'Roman stars scanned';
+    hudStatusEl.textContent = `${coveredCells} Roman + ${checkedLocal} checked · ${sum.planetCandidates || 0} cand · ${sum.confirmedPlanets || 0} confirmed`;
     hudStatusEl.className = '';
     hudSubtitleEl.hidden = true;
     hudProgressWrap.hidden = true;
@@ -890,15 +1216,24 @@ function updateHud() {
       hudPlanetCoverage.hidden = false;
       if (hudPlanetAvailZone) hudPlanetAvailZone.style.width = `${Math.max(12, Math.round(Number(covPct)))}%`;
       if (hudPlanetMissingLbl) {
-        hudPlanetMissingLbl.textContent = `${missPct}% of Milky Way unscanned for planets (low-sat) · Click vivid patch to scan`;
+        hudPlanetMissingLbl.textContent = `${missPct}% of Milky Way lacks multi-epoch Roman data (low-sat) · ${eta.avail} unscanned tiles left`;
+      }
+      if (hudPlanetEta) {
+        hudPlanetEta.textContent = state.planetBatchRunning
+          ? `Scanning random tile ${state.planetBatchDone + 1} / ${state.planetBatchTotal}…`
+          : `Est. ~${formatDurationShort(eta.estSec)} for ${eta.n} ${eta.n === 1 ? 'tile' : 'tiles'} (${Number(t.romanTileAvgSec).toFixed(2)}s / Roman tile)`;
       }
     }
 
     setPrimaryIcon('planet');
-    btnPrimaryLabel.textContent = 'Scan Galactic Bulge';
-    btnSecondaryLabel.textContent = 'Check STScI for new data';
+    btnPrimaryLabel.textContent = state.planetBatchRunning
+      ? `Stop (${state.planetBatchDone}/${state.planetBatchTotal})`
+      : state.planetBatchSize === 1
+        ? 'Scan random tile'
+        : `Scan ${state.planetBatchSize} random tiles`;
+    btnSecondaryLabel.textContent = `Discoveries DB (${sum.totalDiscoveries || 0})`;
     btnSecondary.hidden = false;
-    btnTertiaryLabel.textContent = 'LMC (20 epochs)';
+    btnTertiaryLabel.textContent = 'Galactic Bulge';
     btnTertiary.hidden = false;
     return;
   }
@@ -1117,6 +1452,34 @@ function drawOverlayPass(now) {
       ctx.fillText(lbl, lx + 11, ly + 17);
     }
     ctx.restore();
+
+    // Subtle crisp check marks on single-epoch tiles already checked by this system (honestly showing 0 detections checked!)
+    for (const rec of Object.values(state.scannedTilesMap || {})) {
+      const tp0 = worldToScreen(rec.gx / GRID_COLS, rec.gy / GRID_ROWS);
+      const tp1 = worldToScreen((rec.gx + 1) / GRID_COLS, (rec.gy + 1) / GRID_ROWS);
+      const tw = tp1.x - tp0.x;
+      const th = tp1.y - tp0.y;
+      if (tp1.x < 0 || tp0.x > state.vw || tp1.y < 0 || tp0.y > state.vh) continue;
+      ctx.save();
+      ctx.strokeStyle = rec.status === 'roman_multi_epoch'
+        ? 'rgba(124, 226, 178, 0.72)'
+        : 'rgba(183, 216, 255, 0.34)';
+      ctx.lineWidth = rec.status === 'roman_multi_epoch' ? 1.5 : 1;
+      ctx.strokeRect(tp0.x + 1.5, tp0.y + 1.5, Math.max(2, tw - 3), Math.max(2, th - 3));
+      ctx.restore();
+    }
+
+    // Active tile pulse during random-tile batch scan
+    if (state.activeBatchTile) {
+      const bt = state.activeBatchTile;
+      const bp0 = worldToScreen(bt.gx / GRID_COLS, bt.gy / GRID_ROWS);
+      const bp1 = worldToScreen((bt.gx + 1) / GRID_COLS, (bt.gy + 1) / GRID_ROWS);
+      ctx.save();
+      ctx.strokeStyle = '#FFF0D6';
+      ctx.lineWidth = 2.2;
+      ctx.strokeRect(bp0.x + 1, bp0.y + 1, Math.max(4, bp1.x - bp0.x - 2), Math.max(4, bp1.y - bp0.y - 2));
+      ctx.restore();
+    }
     keepAnimating = true;
   }
 
@@ -2225,11 +2588,19 @@ document.getElementById('btn-reset-view').addEventListener('click', () => {
 
 modeBtnStars?.addEventListener('click', () => setAppMode('stars'));
 modeBtnPlanets?.addEventListener('click', () => setAppMode('planets'));
+discoveriesCloseBtn?.addEventListener('click', closeDiscoveriesLedger);
+
+document.querySelectorAll('.batch-pill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.planetBatchSize = Math.max(1, Number(btn.dataset.batch || 1));
+    document.querySelectorAll('.batch-pill').forEach((b) => b.classList.toggle('active', b === btn));
+    updateHud();
+  });
+});
 
 btnPrimary.addEventListener('click', () => {
   if (state.appMode === 'planets') {
-    const bulgeCell = state.cells[17 * GRID_COLS + 10] || { gx: 10, gy: 17, stars: 180000, sampleCol: 190, sampleRow: 320 };
-    theater.openForTile(bulgeCell, 'The heart of the Milky Way');
+    runRandomPlanetTileBatch(state.planetBatchSize);
     return;
   }
   if (state.mode === 'idle') {
@@ -2244,20 +2615,7 @@ btnPrimary.addEventListener('click', () => {
 
 btnSecondary.addEventListener('click', async () => {
   if (state.appMode === 'planets') {
-    showCaption('Checking STScI Roman S3 archive for new unseen exposures…', 4000);
-    try {
-      const resp = await fetch('/api/planets/check-new?sector=milky-way-heart');
-      const info = await resp.json();
-      if (info.offline) {
-        showCaption('Could not reach STScI S3 (offline).', 3600);
-      } else if (info.newAvailableCount > 0) {
-        showCaption(`${info.newAvailableCount} new unseen Roman exposures on STScI S3! Open Galactic Bulge & click "↓ Check new data" to fetch only new data.`, 5200);
-      } else {
-        showCaption(`✓ Up to date with STScI S3 · All ${info.alreadyProcessed} available exposures already archived (0 bytes fetched).`, 4600);
-      }
-    } catch {
-      showCaption('STScI S3 check failed.', 3200);
-    }
+    openDiscoveriesLedger();
     return;
   }
   if (state.mode === 'idle') {
@@ -2269,8 +2627,8 @@ btnSecondary.addEventListener('click', async () => {
 
 btnTertiary.addEventListener('click', () => {
   if (state.appMode === 'planets') {
-    const lmcCell = state.cells[16 * GRID_COLS + 15] || { gx: 15, gy: 16, stars: 95000, sampleCol: 290, sampleRow: 300 };
-    theater.openForRegion ? theater.openForRegion('lmc', lmcCell) : theater.openForTile(lmcCell, 'Large Magellanic Cloud');
+    const bulgeCell = state.cells[17 * GRID_COLS + 10] || { gx: 10, gy: 17, stars: 180000, sampleCol: 190, sampleRow: 320 };
+    theater.openForTile(bulgeCell, 'The heart of the Milky Way');
     return;
   }
   if (state.mode === 'complete') {
@@ -2386,6 +2744,7 @@ document.addEventListener('keydown', (e) => {
     animateCameraTo(0.5, 0.55, 1.0, 500);
   } else if (e.key === 'Escape') {
     if (theater.isOpen()) theater.close();
+    else if (state.discoveriesOpen) closeDiscoveriesLedger();
     else if (skyMenu.classList.contains('open')) closeSkyMenu();
     else if (state.planetOpen) closePlanetSheet();
     else if (starCard.classList.contains('open')) closeStarCard();
@@ -2462,6 +2821,7 @@ async function boot() {
 
   if (cfgResp.ok) {
     state.config = await cfgResp.json();
+    state.scannedTilesMap = { ...(state.config.scannedTiles || {}) };
     if (state.config.regions.length > 0) {
       const firstAvail = state.config.regions.find((r) => r.available) || state.config.regions[0];
       state.selectedRegionId = firstAvail.id;

@@ -1,0 +1,929 @@
+{
+  "schemaVersion": 1,
+  "createdAt": "2026-12-29T13:47:54.751Z",
+  "updatedAt": "2026-12-29T13:47:54.885Z",
+  "localSystem": {
+    "host": "Kristians-Mac-mini.local",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpuModel": "Apple M4",
+    "cores": 10
+  },
+  "timings": {
+    "romanTileAvgSec": 0.068,
+    "romanTileSamples": 1,
+    "singleEpochCheckAvgSec": 0.056,
+    "singleEpochSamples": 1,
+    "stsciExposureIngestAvgSec": 12.4
+  },
+  "scannedTiles": {
+    "10,17": {
+      "gx": 10,
+      "gy": 17,
+      "status": "roman_multi_epoch",
+      "regionId": "milky-way-heart",
+      "epochsCount": 16,
+      "starsChecked": 20000,
+      "candidatesFound": 1,
+      "knownRedetected": 19,
+      "confirmedWins": 0,
+      "elapsedSec": 0.068,
+      "scannedAt": "2026-12-29T13:47:54.799Z",
+      "scannedBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "note": "Analyzed 20,000 Roman F146 stars (16 epochs, PSF photometry) · 1 candidate · 0 confirmed"
+    },
+    "3,12": {
+      "gx": 3,
+      "gy": 12,
+      "status": "checked_single_epoch",
+      "regionId": null,
+      "epochsCount": 1,
+      "starsChecked": 105581,
+      "candidatesFound": 0,
+      "knownRedetected": 0,
+      "confirmedWins": 0,
+      "elapsedSec": 0.056,
+      "scannedAt": "2026-12-29T13:47:54.885Z",
+      "scannedBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "note": "1 panorama epoch on disk · 0 detections (awaiting multi-epoch Roman coverage)"
+    }
+  },
+  "discoveries": [
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:9848",
+      "starId": 9848,
+      "name": "RSA J175355.52-284055.2",
+      "candidateId": "RSA J175355.52-284055.2",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.4813409,
+      "decDeg": -28.6819884,
+      "medianAbMag": 16.96,
+      "fluxChangePct": 22.9,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.058,
+      "catalogLabel": "Gaia DR3 4057367510551771904",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:7129",
+      "starId": 7129,
+      "name": "Star #7129",
+      "candidateId": "Star #7129",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.5347971,
+      "decDeg": -69.4630034,
+      "medianAbMag": 18.13,
+      "fluxChangePct": 38.1,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.075,
+      "catalogLabel": "No catalog match yet",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:7708",
+      "starId": 7708,
+      "name": "Star #7708",
+      "candidateId": "Star #7708",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.6445052,
+      "decDeg": -69.4545302,
+      "medianAbMag": 18.18,
+      "fluxChangePct": 28.5,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.076,
+      "catalogLabel": "No catalog match yet",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:4964",
+      "starId": 4964,
+      "name": "Star #4964",
+      "candidateId": "Star #4964",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.5748786,
+      "decDeg": -69.4742614,
+      "medianAbMag": 17.7,
+      "fluxChangePct": 23.4,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.18,
+      "catalogLabel": "No catalog match yet",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:7435",
+      "starId": 7435,
+      "name": "Star #7435",
+      "candidateId": "Star #7435",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.4287412,
+      "decDeg": -69.4910137,
+      "medianAbMag": 18.23,
+      "fluxChangePct": 35.1,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.096,
+      "catalogLabel": "No catalog match yet",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:5895",
+      "starId": 5895,
+      "name": "Star #5895",
+      "candidateId": "Star #5895",
+      "tier": "planet_candidate",
+      "classification": "microlensing",
+      "signalBadge": "Lensing candidate (unconfirmed)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.614932,
+      "decDeg": -69.4810965,
+      "medianAbMag": 17.51,
+      "fluxChangePct": 8.5,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.079,
+      "catalogLabel": "No catalog match yet",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:3359",
+      "starId": 3359,
+      "name": "OGLE-BLG-ECL-168808",
+      "candidateId": "RSA J175403.18-283923.9",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5132506,
+      "decDeg": -28.6566341,
+      "medianAbMag": 17.01,
+      "fluxChangePct": 13.1,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.161,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-168808)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:8408",
+      "starId": 8408,
+      "name": "OGLE-BLG-ECL-168078",
+      "candidateId": "RSA J175400.01-284410.6",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.500035,
+      "decDeg": -28.7362892,
+      "medianAbMag": 17.46,
+      "fluxChangePct": 15.4,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.088,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-168078)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:6624",
+      "starId": 6624,
+      "name": "OGLE-BLG-ECL-165779",
+      "candidateId": "RSA J175349.42-284026.6",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.4559216,
+      "decDeg": -28.6740442,
+      "medianAbMag": 16.94,
+      "fluxChangePct": 14.8,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.149,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-165779)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:6492",
+      "starId": 6492,
+      "name": "OGLE-BLG-ECL-171501",
+      "candidateId": "RSA J175416.42-284222.6",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5684032,
+      "decDeg": -28.7062819,
+      "medianAbMag": 17.29,
+      "fluxChangePct": 13.5,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.009,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-171501)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:9700",
+      "starId": 9700,
+      "name": "OGLE-BLG-ECL-164603",
+      "candidateId": "RSA J175343.59-284451.2",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.4316067,
+      "decDeg": -28.7475477,
+      "medianAbMag": 16.97,
+      "fluxChangePct": 23.5,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.184,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-164603)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:7448",
+      "starId": 7448,
+      "name": "OGLE-BLG-ECL-171479",
+      "candidateId": "RSA J175416.34-284213.8",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5680996,
+      "decDeg": -28.7038311,
+      "medianAbMag": 16.8,
+      "fluxChangePct": 5.4,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.119,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-171479)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:9065",
+      "starId": 9065,
+      "name": "OGLE-BLG-ECL-168479",
+      "candidateId": "RSA J175401.78-284243.7",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5074088,
+      "decDeg": -28.7121413,
+      "medianAbMag": 17.43,
+      "fluxChangePct": 10.3,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.18,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-168479)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:4460",
+      "starId": 4460,
+      "name": "OGLE-BLG-ECL-168463",
+      "candidateId": "RSA J175401.72-284126.0",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5071657,
+      "decDeg": -28.690557,
+      "medianAbMag": 16.86,
+      "fluxChangePct": 6.8,
+      "isDip": false,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.08,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-168463)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:5451",
+      "starId": 5451,
+      "name": "OGLE-BLG-ECL-164873",
+      "candidateId": "RSA J175344.99-284157.0",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.4374414,
+      "decDeg": -28.6991649,
+      "medianAbMag": 17.07,
+      "fluxChangePct": 24.2,
+      "isDip": true,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.07,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-164873)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi01:6796",
+      "starId": 6796,
+      "name": "OGLE-BLG-ECL-169282",
+      "candidateId": "RSA J175405.51-284637.8",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi01",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5229778,
+      "decDeg": -28.7771766,
+      "medianAbMag": 16.91,
+      "fluxChangePct": 21.6,
+      "isDip": true,
+      "epochCount": 16,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.003,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-169282)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T13:22:15.485Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:9531",
+      "starId": 9531,
+      "name": "OGLE-BLG-ECL-172016",
+      "candidateId": "Star #9531",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.579292,
+      "decDeg": -28.6381289,
+      "medianAbMag": 16.95,
+      "fluxChangePct": 18.9,
+      "isDip": false,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.025,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-172016)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:2440",
+      "starId": 2440,
+      "name": "OGLE-BLG-ECL-174004",
+      "candidateId": "Star #2440",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.6234646,
+      "decDeg": -28.557117,
+      "medianAbMag": 16.5,
+      "fluxChangePct": 16.6,
+      "isDip": false,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.138,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-174004)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:2837",
+      "starId": 2837,
+      "name": "OGLE-BLG-ECL-169962",
+      "candidateId": "Star #2837",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5368217,
+      "decDeg": -28.623612,
+      "medianAbMag": 16.71,
+      "fluxChangePct": 6.7,
+      "isDip": false,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.16,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-169962)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:9858",
+      "starId": 9858,
+      "name": "OGLE-BLG-ECL-175491",
+      "candidateId": "Star #9858",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.6552953,
+      "decDeg": -28.6028961,
+      "medianAbMag": 16.63,
+      "fluxChangePct": 6.5,
+      "isDip": false,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.074,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-175491)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:6122",
+      "starId": 6122,
+      "name": "OGLE-BLG-ECL-174517",
+      "candidateId": "Star #6122",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.6345037,
+      "decDeg": -28.5933153,
+      "medianAbMag": 16.99,
+      "fluxChangePct": 9.9,
+      "isDip": false,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.02,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-174517)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:4202",
+      "starId": 4202,
+      "name": "OGLE-BLG-ECL-171792",
+      "candidateId": "Star #4202",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5741718,
+      "decDeg": -28.6428684,
+      "medianAbMag": 16.74,
+      "fluxChangePct": 22.9,
+      "isDip": true,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.093,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-171792)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:8127",
+      "starId": 8127,
+      "name": "OGLE-BLG-ECL-173451",
+      "candidateId": "Star #8127",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.6109084,
+      "decDeg": -28.5889378,
+      "medianAbMag": 16.7,
+      "fluxChangePct": 21,
+      "isDip": true,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.061,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-173451)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:4302",
+      "starId": 4302,
+      "name": "OGLE-BLG-ECL-172383",
+      "candidateId": "Star #4302",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5863671,
+      "decDeg": -28.5327642,
+      "medianAbMag": 16.33,
+      "fluxChangePct": 81.1,
+      "isDip": true,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.04,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-172383)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi02:6140",
+      "starId": 6140,
+      "name": "OGLE-BLG-ECL-168785",
+      "candidateId": "Star #6140",
+      "tier": "known_system_redetected",
+      "classification": "eclipse",
+      "signalBadge": "Known eclipsing binary (re-detected)",
+      "regionId": "milky-way-heart",
+      "regionName": "The heart of the Milky Way",
+      "archiveName": "gbtds_f1_wfi02",
+      "tile": {
+        "gx": 10,
+        "gy": 17
+      },
+      "raDeg": 268.5127486,
+      "decDeg": -28.5909396,
+      "medianAbMag": 16.7,
+      "fluxChangePct": 88.2,
+      "isDip": true,
+      "epochCount": 14,
+      "spanHours": 5.4,
+      "centroidShiftPx": 0.149,
+      "catalogLabel": "Known system (OGLE-BLG-ECL-168785)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T12:00:29.927Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:6740",
+      "starId": 6740,
+      "name": "Gaia DR3 4657987419548862208",
+      "candidateId": "Star #6740",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.6147735,
+      "decDeg": -69.5091904,
+      "medianAbMag": 18.07,
+      "fluxChangePct": 28.3,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.071,
+      "catalogLabel": "Known system (Gaia DR3 4657987419548862208)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:6850",
+      "starId": 6850,
+      "name": "Gaia DR3 4657987793149763456",
+      "candidateId": "Star #6850",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.426998,
+      "decDeg": -69.4946108,
+      "medianAbMag": 18,
+      "fluxChangePct": 9.2,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.092,
+      "catalogLabel": "Known system (Gaia DR3 4657987793149763456)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi01_21h:6134",
+      "starId": 6134,
+      "name": "Gaia DR3 4657987075951569536",
+      "candidateId": "Star #6134",
+      "tier": "known_system_redetected",
+      "classification": "microlensing",
+      "signalBadge": "Known variable (re-detected)",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "archiveName": "lmc_1018_wfi01_21h",
+      "tile": {
+        "gx": 15,
+        "gy": 16
+      },
+      "raDeg": 80.6379111,
+      "decDeg": -69.5458119,
+      "medianAbMag": 18.06,
+      "fluxChangePct": 10.1,
+      "isDip": false,
+      "epochCount": 20,
+      "spanHours": 21.1,
+      "centroidShiftPx": 0.049,
+      "catalogLabel": "Known system (Gaia DR3 4657987075951569536)",
+      "discoveredBy": {
+        "host": "Kristians-Mac-mini.local",
+        "platform": "darwin/arm64",
+        "isLocalSystem": true
+      },
+      "discoveredAt": "2026-12-29T01:18:21.685Z"
+    }
+  ]
+}

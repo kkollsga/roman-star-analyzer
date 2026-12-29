@@ -219,10 +219,216 @@ body.chrome-hidden.is-scanning #fs-mini-pill {
 
 .hud-planet-coverage {
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .hud-planet-coverage[hidden] {
   display: none;
+}
+
+.planet-batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.batch-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.batch-label {
+  font-size: 12px;
+  color: var(--tertiary);
+  margin-right: 2px;
+}
+
+.batch-pill {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 560;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 150ms var(--ease-soft), border-color 150ms var(--ease-soft), color 150ms var(--ease-soft);
+}
+
+.batch-pill:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--primary);
+}
+
+.batch-pill.active {
+  background: var(--accent-wash);
+  border-color: rgba(244, 217, 172, 0.52);
+  color: var(--accent-bright);
+}
+
+.planet-eta-text {
+  font-size: 12px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Full Discovery Ledger Right-Hand Sheet */
+#discoveries-sheet {
+  position: fixed;
+  top: max(22px, env(safe-area-inset-top));
+  right: max(22px, env(safe-area-inset-right));
+  bottom: max(22px, env(safe-area-inset-bottom));
+  width: 440px;
+  z-index: 35;
+  border-radius: 28px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transform: translateX(calc(100% + 40px));
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 320ms var(--ease-out), opacity 240ms var(--ease-soft);
+}
+
+#discoveries-sheet.open {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ledger-system-pill {
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 12px;
+  color: var(--secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ledger-system-pill strong {
+  color: var(--primary);
+  font-weight: 560;
+}
+
+.ledger-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ledger-tab {
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 550;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.ledger-tab.active {
+  background: var(--accent-wash);
+  border-color: rgba(244, 217, 172, 0.45);
+  color: var(--accent-bright);
+}
+
+.ledger-entry {
+  padding: 12px 13px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  color: var(--primary);
+  font-family: var(--font);
+  transition: background 150ms var(--ease-soft), border-color 150ms var(--ease-soft);
+}
+
+.ledger-entry:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(244, 217, 172, 0.35);
+}
+
+.ledger-entry.cand {
+  border-color: rgba(244, 217, 172, 0.34);
+  background: rgba(244, 217, 172, 0.07);
+}
+
+.ledger-entry.win {
+  border-color: rgba(124, 226, 178, 0.34);
+  background: rgba(94, 216, 159, 0.07);
+}
+
+.ledger-entry-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ledger-entry-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.ledger-badge {
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.ledger-badge.cand {
+  background: rgba(244, 217, 172, 0.20);
+  color: var(--accent-bright);
+}
+
+.ledger-badge.win {
+  background: rgba(94, 216, 159, 0.20);
+  color: #7CE2B2;
+}
+
+.ledger-entry-meta {
+  font-size: 12px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ledger-entry-prov {
+  font-size: 11px;
+  color: var(--tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 5px;
+}
+
+.ledger-local-tag {
+  color: #7CE2B2;
+  font-weight: 560;
 }
 
 .scan-ctrl-btn.accent {
