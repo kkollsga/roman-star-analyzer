@@ -359,6 +359,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         enrich: bool,
 
+        /// Skip fetching live multi-survey RGB sky cutouts (CDS HiPS2FITS) when generating `--html`
+        #[arg(long, default_value_t = false)]
+        no_cutouts: bool,
+
         /// Optional path to write a standalone interactive HTML dossier
         #[arg(long)]
         html: Option<PathBuf>,
@@ -1033,6 +1037,7 @@ fn main() {
             aperture,
             offline,
             enrich,
+            no_cutouts,
             html,
             export_json,
         } => {
@@ -1045,6 +1050,7 @@ fn main() {
                 aperture: ap,
                 allow_online_resolve: !offline,
                 enrich_online: enrich && !offline,
+                fetch_rgb_cutouts: html.is_some() && !offline && !no_cutouts,
             };
             let dossier = lookup_object(&archives, &query, &cfg).unwrap_or_else(|e| {
                 eprintln!("Lookup failed: {e}");

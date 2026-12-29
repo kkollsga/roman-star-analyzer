@@ -24,6 +24,9 @@ pub struct LookupConfig {
     pub allow_online_resolve: bool,
     /// Query Gaia DR3 / 2MASS / VSX live if the matched star is not in a local `candidate_registry.json`.
     pub enrich_online: bool,
+    /// Fetch live multi-survey RGB sky cutouts (CDS HiPS2FITS: Pan-STARRS, 2MASS IR, DSS2) on demand
+    /// and embed them as inline data URIs (0 bytes stored in the archive database).
+    pub fetch_rgb_cutouts: bool,
 }
 
 impl Default for LookupConfig {
@@ -33,8 +36,21 @@ impl Default for LookupConfig {
             aperture: ApertureChoice::R25,
             allow_online_resolve: true,
             enrich_online: false,
+            fetch_rgb_cutouts: false,
         }
     }
+}
+
+/// On-demand RGB sky cutout fetched live from CDS HiPS2FITS (zero local database storage).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkyCutout {
+    pub survey: String,
+    pub band_info: String,
+    pub fov_arcsec: f64,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_uri: Option<String>,
 }
 
 /// Complete multi-aperture photometric measurement for one epoch of a looked-up star.
@@ -113,6 +129,8 @@ pub struct ObjectDossier {
     pub stamp_min: Vec<f32>,
     pub stamp_max: Vec<f32>,
     pub stamp_diff: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sky_cutouts: Vec<SkyCutout>,
 }
 
 /// Discovers all valid `RomanArchive` directories under `paths` (supports either a direct
@@ -474,6 +492,11 @@ pub fn lookup_object(
         }
         _ => 0.0,
     };
+    let sky_cutouts = build_sky_cutouts(
+        ra_deg,
+        dec_deg,
+        cfg.fetch_rgb_cutouts && cfg.allow_online_resolve,
+    );
     let lookup_elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     Ok(ObjectDossier {
@@ -521,7 +544,115 @@ pub fn lookup_object(
         stamp_min,
         stamp_max,
         stamp_diff,
+        sky_cutouts,
     })
+}
+
+/// Builds multi-survey CDS HiPS2FITS cutout descriptors (`45"` FOV, `200x200 px`) for `(ra_deg, dec_deg)`
+/// and optionally fetches the tiny JPEG images in parallel as inline base64 data URIs.
+pub fn build_sky_cutouts(ra_deg: f64, dec_deg: f64, fetch_live: bool) -> Vec<SkyCutout> {
+    if !ra_deg.is_finite() || !dec_deg.is_finite() || (ra_deg == 0.0 && dec_deg == 0.0) {
+        return Vec::new();
+    }
+    let fov_arcsec = 45.0;
+    let fov_deg = fov_arcsec / 3600.0;
+    let specs: Vec<(&str, &str, &str)> = if dec_deg > -30.0 {
+        vec![
+            (
+                "Pan-STARRS DR1",
+                "Optical RGB (g/r/z)",
+                "CDS/P/PanSTARRS/DR1/color-z-zg-g",
+            ),
+            ("2MASS Near-IR", "IR RGB (J/H/Ks)", "CDS/P/2MASS/color"),
+            ("DSS2 Optical", "Optical RGB", "CDS/P/DSS2/color"),
+        ]
+    } else {
+        vec![
+            ("DSS2 Optical", "Optical RGB", "CDS/P/DSS2/color"),
+            ("2MASS Near-IR", "IR RGB (J/H/Ks)", "CDS/P/2MASS/color"),
+            (
+                "AllWISE Mid-IR",
+                "Mid-IR RGB (W1/W2/W4)",
+                "CDS/P/allWISE/color",
+            ),
+        ]
+    };
+
+    let mut cutouts: Vec<SkyCutout> = specs
+        .into_iter()
+        .map(|(survey, band_info, hips)| {
+            let url = format!(
+                "https://alasky.cds.unistra.fr/hips-image-services/hips2fits?hips={hips}&ra={ra_deg:.6}&dec={dec_deg:.6}&fov={fov_deg:.5}&width=200&height=200&format=jpg"
+            );
+            SkyCutout {
+                survey: survey.to_string(),
+                band_info: band_info.to_string(),
+                fov_arcsec,
+                url,
+                data_uri: None,
+            }
+        })
+        .collect();
+
+    if fetch_live {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cutouts
+                .iter()
+                .map(|c| {
+                    let u = c.url.clone();
+                    scope.spawn(move || fetch_jpeg_data_uri(&u))
+                })
+                .collect();
+            for (c, h) in cutouts.iter_mut().zip(handles) {
+                if let Ok(Some(uri)) = h.join() {
+                    c.data_uri = Some(uri);
+                }
+            }
+        });
+    }
+    cutouts
+}
+
+fn fetch_jpeg_data_uri(url: &str) -> Option<String> {
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "10", url])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 128 {
+        return None;
+    }
+    // Verify JPEG magic (0xFF 0xD8) so error pages are never embedded.
+    if out.stdout[0] != 0xFF || out.stdout[1] != 0xD8 {
+        return None;
+    }
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        encode_base64(&out.stdout)
+    ))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn resolve_in_archives(
@@ -1102,6 +1233,22 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
   .stamps {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 8px; }}
   .stamp-box {{ text-align: center; font-size: 11px; color: var(--muted); }}
   .stamp-box canvas {{ image-rendering: pixelated; aspect-ratio: 1 / 1; }}
+  .rgb-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }}
+  @media (max-width: 520px) {{ .rgb-grid {{ grid-template-columns: 1fr; }} }}
+  .rgb-box {{
+    position: relative; border-radius: 10px; overflow: hidden;
+    border: 1px solid var(--border, #253357); background: #090e1c;
+  }}
+  .rgb-box img {{ width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block; }}
+  .rgb-reticle {{
+    position: absolute; inset: 0; pointer-events: none;
+  }}
+  .rgb-cap {{
+    padding: 6px 8px; font-size: 11px; display: flex; justify-content: space-between;
+    color: var(--muted-foreground, #8ea2c8); background: rgba(9,14,28,0.85);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }}
+  .rgb-cap strong {{ color: var(--foreground, #e6eefc); font-weight: 600; }}
   .footer {{ color: var(--muted); font-size: 11.5px; text-align: right; font-family: ui-monospace, monospace; }}
 </style>
 </head>
@@ -1151,6 +1298,8 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
       <div class="sub" style="margin-top:8px">{xyz_label}</div>
     </div>
   </div>
+
+  <div id="rgbCard"></div>
 
   <div class="grid2">
     <div class="card">
@@ -1361,8 +1510,40 @@ function drawCentroids() {{
   ctx.fillText('Blue = baseline epochs | Amber = peak/dip epochs', 12, H - 10);
 }}
 
+function drawRgbCutouts() {{
+  const cuts = (D.skyCutouts || []).filter(c => c.dataUri || c.url);
+  if (!cuts.length) return;
+  const host = document.getElementById('rgbCard');
+  const cards = cuts.map(c => {{
+    const src = c.dataUri || c.url;
+    return `<div class="rgb-box">
+      <img src="${{src}}" alt="${{c.survey}}" loading="lazy" />
+      <svg class="rgb-reticle" viewBox="0 0 100 100">
+        <circle cx="50" cy="50" r="8" fill="none" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
+        <line x1="50" y1="36" x2="50" y2="41" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
+        <line x1="50" y1="59" x2="50" y2="64" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
+        <line x1="36" y1="50" x2="41" y2="50" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
+        <line x1="59" y1="50" x2="64" y2="50" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
+        <line x1="8" y1="92" x2="30" y2="92" stroke="#e6eefc" stroke-width="1.5" opacity="0.85"/>
+        <text x="8" y="88" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.9">10"</text>
+        <text x="86" y="13" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.8">N↑</text>
+      </svg>
+      <div class="rgb-cap"><strong>${{c.survey}}</strong><span>${{c.bandInfo}}</span></div>
+    </div>`;
+  }}).join('');
+  host.innerHTML = `<div class="card">
+    <div class="card-hdr">
+      <h2>Live Multi-Survey RGB Sky Cutouts (45" &times; 45" FOV &bull; 0 B Stored Locally)</h2>
+      <span class="sub">CDS HiPS2FITS &bull; Green reticle = target ICRS position</span>
+    </div>
+    <div class="rgb-grid">${{cards}}</div>
+  </div>`;
+}}
+
 function drawStamps() {{
   if (!D.stampSize || !D.stampRef || !D.stampRef.length) return;
+  const nonzero = D.stampRef.some(v => Math.abs(v) > 1e-6);
+  if (!nonzero) return;
   const wrap = document.getElementById('stampWrap');
   const panels = [
     ['Ref Epoch', D.stampRef],
@@ -1405,6 +1586,7 @@ document.getElementById('apBtns').addEventListener('click', e => {{
 
 drawLightCurve('r25');
 drawGalactic3D();
+drawRgbCutouts();
 drawCentroids();
 drawStamps();
 </script>

@@ -225,6 +225,7 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
         aperture: ApertureChoice::R25,
         allow_online_resolve: false,
         enrich_online: false,
+        fetch_rgb_cutouts: false,
     };
 
     for q in [
@@ -247,14 +248,17 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
         assert_eq!(dossier.comparison_stars.len(), 1);
     }
 
-    // Verify interactive HTML dossier renders cleanly with embedded data and 3D map.
+    // Verify interactive HTML dossier renders cleanly with embedded data, 3D map, and RGB cutouts.
     let dossier = lookup_object(&[arc_dir], "Gaia DR3 4657986835433208192", &cfg).unwrap();
+    assert_eq!(dossier.sky_cutouts.len(), 3);
+    assert!(dossier.sky_cutouts[0].url.contains("hips2fits"));
     let html = render_dossier_html(&dossier);
     assert!(html.contains("<!DOCTYPE html>"));
     assert!(html.contains("4657986835433208192"));
     assert!(html.contains("SYN-LMC-ECL-001"));
     assert!(html.contains("RSA J052201.85-693230.6"));
     assert!(html.contains("Top-Down Milky Way Plane"));
+    assert!(html.contains("Live Multi-Survey RGB Sky Cutouts"));
 
     let _ = fs::remove_dir_all(&root);
 }
