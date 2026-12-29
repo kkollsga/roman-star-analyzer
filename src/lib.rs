@@ -14,9 +14,7 @@ pub mod timeseries;
 pub mod tsdb;
 
 use config::{MosaicGeometry, Preset, TileBounds};
-use detect::{
-    detect_stars_rgb, detect_stars_rgb_full, detect_stars_rgb_with_analytics, Scratch,
-};
+use detect::{detect_stars_rgb, detect_stars_rgb_full, detect_stars_rgb_with_analytics, Scratch};
 use io::jpeg::TjDecompressor;
 use io::tiles::{list_available_tiles, TileCoord, TileReader};
 use stats::{
@@ -499,7 +497,8 @@ where
                                         acc.sample_row = tc.row;
                                     }
 
-                                    let base_x = tc.col as f32 * tile_step - bounds.trim_left as f32;
+                                    let base_x =
+                                        tc.col as f32 * tile_step - bounds.trim_left as f32;
                                     let base_y = tc.row as f32 * tile_step - bounds.trim_top as f32;
                                     for d in &tile_dots {
                                         let u = ((base_x + d.x as f32) * inv_w).clamp(0.0, 1.0);

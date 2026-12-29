@@ -389,10 +389,14 @@ function loadOrInitDiscoveriesDb() {
       }
     }
   }
-  // Prune stale local entries from active regions that are no longer planet candidates or known systems
+  // Prune stale LOCAL entries from active regions that are no longer planet candidates or known systems,
+  // while ALWAYS preserving synced community discoveries (`isLocalSystem === false`)!
   const beforePrune = db.discoveries.length;
   db.discoveries = db.discoveries.filter(
-    (d) => !activeRegionIds.has(d.regionId) || currentActiveIds.has(d.id)
+    (d) =>
+      d.discoveredBy?.isLocalSystem === false ||
+      !activeRegionIds.has(d.regionId) ||
+      currentActiveIds.has(d.id)
   );
   if (db.discoveries.length !== beforePrune) {
     dirty = true;

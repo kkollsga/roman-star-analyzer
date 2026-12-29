@@ -3,7 +3,7 @@
   "repo": "kkollsga/roman-star-analyzer",
   "profileVersion": "roman-l2-v3-mjy-rce3",
   "profileDigest": "64edd0b1270f237bb74b8246dc6e5927ba56c41da0486e0e2ef3085bd996c1fe",
-  "updatedAt": "2026-12-29T15:30:34Z",
+  "updatedAt": "2026-12-29T15:42:03Z",
   "totalSectors": 3,
   "totalEpochs": 50,
   "totalStarsTracked": 28000,
@@ -29,7 +29,7 @@
       "profileDigest": "64edd0b1270f237bb74b8246dc6e5927ba56c41da0486e0e2ef3085bd996c1fe",
       "catalogDigest": "1743210bd3e60bd5ffbb3fd5e202a12eccfaacb6d38d2180c3fe5a09da39a425",
       "snapshotDigest": "49423696810d91a0e7cc4284571bc4b0d7314fe3096f8a2ed6ad235f3c3f4113",
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "roman-core"
       ],
@@ -51,7 +51,7 @@
       "profileDigest": "64edd0b1270f237bb74b8246dc6e5927ba56c41da0486e0e2ef3085bd996c1fe",
       "catalogDigest": "0ca613b6a5ff58d8045567f4c99d7401ac83011e23eafc5e7561086fe4228fb7",
       "snapshotDigest": "39a347dc72174ec84b510113f805414f2683934f52910925460917672e233634",
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "roman-core"
       ],
@@ -73,7 +73,7 @@
       "profileDigest": "64edd0b1270f237bb74b8246dc6e5927ba56c41da0486e0e2ef3085bd996c1fe",
       "catalogDigest": "b956384d0edb7cc1ee8586a5696ff476a4e52c8ffbad0b1b22ea5ee19f10f8f9",
       "snapshotDigest": "81d924b8fabd6acc866a3caa71aaa285d6e7fc604578d07aca0b543306f89cf9",
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "roman-core"
       ],
@@ -94,7 +94,7 @@
       "decDeg": -69.473806,
       "medianAbMag": 19.45,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -110,7 +110,7 @@
       "decDeg": -69.5186625,
       "medianAbMag": 19.29,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -126,7 +126,7 @@
       "decDeg": -69.5458119,
       "medianAbMag": 19.73,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -142,7 +142,7 @@
       "decDeg": -69.5224366,
       "medianAbMag": 19.72,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -158,7 +158,7 @@
       "decDeg": -69.5091904,
       "medianAbMag": 19.73,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -174,7 +174,7 @@
       "decDeg": -69.5156361,
       "medianAbMag": 19.71,
       "epochCount": 20,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -190,7 +190,7 @@
       "decDeg": -28.6566341,
       "medianAbMag": 18.49,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -206,7 +206,7 @@
       "decDeg": -28.690557,
       "medianAbMag": 18.32,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -222,7 +222,7 @@
       "decDeg": -28.7062819,
       "medianAbMag": 18.62,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -238,7 +238,7 @@
       "decDeg": -28.6740442,
       "medianAbMag": 18.37,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -254,7 +254,7 @@
       "decDeg": -28.7771766,
       "medianAbMag": 18.31,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -270,7 +270,7 @@
       "decDeg": -28.7038311,
       "medianAbMag": 18.09,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -286,7 +286,7 @@
       "decDeg": -28.7362892,
       "medianAbMag": 18.89,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -302,7 +302,7 @@
       "decDeg": -28.7121413,
       "medianAbMag": 18.77,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -318,7 +318,7 @@
       "decDeg": -28.7475477,
       "medianAbMag": 18.3,
       "epochCount": 16,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -334,7 +334,7 @@
       "decDeg": -28.557117,
       "medianAbMag": 18.33,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -350,7 +350,7 @@
       "decDeg": -28.623612,
       "medianAbMag": 18.53,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -366,7 +366,7 @@
       "decDeg": -28.6428684,
       "medianAbMag": 18.57,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -382,7 +382,7 @@
       "decDeg": -28.5327642,
       "medianAbMag": 18.15,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -398,7 +398,7 @@
       "decDeg": -28.5933153,
       "medianAbMag": 18.82,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -414,7 +414,7 @@
       "decDeg": -28.5909396,
       "medianAbMag": 18.53,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -430,7 +430,7 @@
       "decDeg": -28.5889378,
       "medianAbMag": 18.52,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -446,7 +446,7 @@
       "decDeg": -28.6381289,
       "medianAbMag": 18.77,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     },
     {
@@ -462,7 +462,7 @@
       "decDeg": -28.6028961,
       "medianAbMag": 18.45,
       "epochCount": 14,
-      "trustTier": "verified_community",
+      "trustTier": "ci_replay_verified",
       "contributor": "roman-core"
     }
   ]

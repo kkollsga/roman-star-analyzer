@@ -866,9 +866,18 @@ fn parse_epoch_year(iso: &str) -> Option<f64> {
 pub fn propagate_gaia_position(g: &GaiaMatch, obs_epoch_yr: f64) -> (f64, f64) {
     let dt = (obs_epoch_yr - 2016.0).clamp(-30.0, 30.0);
     let cos_d = g.dec_deg.to_radians().cos().abs().max(0.05);
-    let dra = g.pmra_mas_yr.map(|pm| (pm * dt) / (3_600_000.0 * cos_d)).unwrap_or(0.0);
-    let ddec = g.pmdec_mas_yr.map(|pm| (pm * dt) / 3_600_000.0).unwrap_or(0.0);
-    ((g.ra_deg + dra).rem_euclid(360.0), (g.dec_deg + ddec).clamp(-90.0, 90.0))
+    let dra = g
+        .pmra_mas_yr
+        .map(|pm| (pm * dt) / (3_600_000.0 * cos_d))
+        .unwrap_or(0.0);
+    let ddec = g
+        .pmdec_mas_yr
+        .map(|pm| (pm * dt) / 3_600_000.0)
+        .unwrap_or(0.0);
+    (
+        (g.ra_deg + dra).rem_euclid(360.0),
+        (g.dec_deg + ddec).clamp(-90.0, 90.0),
+    )
 }
 
 fn closest_exoplanet_match(
@@ -1190,7 +1199,8 @@ fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<V
         "--data-urlencode".to_string(),
         format!("-c.rs={radius_arcsec:.2}"),
         "--data-urlencode".to_string(),
-        "-out=Source,RA_ICRS,DE_ICRS,pmRA,pmDE,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r".to_string(),
+        "-out=Source,RA_ICRS,DE_ICRS,pmRA,pmDE,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r"
+            .to_string(),
         "--data-urlencode".to_string(),
         "-out.max=5".to_string(),
         VIZIER_TSV_URL.to_string(),

@@ -236,7 +236,7 @@ pub fn lookup_object(
     let candidate_id = format_candidate_id(ra_deg, dec_deg);
     let j2000_coord = format_sexagesimal_j2000(ra_deg, dec_deg);
 
-    // Load ProofPacket ONLY if it matches star ID, requested aperture, catalog digest, AND snapshot digest!
+    // Load ProofPacket ONLY if it matches star ID, requested aperture, AND non-empty catalog & snapshot digests!
     let existing_packet: Option<ProofPacket> = {
         let pp_path = arc.analysis_dir().join("proof_packets.json");
         fs::read(&pp_path)
@@ -244,27 +244,29 @@ pub fn lookup_object(
             .and_then(|b| serde_json::from_slice::<Vec<ProofPacket>>(&b).ok())
             .and_then(|list| {
                 list.into_iter().find(|p| {
+                    let cat_ok = manifest.catalog_digest.is_empty()
+                        || (!p.catalog_digest.is_empty()
+                            && p.catalog_digest == manifest.catalog_digest);
+                    let snap_ok = manifest.snapshot_digest.is_empty()
+                        || (!p.snapshot_digest.is_empty()
+                            && p.snapshot_digest == manifest.snapshot_digest);
                     p.star_id == star.id
                         && p.aperture_used.eq_ignore_ascii_case(cfg.aperture.as_str())
-                        && (p.catalog_digest.is_empty()
-                            || p.catalog_digest == manifest.catalog_digest)
-                        && (p.snapshot_digest.is_empty()
-                            || manifest.snapshot_digest.is_empty()
-                            || p.snapshot_digest == manifest.snapshot_digest)
+                        && cat_ok
+                        && snap_ok
                 })
             })
     };
 
-    // Load local registry metadata ONLY if its catalog_digest matches the archive's catalog!
+    // Load local registry metadata ONLY if its catalog_digest is non-empty and matches the archive's catalog!
     let reg_entry = matched.reg_entry.or_else(|| {
         let reg_path = arc.analysis_dir().join("candidate_registry.json");
         fs::read(&reg_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<CandidateRegistry>(&b).ok())
             .filter(|r| {
-                r.catalog_digest.is_empty()
-                    || manifest.catalog_digest.is_empty()
-                    || r.catalog_digest == manifest.catalog_digest
+                manifest.catalog_digest.is_empty()
+                    || (!r.catalog_digest.is_empty() && r.catalog_digest == manifest.catalog_digest)
             })
             .and_then(|r| r.entries.into_iter().find(|e| e.star_id == star.id))
     });
@@ -319,10 +321,11 @@ pub fn lookup_object(
 
     // P0.7 FIX: When PSF or DIA is requested, load directly from epoch RCE2/RCE3 records (when present)
     // so the dossier uses the exact same PSF/DIA estimator & identical-estimator zeropoint as `reanalyze_archive`!
-    let prefer_epochs_for_psf_dia = matches!(cfg.aperture, ApertureChoice::Psf | ApertureChoice::Dia)
-        && accepted_epochs
-            .first()
-            .is_some_and(|e| arc.root().join(&e.epoch_file).exists());
+    let prefer_epochs_for_psf_dia =
+        matches!(cfg.aperture, ApertureChoice::Psf | ApertureChoice::Dia)
+            && accepted_epochs
+                .first()
+                .is_some_and(|e| arc.root().join(&e.epoch_file).exists());
     let rcts_path = arc.root().join("timeseries.rcts1");
     if rcts_path.exists() && !prefer_epochs_for_psf_dia {
         let mut rdr = crate::tsdb::RctsReader::open(&rcts_path)?;
@@ -571,8 +574,8 @@ pub fn lookup_object(
         );
         // Use the EXACT same `compute_star_curve_stats` helper as `reanalyze_archive`
         // so magnitude, amplitude, χ², η, centroid RMS, event shift, and vetting status agree 100%!
-        let (med_mag, amp_mag, eta, chi2, c_rms, ev_shift, class, vetting) =
-            if let Some(st) = compute_star_curve_stats(
+        let (med_mag, amp_mag, eta, chi2, c_rms, ev_shift, class, vetting) = if let Some(st) =
+            compute_star_curve_stats(
                 &raw_primary_all,
                 &err_primary_all,
                 &dx_all,
@@ -581,52 +584,47 @@ pub fn lookup_object(
                 0.006,
                 sr_per_px,
             ) {
-                let cls = classify_proof_signal(
-                    &pa,
-                    st.max_dip_sig,
-                    st.max_spike_sig,
-                    st.eta,
-                    st.chi2_red,
-                )
-                .to_string();
-                (
-                    st.med_mag,
-                    st.amp_mag,
-                    st.eta,
-                    st.chi2_red,
-                    st.centroid_rms_px,
-                    st.event_centroid_shift_px,
-                    cls,
-                    st.vetting_status.to_string(),
-                )
+            let cls =
+                classify_proof_signal(&pa, st.max_dip_sig, st.max_spike_sig, st.eta, st.chi2_red)
+                    .to_string();
+            (
+                st.med_mag,
+                st.amp_mag,
+                st.eta,
+                st.chi2_red,
+                st.centroid_rms_px,
+                st.event_centroid_shift_px,
+                cls,
+                st.vetting_status.to_string(),
+            )
+        } else {
+            let (m_mag, a_mag) = if mags_clean.is_empty() {
+                (to_ab_mag(med_r25), 0.0)
             } else {
-                let (m_mag, a_mag) = if mags_clean.is_empty() {
-                    (to_ab_mag(med_r25), 0.0)
-                } else {
-                    mags_clean.sort_by(|a, b| a.total_cmp(b));
-                    let med = mags_clean[mags_clean.len() / 2];
-                    let amp = mags_clean.last().copied().unwrap_or(med)
-                        - mags_clean.first().copied().unwrap_or(med);
-                    (
-                        (med * 100.0).round() / 100.0,
-                        (amp * 1000.0).round() / 1000.0,
-                    )
-                };
-                let (e_fb, c_fb) =
-                    compute_variability_stats(&rel_primary, &err_primary, &clean_primary);
-                let cr_fb = compute_centroid_rms(&dx_clean, &dy_clean);
-                let es_fb = compute_event_centroid_shift(&light_curve);
-                let cls_fb = classify_proof_signal(&pa, 0.0, 0.0, e_fb, c_fb).to_string();
-                let vet_fb = if es_fb <= 0.25 && cr_fb <= 0.25 {
-                    "PASS"
-                } else if es_fb <= 0.50 {
-                    "CHECK_CENTROID"
-                } else {
-                    "BLEND_WARNING"
-                }
-                .to_string();
-                (m_mag, a_mag, e_fb, c_fb, cr_fb, es_fb, cls_fb, vet_fb)
+                mags_clean.sort_by(|a, b| a.total_cmp(b));
+                let med = mags_clean[mags_clean.len() / 2];
+                let amp = mags_clean.last().copied().unwrap_or(med)
+                    - mags_clean.first().copied().unwrap_or(med);
+                (
+                    (med * 100.0).round() / 100.0,
+                    (amp * 1000.0).round() / 1000.0,
+                )
             };
+            let (e_fb, c_fb) =
+                compute_variability_stats(&rel_primary, &err_primary, &clean_primary);
+            let cr_fb = compute_centroid_rms(&dx_clean, &dy_clean);
+            let es_fb = compute_event_centroid_shift(&light_curve);
+            let cls_fb = classify_proof_signal(&pa, 0.0, 0.0, e_fb, c_fb).to_string();
+            let vet_fb = if es_fb <= 0.25 && cr_fb <= 0.25 {
+                "PASS"
+            } else if es_fb <= 0.50 {
+                "CHECK_CENTROID"
+            } else {
+                "BLEND_WARNING"
+            }
+            .to_string();
+            (m_mag, a_mag, e_fb, c_fb, cr_fb, es_fb, cls_fb, vet_fb)
+        };
         let nearby_pool: Vec<ArchiveStar> =
             if let (Some(ra), Some(dec)) = (star.ra_deg, star.dec_deg) {
                 arc.cone_search_catalog(ra, dec, 45.0)
@@ -917,9 +915,8 @@ fn resolve_in_archives(
         let Ok(reg) = serde_json::from_slice::<CandidateRegistry>(&bytes) else {
             continue;
         };
-        if !reg.catalog_digest.is_empty()
-            && !manifest.catalog_digest.is_empty()
-            && reg.catalog_digest != manifest.catalog_digest
+        if !manifest.catalog_digest.is_empty()
+            && (reg.catalog_digest.is_empty() || reg.catalog_digest != manifest.catalog_digest)
         {
             continue;
         }

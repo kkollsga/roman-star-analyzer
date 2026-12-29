@@ -334,7 +334,6 @@ fn merge_is_commutative_idempotent_and_quarantines_conflicts() {
     }
 }
 
-
 #[test]
 fn rce3_psf_and_dia_roundtrip() {
     use roman_star_analyzer::archive::{encode_epoch_records_v3, ApertureChoice};
@@ -377,7 +376,6 @@ fn rce3_psf_and_dia_roundtrip() {
     assert!(!no_dia.dq_clean(ApertureChoice::Dia));
     assert_eq!(no_dia.flux(ApertureChoice::Dia), 0.0);
 }
-
 
 #[test]
 fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
@@ -493,7 +491,10 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
         epochs,
     };
     archive.save_manifest(&mut manifest).unwrap();
-    assert!(archive.validate().unwrap().valid, "RCE3 archive must validate cleanly");
+    assert!(
+        archive.validate().unwrap().valid,
+        "RCE3 archive must validate cleanly"
+    );
 
     for ap in [
         ApertureChoice::R15,
@@ -521,7 +522,8 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
         assert!(
             (summary.epochs[1].zeropoint_scale - 1.0).abs() < 1e-4,
             "Mode {:?} zeropoint drifted to {} on identical exposures!",
-            ap, summary.epochs[1].zeropoint_scale
+            ap,
+            summary.epochs[1].zeropoint_scale
         );
     }
 

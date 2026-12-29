@@ -211,7 +211,11 @@ fn bls_recovers_30_day_narrow_transit_period_and_exact_window() {
         let cycle = ((t - t0) / period).round();
         let in_tr = (t - (t0 + cycle * period)).abs() <= 0.5 * dur;
         hours.push(t);
-        flux.push(if in_tr { (1.0 - true_depth) as f32 } else { 1.0 });
+        flux.push(if in_tr {
+            (1.0 - true_depth) as f32
+        } else {
+            1.0
+        });
         err.push(0.003);
     }
 
@@ -321,7 +325,10 @@ fn short_cadence_gap_breaks_anomaly_run_without_half_hour_floor() {
     let t0 = 2.0;
     let te = 1.2;
     let u0 = 0.35;
-    let mut flux: Vec<f32> = hours.iter().map(|&t| paczynski_amp(t, t0, te, u0) as f32).collect();
+    let mut flux: Vec<f32> = hours
+        .iter()
+        .map(|&t| paczynski_amp(t, t0, te, u0) as f32)
+        .collect();
     let err = vec![0.01f32; n];
     let valid = vec![true; n];
     // Inject 1 spike right before the 0.40h gap and 1 spike right after!
@@ -391,8 +398,8 @@ fn bls_recovers_200ppm_terrestrial_vetoes_period_doubled_binary_and_skips_zero_e
     fl_s[9] = 0.97;
     fl_s[10] = 0.97;
     err_s[9] = 0.0; // invalid uncertainty!
-    let fit_s = fit_transit_bls(&hrs_s, &fl_s, &err_s, &val_s, 1.0)
-        .expect("single transit should fit");
+    let fit_s =
+        fit_transit_bls(&hrs_s, &fl_s, &err_s, &val_s, 1.0).expect("single transit should fit");
     assert_eq!(
         fit_s.valid_in_transit, 2,
         "Zero-uncertainty sample must not inflate valid_in_transit"

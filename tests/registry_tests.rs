@@ -343,7 +343,6 @@ fn parses_candidate_ids_and_2mass_and_computes_exact_galactic_3d_coords() {
     assert_eq!(tm.sep_arcsec, 0.142);
 }
 
-
 #[test]
 fn nasa_exoplanet_archive_json_and_win_promotion() {
     use roman_star_analyzer::registry::{
@@ -418,7 +417,11 @@ Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\
 4657988205468741632\t80.507708\t-69.541833\t1.850\t0.240\t17.12\t0.15\t0.02\t0.08\t9800\t4.1\t49000\tVARIABLE
 ";
     let exact_rows = parse_vizier_gaia_tsv(vizier_exact_id);
-    assert_eq!(exact_rows.len(), 1, "13-column VizieR exact-ID TSV without _r must parse");
+    assert_eq!(
+        exact_rows.len(),
+        1,
+        "13-column VizieR exact-ID TSV without _r must parse"
+    );
     assert_eq!(exact_rows[0].source_id, "4657988205468741632");
     assert_eq!(exact_rows[0].sep_arcsec, 0.0);
     assert_eq!(exact_rows[0].pmra_mas_yr, Some(1.85));

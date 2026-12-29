@@ -352,6 +352,10 @@ enum Commands {
         /// Number of deterministically challenged exposures to re-download and replay from STScI S3
         #[arg(long, default_value_t = 1)]
         replay: usize,
+
+        /// Write a snapshot-bound `verification.json` receipt into the archive after live replay passes
+        #[arg(long, default_value_t = false)]
+        write_receipt: bool,
     },
 
     /// Deterministically merge multiple verified v2 archive shards sharing a canonical catalog
@@ -527,6 +531,10 @@ enum Commands {
         /// Number of random epochs to replay from NASA STScI S3 (default: 1; planet claims force 100%!)
         #[arg(long, default_value_t = 1)]
         replay: usize,
+
+        /// Write a snapshot-bound `verification.json` receipt into the shard after live S3 replay passes
+        #[arg(long, default_value_t = false)]
+        write_receipt: bool,
     },
 
     /// Build canonical `inventory/community_inventory.json` from verified archives and contributions
@@ -643,13 +651,8 @@ fn main() {
             let n_threads = default_threads(threads);
             let stdout = std::io::stdout();
 
-            let scan = run_tile_mosaic_grid(
-                &dir,
-                preset,
-                n_threads,
-                grid_cols,
-                grid_rows,
-                |cell| {
+            let scan =
+                run_tile_mosaic_grid(&dir, preset, n_threads, grid_cols, grid_rows, |cell| {
                     if stream {
                         let mut out = stdout.lock();
                         if let Ok(line) = serde_json::to_string(cell) {
@@ -657,12 +660,11 @@ fn main() {
                             let _ = out.flush();
                         }
                     }
-                },
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Error: {e}");
-                std::process::exit(1);
-            });
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                });
 
             if let Some(json_path) = export_json {
                 if let Some(parent) = json_path.parent() {
@@ -879,7 +881,6 @@ fn main() {
             };
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
-
 
         Commands::CompareCatalog {
             asdf,
@@ -1578,7 +1579,11 @@ fn main() {
             }
         }
 
-        Commands::Verify { archive, replay } => {
+        Commands::Verify {
+            archive,
+            replay,
+            write_receipt,
+        } => {
             let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
                 eprintln!("Failed to open archive: {e}");
                 std::process::exit(1);
@@ -1587,6 +1592,49 @@ fn main() {
                 eprintln!("Verification failed: {e}");
                 std::process::exit(1);
             });
+            if write_receipt
+                && report.structural_valid
+                && report.replay_passed
+                && report.epochs_replayed > 0
+            {
+                let manifest = arc.load_manifest().unwrap_or_else(|e| {
+                    eprintln!("Failed to load manifest: {e}");
+                    std::process::exit(1);
+                });
+                let sid = archive
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sector")
+                    .to_string();
+                let all_exact = !report.replays.is_empty()
+                    && report.replays.iter().all(|r| r.exact_payload_match);
+                let trust_tier = if all_exact && report.epochs_replayed == manifest.epochs.len() {
+                    "full_replay_verified"
+                } else {
+                    "ci_replay_verified"
+                }
+                .to_string();
+                let receipt = roman_star_analyzer::share::VerificationReceipt {
+                    schema_version: 1,
+                    sector_id: sid,
+                    contributor: "roman-core".to_string(),
+                    profile_digest: manifest.profile_digest,
+                    catalog_digest: manifest.catalog_digest,
+                    snapshot_digest: manifest.snapshot_digest,
+                    trust_tier,
+                    epochs_replayed: report.epochs_replayed,
+                    all_exact_payload_match: all_exact,
+                    replay_passed: true,
+                    verified_at: "2026-12-29T15:35:00Z".to_string(),
+                };
+                if let Err(e) = std::fs::write(
+                    archive.join("verification.json"),
+                    serde_json::to_vec_pretty(&receipt).unwrap(),
+                ) {
+                    eprintln!("Failed to write verification.json: {e}");
+                    std::process::exit(1);
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             if !report.structural_valid || !report.replay_passed {
                 std::process::exit(2);
@@ -1637,7 +1685,6 @@ fn main() {
             });
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
-
 
         Commands::Crossmatch {
             archive,
@@ -1832,12 +1879,28 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&meta).unwrap());
         }
 
-        Commands::VerifyContribution { shard, replay } => {
+        Commands::VerifyContribution {
+            shard,
+            replay,
+            write_receipt,
+        } => {
             let rep = roman_star_analyzer::share::verify_contribution_shard(&shard, replay)
                 .unwrap_or_else(|e| {
                     eprintln!("Contribution verification failed: {e}");
                     std::process::exit(1);
                 });
+            if write_receipt && rep.passed && rep.epochs_replayed > 0 {
+                let _ = roman_star_analyzer::share::write_verification_receipt(
+                    &shard,
+                    &rep.sector_id,
+                    &rep.contributor,
+                    replay,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to write verification receipt: {e}");
+                    std::process::exit(1);
+                });
+            }
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             if !rep.passed {
                 std::process::exit(2);

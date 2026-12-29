@@ -81,6 +81,23 @@ pub struct ContributionMetadata {
     pub total_bytes: u64,
 }
 
+/// Snapshot-bound verification receipt emitted only after live STScI S3 deterministic replay passes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationReceipt {
+    pub schema_version: u32,
+    pub sector_id: String,
+    pub contributor: String,
+    pub profile_digest: String,
+    pub catalog_digest: String,
+    pub snapshot_digest: String,
+    pub trust_tier: String,
+    pub epochs_replayed: usize,
+    pub all_exact_payload_match: bool,
+    pub replay_passed: bool,
+    pub verified_at: String,
+}
+
 /// Report returned by `verify-contribution` (used in GitHub Actions CI and locally).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,12 +234,18 @@ fn check_shard_size_limits(root: &Path) -> io::Result<(u64, Vec<String>)> {
             let path = entry.path();
             let md = fs::symlink_metadata(&path)?;
             if md.file_type().is_symlink() {
-                errs.push(format!("Symlinks are forbidden in contribution shards: {}", path.display()));
+                errs.push(format!(
+                    "Symlinks are forbidden in contribution shards: {}",
+                    path.display()
+                ));
                 continue;
             }
             if md.is_dir() {
                 if path.file_name().and_then(|s| s.to_str()) == Some("raw") {
-                    errs.push("Raw .asdf directory must not be included in contribution shards".to_string());
+                    errs.push(
+                        "Raw .asdf directory must not be included in contribution shards"
+                            .to_string(),
+                    );
                     continue;
                 }
                 stack.push(path);
@@ -333,7 +356,10 @@ pub fn export_contribution_shard(
     fs::create_dir_all(out_dir.join("analysis"))?;
 
     // Copy canonical manifest + catalog + compressed epoch shards (NEVER raw/ or local paths!).
-    fs::copy(archive_dir.join("manifest.json"), out_dir.join("manifest.json"))?;
+    fs::copy(
+        archive_dir.join("manifest.json"),
+        out_dir.join("manifest.json"),
+    )?;
     for cat_name in ["catalog.rcc1", "catalog.json"] {
         let p = archive_dir.join(cat_name);
         if p.exists() {
@@ -423,16 +449,25 @@ pub fn verify_contribution_shard(
 ) -> io::Result<ContributionVerifyReport> {
     let mut errors = Vec::new();
     let meta_path = shard_dir.join("contribution.json");
-    let meta: ContributionMetadata = serde_json::from_slice(&fs::read(&meta_path).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Missing or unreadable contribution.json: {e}"),
-        )
-    })?)
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("contribution.json: {e}")))?;
+    let meta: ContributionMetadata =
+        serde_json::from_slice(&fs::read(&meta_path).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Missing or unreadable contribution.json: {e}"),
+            )
+        })?)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("contribution.json: {e}"),
+            )
+        })?;
 
     if !is_valid_handle(&meta.contributor) {
-        errors.push(format!("Invalid contributor handle: '{}'", meta.contributor));
+        errors.push(format!(
+            "Invalid contributor handle: '{}'",
+            meta.contributor
+        ));
     }
     if !is_valid_handle(&meta.sector_id) || !is_valid_handle(&meta.region_id) {
         errors.push("Invalid sector_id or region_id".to_string());
@@ -485,11 +520,10 @@ pub fn verify_contribution_shard(
             ..Default::default()
         };
         if let Ok((_sum, packets)) = reanalyze_archive(&archive, &re_cfg) {
-            let reg: Option<CandidateRegistry> = fs::read(
-                shard_dir.join("analysis").join("candidate_registry.json"),
-            )
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+            let reg: Option<CandidateRegistry> =
+                fs::read(shard_dir.join("analysis").join("candidate_registry.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
             if packets_claim_planet(&packets, reg.as_ref()) {
                 full_replay_required = true;
             }
@@ -508,12 +542,14 @@ pub fn verify_contribution_shard(
     }
 
     // Perform deterministic NASA STScI S3 replay (`replay_sample` epochs, or 100% if planet claimed!).
+    // When full-epoch replay is required (planet claims), ALSO require exact payload parity on every
+    // replayed epoch so no individual candidate can hide behind an aggregate 99.9% tolerance!
     let target_replay = if full_replay_required {
         manifest.epochs.len()
     } else {
         replay_sample
     };
-    let (epochs_replayed, replay_passed) = if target_replay > 0
+    let (epochs_replayed, replay_passed, all_exact) = if target_replay > 0
         && structural_valid
         && origin_allowlist_ok
         && profile_match_ok
@@ -521,21 +557,29 @@ pub fn verify_contribution_shard(
     {
         match verify_archive_with_replay(&archive, target_replay) {
             Ok(rep) => {
+                let exact_all =
+                    !rep.replays.is_empty() && rep.replays.iter().all(|r| r.exact_payload_match);
+                let ok_replay = rep.replay_passed && (!full_replay_required || exact_all);
                 if !rep.replay_passed {
                     errors.push(format!(
                         "STScI S3 deterministic replay failed ({} epochs replayed)",
                         rep.epochs_replayed
                     ));
+                } else if full_replay_required && !exact_all {
+                    errors.push(
+                        "Planet-claim full-epoch replay requires bit-exact payload parity on every epoch"
+                            .to_string(),
+                    );
                 }
-                (rep.epochs_replayed, rep.replay_passed)
+                (rep.epochs_replayed, ok_replay, exact_all)
             }
             Err(e) => {
                 errors.push(format!("STScI S3 replay error: {e}"));
-                (0, false)
+                (0, false, false)
             }
         }
     } else {
-        (0, target_replay == 0)
+        (0, target_replay == 0, false)
     };
 
     let passed = errors.is_empty()
@@ -544,7 +588,11 @@ pub fn verify_contribution_shard(
         && size_limits_ok
         && structural_valid
         && replay_passed;
-    let trust_tier = if passed && full_replay_required && epochs_replayed == manifest.epochs.len() {
+    let trust_tier = if passed
+        && full_replay_required
+        && all_exact
+        && epochs_replayed == manifest.epochs.len()
+    {
         "full_replay_verified"
     } else if passed && epochs_replayed > 0 {
         "ci_replay_verified"
@@ -575,11 +623,75 @@ pub fn verify_contribution_shard(
     })
 }
 
-fn region_meta_for_sector(sector_id: &str) -> (&'static str, &'static str, Option<u32>, Option<u32>) {
+/// Writes a snapshot-bound `verification.json` receipt into an archive after live S3 replay succeeds.
+pub fn write_verification_receipt(
+    archive_dir: &Path,
+    sector_id: &str,
+    contributor: &str,
+    replay_count: usize,
+) -> io::Result<VerificationReceipt> {
+    let archive = RomanArchive::open_existing(archive_dir)?;
+    let val = archive.validate()?;
+    if !val.valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Archive failed validation: {:?}", val.errors),
+        ));
+    }
+    let manifest = archive.load_manifest()?;
+    let canonical_digest = ExtractionProfile::default().digest();
+    if manifest.profile_digest != canonical_digest {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Archive profile_digest does not match current canonical profile",
+        ));
+    }
+    let rep = verify_archive_with_replay(&archive, replay_count.max(1))?;
+    if !rep.replay_passed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "STScI S3 deterministic replay failed; refusing to write verification receipt",
+        ));
+    }
+    let all_exact = !rep.replays.is_empty() && rep.replays.iter().all(|r| r.exact_payload_match);
+    let trust_tier = if all_exact && rep.epochs_replayed == manifest.epochs.len() {
+        "full_replay_verified"
+    } else {
+        "ci_replay_verified"
+    }
+    .to_string();
+    let receipt = VerificationReceipt {
+        schema_version: 1,
+        sector_id: sector_id.to_string(),
+        contributor: contributor.to_string(),
+        profile_digest: manifest.profile_digest,
+        catalog_digest: manifest.catalog_digest,
+        snapshot_digest: manifest.snapshot_digest,
+        trust_tier,
+        epochs_replayed: rep.epochs_replayed,
+        all_exact_payload_match: all_exact,
+        replay_passed: true,
+        verified_at: utc_iso_now(),
+    };
+    fs::write(
+        archive_dir.join("verification.json"),
+        serde_json::to_vec_pretty(&receipt).map_err(io::Error::other)?,
+    )?;
+    Ok(receipt)
+}
+
+fn region_meta_for_sector(
+    sector_id: &str,
+) -> (&'static str, &'static str, Option<u32>, Option<u32>) {
     if sector_id.starts_with("lmc") {
         ("lmc", "Large Magellanic Cloud", Some(15), Some(16))
     } else {
-        ("milky-way-heart", "The heart of the Milky Way", Some(10), Some(17))
+        (
+            "milky-way-heart",
+            "The heart of the Milky Way",
+            Some(10),
+            Some(17),
+        )
     }
 }
 
@@ -636,10 +748,29 @@ pub fn build_community_inventory(
         if manifest.profile_digest != canonical_digest {
             continue;
         }
-
-        let contrib_meta: Option<ContributionMetadata> = fs::read(arc_dir.join("contribution.json"))
+        // ZERO-TRUST INVENTORY GATE: Only include archives carrying a valid snapshot-bound
+        // `verification.json` receipt produced by live STScI S3 replay! Unverified exports
+        // are NEVER published as verified!
+        let Some(receipt) = fs::read(arc_dir.join("verification.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+            .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
+            .filter(|r| {
+                r.replay_passed
+                    && r.epochs_replayed > 0
+                    && r.profile_digest == canonical_digest
+                    && !r.catalog_digest.is_empty()
+                    && r.catalog_digest == manifest.catalog_digest
+                    && !r.snapshot_digest.is_empty()
+                    && r.snapshot_digest == manifest.snapshot_digest
+            })
+        else {
+            continue;
+        };
+
+        let contrib_meta: Option<ContributionMetadata> =
+            fs::read(arc_dir.join("contribution.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
 
         let fallback_name = arc_dir
             .file_name()
@@ -666,7 +797,7 @@ pub fn build_community_inventory(
         let contributor = contrib_meta
             .as_ref()
             .map(|c| c.contributor.clone())
-            .unwrap_or_else(|| "roman-core".to_string());
+            .unwrap_or_else(|| receipt.contributor.clone());
         all_contributors.insert(contributor.clone());
 
         let rel_path = arc_dir
@@ -693,14 +824,15 @@ pub fn build_community_inventory(
                 profile_digest: manifest.profile_digest.clone(),
                 catalog_digest: manifest.catalog_digest.clone(),
                 snapshot_digest: manifest.snapshot_digest.clone(),
-                trust_tier: "verified_community".to_string(),
+                trust_tier: receipt.trust_tier.clone(),
                 contributors: Vec::new(),
                 shard_path: rel_path.clone(),
             });
+        let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
         if !entry.contributors.contains(&contributor) {
             entry.contributors.push(contributor.clone());
         }
-        if entry.contributors.len() >= 2 {
+        if same_verified_snapshot && entry.contributors.len() >= 2 {
             entry.trust_tier = "consensus_verified".to_string();
         }
         if manifest.epochs.len() > entry.epochs_count {
@@ -709,17 +841,21 @@ pub fn build_community_inventory(
             entry.snapshot_digest = manifest.snapshot_digest.clone();
         }
 
-        // Collect verified discoveries / known systems from proof packets + matching registry
-        let packets: Vec<ProofPacket> = fs::read(arc_dir.join("analysis").join("proof_packets.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        // Independently regenerate Proof Packets via offline `reanalyze_archive` instead of
+        // blindly trusting contributor-submitted `proof_packets.json`!
+        let re_cfg = ReanalyzeConfig {
+            aperture: ApertureChoice::R25,
+            ..Default::default()
+        };
+        let Ok((_sum, packets)) = reanalyze_archive(&arc, &re_cfg) else {
+            continue;
+        };
         let reg: Option<CandidateRegistry> =
             fs::read(arc_dir.join("analysis").join("candidate_registry.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .filter(|r: &CandidateRegistry| {
-                    r.catalog_digest.is_empty() || r.catalog_digest == manifest.catalog_digest
+                    !r.catalog_digest.is_empty() && r.catalog_digest == manifest.catalog_digest
                 });
         let reg_map: BTreeMap<usize, &_> = reg
             .as_ref()
@@ -881,8 +1017,7 @@ pub fn sync_community_inventory(
         .find_map(|l| {
             let low = l.to_ascii_lowercase();
             low.strip_prefix("etag:")
-                .map(|_| l.split_once(':').map(|(_, v)| v.trim().to_string()))
-                .flatten()
+                .and_then(|_| l.split_once(':').map(|(_, v)| v.trim().to_string()))
         })
         .or(prev_etag);
     let _ = fs::remove_file(&hdr_tmp);
@@ -907,16 +1042,19 @@ pub fn sync_community_inventory(
 
     if status_code != "200" {
         let _ = fs::remove_file(&body_tmp);
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("Inventory sync returned HTTP {status_code} from {source_url}"),
-        ));
+        return Err(io::Error::other(format!(
+            "Inventory sync returned HTTP {status_code} from {source_url}"
+        )));
     }
 
     let body = fs::read(&body_tmp)?;
     let _ = fs::remove_file(&body_tmp);
-    let inv: CommunityInventory = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid inventory JSON: {e}")))?;
+    let inv: CommunityInventory = serde_json::from_slice(&body).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid inventory JSON: {e}"),
+        )
+    })?;
 
     if let Some(parent) = local_cache_path.parent() {
         if !parent.as_os_str().is_empty() {

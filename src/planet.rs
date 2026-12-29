@@ -205,7 +205,15 @@ pub fn fit_transit_bls(
     valid: &[bool],
     assumed_host_r_sun: f64,
 ) -> Option<TransitFit> {
-    fit_transit_bls_impl(hours, rel_flux, rel_err, valid, assumed_host_r_sun, 4_000, true)
+    fit_transit_bls_impl(
+        hours,
+        rel_flux,
+        rel_err,
+        valid,
+        assumed_host_r_sun,
+        4_000,
+        true,
+    )
 }
 
 fn fit_transit_bls_impl(

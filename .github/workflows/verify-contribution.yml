@@ -27,24 +27,69 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: pr_data
+          fetch-depth: 0
           sparse-checkout: |
             contributions
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libturbojpeg (Linux)
+        run: sudo apt-get update && sudo apt-get install -y libturbojpeg0-dev
 
       - name: Build pinned verifier from main (never executes untrusted PR code!)
         working-directory: verifier
         run: cargo build --release --locked
 
-      - name: Verify all contributed shards against NASA STScI S3
+      - name: Verify changed contribution shards against NASA STScI S3
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           BIN="$PWD/verifier/target/release/roman-star-analyzer"
-          FOUND=0
-          for meta in $(find pr_data/contributions -name "contribution.json" | sort); do
-            SHARD_DIR="$(dirname "$meta")"
-            FOUND=1
-            echo "=== Verifying $SHARD_DIR ==="
-            "$BIN" verify-contribution --shard "$SHARD_DIR" --replay 1
-          done
-          if [ "$FOUND" -eq 0 ]; then
-            echo "No contribution.json shards found under contributions/"
+          cd pr_data
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- contributions/)
+          else
+            CHANGED=$(find contributions -type f | sort)
           fi
+
+          if [ -z "$CHANGED" ]; then
+            echo "ERROR: contributions/** triggered workflow but no changed contribution files found"
+            exit 1
+          fi
+
+          # Map every changed file to its enclosing shard directory containing contribution.json
+          # and reject any unaccounted stray file outside a valid shard!
+          SHARDS=""
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            d="$(dirname "$f")"
+            found_shard=""
+            while [ "$d" != "." ] && [ "$d" != "/" ] && [ "$d" != "contributions" ]; do
+              if [ -f "$d/contribution.json" ]; then
+                found_shard="$d"
+                break
+              fi
+              d="$(dirname "$d")"
+            done
+            if [ -z "$found_shard" ]; then
+              echo "ERROR: Unaccounted file outside any contribution.json shard: $f"
+              exit 1
+            fi
+            SHARDS="${SHARDS}${found_shard}"$'\n'
+          done <<< "$CHANGED"
+
+          UNIQUE_SHARDS=$(printf "%s" "$SHARDS" | sort -u | sed '/^$/d')
+          if [ -z "$UNIQUE_SHARDS" ]; then
+            echo "ERROR: No valid contribution.json shards discovered"
+            exit 1
+          fi
+
+          while IFS= read -r shard_dir; do
+            echo "=== Verifying $shard_dir ==="
+            "$BIN" verify-contribution --shard "$shard_dir" --replay 1
+          done <<< "$UNIQUE_SHARDS"

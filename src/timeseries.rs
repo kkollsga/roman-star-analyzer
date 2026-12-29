@@ -446,6 +446,11 @@ pub fn build_canonical_catalog(
     })
 }
 
+/// Cached master reference frame + per-star local sky & PSF flux for self-consistent 2D DIA.
+type RefFrameCache = (Vec<f32>, Vec<u8>, Vec<f32>, Vec<f32>, usize, usize);
+/// Borrowed slice view of a cached master reference frame for `extract_multi_aperture_epoch`.
+pub type RefFrameSlice<'a> = (&'a [f32], &'a [u8], &'a [f32], &'a [f32]);
+
 /// Incrementally streams Roman L2 `.asdf` exposures into a persistent `v2` `RomanArchive`.
 pub fn ingest_l2_series(
     sources: &[String],
@@ -530,7 +535,7 @@ pub fn ingest_l2_series(
     let mut skipped_dup = 0usize;
     // Retain ONLY the true master reference frame + its per-star local sky & PSF flux in RAM
     // for self-consistent 2D local Difference Image Analysis (never substitute an arbitrary frame!).
-    let mut ref_frame_cache: Option<(Vec<f32>, Vec<u8>, Vec<f32>, Vec<f32>, usize, usize)> = None;
+    let mut ref_frame_cache: Option<RefFrameCache> = None;
     let mut master_obs_cache: Option<Vec<RawStarEpoch>> = None;
 
     // If appending to an existing archive whose master raw exposure was retained under `raw/`,
@@ -662,7 +667,12 @@ pub fn ingest_l2_series(
             .as_ref()
             .filter(|(_, _, _, _, rw, rh)| *rw == img.width && *rh == img.height)
             .map(|(rc, rv, rbgs, rpsf, _, _)| {
-                (rc.as_slice(), rv.as_slice(), rbgs.as_slice(), rpsf.as_slice())
+                (
+                    rc.as_slice(),
+                    rv.as_slice(),
+                    rbgs.as_slice(),
+                    rpsf.as_slice(),
+                )
             });
         let (mut raw_obs, stamps) = extract_multi_aperture_epoch(
             &clean,
@@ -699,7 +709,14 @@ pub fn ingest_l2_series(
             manifest.stamps_archived = want_stamps;
             let ref_local_bgs: Vec<f32> = raw_obs.iter().map(|r| r.sky_bg).collect();
             let ref_flux_psf: Vec<f32> = raw_obs.iter().map(|r| r.flux_psf).collect();
-            ref_frame_cache = Some((clean, valid, ref_local_bgs, ref_flux_psf, img.width, img.height));
+            ref_frame_cache = Some((
+                clean,
+                valid,
+                ref_local_bgs,
+                ref_flux_psf,
+                img.width,
+                img.height,
+            ));
             master_obs_cache = Some(raw_obs.clone());
         }
         if manifest.filter.is_none() {
@@ -874,7 +891,7 @@ pub fn verify_archive_with_replay(
 
     // Load master reference frame once if any chosen non-master epoch recorded genuine DIA (`FLAG_HAS_DIA`)
     // so scientific replay authenticates `flux_psf` AND `flux_dia`, not just `flux_r25`!
-    let mut replay_ref_cache: Option<(Vec<f32>, Vec<u8>, Vec<f32>, Vec<f32>, usize, usize)> = None;
+    let mut replay_ref_cache: Option<RefFrameCache> = None;
     let needs_master_ref = chosen.iter().any(|&ei| {
         let ep = &manifest.epochs[ei];
         ep.obs_id != manifest.master_obs_id
@@ -947,7 +964,12 @@ pub fn verify_archive_with_replay(
                 .as_ref()
                 .filter(|(_, _, _, _, rw, rh)| *rw == img.width && *rh == img.height)
                 .map(|(rc, rv, rbgs, rpsf, _, _)| {
-                    (rc.as_slice(), rv.as_slice(), rbgs.as_slice(), rpsf.as_slice())
+                    (
+                        rc.as_slice(),
+                        rv.as_slice(),
+                        rbgs.as_slice(),
+                        rpsf.as_slice(),
+                    )
                 })
         } else {
             None
@@ -1890,9 +1912,10 @@ pub fn classify_proof_signal(
     eta: f32,
     chi2_red: f32,
 ) -> &'static str {
-    let clean_micro = planet_analysis.microlensing.as_ref().filter(|ml| {
-        ml.a_max >= 1.05 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0
-    });
+    let clean_micro = planet_analysis
+        .microlensing
+        .as_ref()
+        .filter(|ml| ml.a_max >= 1.05 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0);
 
     // Model competition: if the light curve is clearly brightening-dominated (+spike > 1.25x -dip)
     // and cleanly explained by a resolved Paczyński microlensing curve, microlensing wins!
@@ -2250,8 +2273,8 @@ fn subpixel_circle_frac(dxf: f64, dyf: f64, r: f64) -> f64 {
 
 /// Fused multi-aperture (`r = 1.5, 2.5, 3.5 px`) + 2D Gaussian PSF-weighted optimal extraction
 /// + self-consistent local 2D Difference Image Analysis (DIA) photometry with matched local sky
-/// subtraction and photometric scale `p_t`, per-aperture propagated uncertainties, DQ bitmasks,
-/// and optional bilinearly-aligned `15 x 15` cutouts.
+///   subtraction and photometric scale `p_t`, per-aperture propagated uncertainties, DQ bitmasks,
+///   and optional bilinearly-aligned `15 x 15` cutouts.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_multi_aperture_epoch(
     clean: &[f32],
@@ -2263,7 +2286,7 @@ pub fn extract_multi_aperture_epoch(
     bg_fallback: f32,
     catalog: &[ArchiveStar],
     affine: Affine2D,
-    ref_frame: Option<(&[f32], &[u8], &[f32], &[f32])>,
+    ref_frame: Option<RefFrameSlice<'_>>,
     extract_stamps: bool,
 ) -> (Vec<RawStarEpoch>, Vec<Vec<f32>>) {
     let mut obs = Vec::with_capacity(catalog.len());
@@ -2550,11 +2573,10 @@ pub fn extract_multi_aperture_epoch(
             }
             let mut sum = 0.0f64;
             let mut wtot = 0.0f64;
-            for ky in 0..6 {
+            for (ky, &wy_k) in wy.iter().enumerate() {
                 let py = (y0 - 2 + ky as isize) as usize;
                 let row = py * w;
-                let wy_k = wy[ky];
-                for kx in 0..6 {
+                for (kx, &wx_k) in wx.iter().enumerate() {
                     let px = (x0 - 2 + kx as isize) as usize;
                     let idx = row + px;
                     if rv[idx] == 0 {
@@ -2564,7 +2586,7 @@ pub fn extract_multi_aperture_epoch(
                         }
                         continue;
                     }
-                    let ww = wx[kx] * wy_k;
+                    let ww = wx_k * wy_k;
                     sum += rc[idx] as f64 * ww;
                     wtot += ww;
                 }
