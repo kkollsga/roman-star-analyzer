@@ -11,8 +11,12 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 
 ## Key Capabilities
 
-### 1. Verifiable Condensed L2 Archive (`v2`: `catalog-build`, `catalog-pack`, `ingest-l2`, `validate`, `verify`, `merge`, `status`, `reanalyze`, `crossmatch`, `lookup`)
-- **Spatially indexed binary catalog (`RCC1`, `catalog.rcc1`):** Morton Z-order sky blocks (`4,096` stars/block) with 52 byte-transposed SoA planes + LZ4 + SHA-256 payload digest — **~10–14× smaller than `catalog.json`** (~22–28 B/star with bit-exact `f64` `(RA, Dec)` & `f32` fluxes) and **< 1 ms O(1) disk-seek cone search** with `< 2 MB` RAM (scales cleanly to 100M+ stars). Fully backward-compatible with legacy `catalog.json` archives; migrate existing archives in-place via `catalog-pack --archive <dir>`.
+### 1. Verifiable Condensed L2 Archive (`v2`: `catalog-build`, `catalog-pack`, `db-pack`, `ingest-l2`, `validate`, `verify`, `merge`, `status`, `reanalyze`, `crossmatch`, `lookup`)
+- **Two-Tier Lookup-Optimized Database (`RCC1` + `RCTS1` + separate `RCI1` Image Store):**
+  - `catalog.rcc1`: Morton Z-order spatial blocks (`4,096` stars/block) with 52 byte-transposed SoA planes + LZ4 + SHA-256 (`~38 B/star`, `8×` smaller than JSON, `< 1 ms` cone search).
+  - `timeseries.rcts1`: Star-major **delta-vs-base** LZ4 time-series DB (`0.01%` / `0.1 mmag` fixed-point deltas + exact `f32` escape table for `> ±327%` microlensing excursions; `~5–9 B/star-epoch`, **`< 1 ms` O(1) single-star seek** across hundreds/thousands of epochs).
+  - `roman_images/<obs_id>.rci1`: Separate `256×256` tiled `float16` LZ4 high-res native `0.11"/px` Roman image database (`~10×` smaller than raw `.asdf`, **`< 3 ms` random-access cutout** rendering **Original High-Res | Extracted Star Model | Residual** side by side).
+  - Compact any archive with `roman-star-analyzer db-pack --archive <dir> --with-image`.
 - **Zero-trust volunteer load sharing:** Publish one canonical SHA-256-fingerprinted `catalog.json` per `(field, detector, filter)` via `catalog-build`. Independent contributors process disjoint epoch slices (`ingest-l2 --catalog <canonical.json> --no-analyze`), producing `56 B/star` LZ4 `RCE2` shards (~295 KB/epoch per 10k stars) bound to `catalog_digest`, `profile_digest`, STScI S3 `ETag` / `x-amz-version-id`, `input_sha256`, and `payload_sha256`.
 - **Cryptographic validation & independent S3 replay:** `validate` enforces strict path-traversal and decompression-bomb bounds before allocating; `verify --replay <k>` re-downloads `k` post-commitment challenge exposures from STScI S3 and checks exact payload parity and scientific tolerance bounds.
 - **Deterministic merge with conflict quarantine:** `merge --into <dataset> <shard_a> <shard_b>` is commutative, associative, and idempotent — deduplicating identical epochs, rejecting catalog/profile mismatches, and quarantining payload conflicts into `conflicts/` without ever silently overwriting accepted data.

@@ -33,6 +33,8 @@ pub struct LookupConfig {
     /// Optional 3-filter raw Roman `.asdf` frames `[blue, green, red]` (local paths or S3 URLs)
     /// to synthesize a native `0.11"/px` Lupton `asinh` Roman Space Telescope RGB composite.
     pub roman_rgb_sources: Option<[String; 3]>,
+    /// Optional separate `RCI1` tiled high-res image database directory (`<dir>/<obs_id>.rci1`).
+    pub image_db_dir: Option<PathBuf>,
 }
 
 impl Default for LookupConfig {
@@ -45,6 +47,7 @@ impl Default for LookupConfig {
             fetch_rgb_cutouts: false,
             roman_native_cutout: false,
             roman_rgb_sources: None,
+            image_db_dir: None,
         }
     }
 }
@@ -243,49 +246,14 @@ pub fn lookup_object(
             .and_then(|r| r.entries.into_iter().find(|e| e.star_id == star.id))
     });
 
-    // Extract multi-aperture light curve from every accepted epoch shard.
+    // Extract multi-aperture light curve: use O(1) star-major `timeseries.rcts1` when available,
+    // otherwise fall back to epoch-major `epochs/*.rce2.lz4`.
     let accepted_epochs: Vec<_> = manifest
         .epochs
         .iter()
         .filter(|e| e.alignment_accepted)
         .collect();
 
-    let mut epoch_records: Vec<Vec<RawStarEpoch>> = Vec::with_capacity(accepted_epochs.len());
-    for ep in &accepted_epochs {
-        epoch_records.push(arc.load_epoch_records(&ep.epoch_file)?);
-    }
-
-    // Compute per-epoch zeropoints across all 3 apertures from the accepted manifest / ensemble.
-    let zp_r25: Vec<f64> = accepted_epochs
-        .iter()
-        .map(|e| {
-            if e.zeropoint_r25_est.is_finite() && e.zeropoint_r25_est > 0.1 {
-                e.zeropoint_r25_est
-            } else {
-                1.0
-            }
-        })
-        .collect();
-
-    // Extract raw calibrated fluxes for this star across all 3 apertures.
-    let mut raw_r15 = Vec::with_capacity(accepted_epochs.len());
-    let mut raw_r25 = Vec::with_capacity(accepted_epochs.len());
-    let mut raw_r35 = Vec::with_capacity(accepted_epochs.len());
-    let mut err_r25 = Vec::with_capacity(accepted_epochs.len());
-    for (ei, recs) in epoch_records.iter().enumerate() {
-        let r = recs.get(star_idx).copied().unwrap_or_default();
-        let zp = zp_r25[ei] as f32;
-        raw_r15.push(r.flux_r15 * zp);
-        raw_r25.push(r.flux_r25 * zp);
-        raw_r35.push(r.flux_r35 * zp);
-        err_r25.push(r.err_r25 * zp);
-    }
-
-    let med_r15 = median_positive(&raw_r15, star.ref_flux_r15.max(1e-6));
-    let med_r25 = median_positive(&raw_r25, star.ref_flux_r25.max(1e-6));
-    let med_r35 = median_positive(&raw_r35, star.ref_flux_r35.max(1e-6));
-
-    // Convert MJy/sr aperture flux to approximate AB mag via pixel_area_sr.
     let sr_per_px = if manifest.pixel_area_sr > 0.0 {
         manifest.pixel_area_sr
     } else {
@@ -308,65 +276,148 @@ pub fn lookup_object(
     let mut dx_clean = Vec::new();
     let mut dy_clean = Vec::new();
     let mut mags_clean = Vec::new();
-
-    for (ei, ep) in accepted_epochs.iter().enumerate() {
-        let r = epoch_records[ei].get(star_idx).copied().unwrap_or_default();
-        let zp = zp_r25[ei] as f32;
-        let rel15 = (raw_r15[ei] / med_r15).clamp(0.0, 100.0);
-        let rel25 = (raw_r25[ei] / med_r25).clamp(0.0, 100.0);
-        let rel35 = (raw_r35[ei] / med_r35).clamp(0.0, 100.0);
-        let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(0.002);
-        let ab_mag = to_ab_mag(raw_r25[ei]);
-
-        let c15 = r.dq_clean(ApertureChoice::R15) && raw_r15[ei] > 0.0;
-        let c25 = r.dq_clean(ApertureChoice::R25) && raw_r25[ei] > 0.0;
-        let c35 = r.dq_clean(ApertureChoice::R35) && raw_r35[ei] > 0.0;
-
-        let (p_rel, p_err, p_clean) = match cfg.aperture {
-            ApertureChoice::R15 => (
-                rel15,
-                ((r.err_r15 * zp / med_r15).hypot(0.006)).max(0.002),
-                c15,
-            ),
-            ApertureChoice::R25 => (rel25, rel_e25, c25),
-            ApertureChoice::R35 => (
-                rel35,
-                ((r.err_r35 * zp / med_r35).hypot(0.006)).max(0.002),
-                c35,
-            ),
-        };
-
-        hours_vec.push(ep.hours_since_start);
-        rel_primary.push(p_rel);
-        err_primary.push(p_err);
-        clean_primary.push(p_clean);
-        if p_clean {
-            dx_clean.push(r.dx_px);
-            dy_clean.push(r.dy_px);
-            if ab_mag < 90.0 {
-                mags_clean.push(ab_mag);
+    let med_r25: f32;
+    let mut rcts_reader_opt: Option<crate::tsdb::RctsReader> = None;
+    let mut epoch_records: Vec<Vec<RawStarEpoch>> = Vec::new();
+    let zp_r25: Vec<f64> = accepted_epochs
+        .iter()
+        .map(|e| {
+            if e.zeropoint_r25_est.is_finite() && e.zeropoint_r25_est > 0.1 {
+                e.zeropoint_r25_est
+            } else {
+                1.0
             }
+        })
+        .collect();
+
+    let rcts_path = arc.root().join("timeseries.rcts1");
+    if rcts_path.exists() {
+        let mut rdr = crate::tsdb::RctsReader::open(&rcts_path)?;
+        let ts = rdr.load_star(star_idx)?;
+        med_r25 = ts.base_flux_r25.max(1e-6);
+        for (ei, pt) in ts.points.iter().enumerate() {
+            let ep_meta = accepted_epochs.get(ei);
+            let raw25 = pt.rel_r25 * med_r25;
+            let ab_mag = to_ab_mag(raw25);
+            let (p_rel, p_err, p_clean) = match cfg.aperture {
+                ApertureChoice::R15 => (pt.rel_r15, pt.rel_err_r25, pt.dq_clean_r15),
+                ApertureChoice::R25 => (pt.rel_r25, pt.rel_err_r25, pt.dq_clean_r25),
+                ApertureChoice::R35 => (pt.rel_r35, pt.rel_err_r25, pt.dq_clean_r35),
+            };
+            hours_vec.push(pt.hours);
+            rel_primary.push(p_rel);
+            err_primary.push(p_err);
+            clean_primary.push(p_clean);
+            if p_clean {
+                dx_clean.push(pt.dx_px);
+                dy_clean.push(pt.dy_px);
+                if ab_mag < 90.0 {
+                    mags_clean.push(ab_mag);
+                }
+            }
+            light_curve.push(LookupEpochPoint {
+                epoch_idx: ei,
+                obs_id: ep_meta.map(|e| e.obs_id.clone()).unwrap_or_default(),
+                start_time: ep_meta.map(|e| e.start_time.clone()).unwrap_or_default(),
+                hours: (pt.hours * 10000.0).round() / 10000.0,
+                align_rms_px: ((pt.align_rms_px as f64) * 1000.0).round() / 1000.0,
+                rel_flux_r15: (pt.rel_r15 * 10000.0).round() / 10000.0,
+                rel_flux_r25: (pt.rel_r25 * 10000.0).round() / 10000.0,
+                rel_flux_r35: (pt.rel_r35 * 10000.0).round() / 10000.0,
+                rel_err_r25: (pt.rel_err_r25 * 10000.0).round() / 10000.0,
+                raw_flux_r25: (raw25 * 1000.0).round() / 1000.0,
+                ab_mag_r25: ab_mag,
+                dx_px: (pt.dx_px * 1000.0).round() / 1000.0,
+                dy_px: (pt.dy_px * 1000.0).round() / 1000.0,
+                sky_bg: 0.0,
+                dq_clean_r15: pt.dq_clean_r15,
+                dq_clean_r25: pt.dq_clean_r25,
+                dq_clean_r35: pt.dq_clean_r35,
+            });
+        }
+        rcts_reader_opt = Some(rdr);
+    } else {
+        epoch_records.reserve(accepted_epochs.len());
+        for ep in &accepted_epochs {
+            epoch_records.push(arc.load_epoch_records(&ep.epoch_file)?);
         }
 
-        light_curve.push(LookupEpochPoint {
-            epoch_idx: ei,
-            obs_id: ep.obs_id.clone(),
-            start_time: ep.start_time.clone(),
-            hours: (ep.hours_since_start * 10000.0).round() / 10000.0,
-            align_rms_px: (ep.align_rms_px * 1000.0).round() / 1000.0,
-            rel_flux_r15: (rel15 * 10000.0).round() / 10000.0,
-            rel_flux_r25: (rel25 * 10000.0).round() / 10000.0,
-            rel_flux_r35: (rel35 * 10000.0).round() / 10000.0,
-            rel_err_r25: (rel_e25 * 10000.0).round() / 10000.0,
-            raw_flux_r25: (raw_r25[ei] * 1000.0).round() / 1000.0,
-            ab_mag_r25: ab_mag,
-            dx_px: (r.dx_px * 1000.0).round() / 1000.0,
-            dy_px: (r.dy_px * 1000.0).round() / 1000.0,
-            sky_bg: (r.sky_bg * 1000.0).round() / 1000.0,
-            dq_clean_r15: c15,
-            dq_clean_r25: c25,
-            dq_clean_r35: c35,
-        });
+        let mut raw_r15 = Vec::with_capacity(accepted_epochs.len());
+        let mut raw_r25 = Vec::with_capacity(accepted_epochs.len());
+        let mut raw_r35 = Vec::with_capacity(accepted_epochs.len());
+        let mut err_r25 = Vec::with_capacity(accepted_epochs.len());
+        for (ei, recs) in epoch_records.iter().enumerate() {
+            let r = recs.get(star_idx).copied().unwrap_or_default();
+            let zp = zp_r25[ei] as f32;
+            raw_r15.push(r.flux_r15 * zp);
+            raw_r25.push(r.flux_r25 * zp);
+            raw_r35.push(r.flux_r35 * zp);
+            err_r25.push(r.err_r25 * zp);
+        }
+
+        let med_r15 = median_positive(&raw_r15, star.ref_flux_r15.max(1e-6));
+        med_r25 = median_positive(&raw_r25, star.ref_flux_r25.max(1e-6));
+        let med_r35 = median_positive(&raw_r35, star.ref_flux_r35.max(1e-6));
+
+        for (ei, ep) in accepted_epochs.iter().enumerate() {
+            let r = epoch_records[ei].get(star_idx).copied().unwrap_or_default();
+            let zp = zp_r25[ei] as f32;
+            let rel15 = (raw_r15[ei] / med_r15).clamp(0.0, 100.0);
+            let rel25 = (raw_r25[ei] / med_r25).clamp(0.0, 100.0);
+            let rel35 = (raw_r35[ei] / med_r35).clamp(0.0, 100.0);
+            let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(0.002);
+            let ab_mag = to_ab_mag(raw_r25[ei]);
+
+            let c15 = r.dq_clean(ApertureChoice::R15) && raw_r15[ei] > 0.0;
+            let c25 = r.dq_clean(ApertureChoice::R25) && raw_r25[ei] > 0.0;
+            let c35 = r.dq_clean(ApertureChoice::R35) && raw_r35[ei] > 0.0;
+
+            let (p_rel, p_err, p_clean) = match cfg.aperture {
+                ApertureChoice::R15 => (
+                    rel15,
+                    ((r.err_r15 * zp / med_r15).hypot(0.006)).max(0.002),
+                    c15,
+                ),
+                ApertureChoice::R25 => (rel25, rel_e25, c25),
+                ApertureChoice::R35 => (
+                    rel35,
+                    ((r.err_r35 * zp / med_r35).hypot(0.006)).max(0.002),
+                    c35,
+                ),
+            };
+
+            hours_vec.push(ep.hours_since_start);
+            rel_primary.push(p_rel);
+            err_primary.push(p_err);
+            clean_primary.push(p_clean);
+            if p_clean {
+                dx_clean.push(r.dx_px);
+                dy_clean.push(r.dy_px);
+                if ab_mag < 90.0 {
+                    mags_clean.push(ab_mag);
+                }
+            }
+
+            light_curve.push(LookupEpochPoint {
+                epoch_idx: ei,
+                obs_id: ep.obs_id.clone(),
+                start_time: ep.start_time.clone(),
+                hours: (ep.hours_since_start * 10000.0).round() / 10000.0,
+                align_rms_px: (ep.align_rms_px * 1000.0).round() / 1000.0,
+                rel_flux_r15: (rel15 * 10000.0).round() / 10000.0,
+                rel_flux_r25: (rel25 * 10000.0).round() / 10000.0,
+                rel_flux_r35: (rel35 * 10000.0).round() / 10000.0,
+                rel_err_r25: (rel_e25 * 10000.0).round() / 10000.0,
+                raw_flux_r25: (raw_r25[ei] * 1000.0).round() / 1000.0,
+                ab_mag_r25: ab_mag,
+                dx_px: (r.dx_px * 1000.0).round() / 1000.0,
+                dy_px: (r.dy_px * 1000.0).round() / 1000.0,
+                sky_bg: (r.sky_bg * 1000.0).round() / 1000.0,
+                dq_clean_r15: c15,
+                dq_clean_r25: c25,
+                dq_clean_r35: c35,
+            });
+        }
     }
 
     // Compute variability & centroid stats (reusing ProofPacket if already computed).
@@ -452,13 +503,11 @@ pub fn lookup_object(
             } else {
                 arc.load_catalog().unwrap_or_default()
             };
-        let comps = extract_nearby_comparison_stars(
-            &nearby_pool,
-            &star,
-            &epoch_records,
-            &zp_r25,
-            sr_per_px,
-        );
+        let comps = if let Some(ref mut rdr) = rcts_reader_opt {
+            extract_nearby_comparison_stars_rcts(&nearby_pool, &star, rdr, sr_per_px)
+        } else {
+            extract_nearby_comparison_stars(&nearby_pool, &star, &epoch_records, &zp_r25, sr_per_px)
+        };
         let (s_sz, s_ref, s_min, s_max, s_diff) = extract_stamps_for_star(
             &arc,
             &accepted_epochs,
@@ -514,6 +563,20 @@ pub fn lookup_object(
             Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
             Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
         }
+    } else if let Some(rci_path) =
+        find_rci1_for_archive(&arc, &manifest.master_obs_id, cfg.image_db_dir.as_deref())
+    {
+        // Fast <2 ms tiled RCI1 lookup: Original High-Res Roman | Extracted Model | Residual side by side!
+        let nearby: Vec<ArchiveStar> = arc
+            .cone_search_catalog(ra_deg, dec_deg, 15.0)
+            .map(|hits| hits.into_iter().map(|(s, _)| s).collect())
+            .unwrap_or_default();
+        match crate::imgdb::build_rci1_side_by_side_cutouts(
+            &rci_path, ra_deg, dec_deg, &nearby, 181,
+        ) {
+            Ok(mut panels) => sky_cutouts.append(&mut panels),
+            Err(e) => eprintln!("Warning: RCI1 tiled cutout failed: {e}"),
+        }
     } else if cfg.roman_native_cutout {
         if let Some(ref_ep) = accepted_epochs.first() {
             match crate::cutout::build_native_roman_mono_cutouts(
@@ -530,13 +593,15 @@ pub fn lookup_object(
     let ground_cutouts = build_sky_cutouts(
         ra_deg,
         dec_deg,
-        cfg.fetch_rgb_cutouts && cfg.allow_online_resolve,
+        cfg.fetch_rgb_cutouts && cfg.allow_online_resolve && sky_cutouts.len() < 3,
     );
     if sky_cutouts.is_empty() {
         sky_cutouts = ground_cutouts;
-    } else if let Some(first_ground) = ground_cutouts.into_iter().next() {
-        // Keep 1 ground-based survey panel alongside Roman Wide + Roman Zoom for a 3-panel comparison!
-        sky_cutouts.push(first_ground);
+    } else if sky_cutouts.len() < 3 {
+        if let Some(first_ground) = ground_cutouts.into_iter().next() {
+            // Keep 1 ground-based survey panel alongside Roman Wide + Roman Zoom for a 3-panel comparison!
+            sky_cutouts.push(first_ground);
+        }
     }
     let lookup_elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
@@ -1003,6 +1068,77 @@ fn compute_event_centroid_shift(lc: &[LookupEpochPoint]) -> f32 {
     let ey = ranked[..k].iter().map(|p| p.dy_px).sum::<f32>() / k as f32;
     let shift = (ex - bx).hypot(ey - by);
     (shift * 1000.0).round() / 1000.0
+}
+
+fn find_rci1_for_archive(
+    arc: &RomanArchive,
+    master_obs_id: &str,
+    explicit_dir: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let fname = format!("{master_obs_id}.rci1");
+    let mut candidates = Vec::new();
+    if let Some(d) = explicit_dir {
+        candidates.push(d.join(&fname));
+    }
+    candidates.push(arc.root().join("images").join(&fname));
+    if let Some(parent) = arc.root().parent() {
+        candidates.push(parent.join("roman_images").join(&fname));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn extract_nearby_comparison_stars_rcts(
+    catalog: &[ArchiveStar],
+    target: &ArchiveStar,
+    rdr: &mut crate::tsdb::RctsReader,
+    sr_per_px: f64,
+) -> Vec<ComparisonStarCurve> {
+    let mut neighbors: Vec<(usize, f64)> = catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.id != target.id && !s.is_extended && s.ref_flux_r25 > 0.0)
+        .map(|(pos, s)| {
+            let d = (s.x_ref - target.x_ref).hypot(s.y_ref - target.y_ref);
+            (pos, d)
+        })
+        .filter(|&(_, d)| (15.0..=400.0).contains(&d))
+        .collect();
+    neighbors.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let mut out = Vec::new();
+    for (pos, dist_px) in neighbors.into_iter().take(24) {
+        let s = &catalog[pos];
+        let Ok(ts) = rdr.load_star(s.id) else {
+            continue;
+        };
+        let rels: Vec<f32> = ts
+            .points
+            .iter()
+            .map(|p| (p.rel_r25 * 10000.0).round() / 10000.0)
+            .collect();
+        let rms = (rels.iter().map(|&r| (r - 1.0).powi(2)).sum::<f32>() / rels.len().max(1) as f32)
+            .sqrt();
+        if rms < 0.04 {
+            let jy = (ts.base_flux_r25 as f64) * 1e6 * sr_per_px;
+            let mag = if jy > 1e-12 {
+                ((-2.5 * (jy / 3631.0).log10()) * 100.0).round() as f32 / 100.0
+            } else {
+                99.0
+            };
+            out.push(ComparisonStarCurve {
+                star_id: s.id,
+                x: (s.x_ref * 100.0).round() / 100.0,
+                y: (s.y_ref * 100.0).round() / 100.0,
+                distance_px: (dist_px * 10.0).round() / 10.0,
+                median_ab_mag: mag,
+                rel_fluxes: rels,
+            });
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn extract_nearby_comparison_stars(

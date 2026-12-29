@@ -228,6 +228,7 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
         fetch_rgb_cutouts: false,
         roman_native_cutout: false,
         roman_rgb_sources: None,
+        image_db_dir: None,
     };
 
     for q in [

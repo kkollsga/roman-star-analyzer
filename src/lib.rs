@@ -3,12 +3,14 @@ pub mod catalog;
 pub mod config;
 pub mod cutout;
 pub mod detect;
+pub mod imgdb;
 pub mod io;
 pub mod lookup;
 pub mod planet;
 pub mod registry;
 pub mod stats;
 pub mod timeseries;
+pub mod tsdb;
 
 use config::{MosaicGeometry, Preset, TileBounds};
 use detect::{detect_stars_rgb, detect_stars_rgb_with_analytics, Scratch};

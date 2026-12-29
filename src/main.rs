@@ -3,6 +3,7 @@ use roman_star_analyzer::archive::{merge_archives, ApertureChoice, RomanArchive}
 use roman_star_analyzer::catalog::pack_json_catalog_file;
 use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
+use roman_star_analyzer::imgdb::pack_asdf_to_rci1;
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
 use roman_star_analyzer::lookup::{lookup_object, render_dossier_html, LookupConfig};
@@ -12,6 +13,7 @@ use roman_star_analyzer::timeseries::{
     build_canonical_catalog, ingest_l2_series, reanalyze_archive, verify_archive_with_replay,
     IngestConfig, ReanalyzeConfig,
 };
+use roman_star_analyzer::tsdb::pack_archive_to_rcts1;
 use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -186,6 +188,23 @@ enum Commands {
         /// Keep the original `catalog.json` alongside `catalog.rcc1` when migrating an archive
         #[arg(long, default_value_t = false)]
         keep_json: bool,
+    },
+
+    /// Compact an archive into the lookup-optimized two-database layout:
+    /// 1) `catalog.rcc1` + star-major delta-vs-base `timeseries.rcts1` (<1 ms single-star seek), and
+    /// 2) optional separate `RCI1` tiled native `0.11"/px` image database for Original | Extracted | Residual views
+    DbPack {
+        /// Archive directory to compact
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Separate directory for the `RCI1` tiled high-res image database (defaults to `<archive>/../roman_images`)
+        #[arg(long)]
+        image_db: Option<PathBuf>,
+
+        /// Also pack the reference raw Roman `.asdf` frame into `<image_db>/<master_obs_id>.rci1`
+        #[arg(long, default_value_t = false)]
+        with_image: bool,
     },
 
     /// Incrementally stream Roman L2 `.asdf` exposures into a verifiable v2 condensed archive
@@ -370,6 +389,10 @@ enum Commands {
         /// Synthesize a true 3-filter native `0.11"/px` Roman RGB composite from 3 raw `.asdf` frames (`BLUE GREEN RED` paths or S3 URLs)
         #[arg(long, num_args = 3, value_names = ["BLUE_ASDF", "GREEN_ASDF", "RED_ASDF"])]
         roman_rgb: Option<Vec<String>>,
+
+        /// Separate `RCI1` tiled image database directory (auto-checks `<archive>/../roman_images` too)
+        #[arg(long)]
+        image_db: Option<PathBuf>,
 
         /// Optional path to write a standalone interactive HTML dossier
         #[arg(long)]
@@ -766,6 +789,69 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
 
+        Commands::DbPack {
+            archive,
+            image_db,
+            with_image,
+        } => {
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let cat_report = if archive.join("catalog.json").exists()
+                && !archive.join("catalog.rcc1").exists()
+            {
+                Some(arc.pack_catalog_to_rcc1(false).unwrap_or_else(|e| {
+                    eprintln!("Catalog pack failed: {e}");
+                    std::process::exit(1);
+                }))
+            } else {
+                None
+            };
+            let ts_report = pack_archive_to_rcts1(&arc).unwrap_or_else(|e| {
+                eprintln!("Time-series RCTS1 pack failed: {e}");
+                std::process::exit(1);
+            });
+            let img_report = if with_image {
+                let manifest = arc.load_manifest().unwrap_or_else(|e| {
+                    eprintln!("Failed to load manifest: {e}");
+                    std::process::exit(1);
+                });
+                let ref_ep = manifest.epochs.first().unwrap_or_else(|| {
+                    eprintln!("Archive has no epochs to pack reference image from");
+                    std::process::exit(1);
+                });
+                let db_dir = image_db.unwrap_or_else(|| {
+                    archive
+                        .parent()
+                        .unwrap_or(archive.as_path())
+                        .join("roman_images")
+                });
+                let out_rci = db_dir.join(format!("{}.rci1", manifest.master_obs_id));
+                let cache_dir = archive.join("raw");
+                Some(
+                    pack_asdf_to_rci1(
+                        &ref_ep.source_uri,
+                        &manifest.master_obs_id,
+                        &cache_dir,
+                        &out_rci,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("Image RCI1 pack failed: {e}");
+                        std::process::exit(1);
+                    }),
+                )
+            } else {
+                None
+            };
+            let combined = serde_json::json!({
+                "catalog": cat_report,
+                "timeseries": ts_report,
+                "imageDb": img_report,
+            });
+            println!("{}", serde_json::to_string_pretty(&combined).unwrap());
+        }
+
         Commands::IngestL2 {
             archive,
             catalog,
@@ -1048,6 +1134,7 @@ fn main() {
             no_cutouts,
             roman_cutout,
             roman_rgb,
+            image_db,
             html,
             export_json,
         } => {
@@ -1070,6 +1157,7 @@ fn main() {
                 fetch_rgb_cutouts: html.is_some() && !offline && !no_cutouts,
                 roman_native_cutout: roman_cutout,
                 roman_rgb_sources,
+                image_db_dir: image_db,
             };
             let dossier = lookup_object(&archives, &query, &cfg).unwrap_or_else(|e| {
                 eprintln!("Lookup failed: {e}");

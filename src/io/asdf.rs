@@ -1,5 +1,5 @@
 use flate2::read::ZlibDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -28,7 +28,7 @@ pub struct AsdfNdarrayMeta {
 }
 
 /// Optional Gaia DR3 Tweakreg tangent-plane linear correction inside Roman L2 GWCS.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TpAffineCorrection {
     pub det_to_optic_angles: [f64; 3],
@@ -40,7 +40,7 @@ pub struct TpAffineCorrection {
 }
 
 /// Full Roman WFI Level-2 GWCS pipeline (`detector -> v2v3 -> v2v3vacorr -> v2v3corr -> ICRS`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RomanGwcs {
     pub shift_x: f64,
@@ -111,7 +111,7 @@ impl RomanGwcs {
 }
 
 /// Imaging WCS parsed from either Roman L3 `fitswcs_imaging` (TAN) or Roman L2 `gwcs/wcs` (full distortion + Gaia DR3 tweakreg).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AsdfWcs {
     FitsTan {
