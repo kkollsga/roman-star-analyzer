@@ -280,8 +280,8 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         max_stars: usize,
 
-        /// Photometry mode for initial analysis (`psf`, `dia`, `r15`, `r25`, or `r35`)
-        #[arg(long, default_value = "psf")]
+        /// Photometry mode for initial analysis (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
+        #[arg(long, default_value = "r25")]
         aperture: String,
 
         /// Maximum number of top variable/transit/lens Proof Packets to save
@@ -316,8 +316,8 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         max_stars: usize,
 
-        /// Photometry mode (`psf`, `dia`, `r15`, `r25`, or `r35`)
-        #[arg(long, default_value = "psf")]
+        /// Photometry mode (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
+        #[arg(long, default_value = "r25")]
         aperture: String,
 
         /// List of multi-detector Roman L2 `.asdf` S3 URLs or local paths (auto-grouped by `_wfiNN_`)
@@ -372,8 +372,8 @@ enum Commands {
         #[arg(long)]
         archive: PathBuf,
 
-        /// Photometry mode to analyze (`psf`, `dia`, `r15`, `r25`, or `r35`)
-        #[arg(long, default_value = "psf")]
+        /// Photometry mode to analyze (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
+        #[arg(long, default_value = "r25")]
         aperture: String,
 
         /// Maximum number of top variable/transit/lens Proof Packets to save
@@ -696,10 +696,25 @@ fn main() {
                 deblend_passes: deblend_passes.max(1),
                 ..Default::default()
             };
+            // Mask fatal DQ pixels (bits 0..=1: DO_NOT_USE / SATURATED) via weight plane on L2 exposures!
+            let dq_weight: Option<Vec<f32>> = img.dq.as_ref().map(|dq| {
+                dq.iter()
+                    .enumerate()
+                    .map(|(i, &bits)| {
+                        let base_w = img.weight.as_ref().map(|w| w[i]).unwrap_or(1.0);
+                        if (bits & 0x0000_0003) != 0 {
+                            0.0
+                        } else {
+                            base_w
+                        }
+                    })
+                    .collect()
+            });
+            let eff_weight = dq_weight.as_deref().or(img.weight.as_deref());
             let out = detect_stars_linear(
                 &img.data,
                 img.err.as_deref(),
-                img.weight.as_deref(),
+                eff_weight,
                 img.wcs.as_ref(),
                 img.width,
                 img.height,

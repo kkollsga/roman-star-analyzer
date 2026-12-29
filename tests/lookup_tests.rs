@@ -158,6 +158,8 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
         sep_arcsec: 0.02,
         ra_deg: 80.507708,
         dec_deg: -69.541833,
+        pmra_mas_yr: None,
+        pmdec_mas_yr: None,
         g_mag: Some(17.55),
         bp_rp: Some(-0.006),
         parallax_mas: Some(0.5),

@@ -61,7 +61,7 @@ pub struct ConfirmedExoplanetMatch {
     pub distance_pc: Option<f64>,
 }
 
-/// Closest Gaia DR3 catalog match within the search radius.
+/// Closest Gaia DR3 catalog match within the search radius (with optional proper-motion propagation to Roman epoch).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaiaMatch {
@@ -69,6 +69,10 @@ pub struct GaiaMatch {
     pub sep_arcsec: f64,
     pub ra_deg: f64,
     pub dec_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmra_mas_yr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmdec_mas_yr: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub g_mag: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +251,12 @@ pub fn crossmatch_archive(
         .map(|p| (p.ra_deg.unwrap(), p.dec_deg.unwrap()))
         .collect();
 
+    let obs_epoch_yr = manifest
+        .epochs
+        .first()
+        .and_then(|e| parse_epoch_year(&e.start_time))
+        .unwrap_or(2026.75);
+
     // 1. Batch-query ESA Gaia DR3 TAP in chunks of 15 coordinates per ADQL request.
     //    If ESA Gaia TAP is temporarily unavailable (e.g. HTTP 503 maintenance), automatically
     //    fall back to Harvard CfA VizieR (`I/355/gaiadr3`).
@@ -258,8 +268,10 @@ pub fn crossmatch_archive(
     };
     let mut use_vizier_gaia_fallback = false;
     if cfg.query_gaia {
+        // Expand TAP cone slightly (+1.0") to catch high-proper-motion stars displaced over ~10.75 yr!
+        let tap_radius = cfg.radius_arcsec + 1.0;
         for chunk in coords.chunks(15) {
-            match query_gaia_dr3_batch(chunk, cfg.radius_arcsec) {
+            match query_gaia_dr3_batch(chunk, tap_radius) {
                 Ok(mut rows) => gaia_pool.append(&mut rows),
                 Err(e) => {
                     eprintln!(
@@ -312,7 +324,10 @@ pub fn crossmatch_archive(
                 thread::sleep(Duration::from_millis(120));
             }
             match query_vizier_gaia_cone(ra, dec, cfg.radius_arcsec) {
-                Ok(rows) => (closest_gaia_match(&rows, ra, dec, cfg.radius_arcsec), true),
+                Ok(rows) => (
+                    closest_gaia_match_at_epoch(&rows, ra, dec, cfg.radius_arcsec, obs_epoch_yr),
+                    true,
+                ),
                 Err(e) => {
                     eprintln!(
                         "Warning: VizieR Gaia DR3 query failed for Star #{}: {e}",
@@ -323,7 +338,7 @@ pub fn crossmatch_archive(
             }
         } else {
             (
-                closest_gaia_match(&gaia_pool, ra, dec, cfg.radius_arcsec),
+                closest_gaia_match_at_epoch(&gaia_pool, ra, dec, cfg.radius_arcsec, obs_epoch_yr),
                 true,
             )
         };
@@ -365,9 +380,6 @@ pub fn crossmatch_archive(
         } else {
             None
         };
-        if exo_match.is_some() {
-            confirmed_exoplanets += 1;
-        }
 
         if !gaia_ok || !vsx_ok {
             catalog_errors += 1;
@@ -378,9 +390,8 @@ pub fn crossmatch_archive(
         } else {
             classify_host_star(gaia_match.as_ref())
         };
-        let novelty_status = if exo_match.is_some() {
-            "CONFIRMED_EXOPLANET_REDETECTED".to_string()
-        } else if !vsx_ok && vsx_match.is_none() {
+        // P0.6 FIX: Positional NASA Exoplanet Archive proximity alone NEVER constitutes confirmed planet recovery!
+        let novelty_status = if !vsx_ok && vsx_match.is_none() {
             "UNVERIFIED_CATALOG_ERROR".to_string()
         } else {
             classify_novelty_with_exoplanet(
@@ -390,7 +401,9 @@ pub fn crossmatch_archive(
                 exo_match.as_ref(),
             )
         };
-        if novelty_status == "KNOWN_VARIABLE" {
+        if novelty_status == "CONFIRMED_EXOPLANET_REDETECTED" {
+            confirmed_exoplanets += 1;
+        } else if novelty_status == "KNOWN_VARIABLE" {
             known_variables += 1;
         } else if novelty_status == "NOVEL_CANDIDATE" {
             novel_candidates += 1;
@@ -819,8 +832,10 @@ pub fn classify_novelty_with_exoplanet(
     vsx: Option<&VsxMatch>,
     exoplanet: Option<&ConfirmedExoplanetMatch>,
 ) -> String {
+    // P0.6 FIX: Positional proximity within 3" (27 WFI pixels in the crowded Bulge) only establishes
+    // a nearby cataloged planet host (`KNOWN_PLANET_HOST_NEARBY`), NEVER independent planet recovery!
     if exoplanet.is_some_and(|e| e.sep_arcsec <= 3.0) {
-        return "CONFIRMED_EXOPLANET_REDETECTED".to_string();
+        return "KNOWN_PLANET_HOST_NEARBY".to_string();
     }
     let vsx_hit = vsx.is_some_and(|v| v.sep_arcsec <= 1.5);
     let gaia_var = gaia.is_some_and(|g| {
@@ -836,6 +851,24 @@ pub fn classify_novelty_with_exoplanet(
     } else {
         "NEEDS_FOLLOWUP".to_string()
     }
+}
+
+fn parse_epoch_year(iso: &str) -> Option<f64> {
+    let date = iso.split('T').next()?;
+    let mut parts = date.split('-');
+    let y: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let d: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    Some(y + ((m - 1.0) * 30.4375 + (d - 1.0)) / 365.25)
+}
+
+/// Propagates a Gaia DR3 J2016.0 coordinate to `obs_epoch_yr` using `(pmra, pmdec)` when available.
+pub fn propagate_gaia_position(g: &GaiaMatch, obs_epoch_yr: f64) -> (f64, f64) {
+    let dt = (obs_epoch_yr - 2016.0).clamp(-30.0, 30.0);
+    let cos_d = g.dec_deg.to_radians().cos().abs().max(0.05);
+    let dra = g.pmra_mas_yr.map(|pm| (pm * dt) / (3_600_000.0 * cos_d)).unwrap_or(0.0);
+    let ddec = g.pmdec_mas_yr.map(|pm| (pm * dt) / 3_600_000.0).unwrap_or(0.0);
+    ((g.ra_deg + dra).rem_euclid(360.0), (g.dec_deg + ddec).clamp(-90.0, 90.0))
 }
 
 fn closest_exoplanet_match(
@@ -963,9 +996,20 @@ pub fn parse_nasa_exoplanet_json(bytes: &[u8]) -> io::Result<Vec<ConfirmedExopla
 }
 
 fn closest_gaia_match(pool: &[GaiaMatch], ra: f64, dec: f64, max_arcsec: f64) -> Option<GaiaMatch> {
+    closest_gaia_match_at_epoch(pool, ra, dec, max_arcsec, 2026.75)
+}
+
+fn closest_gaia_match_at_epoch(
+    pool: &[GaiaMatch],
+    ra: f64,
+    dec: f64,
+    max_arcsec: f64,
+    obs_epoch_yr: f64,
+) -> Option<GaiaMatch> {
     let mut best: Option<GaiaMatch> = None;
     for row in pool {
-        let sep = angular_sep_arcsec(ra, dec, row.ra_deg, row.dec_deg);
+        let (ra_p, dec_p) = propagate_gaia_position(row, obs_epoch_yr);
+        let sep = angular_sep_arcsec(ra, dec, ra_p, dec_p);
         if sep <= max_arcsec && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
             let mut m = row.clone();
             m.sep_arcsec = (sep * 1000.0).round() / 1000.0;
@@ -986,7 +1030,7 @@ fn query_gaia_dr3_batch(coords: &[(f64, f64)], radius_arcsec: f64) -> io::Result
         })
         .collect();
     let adql = format!(
-        "SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_error, teff_gspphot, logg_gspphot, distance_gspphot, phot_variable_flag FROM gaiadr3.gaia_source WHERE {}",
+        "SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag, bp_rp, parallax, parallax_error, teff_gspphot, logg_gspphot, distance_gspphot, phot_variable_flag FROM gaiadr3.gaia_source WHERE {}",
         conds.join(" OR ")
     );
 
@@ -1040,6 +1084,8 @@ pub fn parse_gaia_tap_json(bytes: &[u8]) -> io::Result<Vec<GaiaMatch>> {
     let i_src = col_idx("source_id");
     let i_ra = col_idx("ra");
     let i_dec = col_idx("dec");
+    let i_pmra = col_idx("pmra");
+    let i_pmdec = col_idx("pmdec");
     let i_g = col_idx("phot_g_mean_mag");
     let i_bprp = col_idx("bp_rp");
     let i_plx = col_idx("parallax");
@@ -1081,6 +1127,8 @@ pub fn parse_gaia_tap_json(bytes: &[u8]) -> io::Result<Vec<GaiaMatch>> {
             sep_arcsec: 0.0,
             ra_deg,
             dec_deg,
+            pmra_mas_yr: get_f64(arr, i_pmra).map(|v| (v * 1000.0).round() / 1000.0),
+            pmdec_mas_yr: get_f64(arr, i_pmdec).map(|v| (v * 1000.0).round() / 1000.0),
             g_mag: get_f64(arr, i_g).map(|v| (v * 1000.0).round() / 1000.0),
             bp_rp: get_f64(arr, i_bprp).map(|v| (v * 1000.0).round() / 1000.0),
             parallax_mas: get_f64(arr, i_plx).map(|v| (v * 1000.0).round() / 1000.0),
@@ -1194,6 +1242,8 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
                 sep_arcsec: (sep_arcsec * 1000.0).round() / 1000.0,
                 ra_deg,
                 dec_deg,
+                pmra_mas_yr: None,
+                pmdec_mas_yr: None,
                 g_mag: opt_f(cols[3], 1000.0),
                 bp_rp: opt_f(cols[4], 1000.0),
                 parallax_mas: opt_f(cols[5], 1000.0),

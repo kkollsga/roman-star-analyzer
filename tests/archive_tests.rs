@@ -369,3 +369,153 @@ fn rce3_psf_and_dia_roundtrip() {
     assert!((dec[0].flux_err(ApertureChoice::Psf) - 1.85).abs() < 1e-4);
     assert!((dec[0].flux_err(ApertureChoice::Dia) - 1.92).abs() < 1e-4);
 }
+
+
+#[test]
+fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
+    // Regression test for Astra P0.1 & P0.2: two byte-identical RCE3 exposures MUST yield
+    // zp = 1.0000, 0.00% scatter, and 0 variable candidates across r15, r25, r35, psf, and dia!
+    use roman_star_analyzer::archive::ApertureChoice;
+    let dir = PathBuf::from(format!("/tmp/roman_rce3_null_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let archive = RomanArchive::open_or_create(&dir).expect("create null archive");
+
+    let n_stars = 40usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 100.0 + id as f64 * 40.0,
+            y_ref: 200.0 + (id % 5) as f64 * 60.0,
+            ra_deg: Some(268.5 + id as f64 * 0.001),
+            dec_deg: Some(-28.7),
+            ref_flux_r15: 800.0 + id as f32 * 10.0,
+            ref_flux_r25: 1000.0 + id as f32 * 12.0,
+            ref_flux_r35: 1120.0 + id as f32 * 13.0,
+            ref_snr: 80.0,
+            fwhm_px: 1.85,
+            sharpness: 0.7,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = archive.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+
+    // Deliberately make Gaussian `flux_psf` differ by ~15% from aperture `flux_r25` (just like real Roman frames!)
+    let recs: Vec<RawStarEpoch> = catalog
+        .iter()
+        .map(|s| RawStarEpoch {
+            flux_r15: s.ref_flux_r15,
+            flux_r25: s.ref_flux_r25,
+            flux_r35: s.ref_flux_r35,
+            err_r15: 2.0,
+            err_r25: 2.8,
+            err_r35: 3.6,
+            sky_bg: 10.0,
+            sky_rms: 0.4,
+            dx_px: 0.01,
+            dy_px: -0.01,
+            dq_r15: 0,
+            dq_r25: 0,
+            dq_r35: 0,
+            flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA,
+            flux_psf: s.ref_flux_r25 * 0.86,
+            err_psf: 1.9,
+            flux_dia: s.ref_flux_r25 * 0.86,
+            err_dia: 2.1,
+        })
+        .collect();
+
+    let mut epochs = Vec::new();
+    for ei in 0..2usize {
+        let obs_id = format!("identical_ep_{ei:02}");
+        let (epoch_file, payload_sha256, artifact_sha256) =
+            archive.save_epoch_records(&obs_id, &recs).unwrap();
+        epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: "synthetic://identical".into(),
+            start_time: format!("2026-09-20T0{ei}:00:00Z"),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1_000_000,
+            input_sha256: "aa".repeat(32),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file,
+            payload_sha256,
+            artifact_sha256,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.0,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: STAMP_SIZE,
+        master_obs_id: "identical_ep_00".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 2_000_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs,
+    };
+    archive.save_manifest(&mut manifest).unwrap();
+    assert!(archive.validate().unwrap().valid, "RCE3 archive must validate cleanly");
+
+    for ap in [
+        ApertureChoice::R15,
+        ApertureChoice::R25,
+        ApertureChoice::R35,
+        ApertureChoice::Psf,
+        ApertureChoice::Dia,
+    ] {
+        let cfg = ReanalyzeConfig {
+            aperture: ap,
+            ..Default::default()
+        };
+        let (summary, packets) = reanalyze_archive(&archive, &cfg).unwrap();
+        assert_eq!(
+            summary.median_quiet_rms_pct, 0.0,
+            "Mode {:?} produced non-zero scatter {}% on identical exposures!",
+            ap, summary.median_quiet_rms_pct
+        );
+        assert_eq!(
+            summary.variable_candidates_found, 0,
+            "Mode {:?} produced {} false variables on identical exposures!",
+            ap, summary.variable_candidates_found
+        );
+        assert_eq!(packets.len(), 0);
+        assert!(
+            (summary.epochs[1].zeropoint_scale - 1.0).abs() < 1e-4,
+            "Mode {:?} zeropoint drifted to {} on identical exposures!",
+            ap, summary.epochs[1].zeropoint_scale
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

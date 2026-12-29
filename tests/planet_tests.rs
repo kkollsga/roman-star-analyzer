@@ -133,7 +133,7 @@ fn pure_point_lens_never_triggers_false_planetary_anomaly() {
 }
 
 #[test]
-fn paczynski_recovers_microlensing_and_planetary_caustic_anomaly() {
+fn paczynski_recovers_microlensing_and_coherent_caustic_anomaly() {
     let n = 32usize;
     let t0 = 8.0f64;
     let te = 4.0f64;
@@ -146,8 +146,8 @@ fn paczynski_recovers_microlensing_and_planetary_caustic_anomaly() {
     for i in 0..n {
         let t = i as f64 * 0.5;
         let mut amp = paczynski_amp(t, t0, te, u0);
-        if i == 20 {
-            amp += 0.35; // localized planetary caustic spike
+        if i == 20 || i == 21 {
+            amp += 0.35; // coherent 2-epoch localized caustic anomaly
         }
         hours.push(t);
         flux.push(amp as f32);
@@ -163,8 +163,83 @@ fn paczynski_recovers_microlensing_and_planetary_caustic_anomaly() {
         fit.anomaly_snr
     );
     assert!(
-        fit.est_mass_ratio_q.is_some() && fit.est_mass_earth.is_some(),
-        "Expected localized planetary caustic q & Earth mass estimate"
+        fit.anomaly_duration_hr.is_some(),
+        "Expected coherent multi-epoch anomaly duration"
+    );
+    // P0.4: Withhold planetary mass ratio until full binary-lens + finite-source modeling!
+    assert!(
+        fit.est_mass_ratio_q.is_none() && fit.est_mass_earth.is_none(),
+        "Must not fabricate q/mass without binary-lens modeling"
+    );
+}
+
+#[test]
+fn single_or_opposite_outliers_never_trigger_coherent_caustic_anomaly() {
+    // Regression test for Astra P0.4: isolated opposite-sign outliers must not trigger anomaly_duration_hr or mass claims.
+    let n = 20usize;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * 0.35).collect();
+    let mut flux = vec![1.0f32; n];
+    let err = vec![0.007f32; n];
+    let valid = vec![true; n];
+    flux[8] = 1.18;
+    flux[9] = 0.85;
+
+    if let Some(fit) = fit_paczynski_microlensing(&hours, &flux, &err, &valid, 0.5) {
+        assert!(
+            fit.anomaly_duration_hr.is_none(),
+            "Opposite-sign outliers must not be grouped as a coherent caustic anomaly"
+        );
+        assert!(fit.est_mass_ratio_q.is_none());
+    }
+}
+
+#[test]
+fn bls_recovers_30_day_narrow_transit_period_and_exact_window() {
+    // Regression test for Astra P1 BLS finding: 30-day baseline at 15-min cadence must recover narrow transit period within 1%!
+    let n = 30 * 24 * 4; // 2,880 epochs over 30 days
+    let period = 19.37f64; // hours
+    let t0 = 6.2f64;
+    let dur = 0.96f64; // ~5% duty cycle
+    let true_depth = 0.01f64;
+
+    let mut hours = Vec::with_capacity(n);
+    let mut flux = Vec::with_capacity(n);
+    let mut err = Vec::with_capacity(n);
+    let valid = vec![true; n];
+    for i in 0..n {
+        let t = i as f64 * 0.25;
+        let cycle = ((t - t0) / period).round();
+        let in_tr = (t - (t0 + cycle * period)).abs() <= 0.5 * dur;
+        hours.push(t);
+        flux.push(if in_tr { (1.0 - true_depth) as f32 } else { 1.0 });
+        err.push(0.003);
+    }
+
+    let fit = fit_transit_bls(&hours, &flux, &err, &valid, 1.0)
+        .expect("should detect 30-day periodic transit");
+    let p_got = fit.period_hr.expect("should be periodic");
+    let rel_err = (p_got - period).abs() / period;
+    assert!(
+        rel_err < 0.01,
+        "Expected 30-day period within 1% of {period}h, got {p_got}h (err={:.3}%)",
+        rel_err * 100.0
+    );
+    // Verify exported model in-transit count matches `valid_in_transit`
+    let min_m = fit
+        .model_rel_flux
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_m = fit
+        .model_rel_flux
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mid_m = 0.5 * (min_m + max_m);
+    let model_in = fit.model_rel_flux.iter().filter(|&&v| v < mid_m).count();
+    assert_eq!(
+        model_in, fit.valid_in_transit,
+        "Exported model in-transit count must match valid_in_transit"
     );
 }
 

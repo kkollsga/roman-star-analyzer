@@ -228,12 +228,21 @@ impl RawStarEpoch {
         if !self.in_bounds() {
             return false;
         }
-        let bit = match ap {
-            ApertureChoice::R15 => Self::FLAG_CLEAN_R15,
-            ApertureChoice::R25 | ApertureChoice::Psf => Self::FLAG_CLEAN_R25,
-            ApertureChoice::R35 | ApertureChoice::Dia => Self::FLAG_CLEAN_R35,
-        };
-        (self.flags & bit) != 0
+        match ap {
+            ApertureChoice::R15 => (self.flags & Self::FLAG_CLEAN_R15) != 0,
+            ApertureChoice::R25 => (self.flags & Self::FLAG_CLEAN_R25) != 0,
+            ApertureChoice::R35 => (self.flags & Self::FLAG_CLEAN_R35) != 0,
+            ApertureChoice::Psf | ApertureChoice::Dia => {
+                if self.has_psf_dia() {
+                    (self.flags & Self::FLAG_CLEAN_R25) != 0
+                } else {
+                    // Legacy RCE2 PSF/DIA estimators read r15, r25, and r35 outer-ring pixels:
+                    // require all three apertures clean so contaminated wings never enter the proxy!
+                    let need = Self::FLAG_CLEAN_R15 | Self::FLAG_CLEAN_R25 | Self::FLAG_CLEAN_R35;
+                    (self.flags & need) == need
+                }
+            }
+        }
     }
 
     #[inline]

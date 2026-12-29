@@ -465,13 +465,31 @@ function getRegionInfo(region) {
 function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const cls = String(pkt.classification || '');
   const novelty = String(regEntry?.noveltyStatus || '');
-  const vsxName = regEntry?.vsx?.name || null;
+  // Match Rust's strict 1.5" VSX match threshold (never blindly promote distant VSX neighbors!)
+  const vsxObj = regEntry?.vsx && Number(regEntry.vsx.sepArcsec ?? 0) <= 1.5 ? regEntry.vsx : null;
+  const vsxName = vsxObj?.name || null;
   const gaiaId = regEntry?.gaiaDr3?.sourceId || null;
-  const confirmedPlanet = regEntry?.confirmedExoplanet || regEntry?.nasaExoplanet || null;
+  const nearbyExo = regEntry?.confirmedExoplanet || regEntry?.nasaExoplanet || null;
+  // P0.6 FIX: Only true ephemeris/signal-verified recoveries count as `confirmed_planet`,
+  // NEVER positional NASA proximity alone (`KNOWN_PLANET_HOST_NEARBY`)!
+  const isConfirmedRecovery = novelty === 'CONFIRMED_EXOPLANET_REDETECTED' && Boolean(nearbyExo?.name);
+  const confirmedPlanet = isConfirmedRecovery ? nearbyExo : null;
   const confirmedPlanetName = confirmedPlanet?.name || null;
   const amp = Number(pkt.amplitudeMag || 0);
   const transit = pkt.planetAnalysis?.transit || null;
   const micro = pkt.planetAnalysis?.microlensing || null;
+
+  // Rust's ACTUAL transit planet regimes (P0.5 FIX — Rust never emits `planet_candidate`!)
+  const PLANET_TRANSIT_REGIMES = new Set(['terrestrial', 'sub_neptune', 'neptune', 'jupiter']);
+  const hasPlanetTransitRegime = Boolean(
+    transit && PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) && Number(transit.blsSnr || 0) >= 6.0
+  );
+  const hasCleanLensFit = Boolean(
+    micro &&
+      Number(micro.aMax || 1) >= 1.15 &&
+      Number(micro.deltaChi2 || 0) >= 25.0 &&
+      Number(micro.outsideChi2Red ?? 99) <= 3.0
+  );
 
   // Honest catalog status (never overclaim!)
   let catalogLabel = 'No catalog match yet';
@@ -482,14 +500,17 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   } else if (vsxName) {
     catalogLabel = `Known system (${vsxName})`;
     catalogDetail = `Independently re-detected previously cataloged system ${vsxName}.`;
+  } else if (nearbyExo?.name) {
+    catalogLabel = `Nearby known planet host (${nearbyExo.name})`;
+    catalogDetail = `Positional proximity (${nearbyExo.sepArcsec ?? '?'}") to known exoplanet host ${nearbyExo.name} — planetary signal not independently confirmed.`;
   } else if (gaiaId) {
     catalogLabel = `Gaia DR3 ${gaiaId}`;
     catalogDetail = `Cross-matched to Gaia DR3 source ${gaiaId} (not in VSX variable catalog).`;
   }
 
-  // Strict honest detection tier (OUR data only — never overclaim!)
+  // Strict honest detection tier (OUR data only — P0.5 FIX: preserve eclipsing binaries & variables!)
   let detectionTier = 'candidate'; // 'confirmed_planet' | 'known_system_redetected' | 'candidate'
-  let signalBadge = 'Candidate signal (unconfirmed)';
+  let signalBadge = 'Variable candidate (unconfirmed)';
   let headline = 'A distant star changed brightness.';
   let summary = 'Measured across our Roman F146 exposures. Follow-up observations are required to determine the cause.';
   let kind = 'variable';
@@ -500,18 +521,8 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     headline = `Independently re-detected ${confirmedPlanetName}`;
     summary = `Our Roman multi-epoch pipeline independently recovered the previously confirmed exoplanet ${confirmedPlanetName}.`;
     kind = transit ? 'transit' : 'microlensing';
-  } else if (cls === 'microlensing_candidate' || (micro && micro.aMax >= 1.15 && pkt.maxSpikeSigma >= 6)) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Lensing candidate (unconfirmed)';
-    headline = 'A distant star briefly grew brighter.';
-    summary = 'Measured brightening in our Roman F146 exposures. Could be gravitational microlensing or stellar variability — unconfirmed.';
-    kind = 'microlensing';
-  } else if (cls === 'transit_candidate' || (transit && transit.regime === 'planet_candidate')) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Transit candidate (unconfirmed)';
-    headline = 'A distant star briefly grew dimmer.';
-    summary = 'Measured brightness dip in our Roman F146 exposures. Additional transits are required to confirm a planet.';
-    kind = 'transit';
   } else if (cls === 'eclipsing_binary') {
-    signalBadge = vsxName ? 'Known eclipsing binary (re-detected)' : 'Eclipsing candidate (unconfirmed)';
+    signalBadge = vsxName ? 'Known eclipsing binary (re-detected)' : 'Eclipsing binary candidate';
     headline = vsxName
       ? `Re-detected known eclipsing binary ${vsxName}`
       : 'A star dipped sharply and returned to baseline.';
@@ -519,10 +530,36 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       ? `Our Roman F146 pipeline independently re-detected the known eclipsing system ${vsxName}.`
       : 'Consistent with two stars eclipsing each other — unconfirmed candidate.';
     kind = 'eclipse';
-  } else if (pkt.maxSpikeSigma > pkt.maxDipSigma) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Brightening candidate (unconfirmed)';
+  } else if (cls === 'pulsating_variable') {
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Pulsating variable candidate';
+    headline = vsxName
+      ? `Re-detected known variable ${vsxName}`
+      : 'This star pulsed in brightness across exposures.';
+    summary = vsxName
+      ? `Our Roman F146 pipeline independently re-detected the cataloged variable ${vsxName}.`
+      : 'Measured brightness pulsation in our Roman exposures — stellar variability candidate.';
+    kind = 'pulsing';
+  } else if (cls === 'transit_candidate' || hasPlanetTransitRegime) {
+    const isPeriodic = Boolean(transit?.periodHr);
+    signalBadge = vsxName
+      ? 'Known variable (re-detected)'
+      : isPeriodic && hasPlanetTransitRegime
+        ? `Periodic transit candidate (${transit.regime})`
+        : 'Single-dip transit candidate (unconfirmed)';
+    headline = 'A distant star briefly grew dimmer.';
+    summary = isPeriodic
+      ? 'Measured repeating brightness dips in our Roman F146 exposures — candidate awaiting follow-up vetting.'
+      : 'Measured single-window brightness dip in our Roman F146 exposures. Repeat transits are required to confirm a planet.';
+    kind = 'transit';
+  } else if (cls === 'microlensing_candidate' && hasCleanLensFit) {
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Microlensing candidate (unconfirmed)';
+    headline = 'A distant star smoothly brightened and faded.';
+    summary = 'Smooth brightening consistent with Paczyński lensing (low outside-event residuals) — unconfirmed without full baseline.';
+    kind = 'microlensing';
+  } else if (cls === 'brightening_or_lens' || pkt.maxSpikeSigma > pkt.maxDipSigma) {
+    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Unexplained brightening candidate';
     headline = 'A distant star brightened across exposures.';
-    summary = 'Measured flux increase above baseline across consecutive Roman exposures — cause unconfirmed.';
+    summary = 'Measured flux increase above baseline in Roman F146 exposures — could be a stellar flare, variable, or partial lens; unconfirmed.';
     kind = 'brightening';
   } else if (amp > 0.15) {
     signalBadge = vsxName ? 'Known variable (re-detected)' : 'Variable candidate (unconfirmed)';
@@ -539,16 +576,18 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     detectionTier = 'known_system_redetected';
   }
 
+  // P0.5 FIX: Strictly require validated transit or clean microlensing evidence for `isPlanetCandidate`
+  // (never flagging known eclipsing binaries, and honoring Rust's actual transit regimes!)
   const isPlanetCandidate =
     detectionTier === 'confirmed_planet' ||
     (detectionTier === 'candidate' &&
-      (cls === 'microlensing_candidate' ||
-        cls === 'brightening_or_lens' ||
-        (transit && transit.regime === 'planet_candidate')));
+      ((cls === 'transit_candidate' && hasPlanetTransitRegime) ||
+        (cls === 'microlensing_candidate' && hasCleanLensFit) ||
+        (cls === 'brightening_or_lens' && hasCleanLensFit)));
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
-  if (kind === 'microlensing' && Array.isArray(micro?.modelRelFlux)) {
+  if ((kind === 'microlensing' || kind === 'brightening') && hasCleanLensFit && Array.isArray(micro?.modelRelFlux)) {
     modelCurve = micro.modelRelFlux;
   } else if ((kind === 'transit' || kind === 'eclipse') && Array.isArray(transit?.modelRelFlux)) {
     modelCurve = transit.modelRelFlux;
@@ -613,8 +652,9 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     (hasNativeCutout ? 18 : 0) +
     Math.min(25, Number(pkt.maxSpikeSigma || 0) + Number(pkt.maxDipSigma || 0) * 0.5);
 
-  // Compute honest baseline & peak percent change from real measurements
-  const fluxes = lightCurve.map((p) => p.relFlux);
+  // Compute honest baseline & peak percent change strictly from DQ-CLEAN measurements!
+  const cleanFluxes = lightCurve.filter((p) => p.clean).map((p) => p.relFlux);
+  const fluxes = cleanFluxes.length ? cleanFluxes : lightCurve.map((p) => p.relFlux);
   const maxFlux = fluxes.length ? Math.max(...fluxes) : 1.0;
   const minFlux = fluxes.length ? Math.min(...fluxes) : 1.0;
   const posExcursion = Math.max(0, maxFlux - 1.0);
@@ -952,12 +992,12 @@ async function handlePlanetScanSse(req, res, regionId) {
       status: `Comparing pictures across ${archiveStars.toLocaleString()} stars...`,
     });
 
-    // Run real native Rust `reanalyze --aperture psf` offline on the Roman archive!
+    // Run real native Rust `reanalyze --aperture r25` (conservative validated default) offline on the Roman archive!
     if (RUST_BIN) {
       await new Promise((resolve) => {
         activeChild = spawn(
           RUST_BIN,
-          ['reanalyze', '--archive', archiveDir, '--aperture', 'psf'],
+          ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'],
           { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
         );
         activeChild.on('close', () => {
@@ -1048,14 +1088,14 @@ const server = http.createServer((req, res) => {
 
       let result;
       if (isSurveyed) {
-        // Real offline Rust PSF reanalysis on our Galactic Bulge Roman archive!
+        // Real offline Rust r25 reanalysis (conservative validated default!) on our Galactic Bulge Roman archive!
         const bulgeRegion = PLANET_REGIONS[0];
         const archiveDir = bulgeRegion.archives[0];
         if (RUST_BIN && fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
           await new Promise((resolve) => {
             const ch = spawn(
               RUST_BIN,
-              ['reanalyze', '--archive', archiveDir, '--aperture', 'psf'],
+              ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'],
               { cwd: REPO_ROOT, stdio: ['ignore', 'ignore', 'ignore'] }
             );
             ch.on('close', resolve);
@@ -1358,7 +1398,7 @@ const server = http.createServer((req, res) => {
           await new Promise((resolve) => {
             activeChild = spawn(
               RUST_BIN,
-              ['ingest-l2', '--archive', arcInfo.archiveDir, '--aperture', 'psf', ...batch],
+              ['ingest-l2', '--archive', arcInfo.archiveDir, '--aperture', 'r25', ...batch],
               { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
             );
             activeChild.stderr.on('data', (chunk) => {

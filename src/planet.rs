@@ -190,7 +190,7 @@ pub fn fast_bls_screen(
     rel_err: &[f32],
     valid: &[bool],
 ) -> Option<(f32, f32)> {
-    let fit = fit_transit_bls(hours, rel_flux, rel_err, valid, 1.0)?;
+    let fit = fit_transit_bls_impl(hours, rel_flux, rel_err, valid, 1.0, 240, false)?;
     Some((fit.bls_snr as f32, fit.depth as f32))
 }
 
@@ -204,6 +204,18 @@ pub fn fit_transit_bls(
     rel_err: &[f32],
     valid: &[bool],
     assumed_host_r_sun: f64,
+) -> Option<TransitFit> {
+    fit_transit_bls_impl(hours, rel_flux, rel_err, valid, assumed_host_r_sun, 4_000, true)
+}
+
+fn fit_transit_bls_impl(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+    assumed_host_r_sun: f64,
+    max_freq_trials: usize,
+    refine_local: bool,
 ) -> Option<TransitFit> {
     let n = hours.len();
     if n < 6 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
@@ -298,15 +310,19 @@ pub fn fit_transit_bls(
             }
             let diff = f_out - f_in;
             let depth = diff / f_out;
-            if depth <= 0.0008 || depth >= 0.95 {
+            // Allow terrestrial/sub-Neptune depths down to 150 ppm (0.015%) when photometric precision permits!
+            if depth <= 0.00015 || depth >= 0.95 {
                 continue;
             }
             let var_diff = (1.0 / w_in) + (1.0 / w_out);
             let snr = diff / var_diff.sqrt();
             if snr > best_snr {
+                // Preserve exact sample-membership window `[vt[l], vt[r-1]]` so regenerated model
+                // matches `valid_in_transit` identically (fixes Astra P1 recentering mismatch!).
+                let exact_span = (vt[r - 1] - vt[l]).max(1e-4);
                 best_snr = snr;
                 best_tmid = 0.5 * (vt[l] + vt[r - 1]);
-                best_dur = dur;
+                best_dur = exact_span + 1e-4;
                 best_period = None;
                 best_depth = depth;
                 best_f_out = f_out;
@@ -322,18 +338,25 @@ pub fn fit_transit_bls(
         let p_max = (span / 1.85).max(p_min + 0.1);
         let f_min = 1.0 / p_max;
         let f_max = 1.0 / p_min;
-        // Frequency spacing df ~ 0.35 * q_min / span, capped at 240 trial frequencies for fast screening.
-        let df_ideal = 0.35 * 0.05 / span;
-        let n_freq = (((f_max - f_min) / df_ideal).ceil() as usize).clamp(40, 240);
+        // Scale frequency spacing with baseline and minimum duty cycle so 7–30 day baselines don't miss narrow transits!
+        let df_ideal = 0.25 * 0.035 / span;
+        let n_freq = (((f_max - f_min) / df_ideal).ceil() as usize).clamp(80, max_freq_trials);
         const N_BINS: usize = 64;
         let mut bin_w = [0.0f64; N_BINS];
         let mut bin_wf = [0.0f64; N_BINS];
         let mut bin_cnt = [0usize; N_BINS];
 
-        for fi in 0..n_freq {
-            let freq = f_min + (f_max - f_min) * (fi as f64 / (n_freq - 1).max(1) as f64);
+        let mut eval_freq = |freq: f64,
+                             best_snr: &mut f64,
+                             best_tmid: &mut f64,
+                             best_dur: &mut f64,
+                             best_period: &mut Option<f64>,
+                             best_depth: &mut f64,
+                             best_f_out: &mut f64,
+                             best_n_in: &mut usize,
+                             best_odd_even: &mut Option<f64>,
+                             req_boost: f64| {
             let p = 1.0 / freq;
-
             bin_w.fill(0.0);
             bin_wf.fill(0.0);
             bin_cnt.fill(0);
@@ -346,8 +369,8 @@ pub fn fit_transit_bls(
                 bin_cnt[b] += 1;
             }
 
-            // Test transit duty cycles q in [3%, 16%] -> 2..=10 phase bins.
-            for width_bins in [2usize, 3, 5, 7, 10] {
+            // Test transit duty cycles q in [1.6%, 16%] -> 1..=10 phase bins.
+            for width_bins in [1usize, 2, 3, 5, 7, 10] {
                 let mut w_in = 0.0f64;
                 let mut wf_in = 0.0f64;
                 let mut cnt_in = 0usize;
@@ -365,10 +388,9 @@ pub fn fit_transit_bls(
                             if f_out > 1e-4 {
                                 let diff = f_out - f_in;
                                 let depth = diff / f_out;
-                                if depth > 0.0008 && depth < 0.95 {
+                                if depth > 0.00015 && depth < 0.95 {
                                     let snr = diff / ((1.0 / w_in) + (1.0 / w_out)).sqrt();
-                                    if snr > best_snr * 1.03 {
-                                        // Verify at least 2 distinct transit cycles and compute odd/even depth consistency.
+                                    if snr > *best_snr * req_boost {
                                         let dur = p * (width_bins as f64 / N_BINS as f64);
                                         let t0 = vt[0]
                                             + p * ((start_b as f64 + 0.5 * width_bins as f64)
@@ -377,25 +399,66 @@ pub fn fit_transit_bls(
                                             &vt, &vf, &vw, t0, p, dur, f_out,
                                         );
                                         if n_cycles >= 2 {
-                                            best_snr = snr;
-                                            best_tmid = t0;
-                                            best_dur = dur;
-                                            best_period = Some(p);
-                                            best_depth = depth;
-                                            best_f_out = f_out;
-                                            best_n_in = cnt_in;
-                                            best_odd_even = odd_even;
+                                            *best_snr = snr;
+                                            *best_tmid = t0;
+                                            *best_dur = dur;
+                                            *best_period = Some(p);
+                                            *best_depth = depth;
+                                            *best_f_out = f_out;
+                                            *best_n_in = cnt_in;
+                                            *best_odd_even = odd_even;
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    // Slide window by 1 phase bin (wrapping around).
                     let next_b = (start_b + width_bins) % N_BINS;
                     w_in += bin_w[next_b] - bin_w[start_b];
                     wf_in += bin_wf[next_b] - bin_wf[start_b];
                     cnt_in = cnt_in + bin_cnt[next_b] - bin_cnt[start_b];
+                }
+            }
+        };
+
+        let df_step = (f_max - f_min) / (n_freq - 1).max(1) as f64;
+        for fi in 0..n_freq {
+            let freq = f_min + df_step * fi as f64;
+            let req_boost = if best_period.is_some() { 1.0 } else { 1.03 };
+            eval_freq(
+                freq,
+                &mut best_snr,
+                &mut best_tmid,
+                &mut best_dur,
+                &mut best_period,
+                &mut best_depth,
+                &mut best_f_out,
+                &mut best_n_in,
+                &mut best_odd_even,
+                req_boost,
+            );
+        }
+
+        // Fine local frequency refinement around the top periodic detection!
+        if refine_local {
+            if let Some(p0) = best_period {
+                let f0 = 1.0 / p0;
+                let half_win = (df_step * 1.5).max(1e-5);
+                for ri in 0..=24 {
+                    let frac = (ri as f64 / 24.0) * 2.0 - 1.0;
+                    let f_try = (f0 + frac * half_win).clamp(f_min, f_max);
+                    eval_freq(
+                        f_try,
+                        &mut best_snr,
+                        &mut best_tmid,
+                        &mut best_dur,
+                        &mut best_period,
+                        &mut best_depth,
+                        &mut best_f_out,
+                        &mut best_n_in,
+                        &mut best_odd_even,
+                        1.0,
+                    );
                 }
             }
         }
@@ -411,22 +474,27 @@ pub fn fit_transit_bls(
     let est_mass_earth = chen_kipping_mass_earth(est_radius_earth);
     let est_mass_jupiter = est_mass_earth / 317.828;
 
-    let regime = if est_radius_earth < 1.6 {
+    // Odd/even depth veto: strongly unequal odd vs even transit depths indicate an eclipsing binary!
+    let odd_even_binary = best_odd_even.is_some_and(|oe| oe < 0.5 || oe > 2.0);
+    let regime = if odd_even_binary || est_radius_earth > 22.0 {
+        "eclipsing_binary"
+    } else if est_radius_earth < 1.6 {
         "terrestrial"
     } else if est_radius_earth < 3.8 {
         "sub_neptune"
     } else if est_radius_earth < 8.0 {
         "neptune"
-    } else if est_radius_earth <= 22.0 {
-        "jupiter"
     } else {
-        "eclipsing_binary"
+        "jupiter"
     }
     .to_string();
 
+    // Ensure exported `valid_in_transit` matches exact model in-transit count on clean observations!
+    let mut model_valid_in = 0usize;
     let model_rel_flux: Vec<f32> = hours
         .iter()
-        .map(|&h| {
+        .enumerate()
+        .map(|(i, &h)| {
             let in_tr = match best_period {
                 Some(p) => {
                     let dt = h - best_tmid;
@@ -435,6 +503,9 @@ pub fn fit_transit_bls(
                 }
                 None => (h - best_tmid).abs() <= 0.5 * best_dur,
             };
+            if in_tr && valid[i] && rel_flux[i].is_finite() && rel_flux[i] > 0.0 {
+                model_valid_in += 1;
+            }
             let v = if in_tr {
                 best_f_out * (1.0 - best_depth)
             } else {
@@ -443,6 +514,7 @@ pub fn fit_transit_bls(
             (v as f32 * 10000.0).round() / 10000.0
         })
         .collect();
+    best_n_in = model_valid_in.max(best_n_in);
 
     Some(TransitFit {
         t_mid_hr: (best_tmid * 1000.0).round() / 1000.0,
@@ -741,11 +813,11 @@ pub fn fit_paczynski_microlensing(
         (best_chi2, best_t0, best_te, best_u0, best_fs, best_fb)
     };
 
-    // Fit unblended (F_b = 0) first; only adopt blended (F_b > 0) if it materially improves chi2!
+    // Fit unblended (4 params: t0, tE, u0, F_s) first; only adopt blended (5 params) if it materially improves chi2!
     let fit_with_mask = |mask: &[bool]| -> (f64, f64, f64, f64, f64, f64) {
         let unb = fit_one_mode(mask, false);
         let n_active = mask.iter().filter(|&&v| v).count();
-        let dof = n_active.saturating_sub(3).max(1) as f64;
+        let dof = n_active.saturating_sub(4).max(1) as f64;
         if unb.0 / dof <= 1.2 {
             return unb;
         }
@@ -759,6 +831,7 @@ pub fn fit_paczynski_microlensing(
 
     let (mut best_chi2, mut best_t0, mut best_te, mut best_u0, mut best_fs, mut best_fb) =
         fit_with_mask(&all_mask);
+    let mut active_mask = all_mask.clone();
 
     // Robust outlier-masked refit: if a localized spike (1..=max_anom_pts) is dragging the
     // smooth Paczynski host model, refit with that spike masked out so host parameters stay exact!
@@ -771,18 +844,23 @@ pub fn fit_paczynski_microlensing(
         .collect();
     let max_init_r = init_resids.iter().map(|r| r.abs()).fold(0.0f64, f64::max);
     if max_init_r >= 4.0 {
-        let mut trimmed_mask = vec![true; m];
-        let mut masked_n = 0usize;
-        for (i, &r) in init_resids.iter().enumerate() {
-            if r.abs() >= 3.5 {
-                trimmed_mask[i] = false;
-                masked_n += 1;
+        let mut ranked_out: Vec<(usize, f64)> = init_resids
+            .iter()
+            .enumerate()
+            .filter(|&(_, &r)| r.abs() >= 3.5)
+            .map(|(i, &r)| (i, r.abs()))
+            .collect();
+        ranked_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked_out.truncate(max_anom_pts);
+        let masked_n = ranked_out.len();
+        if masked_n >= 1 && m - masked_n >= 6 {
+            let mut trimmed_mask = vec![true; m];
+            for (idx, _) in ranked_out {
+                trimmed_mask[idx] = false;
             }
-        }
-        if masked_n >= 1 && masked_n <= max_anom_pts && m - masked_n >= 6 {
             let (c2_t, t0_t, te_t, u0_t, fs_t, fb_t) = fit_with_mask(&trimmed_mask);
-            // Only adopt the refit if it fits the unmasked curve cleanly!
-            let dof = (m - masked_n).saturating_sub(3).max(1) as f64;
+            let n_params = if fb_t > 0.0 { 5 } else { 4 };
+            let dof = (m - masked_n).saturating_sub(n_params).max(1) as f64;
             if c2_t / dof <= 2.5 {
                 best_chi2 = c2_t;
                 best_t0 = t0_t;
@@ -790,11 +868,35 @@ pub fn fit_paczynski_microlensing(
                 best_u0 = u0_t;
                 best_fs = fs_t;
                 best_fb = fb_t;
+                active_mask = trimmed_mask;
             }
         }
     }
 
-    let delta_chi2 = chi2_flat - best_chi2;
+    // P0.3 FIX: Compute flat baseline chi2 on the EXACT SAME `active_mask` as `best_chi2`,
+    // AND evaluate the final lens model on the full unmasked set so Δχ² can NEVER flip sign!
+    let sum_w_mask: f64 = (0..m).filter(|&i| active_mask[i]).map(|i| vw[i]).sum();
+    let f_const_mask = (0..m)
+        .filter(|&i| active_mask[i])
+        .map(|i| vw[i] * vf[i])
+        .sum::<f64>()
+        / sum_w_mask.max(1e-12);
+    let mut chi2_flat_same_mask = 0.0f64;
+    let mut chi2_lens_all = 0.0f64;
+    for i in 0..m {
+        if active_mask[i] {
+            let rf = (vf[i] - f_const_mask) / vsig[i];
+            chi2_flat_same_mask += rf * rf;
+        }
+        let pred = best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb;
+        let rl = (vf[i] - pred) / vsig[i];
+        chi2_lens_all += rl * rl;
+    }
+
+    let delta_chi2_masked = chi2_flat_same_mask - best_chi2;
+    let delta_chi2_all = chi2_flat - chi2_lens_all;
+    // Report the conservative same-mask Δχ² (never inflating significance by dropping outliers!)
+    let delta_chi2 = delta_chi2_masked.min(delta_chi2_all);
     if delta_chi2 < 15.0 {
         return None;
     }
@@ -808,12 +910,19 @@ pub fn fit_paczynski_microlensing(
         })
         .collect();
 
-    // Localized contiguous anomaly detection on the final smooth host curve.
+    // P0.4 FIX: Localized coherent multi-epoch anomaly detection!
+    // Breaks runs across sign flips AND time gaps > 2.5x median cadence; updates run length on
+    // every coherent step (not just rising peaks); requires >= 2 coherent same-sign epochs;
+    // and withholds planetary mass-ratio claims (`None`) until full binary-lens modeling!
     let mut resids = Vec::with_capacity(m);
     for i in 0..m {
         let pred = best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb;
         resids.push((vf[i] - pred) / vsig[i]);
     }
+    let mut dts: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
+    dts.sort_by(|a, b| a.total_cmp(b));
+    let med_cadence = dts.get(dts.len() / 2).copied().unwrap_or(span / (m - 1).max(1) as f64);
+    let max_gap = (med_cadence * 2.5).max(0.5);
 
     let mut best_run_start = 0usize;
     let mut best_run_len = 0usize;
@@ -821,17 +930,24 @@ pub fn fit_paczynski_microlensing(
     let mut cur_start = 0usize;
     let mut cur_len = 0usize;
     let mut cur_peak = 0.0f64;
+    let mut cur_sign = 0.0f64;
 
     for (i, &r) in resids.iter().enumerate() {
+        let same_sign = cur_len > 0 && r.signum() == cur_sign;
+        let contiguous_time = cur_len > 0 && (vt[i] - vt[i - 1]) <= max_gap;
         if r.abs() >= 3.5 {
-            if cur_len == 0 {
+            if same_sign && contiguous_time {
+                cur_len += 1;
+                if r.abs() > cur_peak {
+                    cur_peak = r.abs();
+                }
+            } else {
                 cur_start = i;
+                cur_len = 1;
                 cur_peak = r.abs();
-            } else if r.abs() > cur_peak {
-                cur_peak = r.abs();
+                cur_sign = r.signum();
             }
-            cur_len += 1;
-            if cur_peak > best_run_peak {
+            if cur_len > best_run_len || (cur_len == best_run_len && cur_peak > best_run_peak) {
                 best_run_peak = cur_peak;
                 best_run_start = cur_start;
                 best_run_len = cur_len;
@@ -839,49 +955,42 @@ pub fn fit_paczynski_microlensing(
         } else {
             cur_len = 0;
             cur_peak = 0.0;
+            cur_sign = 0.0;
         }
     }
 
+    let n_params = if best_fb > 0.0 { 5 } else { 4 };
     let mut out_chi2 = 0.0f64;
     let mut out_n = 0usize;
     for (i, &r) in resids.iter().enumerate() {
-        let in_best = best_run_len > 0 && i >= best_run_start && i < best_run_start + best_run_len;
+        let in_best = best_run_len >= 2 && i >= best_run_start && i < best_run_start + best_run_len;
         if !in_best {
             out_chi2 += r * r;
             out_n += 1;
         }
     }
-    let outside_chi2_red = if out_n > 3 {
-        out_chi2 / (out_n - 3) as f64
+    let outside_chi2_red = if out_n > n_params {
+        out_chi2 / (out_n - n_params) as f64
     } else {
-        best_chi2 / (m.saturating_sub(3).max(1)) as f64
+        best_chi2 / (m.saturating_sub(n_params).max(1)) as f64
     };
 
-    let is_localized_caustic = best_run_len >= 1
+    // Require >= 2 coherent same-sign contiguous epochs for a residual anomaly (never a 1-point outlier!).
+    let is_localized_caustic = best_run_len >= 2
         && best_run_len <= max_anom_pts
         && best_run_peak >= 5.0
         && outside_chi2_red <= 3.0;
 
-    let (anom_dur, est_q, est_me, est_mj) = if is_localized_caustic {
-        let cadence = span / (m - 1).max(1) as f64;
-        let t_p = if best_run_len == 1 {
-            cadence
-        } else {
-            (vt[best_run_start + best_run_len - 1] - vt[best_run_start]).max(cadence)
-        }
-        .min(best_te * 0.30);
-        let q = (t_p / best_te).powi(2).clamp(1e-6, 0.03);
-        let m_earth = q * assumed_host_m_sun * 332_946.0;
-        let m_jup = m_earth / 317.828;
-        (
-            Some((t_p * 1000.0).round() / 1000.0),
-            Some(q),
-            Some((m_earth * 10.0).round() / 10.0),
-            Some((m_jup * 10000.0).round() / 10000.0),
-        )
+    let anom_dur = if is_localized_caustic {
+        let t_p = (vt[best_run_start + best_run_len - 1] - vt[best_run_start]).max(med_cadence);
+        Some((t_p * 1000.0).round() / 1000.0)
     } else {
-        (None, None, None, None)
+        None
     };
+
+    // Withhold `est_mass_ratio_q` / `est_mass_earth` / `est_mass_jupiter` until binary-lens + finite-source modeling!
+    let _ = assumed_host_m_sun;
+    let (est_q, est_me, est_mj) = (None, None, None);
 
     Some(MicrolensingFit {
         t0_hr: (best_t0 * 1000.0).round() / 1000.0,

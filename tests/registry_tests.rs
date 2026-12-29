@@ -140,6 +140,8 @@ fn classifies_host_stars_and_novelty() {
         sep_arcsec: 0.05,
         ra_deg: 0.0,
         dec_deg: 0.0,
+        pmra_mas_yr: None,
+        pmdec_mas_yr: None,
         g_mag: Some(18.0),
         bp_rp: Some(1.1),
         parallax_mas: Some(1.0),
@@ -240,6 +242,8 @@ fn writes_valid_registry_csv() {
                 sep_arcsec: 0.02,
                 ra_deg: 79.89234,
                 dec_deg: -69.12345,
+                pmra_mas_yr: None,
+                pmdec_mas_yr: None,
                 g_mag: Some(17.55),
                 bp_rp: Some(-0.006),
                 parallax_mas: None,
@@ -304,6 +308,8 @@ fn parses_candidate_ids_and_2mass_and_computes_exact_galactic_3d_coords() {
         sep_arcsec: 0.04,
         ra_deg: 266.4168,
         dec_deg: -29.0078,
+        pmra_mas_yr: None,
+        pmdec_mas_yr: None,
         g_mag: Some(12.0),
         bp_rp: Some(1.0),
         parallax_mas: Some(1.0), // 1000 pc toward Galactic Center
@@ -364,6 +370,31 @@ fn nasa_exoplanet_archive_json_and_win_promotion() {
     assert_eq!(parsed[0].discovery_year, Some(2017));
     assert_eq!(
         classify_novelty_with_exoplanet("PASS", None, None, Some(&parsed[0])),
-        "CONFIRMED_EXOPLANET_REDETECTED"
+        "KNOWN_PLANET_HOST_NEARBY"
+    );
+
+    // Also verify Gaia DR3 J2016.0 -> Roman 2026.75 proper motion propagation (~10.75 yr)!
+    use roman_star_analyzer::registry::propagate_gaia_position;
+    let moving = GaiaMatch {
+        source_id: "123".into(),
+        sep_arcsec: 0.0,
+        ra_deg: 268.5,
+        dec_deg: -28.7,
+        pmra_mas_yr: Some(0.0),
+        pmdec_mas_yr: Some(50.0),
+        g_mag: Some(17.0),
+        bp_rp: None,
+        parallax_mas: None,
+        parallax_err_mas: None,
+        teff_k: None,
+        logg: None,
+        distance_pc: None,
+        phot_variable_flag: None,
+    };
+    let (_ra_p, dec_p) = propagate_gaia_position(&moving, 2026.75);
+    let shift_arcsec = (dec_p - moving.dec_deg) * 3600.0;
+    assert!(
+        (shift_arcsec - 0.5375).abs() < 1e-3,
+        "Expected 0.5375\" shift for 50 mas/yr over 10.75 yr, got {shift_arcsec}\""
     );
 }
