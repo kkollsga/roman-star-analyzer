@@ -27,6 +27,12 @@ pub struct LookupConfig {
     /// Fetch live multi-survey RGB sky cutouts (CDS HiPS2FITS: Pan-STARRS, 2MASS IR, DSS2) on demand
     /// and embed them as inline data URIs (0 bytes stored in the archive database).
     pub fetch_rgb_cutouts: bool,
+    /// Extract a native `0.11"/px` Roman Space Telescope cutout directly from the archive's raw
+    /// reference L2 `.asdf` science frame (cached under `<archive>/raw/`).
+    pub roman_native_cutout: bool,
+    /// Optional 3-filter raw Roman `.asdf` frames `[blue, green, red]` (local paths or S3 URLs)
+    /// to synthesize a native `0.11"/px` Lupton `asinh` Roman Space Telescope RGB composite.
+    pub roman_rgb_sources: Option<[String; 3]>,
 }
 
 impl Default for LookupConfig {
@@ -37,6 +43,8 @@ impl Default for LookupConfig {
             allow_online_resolve: true,
             enrich_online: false,
             fetch_rgb_cutouts: false,
+            roman_native_cutout: false,
+            roman_rgb_sources: None,
         }
     }
 }
@@ -492,11 +500,44 @@ pub fn lookup_object(
         }
         _ => 0.0,
     };
-    let sky_cutouts = build_sky_cutouts(
+    let mut sky_cutouts = Vec::new();
+    let raw_cache = arc.root().join("raw");
+    if let Some(ref rgb_srcs) = cfg.roman_rgb_sources {
+        match crate::cutout::build_native_roman_rgb_cutouts(
+            &rgb_srcs[0],
+            &rgb_srcs[1],
+            &rgb_srcs[2],
+            &raw_cache,
+            ra_deg,
+            dec_deg,
+        ) {
+            Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
+            Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
+        }
+    } else if cfg.roman_native_cutout {
+        if let Some(ref_ep) = accepted_epochs.first() {
+            match crate::cutout::build_native_roman_mono_cutouts(
+                &ref_ep.source_uri,
+                &raw_cache,
+                ra_deg,
+                dec_deg,
+            ) {
+                Ok(mut rom_mono) => sky_cutouts.append(&mut rom_mono),
+                Err(e) => eprintln!("Warning: native Roman L2 cutout failed: {e}"),
+            }
+        }
+    }
+    let ground_cutouts = build_sky_cutouts(
         ra_deg,
         dec_deg,
         cfg.fetch_rgb_cutouts && cfg.allow_online_resolve,
     );
+    if sky_cutouts.is_empty() {
+        sky_cutouts = ground_cutouts;
+    } else if let Some(first_ground) = ground_cutouts.into_iter().next() {
+        // Keep 1 ground-based survey panel alongside Roman Wide + Roman Zoom for a 3-panel comparison!
+        sky_cutouts.push(first_ground);
+    }
     let lookup_elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     Ok(ObjectDossier {
@@ -631,7 +672,7 @@ fn fetch_jpeg_data_uri(url: &str) -> Option<String> {
     ))
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1514,27 +1555,37 @@ function drawRgbCutouts() {{
   const cuts = (D.skyCutouts || []).filter(c => c.dataUri || c.url);
   if (!cuts.length) return;
   const host = document.getElementById('rgbCard');
+  const hasNative = cuts.some(c => (c.survey || '').startsWith('Roman Native'));
   const cards = cuts.map(c => {{
     const src = c.dataUri || c.url;
+    const fov = c.fovArcsec || 45;
+    const barArcsec = fov <= 10 ? 2 : (fov <= 25 ? 5 : 10);
+    const barPct = Math.min(45, (barArcsec / fov) * 100);
     return `<div class="rgb-box">
       <img src="${{src}}" alt="${{c.survey}}" loading="lazy" />
       <svg class="rgb-reticle" viewBox="0 0 100 100">
-        <circle cx="50" cy="50" r="8" fill="none" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
-        <line x1="50" y1="36" x2="50" y2="41" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
-        <line x1="50" y1="59" x2="50" y2="64" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
-        <line x1="36" y1="50" x2="41" y2="50" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
-        <line x1="59" y1="50" x2="64" y2="50" stroke="#4ade80" stroke-width="1.2" opacity="0.9"/>
-        <line x1="8" y1="92" x2="30" y2="92" stroke="#e6eefc" stroke-width="1.5" opacity="0.85"/>
-        <text x="8" y="88" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.9">10"</text>
-        <text x="86" y="13" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.8">N↑</text>
+        <circle cx="50" cy="50" r="7" fill="none" stroke="#4ade80" stroke-width="1.1" opacity="0.9"/>
+        <line x1="50" y1="38" x2="50" y2="42" stroke="#4ade80" stroke-width="1.1" opacity="0.9"/>
+        <line x1="50" y1="58" x2="50" y2="62" stroke="#4ade80" stroke-width="1.1" opacity="0.9"/>
+        <line x1="38" y1="50" x2="42" y2="50" stroke="#4ade80" stroke-width="1.1" opacity="0.9"/>
+        <line x1="58" y1="50" x2="62" y2="50" stroke="#4ade80" stroke-width="1.1" opacity="0.9"/>
+        <line x1="7" y1="93" x2="${{(7 + barPct).toFixed(1)}}" y2="93" stroke="#e6eefc" stroke-width="1.6" opacity="0.9"/>
+        <text x="7" y="88" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.95">${{barArcsec}}"</text>
+        <text x="86" y="13" fill="#e6eefc" font-size="6.5" font-family="monospace" opacity="0.85">N↑</text>
       </svg>
       <div class="rgb-cap"><strong>${{c.survey}}</strong><span>${{c.bandInfo}}</span></div>
     </div>`;
   }}).join('');
+  const title = hasNative
+    ? 'Native Raw Roman Space Telescope Cutouts (0.11"/px Diffraction-Limited)'
+    : 'Live Multi-Survey RGB Sky Cutouts (45" &times; 45" FOV &bull; 0 B Stored Locally)';
+  const subtitle = hasNative
+    ? 'Raw calibrated Roman float32 ASDF (Lupton asinh stretch) vs. ground survey'
+    : 'CDS HiPS2FITS &bull; Green reticle = target ICRS position';
   host.innerHTML = `<div class="card">
     <div class="card-hdr">
-      <h2>Live Multi-Survey RGB Sky Cutouts (45" &times; 45" FOV &bull; 0 B Stored Locally)</h2>
-      <span class="sub">CDS HiPS2FITS &bull; Green reticle = target ICRS position</span>
+      <h2>${{title}}</h2>
+      <span class="sub">${{subtitle}}</span>
     </div>
     <div class="rgb-grid">${{cards}}</div>
   </div>`;

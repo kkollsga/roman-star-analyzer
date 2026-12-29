@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod catalog;
 pub mod config;
+pub mod cutout;
 pub mod detect;
 pub mod io;
 pub mod lookup;

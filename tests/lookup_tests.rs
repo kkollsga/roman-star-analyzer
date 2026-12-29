@@ -226,6 +226,8 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
         allow_online_resolve: false,
         enrich_online: false,
         fetch_rgb_cutouts: false,
+        roman_native_cutout: false,
+        roman_rgb_sources: None,
     };
 
     for q in [
@@ -261,4 +263,44 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
     assert!(html.contains("Live Multi-Survey RGB Sky Cutouts"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inverse_wcs_and_lupton_rgb_png_encoding_work() {
+    use roman_star_analyzer::cutout::{encode_rgb_png, tone_map_lupton_rgb};
+    use roman_star_analyzer::io::asdf::AsdfWcs;
+
+    let wcs = AsdfWcs::FitsTan {
+        crpix: [2044.0, 2044.0],
+        crval: [268.5, -28.6],
+        cdelt: [-0.11 / 3600.0, 0.11 / 3600.0],
+        pc: [[1.0, 0.0], [0.0, 1.0]],
+    };
+    let (ra, dec) = wcs.pixel_to_sky(1234.5, 2987.25);
+    let (x, y) = wcs
+        .sky_to_pixel(ra, dec, 4088, 4088)
+        .expect("inverse WCS should converge");
+    assert!((x - 1234.5).abs() < 1e-3, "x mismatch: {x}");
+    assert!((y - 2987.25).abs() < 1e-3, "y mismatch: {y}");
+
+    // Synthesize a 16x16 field with a blue star at (4,4) and a red star at (11,11).
+    let mut b = vec![1.0f32; 256];
+    let mut g = vec![1.0f32; 256];
+    let mut r = vec![1.0f32; 256];
+    b[4 * 16 + 4] = 80.0;
+    g[4 * 16 + 4] = 20.0;
+    r[4 * 16 + 4] = 5.0;
+    b[11 * 16 + 11] = 5.0;
+    g[11 * 16 + 11] = 20.0;
+    r[11 * 16 + 11] = 80.0;
+
+    let rgb = tone_map_lupton_rgb(&b, &g, &r, 7.0, 2.0);
+    // Blue star must have B > R; red star must have R > B.
+    let bp = (4 * 16 + 4) * 3;
+    let rp = (11 * 16 + 11) * 3;
+    assert!(rgb[bp + 2] > rgb[bp], "blue star should be blue");
+    assert!(rgb[rp] > rgb[rp + 2], "red star should be red");
+
+    let png = encode_rgb_png(&rgb, 16, 16).expect("PNG should encode");
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 }

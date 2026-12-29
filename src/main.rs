@@ -363,6 +363,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_cutouts: bool,
 
+        /// Extract razor-sharp native `0.11"/px` Roman cutout directly from the archive's raw L2 `.asdf` frame
+        #[arg(long, default_value_t = false)]
+        roman_cutout: bool,
+
+        /// Synthesize a true 3-filter native `0.11"/px` Roman RGB composite from 3 raw `.asdf` frames (`BLUE GREEN RED` paths or S3 URLs)
+        #[arg(long, num_args = 3, value_names = ["BLUE_ASDF", "GREEN_ASDF", "RED_ASDF"])]
+        roman_rgb: Option<Vec<String>>,
+
         /// Optional path to write a standalone interactive HTML dossier
         #[arg(long)]
         html: Option<PathBuf>,
@@ -1038,6 +1046,8 @@ fn main() {
             offline,
             enrich,
             no_cutouts,
+            roman_cutout,
+            roman_rgb,
             html,
             export_json,
         } => {
@@ -1045,12 +1055,21 @@ fn main() {
                 eprintln!("Unknown aperture '{aperture}' (use r15, r25, or r35)");
                 std::process::exit(1);
             });
+            let roman_rgb_sources = roman_rgb.and_then(|v| {
+                if v.len() == 3 {
+                    Some([v[0].clone(), v[1].clone(), v[2].clone()])
+                } else {
+                    None
+                }
+            });
             let cfg = LookupConfig {
                 radius_arcsec: radius_arcsec.max(0.1),
                 aperture: ap,
                 allow_online_resolve: !offline,
                 enrich_online: enrich && !offline,
                 fetch_rgb_cutouts: html.is_some() && !offline && !no_cutouts,
+                roman_native_cutout: roman_cutout,
+                roman_rgb_sources,
             };
             let dossier = lookup_object(&archives, &query, &cfg).unwrap_or_else(|e| {
                 eprintln!("Lookup failed: {e}");
