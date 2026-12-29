@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use roman_star_analyzer::archive::{merge_archives, ApertureChoice, ArchiveStar, RomanArchive};
-use roman_star_analyzer::catalog::{encode_rcc1, pack_json_catalog_file, RCC1_DEFAULT_BLOCK_STARS};
+use roman_star_analyzer::catalog::{
+    encode_rcc1, pack_json_catalog_file, RccReader, RCC1_DEFAULT_BLOCK_STARS,
+};
 use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::imgdb::pack_asdf_to_rci1;
@@ -139,6 +141,26 @@ enum Commands {
         /// Cross-match radius in pixels
         #[arg(long, default_value_t = 2.0)]
         match_radius: f64,
+    },
+
+    /// Batch-benchmark a directory of `RCC1` catalogs against official STScI L4 `*_cat.parquet` catalogs
+    /// across all CPU cores (computes exact recall, precision, F1, astrometric mas offset, and size ratio)
+    BenchmarkOfficial {
+        /// Directory containing our `.rcc1` binary catalogs
+        #[arg(long)]
+        rcc1_dir: PathBuf,
+
+        /// Directory containing matching official STScI L4 `*_cat.parquet` catalogs
+        #[arg(long)]
+        official_dir: PathBuf,
+
+        /// Primary cross-match radius in pixels (default: 2.0 px = 0.22")
+        #[arg(long, default_value_t = 2.0)]
+        match_radius: f64,
+
+        /// Optional JSON file path to save the complete per-tile + aggregate benchmark report
+        #[arg(long)]
+        export_json: Option<PathBuf>,
     },
 
     /// Run an artificial-star completeness & photometric accuracy test on a Roman ASDF science frame
@@ -765,6 +787,263 @@ fn main() {
                 median_offset_px: (median_offset * 1000.0).round() / 1000.0,
             };
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+
+        Commands::BenchmarkOfficial {
+            rcc1_dir,
+            official_dir,
+            match_radius,
+            export_json,
+        } => {
+            let t0 = Instant::now();
+            let mut pairs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+            let rd = std::fs::read_dir(&rcc1_dir).unwrap_or_else(|e| {
+                eprintln!("Cannot read {}: {e}", rcc1_dir.display());
+                std::process::exit(1);
+            });
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("rcc1") {
+                    continue;
+                }
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let pq1 = official_dir.join(format!("{stem}_f146_cat.parquet"));
+                let pq2 = official_dir.join(format!("{stem}_cat.parquet"));
+                let pq_path = if pq1.exists() {
+                    pq1
+                } else if pq2.exists() {
+                    pq2
+                } else {
+                    continue;
+                };
+                pairs.push((stem.to_string(), p, pq_path));
+            }
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let n_threads = default_threads(None).min(pairs.len().max(1));
+            let chunk_size = pairs.len().div_ceil(n_threads);
+            let mut tile_reports: Vec<serde_json::Value> = Vec::with_capacity(pairs.len());
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in pairs.chunks(chunk_size.max(1)) {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (tile_id, rcc_p, pq_p) in chunk {
+                            let rcc_bytes = std::fs::metadata(rcc_p).map(|m| m.len()).unwrap_or(0);
+                            let pq_bytes = std::fs::metadata(pq_p).map(|m| m.len()).unwrap_or(0);
+                            let mut rdr = match RccReader::open(rcc_p) {
+                                Ok(r) => r,
+                                Err(_) => continue,
+                            };
+                            let mut det = match rdr.load_all() {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            let (pq_sum, cat) = match load_parquet_catalog(pq_p) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            // Sort detections brightest-first for deterministic 1-to-1 matching
+                            det.sort_by(|a, b| b.ref_snr.total_cmp(&a.ref_snr));
+
+                            let max_xy = cat
+                                .iter()
+                                .map(|s| s.x.max(s.y))
+                                .fold(5000.0f64, f64::max)
+                                .ceil() as usize
+                                + 8;
+                            let cell = 8usize;
+                            let gcols = max_xy.div_ceil(cell) + 1;
+                            let grows = gcols;
+                            let mut grid: Vec<Vec<usize>> = vec![Vec::new(); gcols * grows];
+                            for (ci, cs) in cat.iter().enumerate() {
+                                if cs.x >= 0.0 && cs.y >= 0.0 {
+                                    let gx = ((cs.x as usize) / cell).min(gcols - 1);
+                                    let gy = ((cs.y as usize) / cell).min(grows - 1);
+                                    grid[gy * gcols + gx].push(ci);
+                                }
+                            }
+
+                            let r2 = match_radius * match_radius;
+                            let mut cat_used = vec![false; cat.len()];
+                            let mut offsets_px = Vec::with_capacity(cat.len().min(det.len()));
+                            let mut offsets_mas = Vec::new();
+                            let mut matched_1px = 0usize;
+
+                            for d in &det {
+                                if d.x_ref < 0.0 || d.y_ref < 0.0 {
+                                    continue;
+                                }
+                                let gx = ((d.x_ref as usize) / cell).min(gcols - 1);
+                                let gy = ((d.y_ref as usize) / cell).min(grows - 1);
+                                let mut best: Option<(usize, f64)> = None;
+                                for ny in gy.saturating_sub(1)..=(gy + 1).min(grows - 1) {
+                                    for nx in gx.saturating_sub(1)..=(gx + 1).min(gcols - 1) {
+                                        for &ci in &grid[ny * gcols + nx] {
+                                            if cat_used[ci] {
+                                                continue;
+                                            }
+                                            let dx = cat[ci].x - d.x_ref;
+                                            let dy = cat[ci].y - d.y_ref;
+                                            let dist2 = dx * dx + dy * dy;
+                                            if dist2 <= r2 && best.is_none_or(|(_, b)| dist2 < b) {
+                                                best = Some((ci, dist2));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((ci, dist2)) = best {
+                                    cat_used[ci] = true;
+                                    let dist = dist2.sqrt();
+                                    if dist <= 1.0 {
+                                        matched_1px += 1;
+                                    }
+                                    offsets_px.push(dist);
+                                    if let (Some(ra1), Some(dec1), Some(ra2), Some(dec2)) =
+                                        (d.ra_deg, d.dec_deg, cat[ci].ra_deg, cat[ci].dec_deg)
+                                    {
+                                        let sep_as =
+                                            roman_star_analyzer::registry::angular_sep_arcsec(
+                                                ra1, dec1, ra2, dec2,
+                                            );
+                                        offsets_mas.push(sep_as * 1000.0);
+                                    }
+                                }
+                            }
+
+                            offsets_px.sort_by(|a, b| a.total_cmp(b));
+                            offsets_mas.sort_by(|a, b| a.total_cmp(b));
+                            let matched = offsets_px.len();
+                            let med_px = offsets_px.get(matched / 2).copied().unwrap_or(0.0);
+                            let med_mas = offsets_mas
+                                .get(offsets_mas.len() / 2)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let official_ext =
+                                cat.iter().filter(|s| s.is_extended == Some(true)).count();
+                            let det_ext = det.iter().filter(|s| s.is_extended).count();
+                            let recall = if cat.is_empty() {
+                                0.0
+                            } else {
+                                100.0 * matched as f64 / cat.len() as f64
+                            };
+                            let recall_1px = if cat.is_empty() {
+                                0.0
+                            } else {
+                                100.0 * matched_1px as f64 / cat.len() as f64
+                            };
+                            let precision = if det.is_empty() {
+                                0.0
+                            } else {
+                                100.0 * matched as f64 / det.len() as f64
+                            };
+
+                            local.push(serde_json::json!({
+                                "tileId": tile_id,
+                                "officialRows": pq_sum.total_rows,
+                                "officialWithXy": cat.len(),
+                                "officialExtended": official_ext,
+                                "detectedStars": det.len(),
+                                "detectedExtended": det_ext,
+                                "matched2px": matched,
+                                "matched1px": matched_1px,
+                                "recall2pxPct": (recall * 100.0).round() / 100.0,
+                                "recall1pxPct": (recall_1px * 100.0).round() / 100.0,
+                                "precision2pxPct": (precision * 100.0).round() / 100.0,
+                                "medianOffsetPx": (med_px * 1000.0).round() / 1000.0,
+                                "medianOffsetMas": (med_mas * 10.0).round() / 10.0,
+                                "rcc1Bytes": rcc_bytes,
+                                "parquetBytes": pq_bytes,
+                            }));
+                        }
+                        local
+                    }));
+                }
+                for h in handles {
+                    if let Ok(mut v) = h.join() {
+                        tile_reports.append(&mut v);
+                    }
+                }
+            });
+
+            tile_reports.sort_by(|a, b| {
+                a["tileId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["tileId"].as_str().unwrap_or(""))
+            });
+
+            let sum_u64 = |k: &str| -> u64 {
+                tile_reports
+                    .iter()
+                    .map(|r| r[k].as_u64().unwrap_or(0))
+                    .sum()
+            };
+            let tot_off_rows = sum_u64("officialRows");
+            let tot_off_xy = sum_u64("officialWithXy");
+            let tot_off_ext = sum_u64("officialExtended");
+            let tot_det = sum_u64("detectedStars");
+            let tot_det_ext = sum_u64("detectedExtended");
+            let tot_m2 = sum_u64("matched2px");
+            let tot_m1 = sum_u64("matched1px");
+            let tot_rcc = sum_u64("rcc1Bytes");
+            let tot_pq = sum_u64("parquetBytes");
+
+            let mut med_pxs: Vec<f64> = tile_reports
+                .iter()
+                .filter_map(|r| r["medianOffsetPx"].as_f64())
+                .collect();
+            med_pxs.sort_by(|a, b| a.total_cmp(b));
+            let mut med_mass: Vec<f64> = tile_reports
+                .iter()
+                .filter_map(|r| r["medianOffsetMas"].as_f64())
+                .filter(|&v| v > 0.0)
+                .collect();
+            med_mass.sort_by(|a, b| a.total_cmp(b));
+
+            let recall_2px = 100.0 * tot_m2 as f64 / tot_off_xy.max(1) as f64;
+            let recall_1px = 100.0 * tot_m1 as f64 / tot_off_xy.max(1) as f64;
+            let precision_2px = 100.0 * tot_m2 as f64 / tot_det.max(1) as f64;
+            let f1_2px = if recall_2px + precision_2px > 0.0 {
+                2.0 * recall_2px * precision_2px / (recall_2px + precision_2px)
+            } else {
+                0.0
+            };
+
+            let summary = serde_json::json!({
+                "tilesCompared": tile_reports.len(),
+                "matchRadiusPx": match_radius,
+                "elapsedSec": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                "officialTotalRows": tot_off_rows,
+                "officialWithXy": tot_off_xy,
+                "officialExtended": tot_off_ext,
+                "ourDetectedStars": tot_det,
+                "ourExtended": tot_det_ext,
+                "countRatioPct": ((100.0 * tot_det as f64 / tot_off_xy.max(1) as f64) * 100.0).round() / 100.0,
+                "matched2px": tot_m2,
+                "matched1px": tot_m1,
+                "recall2pxPct": (recall_2px * 100.0).round() / 100.0,
+                "recall1pxPct": (recall_1px * 100.0).round() / 100.0,
+                "precision2pxPct": (precision_2px * 100.0).round() / 100.0,
+                "f1_2pxPct": (f1_2px * 100.0).round() / 100.0,
+                "medianTileOffsetPx": med_pxs.get(med_pxs.len() / 2).copied().unwrap_or(0.0),
+                "medianTileOffsetMas": med_mass.get(med_mass.len() / 2).copied().unwrap_or(0.0),
+                "ourRcc1BytesTotal": tot_rcc,
+                "officialParquetBytesTotal": tot_pq,
+                "ourBytesPerStar": ((tot_rcc as f64 / tot_det.max(1) as f64) * 100.0).round() / 100.0,
+                "officialBytesPerStar": ((tot_pq as f64 / tot_off_rows.max(1) as f64) * 100.0).round() / 100.0,
+                "tiles": tile_reports,
+            });
+
+            if let Some(out_p) = export_json {
+                let _ = std::fs::write(&out_p, serde_json::to_string_pretty(&summary).unwrap());
+            }
+            let mut printed = summary;
+            if let Some(obj) = printed.as_object_mut() {
+                obj.remove("tiles");
+            }
+            println!("{}", serde_json::to_string_pretty(&printed).unwrap());
         }
 
         Commands::Completeness {
