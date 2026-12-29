@@ -350,6 +350,9 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
     let (yaml_text, first_block_offset) = read_asdf_header(&mut file)?;
     let blocks = scan_binary_blocks(&mut file, first_block_offset)?;
     let parsed = parse_yaml_summary(&yaml_text);
+    let wcs = parsed
+        .wcs
+        .or_else(|| resolve_binary_fits_wcs(&mut file, &blocks, &parsed.arrays));
 
     Ok(AsdfMetadata {
         asdf_version: parsed.asdf_version,
@@ -367,7 +370,7 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
         start_time: parsed.start_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
-        wcs: parsed.wcs,
+        wcs,
         arrays: parsed.arrays,
         blocks,
     })
@@ -465,6 +468,10 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         }
     }
 
+    let wcs = parsed
+        .wcs
+        .or_else(|| resolve_binary_fits_wcs(&mut file, &blocks, &parsed.arrays));
+
     Ok(AsdfScienceImage {
         width,
         height,
@@ -481,11 +488,72 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         start_time: parsed.start_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
-        wcs: parsed.wcs,
+        wcs,
         data,
         err,
         weight,
         dq,
+    })
+}
+
+fn decode_f64_vec(
+    file: &mut File,
+    blocks: &[AsdfBlockInfo],
+    meta: &AsdfNdarrayMeta,
+    expected_len: usize,
+) -> Option<Vec<f64>> {
+    if meta.datatype != "float64" {
+        return None;
+    }
+    let blk = blocks.get(meta.source_block)?;
+    let raw = read_block_payload(file, blk).ok()?;
+    let need = expected_len * 8;
+    if raw.len() < need {
+        return None;
+    }
+    let big = meta.byteorder == "big";
+    let mut out = Vec::with_capacity(expected_len);
+    for &arr in raw[..need].as_chunks::<8>().0 {
+        let v = if big {
+            f64::from_be_bytes(arr)
+        } else {
+            f64::from_le_bytes(arr)
+        };
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+/// Resolves L3 `fitswcs_imaging` TAN WCS when `crpix`, `crval`, `cdelt`, and `pc` are stored
+/// as ASDF binary ndarray blocks (`source: <idx>`) instead of inline YAML lists.
+fn resolve_binary_fits_wcs(
+    file: &mut File,
+    blocks: &[AsdfBlockInfo],
+    arrays: &[AsdfNdarrayMeta],
+) -> Option<AsdfWcs> {
+    let find_1d2 = |name: &str| {
+        arrays
+            .iter()
+            .find(|a| a.name == name && a.shape == [2] && a.datatype == "float64")
+    };
+    let crpix_v = decode_f64_vec(file, blocks, find_1d2("crpix")?, 2)?;
+    let crval_v = decode_f64_vec(file, blocks, find_1d2("crval")?, 2)?;
+    let cdelt_v = decode_f64_vec(file, blocks, find_1d2("cdelt")?, 2)?;
+    let pc = arrays
+        .iter()
+        .find(|a| a.name == "pc" && a.shape == [2, 2] && a.datatype == "float64")
+        .and_then(|m| decode_f64_vec(file, blocks, m, 4))
+        .map(|v| [[v[0], v[1]], [v[2], v[3]]])
+        .unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+
+    Some(AsdfWcs::FitsTan {
+        crpix: [crpix_v[0], crpix_v[1]],
+        crval: [crval_v[0], crval_v[1]],
+        cdelt: [cdelt_v[0], cdelt_v[1]],
+        pc,
     })
 }
 

@@ -128,6 +128,10 @@ pub fn detect_and_measure_linear(
     pass1_sorted.sort_unstable_by(|a, b| b.peak_val.total_cmp(&a.peak_val));
 
     let do_subtract = cfg.deblend_passes >= 2;
+    let halo_grid_cols = w.div_ceil(16);
+    let halo_grid_rows = h.div_ceil(16);
+    let mut bright_halos: Vec<Vec<(f64, f64, f32)>> =
+        vec![Vec::new(); halo_grid_cols * halo_grid_rows];
 
     for cand in &pass1_sorted {
         let star = measure_star(
@@ -145,6 +149,12 @@ pub fn detect_and_measure_linear(
                 star.y,
                 star.psf_flux,
             );
+            // Record bright Pass-1 stars (SNR >= 60) so Pass-2 suppresses saturated/diffraction halo ringing.
+            if star.snr >= 60.0 && cand.peak_val > 0.0 {
+                let hx = (star.x as usize / 16).min(halo_grid_cols - 1);
+                let hy = (star.y as usize / 16).min(halo_grid_rows - 1);
+                bright_halos[hy * halo_grid_cols + hx].push((star.x, star.y, cand.peak_val));
+            }
         }
         let gx = (star.x as usize / 8).min(cg_cols - 1);
         let gy = (star.y as usize / 8).min(h.div_ceil(8) - 1);
@@ -153,6 +163,8 @@ pub fn detect_and_measure_linear(
     }
 
     // Step 6: Pass 2+ iterative PSF-subtraction deblending on the residual image!
+    let halo_r_max = (psf_fwhm_px as f64 * 4.5).clamp(9.0, 18.0);
+    let halo_r_max2 = halo_r_max * halo_r_max;
     for pass_idx in 2..=cfg.deblend_passes {
         let pass_n_raw = find_peaks_on_residual(
             &residual,
@@ -173,6 +185,36 @@ pub fn detect_and_measure_linear(
         sorted.sort_unstable_by(|a, b| b.peak_val.total_cmp(&a.peak_val));
 
         for cand in &sorted {
+            // Suppress Pass-2 PSF-wing / diffraction-halo ringing around saturated/very bright Pass-1 stars.
+            let hx = (cand.x / 16).min(halo_grid_cols - 1);
+            let hy = (cand.y / 16).min(halo_grid_rows - 1);
+            let mut in_bright_halo = false;
+            for ny in hy.saturating_sub(1)..=(hy + 1).min(halo_grid_rows - 1) {
+                for nx in hx.saturating_sub(1)..=(hx + 1).min(halo_grid_cols - 1) {
+                    for &(bx, by, bpeak) in &bright_halos[ny * halo_grid_cols + nx] {
+                        let d2 = (cand.x as f64 - bx).powi(2) + (cand.y as f64 - by).powi(2);
+                        if d2 <= halo_r_max2 {
+                            // Wings decay roughly as 1 / (1 + (r/FWHM)^2); require genuine companion contrast.
+                            let wing_floor = bpeak * 0.045
+                                / (1.0 + (d2 as f32) / (psf_fwhm_px * psf_fwhm_px * 2.5));
+                            if cand.peak_val < wing_floor {
+                                in_bright_halo = true;
+                                break;
+                            }
+                        }
+                    }
+                    if in_bright_halo {
+                        break;
+                    }
+                }
+                if in_bright_halo {
+                    break;
+                }
+            }
+            if in_bright_halo {
+                continue;
+            }
+
             let star = measure_star(
                 &clean,
                 &residual,
@@ -191,8 +233,11 @@ pub fn detect_and_measure_linear(
                 pass_idx as u8,
                 true,
             );
-            // Reject residual subtraction dipoles / negative-ring artifacts.
-            if star.psf_flux <= 0.0 || star.snr < cfg.k_sigma {
+            // Reject residual subtraction dipoles, negative-ring artifacts, and broad halo knots.
+            if star.psf_flux <= 0.0
+                || star.snr < cfg.k_sigma
+                || (star.is_extended && star.snr < cfg.k_sigma * 2.0)
+            {
                 continue;
             }
             if pass_idx < cfg.deblend_passes {
