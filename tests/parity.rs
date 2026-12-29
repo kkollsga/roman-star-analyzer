@@ -159,7 +159,7 @@ fn detects_subpixel_centroids_and_deblends_faint_companion() {
 
 #[test]
 fn wcs_tan_projection_matches_roman_skycell_center() {
-    let wcs = AsdfWcs {
+    let wcs = AsdfWcs::FitsTan {
         crpix: [103299.5, 79299.5],
         crval: [266.53846153846155, -27.486426250381285],
         cdelt: [1.5277777777777777e-05, 1.5277777777777777e-05],
@@ -168,4 +168,147 @@ fn wcs_tan_projection_matches_roman_skycell_center() {
     let (ra, dec) = wcs.pixel_to_sky(2499.5, 2499.5);
     assert!((ra - 268.29256).abs() < 0.01, "ra={ra}");
     assert!((dec - (-28.64830)).abs() < 0.01, "dec={dec}");
+}
+
+#[test]
+fn wcs_roman_l2_gwcs_matches_official_s_region_corners() {
+    use roman_star_analyzer::io::asdf::{RomanGwcs, TpAffineCorrection};
+
+    let gwcs = AsdfWcs::RomanGwcs(Box::new(RomanGwcs {
+        shift_x: -2043.5,
+        shift_y: -2043.5,
+        poly_x: vec![
+            vec![
+                0.0,
+                0.000329679259,
+                -5.88163704e-09,
+                -4.13462138e-12,
+                -3.1193014e-16,
+                4.99708856e-19,
+            ],
+            vec![
+                0.110242573,
+                1.42208487e-07,
+                -3.1498263e-12,
+                1.82362627e-16,
+                -1.58793621e-19,
+                0.0,
+            ],
+            vec![
+                -3.09458235e-08,
+                -5.08804706e-13,
+                1.81748047e-16,
+                1.66276369e-19,
+                0.0,
+                0.0,
+            ],
+            vec![
+                -7.99210271e-12,
+                1.63488493e-16,
+                -1.08522729e-19,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            vec![-8.58587501e-17, -4.57945147e-20, 0.0, 0.0, 0.0, 0.0],
+            vec![7.06914739e-19, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        poly_y: vec![
+            vec![
+                0.0,
+                0.108143968,
+                2.06210608e-07,
+                -7.09441512e-12,
+                9.24708098e-16,
+                1.75261041e-19,
+            ],
+            vec![
+                0.000296848126,
+                -1.7777199e-08,
+                -1.66509343e-12,
+                -2.43315804e-16,
+                1.49544865e-19,
+                0.0,
+            ],
+            vec![
+                7.12658368e-08,
+                -4.94975842e-12,
+                -4.66292813e-16,
+                -1.89606177e-19,
+                0.0,
+                0.0,
+            ],
+            vec![
+                1.68211159e-13,
+                -2.36004516e-16,
+                4.30834149e-19,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            vec![3.43354661e-16, -5.89599185e-20, 0.0, 0.0, 0.0, 0.0],
+            vec![-2.59342043e-19, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        rot_x: vec![
+            vec![0.0, -0.8660220003723347],
+            vec![-0.5000058948363508, 0.0],
+        ],
+        rot_y: vec![
+            vec![0.0, 0.5000058948363508],
+            vec![-0.8660220003723347, 0.0],
+        ],
+        v2_ref: 1454.084,
+        v3_ref: -1163.304,
+        dva_scale_v2: 0.9999922183737754,
+        dva_scale_v3: 0.9999922183737754,
+        dva_shift_v2: 0.011315138187189011,
+        dva_shift_v3: -0.009052396913596276,
+        tp_affine: Some(TpAffineCorrection {
+            det_to_optic_angles: [0.40391222222222223, 0.32314000000000004, 166.35746260968313],
+            det_to_optic_order: "zyx".to_string(),
+            optic_to_det_angles: [
+                -166.35746260968313,
+                -0.32314000000000004,
+                -0.40391222222222223,
+            ],
+            optic_to_det_order: "xyz".to_string(),
+            matrix: [
+                [0.9999711809145235, 3.56397438181061e-05],
+                [-3.9815786043908644e-05, 1.0000083422461237],
+            ],
+            translation: [-1.3001825367340704e-09, -2.926031446604081e-08],
+        }),
+        v23_to_sky_angles: vec![
+            0.40391222222222223,
+            0.32314000000000004,
+            166.35746260968313,
+            -69.49988098399622,
+            -80.49914700081476,
+        ],
+        v23_to_sky_order: "zyxyz".to_string(),
+    }));
+
+    // Official STScI s_region polygon corners for r0101802001001001001_0001_wfi01_f146_cal.asdf
+    let expected: [((f64, f64), (f64, f64)); 4] = [
+        ((-0.5, -0.5), (80.280567940, -69.542591220)),
+        ((-0.5, 4087.5), (80.617867418, -69.577245188)),
+        ((4087.5, 4087.5), (80.718704816, -69.456833513)),
+        ((4087.5, -0.5), (80.382846019, -69.423041435)),
+    ];
+    for &((cx, cy), (era, edec)) in &expected {
+        let (ra, dec) = gwcs.pixel_to_sky(cx, cy);
+        let d_arcsec = ((ra - era) * edec.to_radians().cos()).hypot(dec - edec) * 3600.0;
+        assert!(
+            d_arcsec < 0.0001,
+            "corner ({cx},{cy}) error {d_arcsec}\" exceeds 0.1 mas: got ({ra},{dec}) vs ({era},{edec})"
+        );
+    }
+
+    // Native Roman WFI pixel scale is ~0.109 arcsec/px -> ~2.8e-13 sr/px.
+    let area = gwcs.pixel_area_sr();
+    let scale_arcsec = area.sqrt().to_degrees() * 3600.0;
+    assert!(
+        (0.105..=0.115).contains(&scale_arcsec),
+        "unexpected WFI pixel scale {scale_arcsec}\""
+    );
 }

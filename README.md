@@ -23,7 +23,8 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 - **Automated false-positive vetting:** `von Neumann η` temporal coherence, sub-pixel centroid-shift vetting (`PASS` / `CHECK_CENTROID` / `BLEND_WARNING`), multi-aperture blend ratio (`flux_r35 / flux_r15`), 4 nearby quiet comparison stars, and monopole vs. dipole difference cutouts.
 
 ### 3. Calibrated Linear ASDF Science Engine (`inspect-asdf`, `count-asdf`, `compare-catalog`, `completeness`)
-- Pure-Rust ASDF YAML + binary block reader supporting raw, `zlib`, and chunked `lz4` blocks (`float32` science, `float16` `err`, `uint32` `dq`, `weight`, and exact FITS TAN-projection WCS for `(RA, Dec)` and `MJy/sr → AB mag`).
+- Pure-Rust ASDF YAML + binary block reader supporting raw, `zlib`, and chunked `lz4` blocks (`float32` science, `float16` `err`, `uint32` `dq`, `weight`).
+- Exact ICRS `(RA, Dec)` sky coordinates for **both** L3 skycells (`fitswcs_imaging` FITS TAN projection) and L2 detector frames (full `gwcs/wcs` 5th-order distortion polynomials + DVA velocity aberration + Gaia DR3 Tweakreg `tp_affine` + 3D Euler sky rotation, verified to `< 0.1 mas` against STScI `s_region` footprints).
 - Empirical `11 × 11` PSF construction + 2-pass bilinear PSF-subtraction deblending + DAOFIND star/galaxy morphology (`fwhm_px`, `sharpness`, `roundness`, `psf_chi2`, `is_extended`).
 - Native STScI L4 `*_cat.parquet` cross-matching and artificial-star completeness testing.
 

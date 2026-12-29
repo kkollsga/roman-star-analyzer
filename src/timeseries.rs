@@ -232,6 +232,10 @@ pub struct ProofPacket {
     pub aperture_used: String,
     pub x_ref: f64,
     pub y_ref: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ra_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dec_deg: Option<f64>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
     pub median_ab_mag: f32,
@@ -996,6 +1000,8 @@ pub fn reanalyze_archive(
             aperture_used: cfg.aperture.as_str().to_string(),
             x_ref: (ms.x_ref * 100.0).round() / 100.0,
             y_ref: (ms.y_ref * 100.0).round() / 100.0,
+            ra_deg: ms.ra_deg.map(|v| (v * 1e7).round() / 1e7),
+            dec_deg: ms.dec_deg.map(|v| (v * 1e7).round() / 1e7),
             ra_v1: manifest.ra_v1,
             dec_v1: manifest.dec_v1,
             median_ab_mag: (sc.med_mag * 100.0).round() / 100.0,

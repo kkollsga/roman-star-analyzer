@@ -25,44 +25,206 @@ pub struct AsdfNdarrayMeta {
     pub shape: Vec<usize>,
 }
 
-/// Standard TAN (gnomonic) imaging WCS parsed from Roman ASDF `fitswcs_imaging`.
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct AsdfWcs {
-    pub crpix: [f64; 2],
-    pub crval: [f64; 2],
-    pub cdelt: [f64; 2],
-    pub pc: [[f64; 2]; 2],
+/// Optional Gaia DR3 Tweakreg tangent-plane linear correction inside Roman L2 GWCS.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TpAffineCorrection {
+    pub det_to_optic_angles: [f64; 3],
+    pub det_to_optic_order: String,
+    pub optic_to_det_angles: [f64; 3],
+    pub optic_to_det_order: String,
+    pub matrix: [[f64; 2]; 2],
+    pub translation: [f64; 2],
+}
+
+/// Full Roman WFI Level-2 GWCS pipeline (`detector -> v2v3 -> v2v3vacorr -> v2v3corr -> ICRS`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RomanGwcs {
+    pub shift_x: f64,
+    pub shift_y: f64,
+    pub poly_x: Vec<Vec<f64>>,
+    pub poly_y: Vec<Vec<f64>>,
+    pub rot_x: Vec<Vec<f64>>,
+    pub rot_y: Vec<Vec<f64>>,
+    pub v2_ref: f64,
+    pub v3_ref: f64,
+    pub dva_scale_v2: f64,
+    pub dva_scale_v3: f64,
+    pub dva_shift_v2: f64,
+    pub dva_shift_v3: f64,
+    pub tp_affine: Option<TpAffineCorrection>,
+    pub v23_to_sky_angles: Vec<f64>,
+    pub v23_to_sky_order: String,
+}
+
+impl RomanGwcs {
+    pub fn pixel_to_sky(&self, x: f64, y: f64) -> (f64, f64) {
+        let u = x + self.shift_x;
+        let v = y + self.shift_y;
+        let ix = eval_poly2d(&self.poly_x, u, v);
+        let iy = eval_poly2d(&self.poly_y, u, v);
+        let dv2 = eval_poly2d(&self.rot_x, ix, iy);
+        let dv3 = eval_poly2d(&self.rot_y, ix, iy);
+
+        let mut v2 = (dv2 + self.v2_ref) * self.dva_scale_v2 + self.dva_shift_v2;
+        let mut v3 = (dv3 + self.v3_ref) * self.dva_scale_v3 + self.dva_shift_v3;
+
+        if let Some(ref tp) = self.tp_affine {
+            let c0 = s2c_deg(v2 / 3600.0, v3 / 3600.0);
+            let c1 = rotate_sequence_3d(c0, &tp.det_to_optic_angles, &tp.det_to_optic_order);
+            let xt = c1[1] / c1[0];
+            let yt = c1[2] / c1[0];
+            let xt2 = tp.matrix[0][0] * xt + tp.matrix[0][1] * yt + tp.translation[0];
+            let yt2 = tp.matrix[1][0] * xt + tp.matrix[1][1] * yt + tp.translation[1];
+            let c2 = rotate_sequence_3d(
+                [1.0, xt2, yt2],
+                &tp.optic_to_det_angles,
+                &tp.optic_to_det_order,
+            );
+            let (lon_deg, lat_deg) = c2s_deg(c2, false);
+            v2 = lon_deg * 3600.0;
+            v3 = lat_deg * 3600.0;
+        }
+
+        let c_sky = rotate_sequence_3d(
+            s2c_deg(v2 / 3600.0, v3 / 3600.0),
+            &self.v23_to_sky_angles,
+            &self.v23_to_sky_order,
+        );
+        c2s_deg(c_sky, true)
+    }
+
+    pub fn pixel_area_sr(&self) -> f64 {
+        let (ra0, dec0) = self.pixel_to_sky(2044.0, 2044.0);
+        let (ra_x, dec_x) = self.pixel_to_sky(2045.0, 2044.0);
+        let (ra_y, dec_y) = self.pixel_to_sky(2044.0, 2045.0);
+        let cos_d = dec0.to_radians().cos();
+        let dx_ra = wrap_dra(ra_x - ra0).to_radians() * cos_d;
+        let dx_dec = (dec_x - dec0).to_radians();
+        let dy_ra = wrap_dra(ra_y - ra0).to_radians() * cos_d;
+        let dy_dec = (dec_y - dec0).to_radians();
+        (dx_ra * dy_dec - dx_dec * dy_ra).abs()
+    }
+}
+
+/// Imaging WCS parsed from either Roman L3 `fitswcs_imaging` (TAN) or Roman L2 `gwcs/wcs` (full distortion + Gaia DR3 tweakreg).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AsdfWcs {
+    FitsTan {
+        crpix: [f64; 2],
+        crval: [f64; 2],
+        cdelt: [f64; 2],
+        pc: [[f64; 2]; 2],
+    },
+    RomanGwcs(Box<RomanGwcs>),
 }
 
 impl AsdfWcs {
-    /// Converts 0-indexed pixel coordinates `(x, y)` into `(ra_deg, dec_deg)` via TAN gnomonic projection.
+    /// Converts 0-indexed pixel coordinates `(x, y)` into ICRS `(ra_deg, dec_deg)`.
     pub fn pixel_to_sky(&self, x: f64, y: f64) -> (f64, f64) {
-        let dx = x - self.crpix[0];
-        let dy = y - self.crpix[1];
-        let xi_deg = (self.pc[0][0] * dx + self.pc[0][1] * dy) * self.cdelt[0];
-        let eta_deg = (self.pc[1][0] * dx + self.pc[1][1] * dy) * self.cdelt[1];
+        match self {
+            AsdfWcs::FitsTan {
+                crpix,
+                crval,
+                cdelt,
+                pc,
+            } => {
+                let dx = x - crpix[0];
+                let dy = y - crpix[1];
+                let xi_deg = (pc[0][0] * dx + pc[0][1] * dy) * cdelt[0];
+                let eta_deg = (pc[1][0] * dx + pc[1][1] * dy) * cdelt[1];
 
-        let xi = xi_deg.to_radians();
-        let eta = eta_deg.to_radians();
-        let ra0 = self.crval[0].to_radians();
-        let dec0 = self.crval[1].to_radians();
+                let xi = xi_deg.to_radians();
+                let eta = eta_deg.to_radians();
+                let ra0 = crval[0].to_radians();
+                let dec0 = crval[1].to_radians();
 
-        let denom = dec0.cos() - eta * dec0.sin();
-        let ra = ra0 + xi.atan2(denom);
-        let dec = ((dec0.sin() + eta * dec0.cos()) * (ra - ra0).cos()).atan2(denom);
+                let denom = dec0.cos() - eta * dec0.sin();
+                let ra = ra0 + xi.atan2(denom);
+                let dec = ((dec0.sin() + eta * dec0.cos()) * (ra - ra0).cos()).atan2(denom);
 
-        let mut ra_deg = ra.to_degrees() % 360.0;
-        if ra_deg < 0.0 {
-            ra_deg += 360.0;
+                let mut ra_deg = ra.to_degrees() % 360.0;
+                if ra_deg < 0.0 {
+                    ra_deg += 360.0;
+                }
+                (ra_deg, dec.to_degrees())
+            }
+            AsdfWcs::RomanGwcs(g) => g.pixel_to_sky(x, y),
         }
-        (ra_deg, dec.to_degrees())
     }
 
     /// Solid angle of one pixel in steradians (used to convert `MJy/sr` pixel sums into Janskys).
     pub fn pixel_area_sr(&self) -> f64 {
-        let det = (self.pc[0][0] * self.pc[1][1] - self.pc[0][1] * self.pc[1][0]).abs();
-        let det = if det > 0.0 { det } else { 1.0 };
-        (self.cdelt[0].abs().to_radians()) * (self.cdelt[1].abs().to_radians()) * det
+        match self {
+            AsdfWcs::FitsTan { cdelt, pc, .. } => {
+                let det = (pc[0][0] * pc[1][1] - pc[0][1] * pc[1][0]).abs();
+                let det = if det > 0.0 { det } else { 1.0 };
+                (cdelt[0].abs().to_radians()) * (cdelt[1].abs().to_radians()) * det
+            }
+            AsdfWcs::RomanGwcs(g) => g.pixel_area_sr(),
+        }
+    }
+}
+
+fn eval_poly2d(coeffs: &[Vec<f64>], x: f64, y: f64) -> f64 {
+    let mut sum = 0.0;
+    let mut xp = 1.0;
+    for row in coeffs {
+        let mut yp = 1.0;
+        for &c in row {
+            if c != 0.0 {
+                sum += c * xp * yp;
+            }
+            yp *= y;
+        }
+        xp *= x;
+    }
+    sum
+}
+
+#[inline]
+fn s2c_deg(lon_deg: f64, lat_deg: f64) -> [f64; 3] {
+    let lo = lon_deg.to_radians();
+    let la = lat_deg.to_radians();
+    let cl = la.cos();
+    [cl * lo.cos(), cl * lo.sin(), la.sin()]
+}
+
+#[inline]
+fn c2s_deg(v: [f64; 3], wrap_360: bool) -> (f64, f64) {
+    let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-15);
+    let mut lon = v[1].atan2(v[0]).to_degrees();
+    if wrap_360 && lon < 0.0 {
+        lon += 360.0;
+    }
+    let lat = (v[2] / r).clamp(-1.0, 1.0).asin().to_degrees();
+    (lon, lat)
+}
+
+fn rotate_sequence_3d(mut v: [f64; 3], angles_deg: &[f64], order: &str) -> [f64; 3] {
+    for (&deg, ax) in angles_deg.iter().zip(order.bytes()) {
+        let th = deg.to_radians();
+        let (s, c) = th.sin_cos();
+        let [x, y, z] = v;
+        v = match ax {
+            b'x' | b'X' => [x, c * y + s * z, -s * y + c * z],
+            b'y' | b'Y' => [c * x - s * z, y, s * x + c * z],
+            _ => [c * x + s * y, -s * x + c * y, z],
+        };
+    }
+    v
+}
+
+#[inline]
+fn wrap_dra(d: f64) -> f64 {
+    if d > 180.0 {
+        d - 360.0
+    } else if d < -180.0 {
+        d + 360.0
+    } else {
+        d
     }
 }
 
@@ -521,6 +683,9 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
 
         if wcs.is_none() && trimmed.contains("fitswcs_imaging-") {
             wcs = parse_fitswcs_block(&lines[i + 1..]);
+        } else if wcs.is_none() && trimmed.starts_with("wcs:") && trimmed.contains("gwcs/wcs-") {
+            let wcs_indent = line.len() - line.trim_start().len();
+            wcs = parse_roman_gwcs_block(&lines[i + 1..], wcs_indent);
         }
 
         if trimmed.contains("!core/ndarray-") {
@@ -628,12 +793,340 @@ fn parse_fitswcs_block(lines: &[&str]) -> Option<AsdfWcs> {
         i += 1;
     }
 
-    Some(AsdfWcs {
+    Some(AsdfWcs::FitsTan {
         crpix: crpix?,
         crval: crval?,
         cdelt: cdelt?,
         pc,
     })
+}
+
+fn parse_bracketed_f64_list(lines: &[&str], start_idx: usize) -> Option<(Vec<f64>, usize)> {
+    let mut buf = String::new();
+    let mut i = start_idx;
+    let mut started = false;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if !started {
+            if let Some(pos) = t.find('[') {
+                started = true;
+                buf.push_str(&t[pos + 1..]);
+            }
+        } else {
+            buf.push(' ');
+            buf.push_str(t);
+        }
+        if started {
+            if let Some(end) = buf.find(']') {
+                let inner = &buf[..end];
+                let vals: Vec<f64> = inner
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f64>().ok())
+                    .collect();
+                return Some((vals, i));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_2d_f64_matrix(
+    lines: &[&str],
+    start_idx: usize,
+    base_indent: usize,
+) -> (Vec<Vec<f64>>, usize) {
+    let mut rows = Vec::new();
+    let mut i = start_idx;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        let ind = line.len() - line.trim_start().len();
+        if ind < base_indent || (!t.starts_with("- [") && !t.starts_with('[')) {
+            break;
+        }
+        if let Some((vals, end_i)) = parse_bracketed_f64_list(lines, i) {
+            rows.push(vals);
+            i = end_i + 1;
+        } else {
+            break;
+        }
+    }
+    (rows, i)
+}
+
+/// Parses Roman WFI L2 `gwcs/wcs` YAML tree (`detector -> v2v3 -> v2v3vacorr -> v2v3corr -> world`).
+fn parse_roman_gwcs_block(lines: &[&str], wcs_indent: usize) -> Option<AsdfWcs> {
+    let mut pre_poly_offsets: Vec<f64> = Vec::new();
+    let mut post_poly_offsets: Vec<f64> = Vec::new();
+    let mut polys: Vec<Vec<Vec<f64>>> = Vec::new();
+
+    let mut dva_scale_v2 = 1.0f64;
+    let mut dva_scale_v3 = 1.0f64;
+    let mut dva_shift_v2 = 0.0f64;
+    let mut dva_shift_v3 = 0.0f64;
+
+    let mut det_to_optic: Option<([f64; 3], String)> = None;
+    let mut optic_to_det: Option<([f64; 3], String)> = None;
+    let mut tp_matrix: Option<[[f64; 2]; 2]> = None;
+    let mut tp_translation: Option<[f64; 2]> = None;
+    let mut v23_to_sky: Option<(Vec<f64>, String)> = None;
+
+    // Track active GWCS step frame name (`detector`, `v2v3`, `v2v3vacorr`, `v2v3corr`, `world`).
+    let mut step_frame = String::new();
+    let mut skip_inverse_indent: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        let ind = line.len() - line.trim_start().len();
+        if ind <= wcs_indent {
+            break;
+        }
+
+        // Skip any `inverse:` transform subtrees cleanly by indentation.
+        if let Some(inv_ind) = skip_inverse_indent {
+            if ind > inv_ind {
+                i += 1;
+                continue;
+            }
+            skip_inverse_indent = None;
+        }
+        if t.starts_with("inverse:") {
+            skip_inverse_indent = Some(ind);
+            i += 1;
+            continue;
+        }
+
+        // Track step frame changes.
+        if t == "name: detector"
+            || t == "name: v2v3"
+            || t == "name: v2v3vacorr"
+            || t == "name: v2v3corr"
+            || t == "name: world"
+        {
+            step_frame = t["name: ".len()..].to_string();
+            i += 1;
+            continue;
+        }
+
+        if step_frame == "detector" {
+            if let Some(v) = t.strip_prefix("offset:") {
+                if let Ok(val) = v.trim().parse::<f64>() {
+                    if polys.is_empty() {
+                        pre_poly_offsets.push(val);
+                    } else {
+                        post_poly_offsets.push(val);
+                    }
+                }
+            } else if t.contains("!transform/polynomial-") {
+                // Find `data:` inside this polynomial's `coefficients:`.
+                let mut j = i + 1;
+                while j < lines.len() && j < i + 8 {
+                    if lines[j].trim() == "data:" {
+                        let d_ind = lines[j].len() - lines[j].trim_start().len();
+                        let (mat, next_i) = parse_2d_f64_matrix(lines, j + 1, d_ind);
+                        if !mat.is_empty() {
+                            polys.push(mat);
+                        }
+                        i = next_i.saturating_sub(1);
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        } else if step_frame == "v2v3" {
+            // DVA_Correction: scale/shift nodes have `factor:` or `offset:` immediately followed or preceded by `name: dva_*`.
+            if t.starts_with("factor:") || t.starts_with("offset:") {
+                let is_factor = t.starts_with("factor:");
+                let val_opt = t
+                    .split_once(':')
+                    .and_then(|(_, v)| v.trim().parse::<f64>().ok());
+                if let Some(val) = val_opt {
+                    for &look in lines.iter().skip(i.saturating_sub(2)).take(6) {
+                        let lt = look.trim();
+                        if is_factor && lt == "name: dva_scale_v2" {
+                            dva_scale_v2 = val;
+                        } else if is_factor && lt == "name: dva_scale_v3" {
+                            dva_scale_v3 = val;
+                        } else if !is_factor && lt == "name: dva_v2_shift" {
+                            dva_shift_v2 = val;
+                        } else if !is_factor && lt == "name: dva_v3_shift" {
+                            dva_shift_v3 = val;
+                        }
+                    }
+                }
+            }
+        } else if step_frame == "v2v3vacorr" {
+            if t.contains("!transform/rotate_sequence_3d-") {
+                let block_ind = ind;
+                let mut angs = None;
+                let mut order = String::new();
+                let mut rname = String::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let lt = lines[j].trim();
+                    let lind = lines[j].len() - lines[j].trim_start().len();
+                    if !lt.is_empty() && lind <= block_ind {
+                        break;
+                    }
+                    if lt.starts_with("angles:") {
+                        if let Some((vals, end_j)) = parse_bracketed_f64_list(lines, j) {
+                            angs = Some(vals);
+                            j = end_j;
+                        }
+                    } else if let Some(v) = lt.strip_prefix("axes_order:") {
+                        order = v.trim().to_string();
+                    } else if let Some(v) = lt.strip_prefix("name:") {
+                        rname = v.trim().to_string();
+                    }
+                    j += 1;
+                }
+                if let Some(a) = angs {
+                    if a.len() == 3 {
+                        let arr = [a[0], a[1], a[2]];
+                        if rname == "det_to_optic_axis" {
+                            det_to_optic = Some((arr, order));
+                        } else if rname == "optic_axis_to_det" {
+                            optic_to_det = Some((arr, order));
+                        }
+                    }
+                }
+            } else if t.contains("!transform/affine-") {
+                let block_ind = ind;
+                let mut mat_2x2 = None;
+                let mut trans_2 = None;
+                let mut aname = String::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let lt = lines[j].trim();
+                    let lind = lines[j].len() - lines[j].trim_start().len();
+                    if !lt.is_empty() && lind <= block_ind {
+                        break;
+                    }
+                    if lt.starts_with("matrix:") {
+                        let mut k = j + 1;
+                        while k < lines.len() && k < j + 6 {
+                            if lines[k].trim() == "data:" {
+                                let d_ind = lines[k].len() - lines[k].trim_start().len();
+                                let (mat, next_k) = parse_2d_f64_matrix(lines, k + 1, d_ind);
+                                if mat.len() == 2 && mat[0].len() == 2 && mat[1].len() == 2 {
+                                    mat_2x2 =
+                                        Some([[mat[0][0], mat[0][1]], [mat[1][0], mat[1][1]]]);
+                                }
+                                j = next_k.saturating_sub(1);
+                                break;
+                            }
+                            k += 1;
+                        }
+                    } else if lt.starts_with("translation:") {
+                        let mut k = j + 1;
+                        while k < lines.len() && k < j + 6 {
+                            if lines[k].trim().starts_with("data:") {
+                                if let Some((vals, end_k)) = parse_bracketed_f64_list(lines, k) {
+                                    if vals.len() == 2 {
+                                        trans_2 = Some([vals[0], vals[1]]);
+                                    }
+                                    j = end_k;
+                                }
+                                break;
+                            }
+                            k += 1;
+                        }
+                    } else if let Some(v) = lt.strip_prefix("name:") {
+                        aname = v.trim().to_string();
+                    }
+                    j += 1;
+                }
+                if aname == "tp_affine" {
+                    tp_matrix = mat_2x2;
+                    tp_translation = trans_2;
+                }
+            }
+        } else if step_frame == "v2v3corr" && t.contains("!transform/rotate_sequence_3d-") {
+            let block_ind = ind;
+            let mut angs = None;
+            let mut order = String::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let lt = lines[j].trim();
+                let lind = lines[j].len() - lines[j].trim_start().len();
+                if !lt.is_empty() && lind <= block_ind {
+                    break;
+                }
+                if lt.starts_with("angles:") {
+                    if let Some((vals, end_j)) = parse_bracketed_f64_list(lines, j) {
+                        angs = Some(vals);
+                        j = end_j;
+                    }
+                } else if let Some(v) = lt.strip_prefix("axes_order:") {
+                    order = v.trim().to_string();
+                }
+                j += 1;
+            }
+            if let Some(a) = angs {
+                if !order.is_empty() && a.len() == order.len() {
+                    v23_to_sky = Some((a, order));
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if polys.len() < 4 || post_poly_offsets.len() < 2 {
+        return None;
+    }
+    let (v23_to_sky_angles, v23_to_sky_order) = v23_to_sky?;
+
+    let (shift_x, shift_y) = match pre_poly_offsets.as_slice() {
+        [a, b, c] => (a + b, a + c),
+        [a, b, c, d] => (a + c, b + d),
+        [a, b] => (*a, *b),
+        [a] => (*a, *a),
+        _ => (0.0, 0.0),
+    };
+
+    let tp_affine = match (det_to_optic, optic_to_det, tp_matrix, tp_translation) {
+        (Some((d2o_a, d2o_o)), Some((o2d_a, o2d_o)), Some(matrix), Some(translation)) => {
+            Some(TpAffineCorrection {
+                det_to_optic_angles: d2o_a,
+                det_to_optic_order: d2o_o,
+                optic_to_det_angles: o2d_a,
+                optic_to_det_order: o2d_o,
+                matrix,
+                translation,
+            })
+        }
+        _ => None,
+    };
+
+    Some(AsdfWcs::RomanGwcs(Box::new(RomanGwcs {
+        shift_x,
+        shift_y,
+        poly_x: polys[0].clone(),
+        poly_y: polys[1].clone(),
+        rot_x: polys[2].clone(),
+        rot_y: polys[3].clone(),
+        v2_ref: post_poly_offsets[0],
+        v3_ref: post_poly_offsets[1],
+        dva_scale_v2,
+        dva_scale_v3,
+        dva_shift_v2,
+        dva_shift_v3,
+        tp_affine,
+        v23_to_sky_angles,
+        v23_to_sky_order,
+    })))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
