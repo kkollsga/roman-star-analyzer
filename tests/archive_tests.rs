@@ -352,7 +352,7 @@ fn rce3_psf_and_dia_roundtrip() {
         dq_r15: 0,
         dq_r25: 0,
         dq_r35: 0,
-        flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA,
+        flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA,
         flux_psf: 945.5,
         err_psf: 1.85,
         flux_dia: 998.2,
@@ -364,10 +364,18 @@ fn rce3_psf_and_dia_roundtrip() {
     let dec = decode_epoch_records(&enc).expect("decode RCE3");
     assert_eq!(dec.len(), 1);
     assert!(dec[0].has_psf_dia());
+    assert!(dec[0].has_dia());
     assert!((dec[0].flux(ApertureChoice::Psf) - 945.5).abs() < 1e-4);
     assert!((dec[0].flux(ApertureChoice::Dia) - 998.2).abs() < 1e-4);
     assert!((dec[0].flux_err(ApertureChoice::Psf) - 1.85).abs() < 1e-4);
     assert!((dec[0].flux_err(ApertureChoice::Dia) - 1.92).abs() < 1e-4);
+
+    // Without FLAG_HAS_DIA, an RCE3 record must NEVER silently substitute PSF for DIA!
+    let mut no_dia = recs[0];
+    no_dia.flags = clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA;
+    assert!(!no_dia.has_dia());
+    assert!(!no_dia.dq_clean(ApertureChoice::Dia));
+    assert_eq!(no_dia.flux(ApertureChoice::Dia), 0.0);
 }
 
 
@@ -419,7 +427,7 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
             dq_r15: 0,
             dq_r25: 0,
             dq_r35: 0,
-            flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA,
+            flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA,
             flux_psf: s.ref_flux_r25 * 0.86,
             err_psf: 1.9,
             flux_dia: s.ref_flux_r25 * 0.86,
@@ -518,4 +526,125 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dia_lanczos3_subpixel_dither_accuracy_and_explicit_flag() {
+    // Reproduces Astra's exact noiseless subpixel dither stress test:
+    // 50 isolated Gaussian stars, 10% scale change, background jump 10 -> 38, 0.25 px & 0.50 px dithers!
+    use roman_star_analyzer::archive::ApertureChoice;
+    use roman_star_analyzer::timeseries::extract_multi_aperture_epoch;
+
+    let w = 260usize;
+    let h = 260usize;
+    let valid = vec![1u8; w * h];
+    let mut catalog = Vec::new();
+    let mut stars_true = Vec::new();
+    for iy in 0..5usize {
+        for ix in 0..10usize {
+            let id = iy * 10 + ix;
+            let x = 22.0 + ix as f64 * 24.0 + (id % 4) as f64 * 0.17;
+            let y = 22.0 + iy as f64 * 46.0 + ((id * 3) % 4) as f64 * 0.19;
+            let fwhm = 2.0 + (id % 3) as f64 * 0.25;
+            let amp = 400.0 + id as f64 * 15.0;
+            stars_true.push((x, y, fwhm / 2.35482, amp));
+            catalog.push(ArchiveStar {
+                id,
+                x_ref: x,
+                y_ref: y,
+                ra_deg: None,
+                dec_deg: None,
+                ref_flux_r15: 500.0,
+                ref_flux_r25: 800.0,
+                ref_flux_r35: 900.0,
+                ref_snr: 100.0,
+                fwhm_px: fwhm as f32,
+                sharpness: 0.7,
+                roundness: 0.0,
+                psf_chi2: 1.0,
+                is_extended: false,
+            });
+        }
+    }
+
+    let render = |dx: f64, dy: f64, scale: f64, bg: f32| -> Vec<f32> {
+        let mut img = vec![bg; w * h];
+        for &(sx, sy, sig, amp) in &stars_true {
+            let tx = sx + dx;
+            let ty = sy + dy;
+            let inv2 = 1.0 / (2.0 * sig * sig);
+            let x0 = (tx.floor() as isize - 9).max(0) as usize;
+            let x1 = (tx.ceil() as isize + 9).min(w as isize - 1) as usize;
+            let y0 = (ty.floor() as isize - 9).max(0) as usize;
+            let y1 = (ty.ceil() as isize + 9).min(h as isize - 1) as usize;
+            for py in y0..=y1 {
+                let ddy = py as f64 - ty;
+                for px in x0..=x1 {
+                    let ddx = px as f64 - tx;
+                    img[py * w + px] +=
+                        (scale * amp * (-(ddx * ddx + ddy * ddy) * inv2).exp()) as f32;
+                }
+            }
+        }
+        img
+    };
+
+    let ref_img = render(0.0, 0.0, 1.0, 10.0);
+    let (ref_obs, _) = extract_multi_aperture_epoch(
+        &ref_img,
+        &valid,
+        None,
+        None,
+        w,
+        h,
+        10.0,
+        &catalog,
+        Affine2D::identity(),
+        None,
+        false,
+    );
+    // Without ref_frame, FLAG_HAS_DIA MUST be unset and flux_dia == 0.0!
+    assert!(ref_obs
+        .iter()
+        .all(|r| !r.has_dia() && r.flux(ApertureChoice::Dia) == 0.0));
+
+    let ref_bgs: Vec<f32> = ref_obs.iter().map(|r| r.sky_bg).collect();
+    let ref_psf: Vec<f32> = ref_obs.iter().map(|r| r.flux_psf).collect();
+
+    for dither in [0.0f64, 0.25, 0.50] {
+        let ep_img = render(dither, dither, 1.10, 38.0);
+        let aff = Affine2D {
+            a0: dither,
+            a1: 1.0,
+            a2: 0.0,
+            b0: dither,
+            b1: 0.0,
+            b2: 1.0,
+        };
+        let (ep_obs, _) = extract_multi_aperture_epoch(
+            &ep_img,
+            &valid,
+            None,
+            None,
+            w,
+            h,
+            38.0,
+            &catalog,
+            aff,
+            Some((&ref_img, &valid, &ref_bgs, &ref_psf)),
+            false,
+        );
+        assert!(ep_obs.iter().all(|r| r.has_dia()));
+        let mut rel_errs: Vec<f64> = ep_obs
+            .iter()
+            .zip(ref_psf.iter())
+            .map(|(r, &f0)| ((r.flux_dia as f64 - f0 as f64).abs() / f0 as f64) * 100.0)
+            .collect();
+        rel_errs.sort_by(|a, b| a.total_cmp(b));
+        let med_err = rel_errs[rel_errs.len() / 2];
+        assert!(
+            med_err < 0.35,
+            "Lanczos-3 DIA median error at dither={dither}px was {med_err:.3}% (expected < 0.35%)"
+        );
+    }
 }

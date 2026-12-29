@@ -257,7 +257,23 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
         assert_eq!(dossier.coords_3d.distance_pc, Some(2000.0));
         assert!(dossier.coords_3d.galactocentric_xyz_pc.is_some());
         assert_eq!(dossier.comparison_stars.len(), 1);
+        assert_eq!(dossier.aperture_used, "r25");
+        assert!(dossier.light_curve[4].dq_clean_primary);
+        assert!((dossier.light_curve[4].rel_flux_primary - 0.85).abs() < 0.01);
     }
+
+    // Verify requesting `--aperture psf` ignores any cached r25 packet and exposes PSF primary series!
+    let psf_cfg = LookupConfig {
+        aperture: ApertureChoice::Psf,
+        ..cfg.clone()
+    };
+    let psf_dossier = lookup_object(std::slice::from_ref(&arc_dir), "#0", &psf_cfg)
+        .expect("PSF lookup should succeed");
+    assert_eq!(psf_dossier.aperture_used, "psf");
+    assert_ne!(
+        psf_dossier.classification, "transit_candidate",
+        "Deep eclipsing binary dip must never be misclassified as transit_candidate"
+    );
 
     // Verify interactive HTML dossier renders cleanly with embedded data, 3D map, and RGB cutouts.
     let dossier = lookup_object(&[arc_dir], "Gaia DR3 4657986835433208192", &cfg).unwrap();

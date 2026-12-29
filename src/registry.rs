@@ -268,8 +268,8 @@ pub fn crossmatch_archive(
     };
     let mut use_vizier_gaia_fallback = false;
     if cfg.query_gaia {
-        // Expand TAP cone slightly (+1.0") to catch high-proper-motion stars displaced over ~10.75 yr!
-        let tap_radius = cfg.radius_arcsec + 1.0;
+        // Expand TAP cone (+2.5") to catch fast high-proper-motion stars displaced over ~10.75 yr!
+        let tap_radius = cfg.radius_arcsec + 2.5;
         for chunk in coords.chunks(15) {
             match query_gaia_dr3_batch(chunk, tap_radius) {
                 Ok(mut rows) => gaia_pool.append(&mut rows),
@@ -323,7 +323,7 @@ pub fn crossmatch_archive(
             if idx > 0 {
                 thread::sleep(Duration::from_millis(120));
             }
-            match query_vizier_gaia_cone(ra, dec, cfg.radius_arcsec) {
+            match query_vizier_gaia_cone(ra, dec, cfg.radius_arcsec + 2.5) {
                 Ok(rows) => (
                     closest_gaia_match_at_epoch(&rows, ra, dec, cfg.radius_arcsec, obs_epoch_yr),
                     true,
@@ -995,6 +995,7 @@ pub fn parse_nasa_exoplanet_json(bytes: &[u8]) -> io::Result<Vec<ConfirmedExopla
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn closest_gaia_match(pool: &[GaiaMatch], ra: f64, dec: f64, max_arcsec: f64) -> Option<GaiaMatch> {
     closest_gaia_match_at_epoch(pool, ra, dec, max_arcsec, 2026.75)
 }
@@ -1189,7 +1190,7 @@ fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<V
         "--data-urlencode".to_string(),
         format!("-c.rs={radius_arcsec:.2}"),
         "--data-urlencode".to_string(),
-        "-out=Source,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r".to_string(),
+        "-out=Source,RA_ICRS,DE_ICRS,pmRA,pmDE,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r".to_string(),
         "--data-urlencode".to_string(),
         "-out.max=5".to_string(),
         VIZIER_TSV_URL.to_string(),
@@ -1198,9 +1199,11 @@ fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<V
     Ok(parse_vizier_gaia_tsv(&text))
 }
 
-/// Parses a CDS VizieR `asu-tsv` response for `I/355/gaiadr3` into `Vec<GaiaMatch>`.
+/// Parses a CDS VizieR `asu-tsv` response for `I/355/gaiadr3` into `Vec<GaiaMatch>`
+/// (supporting both 14-column TSV with `pmRA`/`pmDE` and legacy 12-column TSV).
 pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
     let mut header_seen = false;
+    let mut has_pm = false;
     let mut sep_seen = false;
     let mut out = Vec::new();
 
@@ -1212,6 +1215,7 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
         if !header_seen {
             if trimmed.starts_with("Source\t") && trimmed.contains("\tRA_ICRS\t") {
                 header_seen = true;
+                has_pm = trimmed.contains("\tpmRA\t") && trimmed.contains("\tpmDE\t");
             }
             continue;
         }
@@ -1222,11 +1226,13 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
-        if cols.len() >= 12 && !cols[0].is_empty() {
+        let min_cols = if has_pm { 14 } else { 12 };
+        if cols.len() >= min_cols && !cols[0].is_empty() {
+            let off = if has_pm { 2 } else { 0 };
             let (Ok(ra_deg), Ok(dec_deg), Ok(sep_arcsec)) = (
                 cols[1].parse::<f64>(),
                 cols[2].parse::<f64>(),
-                cols[11].parse::<f64>(),
+                cols[11 + off].parse::<f64>(),
             ) else {
                 continue;
             };
@@ -1236,21 +1242,26 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
                     .filter(|v| v.is_finite())
                     .map(|v| (v * scale).round() / scale)
             };
-            let var_flag = (!cols[10].is_empty()).then(|| cols[10].to_string());
+            let (pmra_mas_yr, pmdec_mas_yr) = if has_pm {
+                (opt_f(cols[3], 1000.0), opt_f(cols[4], 1000.0))
+            } else {
+                (None, None)
+            };
+            let var_flag = (!cols[10 + off].is_empty()).then(|| cols[10 + off].to_string());
             out.push(GaiaMatch {
                 source_id: cols[0].to_string(),
                 sep_arcsec: (sep_arcsec * 1000.0).round() / 1000.0,
                 ra_deg,
                 dec_deg,
-                pmra_mas_yr: None,
-                pmdec_mas_yr: None,
-                g_mag: opt_f(cols[3], 1000.0),
-                bp_rp: opt_f(cols[4], 1000.0),
-                parallax_mas: opt_f(cols[5], 1000.0),
-                parallax_err_mas: opt_f(cols[6], 1000.0),
-                teff_k: opt_f(cols[7], 10.0),
-                logg: opt_f(cols[8], 1000.0),
-                distance_pc: opt_f(cols[9], 10.0),
+                pmra_mas_yr,
+                pmdec_mas_yr,
+                g_mag: opt_f(cols[3 + off], 1000.0),
+                bp_rp: opt_f(cols[4 + off], 1000.0),
+                parallax_mas: opt_f(cols[5 + off], 1000.0),
+                parallax_err_mas: opt_f(cols[6 + off], 1000.0),
+                teff_k: opt_f(cols[7 + off], 10.0),
+                logg: opt_f(cols[8 + off], 1000.0),
+                distance_pc: opt_f(cols[9 + off], 10.0),
                 phot_variable_flag: var_flag,
             });
         }
@@ -1411,17 +1422,21 @@ pub fn parse_vizier_2mass_tsv(text: &str) -> Option<TwoMassMatch> {
     best
 }
 
-/// Live single-coordinate enrichment against Gaia DR3, 2MASS (if optical dropout), and AAVSO VSX.
+/// Live single-coordinate enrichment against Gaia DR3 (with proper-motion propagation to Roman epoch ~2026.75),
+/// 2MASS (if optical dropout), and AAVSO VSX.
 pub fn query_catalogs_for_coord(
     ra: f64,
     dec: f64,
     radius_arcsec: f64,
 ) -> (Option<GaiaMatch>, Option<TwoMassMatch>, Option<VsxMatch>) {
-    let gaia = match query_gaia_dr3_batch(&[(ra, dec)], radius_arcsec) {
-        Ok(rows) => closest_gaia_match(&rows, ra, dec, radius_arcsec),
-        Err(_) => query_vizier_gaia_cone(ra, dec, radius_arcsec)
+    let obs_epoch_yr = 2026.75;
+    let gaia = match query_gaia_dr3_batch(&[(ra, dec)], radius_arcsec + 2.5) {
+        Ok(rows) => closest_gaia_match_at_epoch(&rows, ra, dec, radius_arcsec, obs_epoch_yr),
+        Err(_) => query_vizier_gaia_cone(ra, dec, radius_arcsec + 2.5)
             .ok()
-            .and_then(|rows| closest_gaia_match(&rows, ra, dec, radius_arcsec)),
+            .and_then(|rows| {
+                closest_gaia_match_at_epoch(&rows, ra, dec, radius_arcsec, obs_epoch_yr)
+            }),
     };
     let two_mass = if gaia.as_ref().is_none_or(|g| g.sep_arcsec > 0.5) {
         query_2mass_cone(ra, dec, radius_arcsec.max(2.0))
@@ -1471,7 +1486,7 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
     if let Some(digits) = maybe_gaia_digits {
         if digits.bytes().all(|b| b.is_ascii_digit()) && !digits.is_empty() {
             let adql = format!(
-                "SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_error, teff_gspphot, logg_gspphot, distance_gspphot, phot_variable_flag FROM gaiadr3.gaia_source WHERE source_id = {digits}"
+                "SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp, parallax, parallax_error, teff_gspphot, logg_gspphot, distance_gspphot, phot_variable_flag, pmra, pmdec FROM gaiadr3.gaia_source WHERE source_id = {digits}"
             );
             let out = Command::new("curl")
                 .args([
@@ -1493,9 +1508,10 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
                 if o.status.success() {
                     if let Ok(mut rows) = parse_gaia_tap_json(&o.stdout) {
                         if let Some(g) = rows.pop() {
+                            let (ra_ep, dec_ep) = propagate_gaia_position(&g, 2026.75);
                             return Ok(Some(ResolvedExternalObject {
-                                ra_deg: g.ra_deg,
-                                dec_deg: g.dec_deg,
+                                ra_deg: ra_ep,
+                                dec_deg: dec_ep,
                                 gaia_dr3: Some(g),
                                 vsx: None,
                             }));
@@ -1503,7 +1519,7 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
                     }
                 }
             }
-            // Fallback to VizieR I/355/gaiadr3 by exact Source ID.
+            // Fallback to VizieR I/355/gaiadr3 by exact Source ID (with pmRA, pmDE).
             let args = vec![
                 "-fsSL".to_string(),
                 "--max-time".to_string(),
@@ -1514,7 +1530,7 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
                 "--data-urlencode".to_string(),
                 format!("Source={digits}"),
                 "--data-urlencode".to_string(),
-                "-out=Source,RA_ICRS,DE_ICRS,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r"
+                "-out=Source,RA_ICRS,DE_ICRS,pmRA,pmDE,Gmag,BP-RP,Plx,e_Plx,Teff,logg,Dist,VarFlag,_r"
                     .to_string(),
                 "--data-urlencode".to_string(),
                 "-out.max=1".to_string(),
@@ -1522,9 +1538,10 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
             ];
             if let Ok(text) = query_vizier_with_retry(&args) {
                 if let Some(g) = parse_vizier_gaia_tsv(&text).into_iter().next() {
+                    let (ra_ep, dec_ep) = propagate_gaia_position(&g, 2026.75);
                     return Ok(Some(ResolvedExternalObject {
-                        ra_deg: g.ra_deg,
-                        dec_deg: g.dec_deg,
+                        ra_deg: ra_ep,
+                        dec_deg: dec_ep,
                         gaia_dr3: Some(g),
                         vsx: None,
                     }));

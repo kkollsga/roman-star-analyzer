@@ -6,7 +6,9 @@ use crate::registry::{
     resolve_external_id, CandidateRegistry, CandidateRegistryEntry, GaiaMatch, SkyCoords3D,
     TwoMassMatch, VsxMatch,
 };
-use crate::timeseries::{ComparisonStarCurve, ProofPacket};
+use crate::timeseries::{
+    classify_proof_signal, compute_differential_zeropoint, ComparisonStarCurve, ProofPacket,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -85,6 +87,10 @@ pub struct LookupEpochPoint {
     pub dq_clean_r15: bool,
     pub dq_clean_r25: bool,
     pub dq_clean_r35: bool,
+    /// Primary requested aperture's normalized flux, uncertainty, and DQ cleanliness (always populated, including PSF/DIA!).
+    pub rel_flux_primary: f32,
+    pub rel_err_primary: f32,
+    pub dq_clean_primary: bool,
 }
 
 /// Complete, self-contained science dossier for a single looked-up Roman star.
@@ -92,6 +98,7 @@ pub struct LookupEpochPoint {
 #[serde(rename_all = "camelCase")]
 pub struct ObjectDossier {
     pub query: String,
+    pub aperture_used: String,
     pub matched_by: String,
     pub match_sep_arcsec: f64,
     pub lookup_elapsed_ms: f64,
@@ -228,21 +235,33 @@ pub fn lookup_object(
     let candidate_id = format_candidate_id(ra_deg, dec_deg);
     let j2000_coord = format_sexagesimal_j2000(ra_deg, dec_deg);
 
-    // Load ProofPacket if this star already has one in `analysis/proof_packets.json`.
+    // Load ProofPacket ONLY if it matches BOTH the star ID AND the requested aperture & catalog digest!
     let existing_packet: Option<ProofPacket> = {
         let pp_path = arc.analysis_dir().join("proof_packets.json");
         fs::read(&pp_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Vec<ProofPacket>>(&b).ok())
-            .and_then(|list| list.into_iter().find(|p| p.star_id == star.id))
+            .and_then(|list| {
+                list.into_iter().find(|p| {
+                    p.star_id == star.id
+                        && p.aperture_used.eq_ignore_ascii_case(cfg.aperture.as_str())
+                        && (p.catalog_digest.is_empty()
+                            || p.catalog_digest == manifest.catalog_digest)
+                })
+            })
     };
 
-    // Load local registry metadata if not already attached during resolution.
+    // Load local registry metadata ONLY if its catalog_digest matches the archive's catalog!
     let reg_entry = matched.reg_entry.or_else(|| {
         let reg_path = arc.analysis_dir().join("candidate_registry.json");
         fs::read(&reg_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<CandidateRegistry>(&b).ok())
+            .filter(|r| {
+                r.catalog_digest.is_empty()
+                    || manifest.catalog_digest.is_empty()
+                    || r.catalog_digest == manifest.catalog_digest
+            })
             .and_then(|r| r.entries.into_iter().find(|e| e.star_id == star.id))
     });
 
@@ -349,6 +368,9 @@ pub fn lookup_object(
                 dq_clean_r15: pt.dq_clean_r15,
                 dq_clean_r25: pt.dq_clean_r25,
                 dq_clean_r35: pt.dq_clean_r35,
+                rel_flux_primary: (p_rel * 10000.0).round() / 10000.0,
+                rel_err_primary: (p_err * 10000.0).round() / 10000.0,
+                dq_clean_primary: p_clean,
             });
         }
         rcts_reader_opt = Some(rdr);
@@ -358,7 +380,9 @@ pub fn lookup_object(
             epoch_records.push(arc.load_epoch_records(&ep.epoch_file)?);
         }
 
-        // P0.7 FIX: Compute identical-estimator differential zeropoint for `cfg.aperture` matching `reanalyze_archive`!
+        // P0.7 FIX: Use the EXACT same `compute_differential_zeropoint` (full catalog SNR >= 40,
+        // !is_extended, identical estimator) as `reanalyze_archive`!
+        let full_catalog = arc.load_catalog()?;
         let master_idx = accepted_epochs
             .iter()
             .position(|e| e.obs_id == manifest.master_obs_id)
@@ -368,27 +392,13 @@ pub fn lookup_object(
         for (ei, recs) in epoch_records.iter().enumerate() {
             if ei == master_idx {
                 zp_ap.push(1.0f32);
-                continue;
-            }
-            let mut ratios = Vec::with_capacity(recs.len());
-            for (si, (mr, r)) in master_recs.iter().zip(recs.iter()).enumerate() {
-                let f_ref = mr.flux(cfg.aperture);
-                let f_obs = r.flux(cfg.aperture);
-                if mr.dq_clean(cfg.aperture)
-                    && r.dq_clean(cfg.aperture)
-                    && f_ref > 0.0
-                    && f_obs > 0.0
-                    && si < 2000
-                {
-                    ratios.push(f_ref / f_obs);
-                }
-            }
-            if ratios.len() >= 20 {
-                let mid = ratios.len() / 2;
-                let (_, m, _) = ratios.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-                zp_ap.push((*m).clamp(0.85, 1.15));
             } else {
-                zp_ap.push(zp_r25[ei] as f32);
+                zp_ap.push(compute_differential_zeropoint(
+                    &full_catalog,
+                    Some(master_recs),
+                    recs,
+                    cfg.aperture,
+                ));
             }
         }
 
@@ -398,38 +408,69 @@ pub fn lookup_object(
         let mut err_r25 = Vec::with_capacity(accepted_epochs.len());
         let mut raw_primary = Vec::with_capacity(accepted_epochs.len());
         let mut err_primary_raw = Vec::with_capacity(accepted_epochs.len());
+        let mut clean_r15_v = Vec::with_capacity(accepted_epochs.len());
+        let mut clean_r25_v = Vec::with_capacity(accepted_epochs.len());
+        let mut clean_r35_v = Vec::with_capacity(accepted_epochs.len());
+        let mut clean_pri_v = Vec::with_capacity(accepted_epochs.len());
         for (ei, recs) in epoch_records.iter().enumerate() {
             let r = recs.get(star_idx).copied().unwrap_or_default();
             let zp = zp_r25[ei] as f32;
             let zp_p = zp_ap[ei];
-            raw_r15.push(r.flux_r15 * zp);
-            raw_r25.push(r.flux_r25 * zp);
-            raw_r35.push(r.flux_r35 * zp);
+            let f15 = r.flux_r15 * zp;
+            let f25 = r.flux_r25 * zp;
+            let f35 = r.flux_r35 * zp;
+            let fp = r.flux(cfg.aperture) * zp_p;
+            raw_r15.push(f15);
+            raw_r25.push(f25);
+            raw_r35.push(f35);
             err_r25.push(r.err_r25 * zp);
-            raw_primary.push(r.flux(cfg.aperture) * zp_p);
+            raw_primary.push(fp);
             err_primary_raw.push(r.flux_err(cfg.aperture) * zp_p);
+            clean_r15_v.push(r.dq_clean(ApertureChoice::R15) && f15.is_finite() && f15 > 0.0);
+            clean_r25_v.push(r.dq_clean(ApertureChoice::R25) && f25.is_finite() && f25 > 0.0);
+            clean_r35_v.push(r.dq_clean(ApertureChoice::R35) && f35.is_finite() && f35 > 0.0);
+            clean_pri_v.push(r.dq_clean(cfg.aperture) && fp.is_finite() && fp > 0.0);
         }
 
-        let med_r15 = median_positive(&raw_r15, star.ref_flux_r15.max(1e-6));
-        med_r25 = median_positive(&raw_r25, star.ref_flux_r25.max(1e-6));
-        let med_r35 = median_positive(&raw_r35, star.ref_flux_r35.max(1e-6));
-        let med_primary = median_positive(&raw_primary, star.ref_flux(cfg.aperture).max(1e-6));
+        // Normalize strictly over DQ-clean positive samples (never contaminated by DQ-invalid epochs!)
+        let median_clean = |vals: &[f32], mask: &[bool], fallback: f32| -> f32 {
+            let mut clean_vals: Vec<f32> = vals
+                .iter()
+                .zip(mask.iter())
+                .filter(|&(&v, &ok)| ok && v.is_finite() && v > 0.0)
+                .map(|(&v, _)| v)
+                .collect();
+            if clean_vals.is_empty() {
+                fallback
+            } else {
+                clean_vals.sort_by(|a, b| a.total_cmp(b));
+                clean_vals[clean_vals.len() / 2]
+            }
+        };
+        let med_r15 = median_clean(&raw_r15, &clean_r15_v, star.ref_flux_r15.max(1e-6));
+        med_r25 = median_clean(&raw_r25, &clean_r25_v, star.ref_flux_r25.max(1e-6));
+        let med_r35 = median_clean(&raw_r35, &clean_r35_v, star.ref_flux_r35.max(1e-6));
+        let med_primary = median_clean(
+            &raw_primary,
+            &clean_pri_v,
+            star.ref_flux(cfg.aperture).max(1e-6),
+        );
 
         for (ei, ep) in accepted_epochs.iter().enumerate() {
             let r = epoch_records[ei].get(star_idx).copied().unwrap_or_default();
             let rel15 = (raw_r15[ei] / med_r15).clamp(0.0, 100.0);
             let rel25 = (raw_r25[ei] / med_r25).clamp(0.0, 100.0);
             let rel35 = (raw_r35[ei] / med_r35).clamp(0.0, 100.0);
-            let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(0.002);
+            let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(1e-6);
             let ab_mag = to_ab_mag(raw_r25[ei]);
 
-            let c15 = r.dq_clean(ApertureChoice::R15) && raw_r15[ei] > 0.0;
-            let c25 = r.dq_clean(ApertureChoice::R25) && raw_r25[ei] > 0.0;
-            let c35 = r.dq_clean(ApertureChoice::R35) && raw_r35[ei] > 0.0;
+            let c15 = clean_r15_v[ei];
+            let c25 = clean_r25_v[ei];
+            let c35 = clean_r35_v[ei];
 
             let p_rel = (raw_primary[ei] / med_primary).clamp(0.0, 100.0);
-            let p_err = ((err_primary_raw[ei] / med_primary).hypot(0.006)).max(0.002);
-            let p_clean = r.dq_clean(cfg.aperture) && raw_primary[ei] > 0.0;
+            let p_err = ((err_primary_raw[ei] / med_primary).hypot(0.006)).max(1e-6);
+            let p_clean = clean_pri_v[ei];
 
             hours_vec.push(ep.hours_since_start);
             rel_primary.push(p_rel);
@@ -461,6 +502,9 @@ pub fn lookup_object(
                 dq_clean_r15: c15,
                 dq_clean_r25: c25,
                 dq_clean_r35: c35,
+                rel_flux_primary: (p_rel * 10000.0).round() / 10000.0,
+                rel_err_primary: (p_err * 10000.0).round() / 10000.0,
+                dq_clean_primary: p_clean,
             });
         }
     }
@@ -507,7 +551,7 @@ pub fn lookup_object(
             &err_primary,
             &clean_primary,
             1.0,
-            1.0,
+            0.5,
         );
         let (med_mag, amp_mag) = if mags_clean.is_empty() {
             (to_ab_mag(med_r25), 0.0)
@@ -522,17 +566,22 @@ pub fn lookup_object(
             )
         };
         let (eta, chi2) = compute_variability_stats(&rel_primary, &err_primary, &clean_primary);
+        let mut max_dip_sig = 0.0f32;
+        let mut max_spike_sig = 0.0f32;
+        for i in 0..rel_primary.len() {
+            if clean_primary[i] && err_primary[i] > 0.0 {
+                let dev = (rel_primary[i] - 1.0) / err_primary[i];
+                if -dev > max_dip_sig {
+                    max_dip_sig = -dev;
+                }
+                if dev > max_spike_sig {
+                    max_spike_sig = dev;
+                }
+            }
+        }
         let c_rms = compute_centroid_rms(&dx_clean, &dy_clean);
         let ev_shift = compute_event_centroid_shift(&light_curve);
-        let class = if pa.transit.is_some() {
-            "transit_candidate".to_string()
-        } else if pa.microlensing.is_some() {
-            "brightening_or_lens".to_string()
-        } else if chi2 >= 4.0 && eta < 1.2 {
-            "variable_star".to_string()
-        } else {
-            "quiet_star".to_string()
-        };
+        let class = classify_proof_signal(&pa, max_dip_sig, max_spike_sig, eta, chi2).to_string();
         let vetting = if ev_shift <= 0.25 {
             "PASS".to_string()
         } else if ev_shift <= 0.55 {
@@ -652,6 +701,7 @@ pub fn lookup_object(
 
     Ok(ObjectDossier {
         query: q_trim.to_string(),
+        aperture_used: cfg.aperture.as_str().to_string(),
         matched_by: matched.matched_by,
         match_sep_arcsec: (matched.match_sep_arcsec * 1000.0).round() / 1000.0,
         lookup_elapsed_ms,

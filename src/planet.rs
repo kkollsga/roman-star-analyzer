@@ -237,7 +237,9 @@ fn fit_transit_bls_impl(
             && rel_err[i].is_finite()
             && rel_err[i] > 0.0
         {
-            let sig = (rel_err[i] as f64).max(0.002);
+            // Preserve genuine high-precision uncertainties down to 30 ppm (0.00003)
+            // so 150-200 ppm terrestrial transits are detectable when photometry supports them!
+            let sig = (rel_err[i] as f64).max(0.00003);
             let w = 1.0 / (sig * sig);
             vt.push(hours[i]);
             vf.push(rel_flux[i] as f64);
@@ -475,7 +477,38 @@ fn fit_transit_bls_impl(
     let est_mass_jupiter = est_mass_earth / 317.828;
 
     // Odd/even depth veto: strongly unequal odd vs even transit depths indicate an eclipsing binary!
-    let odd_even_binary = best_odd_even.is_some_and(|oe| oe < 0.5 || oe > 2.0);
+    // Also check phase 0.5 (half-period secondary eclipse) to catch alternating eclipsing binaries
+    // that alias to 2*P (e.g., 2% primary / 0.4% secondary doubling period)!
+    let mut secondary_eclipse_binary = false;
+    if let Some(p) = best_period {
+        let mut w_sec = 0.0f64;
+        let mut wf_sec = 0.0f64;
+        let mut cnt_sec = 0usize;
+        let t_sec = best_tmid + 0.5 * p;
+        for i in 0..m {
+            let dt = vt[i] - t_sec;
+            let cyc = (dt / p).round();
+            if (dt - cyc * p).abs() <= 0.5 * best_dur {
+                w_sec += vw[i];
+                wf_sec += vw[i] * vf[i];
+                cnt_sec += 1;
+            }
+        }
+        if cnt_sec >= 2 && w_sec > 0.0 && best_f_out > 1e-4 {
+            let f_sec = wf_sec / w_sec;
+            let diff_sec = best_f_out - f_sec;
+            let depth_sec = diff_sec / best_f_out;
+            let snr_sec = diff_sec * w_sec.sqrt();
+            if depth_sec >= 0.002 && snr_sec >= 4.0 {
+                let ratio = depth_sec / best_depth.max(1e-6);
+                if !(0.5..=2.0).contains(&ratio) || depth_sec >= 0.003 {
+                    secondary_eclipse_binary = true;
+                }
+            }
+        }
+    }
+    let odd_even_binary =
+        secondary_eclipse_binary || best_odd_even.is_some_and(|oe| oe < 0.5 || oe > 2.0);
     let regime = if odd_even_binary || est_radius_earth > 22.0 {
         "eclipsing_binary"
     } else if est_radius_earth < 1.6 {
@@ -489,7 +522,8 @@ fn fit_transit_bls_impl(
     }
     .to_string();
 
-    // Ensure exported `valid_in_transit` matches exact model in-transit count on clean observations!
+    // Ensure exported `valid_in_transit` matches exact model in-transit count on clean observations
+    // with valid positive uncertainties (matching the exact filter used to build `vt`/`vf`/`vw`)!
     let mut model_valid_in = 0usize;
     let model_rel_flux: Vec<f32> = hours
         .iter()
@@ -503,7 +537,14 @@ fn fit_transit_bls_impl(
                 }
                 None => (h - best_tmid).abs() <= 0.5 * best_dur,
             };
-            if in_tr && valid[i] && rel_flux[i].is_finite() && rel_flux[i] > 0.0 {
+            if in_tr
+                && valid[i]
+                && h.is_finite()
+                && rel_flux[i].is_finite()
+                && rel_flux[i] > 0.0
+                && rel_err[i].is_finite()
+                && rel_err[i] > 0.0
+            {
                 model_valid_in += 1;
             }
             let v = if in_tr {
@@ -514,7 +555,7 @@ fn fit_transit_bls_impl(
             (v as f32 * 10000.0).round() / 10000.0
         })
         .collect();
-    best_n_in = model_valid_in.max(best_n_in);
+    best_n_in = model_valid_in;
 
     Some(TransitFit {
         t_mid_hr: (best_tmid * 1000.0).round() / 1000.0,
@@ -901,6 +942,29 @@ pub fn fit_paczynski_microlensing(
         return None;
     }
 
+    let mut dts: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
+    dts.sort_by(|a, b| a.total_cmp(b));
+    let med_cadence = dts
+        .get(dts.len() / 2)
+        .copied()
+        .unwrap_or(span / (m - 1).max(1) as f64);
+
+    // P0.5 FIX: Reject unresolved 1-point or 2-point upward spikes!
+    // A genuine resolved Paczyński microlensing event must have >= 3 distinct clean epochs
+    // significantly above baseline (>= 3σ) where the fitted lens profile is magnified (A >= 1.05),
+    // AND Einstein timescale tE must be resolved by the sampling cadence!
+    let f_base = best_fs + best_fb;
+    let n_resolved_event = (0..m)
+        .filter(|&i| {
+            let amp_i = paczynski_amp(vt[i], best_t0, best_te, best_u0);
+            let sig_above_base = (vf[i] - f_base) / vsig[i];
+            amp_i >= 1.05 && sig_above_base >= 3.0
+        })
+        .count();
+    if n_resolved_event < 3 || best_te < med_cadence {
+        return None;
+    }
+
     let a_max = paczynski_amp(best_t0, best_t0, best_te, best_u0);
     let model_rel_flux: Vec<f32> = hours
         .iter()
@@ -911,18 +975,15 @@ pub fn fit_paczynski_microlensing(
         .collect();
 
     // P0.4 FIX: Localized coherent multi-epoch anomaly detection!
-    // Breaks runs across sign flips AND time gaps > 2.5x median cadence; updates run length on
-    // every coherent step (not just rising peaks); requires >= 2 coherent same-sign epochs;
+    // Breaks runs across sign flips AND time gaps > 2.5x median cadence (no artificial 0.5h floor!);
+    // updates run length on every coherent step; requires >= 2 coherent same-sign epochs;
     // and withholds planetary mass-ratio claims (`None`) until full binary-lens modeling!
     let mut resids = Vec::with_capacity(m);
     for i in 0..m {
         let pred = best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb;
         resids.push((vf[i] - pred) / vsig[i]);
     }
-    let mut dts: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
-    dts.sort_by(|a, b| a.total_cmp(b));
-    let med_cadence = dts.get(dts.len() / 2).copied().unwrap_or(span / (m - 1).max(1) as f64);
-    let max_gap = (med_cadence * 2.5).max(0.5);
+    let max_gap = med_cadence * 2.5;
 
     let mut best_run_start = 0usize;
     let mut best_run_len = 0usize;

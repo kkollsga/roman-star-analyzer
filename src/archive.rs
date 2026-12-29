@@ -116,7 +116,7 @@ pub struct ExtractionProfile {
 impl Default for ExtractionProfile {
     fn default() -> Self {
         Self {
-            algorithm_version: "roman-l2-v2".to_string(),
+            algorithm_version: "roman-l2-v3-mjy-rce3".to_string(),
             aperture_radii_px: [1.5, 2.5, 3.5],
             sky_annulus_px: [5.5, 8.0],
             dq_fatal_mask: 0x0000_0003,
@@ -211,7 +211,11 @@ impl RawStarEpoch {
     pub const FLAG_CLEAN_R15: u32 = 1 << 1;
     pub const FLAG_CLEAN_R25: u32 = 1 << 2;
     pub const FLAG_CLEAN_R35: u32 = 1 << 3;
+    /// Record contains genuine RCE3 2D Gaussian PSF flux (`flux_psf`, `err_psf`).
     pub const FLAG_HAS_PSF_DIA: u32 = 1 << 4;
+    /// Record contains genuine reference-subtracted 2D local DIA flux (`flux_dia`, `err_dia`).
+    /// Explicitly unset when an incremental epoch was ingested without a master reference image!
+    pub const FLAG_HAS_DIA: u32 = 1 << 5;
 
     #[inline]
     pub fn in_bounds(&self) -> bool {
@@ -224,6 +228,11 @@ impl RawStarEpoch {
     }
 
     #[inline]
+    pub fn has_dia(&self) -> bool {
+        (self.flags & Self::FLAG_HAS_DIA) != 0
+    }
+
+    #[inline]
     pub fn dq_clean(&self, ap: ApertureChoice) -> bool {
         if !self.in_bounds() {
             return false;
@@ -232,12 +241,21 @@ impl RawStarEpoch {
             ApertureChoice::R15 => (self.flags & Self::FLAG_CLEAN_R15) != 0,
             ApertureChoice::R25 => (self.flags & Self::FLAG_CLEAN_R25) != 0,
             ApertureChoice::R35 => (self.flags & Self::FLAG_CLEAN_R35) != 0,
-            ApertureChoice::Psf | ApertureChoice::Dia => {
+            ApertureChoice::Psf => {
                 if self.has_psf_dia() {
                     (self.flags & Self::FLAG_CLEAN_R25) != 0
                 } else {
-                    // Legacy RCE2 PSF/DIA estimators read r15, r25, and r35 outer-ring pixels:
+                    // Legacy RCE2 PSF proxy reads r15, r25, and r35 outer-ring pixels:
                     // require all three apertures clean so contaminated wings never enter the proxy!
+                    let need = Self::FLAG_CLEAN_R15 | Self::FLAG_CLEAN_R25 | Self::FLAG_CLEAN_R35;
+                    (self.flags & need) == need
+                }
+            }
+            ApertureChoice::Dia => {
+                if self.has_psf_dia() {
+                    // Genuine RCE3 DIA requires explicit FLAG_HAS_DIA (never silently substitute PSF!)
+                    self.has_dia() && (self.flags & Self::FLAG_CLEAN_R25) != 0
+                } else {
                     let need = Self::FLAG_CLEAN_R15 | Self::FLAG_CLEAN_R25 | Self::FLAG_CLEAN_R35;
                     (self.flags & need) == need
                 }
@@ -263,8 +281,12 @@ impl RawStarEpoch {
                 }
             }
             ApertureChoice::Dia => {
-                if self.has_psf_dia() && self.flux_dia.is_finite() && self.flux_dia > 0.0 {
-                    self.flux_dia
+                if self.has_psf_dia() {
+                    if self.has_dia() && self.flux_dia.is_finite() && self.flux_dia > 0.0 {
+                        self.flux_dia
+                    } else {
+                        0.0
+                    }
                 } else {
                     // Local concentric-annulus background-cancelled flux for legacy RCE2 archives
                     let local_bg = 0.375 * (self.flux_r35 - self.flux_r25);
@@ -288,8 +310,12 @@ impl RawStarEpoch {
                 }
             }
             ApertureChoice::Dia => {
-                if self.has_psf_dia() && self.err_dia.is_finite() && self.err_dia > 0.0 {
-                    self.err_dia
+                if self.has_psf_dia() {
+                    if self.has_dia() && self.err_dia.is_finite() && self.err_dia > 0.0 {
+                        self.err_dia
+                    } else {
+                        0.0
+                    }
                 } else {
                     self.err_r15.hypot(0.21 * self.err_r35)
                 }

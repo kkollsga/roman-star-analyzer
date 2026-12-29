@@ -318,9 +318,13 @@ function loadOrInitDiscoveriesDb() {
     };
   }
 
-  // Sync verified findings from our real local Roman archives into the ledger without overwriting existing timestamps!
-  const existingIds = new Set(db.discoveries.map((d) => d.id));
+  // Sync verified findings from our real local Roman archives into the ledger,
+  // refreshing classifications/tiers when algorithms improve while preserving original discovery timestamps!
+  const existingById = new Map(db.discoveries.map((d) => [d.id, d]));
+  const activeRegionIds = new Set();
+  const currentActiveIds = new Set();
   for (const region of PLANET_REGIONS) {
+    activeRegionIds.add(region.id);
     const analyzed = loadRegionCandidates(region);
     for (const c of analyzed.candidates) {
       // Record every confirmed planet, planet candidate, or known system re-detected in our Roman archives
@@ -328,13 +332,16 @@ function loadOrInitDiscoveriesDb() {
         continue;
       }
       const ledgerId = `${region.id}:${c.archiveName}:${c.starId}`;
-      if (existingIds.has(ledgerId)) continue;
-      // Use file mtime of proof_packets.json as authentic original discovery timestamp!
-      let discoveredAt = new Date().toISOString();
-      try {
-        const pktPath = path.join(REPO_ROOT, 'out', 'v3_sectors', c.archiveName, 'analysis', 'proof_packets.json');
-        discoveredAt = fs.statSync(pktPath).mtime.toISOString();
-      } catch {}
+      currentActiveIds.add(ledgerId);
+      const prev = existingById.get(ledgerId);
+      // Preserve original discovery timestamp when updating an existing entry!
+      let discoveredAt = prev?.discoveredAt || new Date().toISOString();
+      if (!prev) {
+        try {
+          const pktPath = path.join(REPO_ROOT, 'out', 'v3_sectors', c.archiveName, 'analysis', 'proof_packets.json');
+          discoveredAt = fs.statSync(pktPath).mtime.toISOString();
+        } catch {}
+      }
 
       const tier = c.detectionTier === 'confirmed_planet'
         ? 'confirmed_planet'
@@ -342,7 +349,7 @@ function loadOrInitDiscoveriesDb() {
           ? 'planet_candidate'
           : 'known_system_redetected';
 
-      db.discoveries.push({
+      const fresh = {
         id: ledgerId,
         starId: c.starId,
         name: c.friendlyName,
@@ -363,16 +370,32 @@ function loadOrInitDiscoveriesDb() {
         spanHours: c.spanHours,
         centroidShiftPx: c.algoMetrics?.centroidShiftPx ?? null,
         catalogLabel: c.catalogLabel,
-        discoveredBy: {
+        discoveredBy: prev?.discoveredBy || {
           host: machine.host,
           platform: `${machine.platform}/${machine.arch}`,
           isLocalSystem: true,
         },
         discoveredAt,
-      });
-      existingIds.add(ledgerId);
-      dirty = true;
+      };
+      if (prev) {
+        if (JSON.stringify(prev) !== JSON.stringify(fresh)) {
+          Object.assign(prev, fresh);
+          dirty = true;
+        }
+      } else {
+        db.discoveries.push(fresh);
+        existingById.set(ledgerId, fresh);
+        dirty = true;
+      }
     }
+  }
+  // Prune stale local entries from active regions that are no longer planet candidates or known systems
+  const beforePrune = db.discoveries.length;
+  db.discoveries = db.discoveries.filter(
+    (d) => !activeRegionIds.has(d.regionId) || currentActiveIds.has(d.id)
+  );
+  if (db.discoveries.length !== beforePrune) {
+    dirty = true;
   }
 
   // Sort: confirmed planets first, then planet candidates, then known re-detected, newest first within tier
@@ -441,7 +464,7 @@ function getRegionInfo(region) {
   for (const dir of availableArchives) {
     const manifest = safeReadJson(path.join(dir, 'manifest.json'));
     if (manifest) {
-      totalStars += Number(manifest.catalogStarCount || manifest.starCount || 10000);
+      totalStars += Number(manifest.masterStarsCount || manifest.catalogStarCount || manifest.starCount || 10000);
       totalEpochs += Array.isArray(manifest.epochs) ? manifest.epochs.length : Number(manifest.epochCount || 0);
     }
     const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
@@ -468,18 +491,22 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   // Match Rust's strict 1.5" VSX match threshold (never blindly promote distant VSX neighbors!)
   const vsxObj = regEntry?.vsx && Number(regEntry.vsx.sepArcsec ?? 0) <= 1.5 ? regEntry.vsx : null;
   const vsxName = vsxObj?.name || null;
-  const gaiaId = regEntry?.gaiaDr3?.sourceId || null;
+  const vsxType = String(vsxObj?.varType || '');
+  const vsxIsEclipsing = Boolean(vsxName && /^E/i.test(vsxType));
+  const gaiaObj = regEntry?.gaiaDr3 || null;
+  const gaiaId = gaiaObj?.sourceId || null;
+  const isGaiaVariable = Boolean(
+    gaiaObj &&
+      Number(gaiaObj.sepArcsec ?? 99) <= 0.5 &&
+      String(gaiaObj.photVariableFlag || '').toUpperCase() === 'VARIABLE'
+  );
+  const isKnownVariable = Boolean(vsxName) || isGaiaVariable;
   const nearbyExo = regEntry?.confirmedExoplanet || regEntry?.nasaExoplanet || null;
-  // P0.6 FIX: Only true ephemeris/signal-verified recoveries count as `confirmed_planet`,
-  // NEVER positional NASA proximity alone (`KNOWN_PLANET_HOST_NEARBY`)!
-  const isConfirmedRecovery = novelty === 'CONFIRMED_EXOPLANET_REDETECTED' && Boolean(nearbyExo?.name);
-  const confirmedPlanet = isConfirmedRecovery ? nearbyExo : null;
-  const confirmedPlanetName = confirmedPlanet?.name || null;
   const amp = Number(pkt.amplitudeMag || 0);
   const transit = pkt.planetAnalysis?.transit || null;
   const micro = pkt.planetAnalysis?.microlensing || null;
 
-  // Rust's ACTUAL transit planet regimes (P0.5 FIX — Rust never emits `planet_candidate`!)
+  // Rust's ACTUAL transit planet regimes (never emit `eclipsing_binary` as planet!)
   const PLANET_TRANSIT_REGIMES = new Set(['terrestrial', 'sub_neptune', 'neptune', 'jupiter']);
   const hasPlanetTransitRegime = Boolean(
     transit && PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) && Number(transit.blsSnr || 0) >= 6.0
@@ -490,6 +517,17 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       Number(micro.deltaChi2 || 0) >= 25.0 &&
       Number(micro.outsideChi2Red ?? 99) <= 3.0
   );
+  // A single-lens Paczyński brightening alone is NOT planetary evidence — planetary microlensing
+  // requires a coherent multi-epoch planetary caustic anomaly (`anomalyDurationHr` present)!
+  const hasPlanetaryMicrolensing = Boolean(hasCleanLensFit && Number(micro?.anomalyDurationHr || 0) > 0);
+
+  // Never promote legacy `CONFIRMED_EXOPLANET_REDETECTED` without actual vetted planet signal evidence!
+  const isConfirmedRecovery =
+    novelty === 'CONFIRMED_EXOPLANET_REDETECTED' &&
+    Boolean(nearbyExo?.name) &&
+    (hasPlanetTransitRegime || hasPlanetaryMicrolensing);
+  const confirmedPlanet = isConfirmedRecovery ? nearbyExo : null;
+  const confirmedPlanetName = confirmedPlanet?.name || null;
 
   // Honest catalog status (never overclaim!)
   let catalogLabel = 'No catalog match yet';
@@ -503,12 +541,15 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   } else if (nearbyExo?.name) {
     catalogLabel = `Nearby known planet host (${nearbyExo.name})`;
     catalogDetail = `Positional proximity (${nearbyExo.sepArcsec ?? '?'}") to known exoplanet host ${nearbyExo.name} — planetary signal not independently confirmed.`;
+  } else if (isGaiaVariable && gaiaId) {
+    catalogLabel = `Known variable (Gaia DR3 ${gaiaId})`;
+    catalogDetail = `Gaia DR3 source ${gaiaId} is already flagged as a known VARIABLE star.`;
   } else if (gaiaId) {
     catalogLabel = `Gaia DR3 ${gaiaId}`;
     catalogDetail = `Cross-matched to Gaia DR3 source ${gaiaId} (not in VSX variable catalog).`;
   }
 
-  // Strict honest detection tier (OUR data only — P0.5 FIX: preserve eclipsing binaries & variables!)
+  // Strict honest detection tier (OUR data only — preserve eclipsing binaries & known variables!)
   let detectionTier = 'candidate'; // 'confirmed_planet' | 'known_system_redetected' | 'candidate'
   let signalBadge = 'Variable candidate (unconfirmed)';
   let headline = 'A distant star changed brightness.';
@@ -521,7 +562,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     headline = `Independently re-detected ${confirmedPlanetName}`;
     summary = `Our Roman multi-epoch pipeline independently recovered the previously confirmed exoplanet ${confirmedPlanetName}.`;
     kind = transit ? 'transit' : 'microlensing';
-  } else if (cls === 'eclipsing_binary') {
+  } else if (cls === 'eclipsing_binary' || vsxIsEclipsing) {
     signalBadge = vsxName ? 'Known eclipsing binary (re-detected)' : 'Eclipsing binary candidate';
     headline = vsxName
       ? `Re-detected known eclipsing binary ${vsxName}`
@@ -531,7 +572,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       : 'Consistent with two stars eclipsing each other — unconfirmed candidate.';
     kind = 'eclipse';
   } else if (cls === 'pulsating_variable') {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Pulsating variable candidate';
+    signalBadge = isKnownVariable ? 'Known variable (re-detected)' : 'Pulsating variable candidate';
     headline = vsxName
       ? `Re-detected known variable ${vsxName}`
       : 'This star pulsed in brightness across exposures.';
@@ -541,7 +582,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     kind = 'pulsing';
   } else if (cls === 'transit_candidate' || hasPlanetTransitRegime) {
     const isPeriodic = Boolean(transit?.periodHr);
-    signalBadge = vsxName
+    signalBadge = isKnownVariable
       ? 'Known variable (re-detected)'
       : isPeriodic && hasPlanetTransitRegime
         ? `Periodic transit candidate (${transit.regime})`
@@ -551,18 +592,28 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       ? 'Measured repeating brightness dips in our Roman F146 exposures — candidate awaiting follow-up vetting.'
       : 'Measured single-window brightness dip in our Roman F146 exposures. Repeat transits are required to confirm a planet.';
     kind = 'transit';
-  } else if (cls === 'microlensing_candidate' && hasCleanLensFit) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Microlensing candidate (unconfirmed)';
-    headline = 'A distant star smoothly brightened and faded.';
-    summary = 'Smooth brightening consistent with Paczyński lensing (low outside-event residuals) — unconfirmed without full baseline.';
+  } else if (
+    (cls === 'microlensing_planet_candidate' || cls === 'microlensing_candidate') &&
+    hasCleanLensFit &&
+    !isKnownVariable
+  ) {
+    signalBadge = hasPlanetaryMicrolensing
+      ? 'Planetary microlensing candidate (unconfirmed)'
+      : 'Single-lens microlensing candidate (stellar)';
+    headline = hasPlanetaryMicrolensing
+      ? 'A distant star brightened with a coherent anomaly.'
+      : 'A distant star smoothly brightened and faded.';
+    summary = hasPlanetaryMicrolensing
+      ? 'Smooth Paczyński lensing with a coherent multi-epoch residual anomaly — awaits binary-lens modeling.'
+      : 'Smooth brightening consistent with single-lens Paczyński lensing — no planetary anomaly detected yet.';
     kind = 'microlensing';
   } else if (cls === 'brightening_or_lens' || pkt.maxSpikeSigma > pkt.maxDipSigma) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Unexplained brightening candidate';
+    signalBadge = isKnownVariable ? 'Known variable (re-detected)' : 'Unexplained brightening candidate';
     headline = 'A distant star brightened across exposures.';
     summary = 'Measured flux increase above baseline in Roman F146 exposures — could be a stellar flare, variable, or partial lens; unconfirmed.';
     kind = 'brightening';
   } else if (amp > 0.15) {
-    signalBadge = vsxName ? 'Known variable (re-detected)' : 'Variable candidate (unconfirmed)';
+    signalBadge = isKnownVariable ? 'Known variable (re-detected)' : 'Variable candidate (unconfirmed)';
     headline = vsxName
       ? `Re-detected known variable ${vsxName}`
       : 'This star varied in brightness across exposures.';
@@ -572,18 +623,18 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     kind = 'pulsing';
   }
 
-  if (!confirmedPlanetName && vsxName) {
+  if (!confirmedPlanetName && isKnownVariable) {
     detectionTier = 'known_system_redetected';
   }
 
-  // P0.5 FIX: Strictly require validated transit or clean microlensing evidence for `isPlanetCandidate`
-  // (never flagging known eclipsing binaries, and honoring Rust's actual transit regimes!)
+  // Strictly require vetted planetary transit OR coherent planetary microlensing anomaly for `isPlanetCandidate`
+  // (NEVER plain single-lens brightening, isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
   const isPlanetCandidate =
     detectionTier === 'confirmed_planet' ||
     (detectionTier === 'candidate' &&
-      ((cls === 'transit_candidate' && hasPlanetTransitRegime) ||
-        (cls === 'microlensing_candidate' && hasCleanLensFit) ||
-        (cls === 'brightening_or_lens' && hasCleanLensFit)));
+      !isKnownVariable &&
+      !vsxIsEclipsing &&
+      ((cls === 'transit_candidate' && hasPlanetTransitRegime) || hasPlanetaryMicrolensing));
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
@@ -652,20 +703,22 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     (hasNativeCutout ? 18 : 0) +
     Math.min(25, Number(pkt.maxSpikeSigma || 0) + Number(pkt.maxDipSigma || 0) * 0.5);
 
-  // Compute honest baseline & peak percent change strictly from DQ-CLEAN measurements!
+  // Compute honest baseline & peak percent change strictly from DQ-CLEAN measurements
+  // (never falling back to dirty/flagged samples when zero clean points exist!)
   const cleanFluxes = lightCurve.filter((p) => p.clean).map((p) => p.relFlux);
-  const fluxes = cleanFluxes.length ? cleanFluxes : lightCurve.map((p) => p.relFlux);
-  const maxFlux = fluxes.length ? Math.max(...fluxes) : 1.0;
-  const minFlux = fluxes.length ? Math.min(...fluxes) : 1.0;
+  const maxFlux = cleanFluxes.length ? Math.max(...cleanFluxes) : 1.0;
+  const minFlux = cleanFluxes.length ? Math.min(...cleanFluxes) : 1.0;
   const posExcursion = Math.max(0, maxFlux - 1.0);
   const negExcursion = Math.max(0, 1.0 - minFlux);
   const isDip =
     kind === 'transit' ||
     kind === 'eclipse' ||
     (kind !== 'microlensing' && kind !== 'brightening' && negExcursion > posExcursion);
-  const peakPctChange = isDip
-    ? Math.round(negExcursion * 1000) / 10
-    : Math.round(posExcursion * 1000) / 10;
+  const peakPctChange = cleanFluxes.length
+    ? isDip
+      ? Math.round(negExcursion * 1000) / 10
+      : Math.round(posExcursion * 1000) / 10
+    : 0;
 
   // Honest algorithm vetting metrics for the 5-Act Star-by-Star Algorithm Film
   const algoMetrics = {
@@ -714,7 +767,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     peakPctChange,
     algoMetrics,
     noveltyStatus: novelty || 'UNCHECKED',
-    isKnownVariable: Boolean(vsxName),
+    isKnownVariable,
     amplitudePct: Math.round((Math.pow(10, amp / 2.5) - 1) * 1000) / 10,
     epochCount: lightCurve.length,
     spanHours: lightCurve.length >= 2
@@ -744,12 +797,16 @@ function loadRegionCandidates(region) {
   for (const dir of region.archives) {
     const manifest = safeReadJson(path.join(dir, 'manifest.json'));
     if (manifest) {
-      totalStarsChecked += Number(manifest.catalogStarCount || manifest.starCount || 10000);
+      totalStarsChecked += Number(manifest.masterStarsCount || manifest.catalogStarCount || manifest.starCount || 10000);
     }
     const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
     const registry = safeReadJson(path.join(dir, 'analysis', 'candidate_registry.json'));
     const regByStar = new Map();
-    if (registry && Array.isArray(registry.entries)) {
+    const regDigestOk =
+      !registry?.catalogDigest ||
+      !manifest?.catalogDigest ||
+      registry.catalogDigest === manifest.catalogDigest;
+    if (regDigestOk && registry && Array.isArray(registry.entries)) {
       for (const e of registry.entries) regByStar.set(e.starId, e);
     }
     if (Array.isArray(packets)) {
@@ -964,7 +1021,7 @@ async function handlePlanetScanSse(req, res, regionId) {
 
   const totalStarsTarget = validArchives.reduce((sum, d) => {
     const m = safeReadJson(path.join(d, 'manifest.json'));
-    return sum + Number(m?.catalogStarCount || 10000);
+    return sum + Number(m?.masterStarsCount || m?.catalogStarCount || 10000);
   }, 0);
 
   let starsChecked = 0;
@@ -982,7 +1039,7 @@ async function handlePlanetScanSse(req, res, regionId) {
     if (closed) return;
     const archiveDir = validArchives[i];
     const manifest = safeReadJson(path.join(archiveDir, 'manifest.json'));
-    const archiveStars = Number(manifest?.catalogStarCount || 10000);
+    const archiveStars = Number(manifest?.masterStarsCount || manifest?.catalogStarCount || 10000);
 
     sendEvent('progress', {
       pct: Math.round(12 + (i / validArchives.length) * 65),
@@ -1128,7 +1185,7 @@ const server = http.createServer((req, res) => {
             platform: `${db.localSystem.platform}/${db.localSystem.arch}`,
             isLocalSystem: true,
           },
-          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (16 epochs, PSF photometry) · ${analyzed.planetCandidateCount} candidate · 0 confirmed`,
+          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (16 epochs, r25 photometry) · ${analyzed.planetCandidateCount} candidate · 0 confirmed`,
         };
       } else {
         // Honest coverage check on single-epoch Milky Way tile (no fake detections!)

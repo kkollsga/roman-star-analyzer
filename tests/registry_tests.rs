@@ -397,4 +397,16 @@ fn nasa_exoplanet_archive_json_and_win_promotion() {
         (shift_arcsec - 0.5375).abs() < 1e-3,
         "Expected 0.5375\" shift for 50 mas/yr over 10.75 yr, got {shift_arcsec}\""
     );
+
+    // Verify 14-column VizieR Gaia DR3 TSV parses pmRA & pmDE cleanly!
+    let vizier_pm = "\
+# VizieR
+Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\tVarFlag\t_r
+------\t-------\t-------\t----\t----\t----\t-----\t---\t-----\t----\t----\t----\t-------\t--
+4062441234567890123\t268.500000\t-28.700000\t-12.500\t24.000\t16.40\t1.35\t0.42\t0.05\t5400\t4.3\t2200\tNOT_AVAILABLE\t0.04
+";
+    let vrows = parse_vizier_gaia_tsv(vizier_pm);
+    assert_eq!(vrows.len(), 1);
+    assert_eq!(vrows[0].pmra_mas_yr, Some(-12.5));
+    assert_eq!(vrows[0].pmdec_mas_yr, Some(24.0));
 }

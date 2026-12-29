@@ -285,3 +285,116 @@ fn quiet_flat_star_triggers_no_planet_claim() {
     assert!(analysis.transit.is_none());
     assert!(analysis.microlensing.is_none());
 }
+
+#[test]
+fn isolated_single_point_spike_never_triggers_microlensing() {
+    // Reproduces Astra P0.5 stress test: 32-point flat light curve, 0.35h cadence, 1% errors,
+    // single +25% upward outlier -> MUST NOT return a Paczyński microlensing fit!
+    let n = 32usize;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * 0.35).collect();
+    let mut flux = vec![1.0f32; n];
+    let err = vec![0.01f32; n];
+    let valid = vec![true; n];
+    flux[16] = 1.25;
+
+    let ml = fit_paczynski_microlensing(&hours, &flux, &err, &valid, 0.5);
+    assert!(
+        ml.is_none(),
+        "Isolated 1-point upward spike must NEVER produce a Paczyński fit: {:?}",
+        ml
+    );
+}
+
+#[test]
+fn short_cadence_gap_breaks_anomaly_run_without_half_hour_floor() {
+    // Reproduces Astra P1 stress test: median cadence = 0.05h, two same-sign spikes separated
+    // by 0.40h (8 median cadences apart!) MUST NOT merge into a coherent anomaly!
+    let n = 80usize;
+    let mut hours = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut t = i as f64 * 0.05;
+        if i >= 45 {
+            t += 0.35; // 0.40h gap between i=44 and i=45 (8x median cadence!)
+        }
+        hours.push(t);
+    }
+    let t0 = 2.0;
+    let te = 1.2;
+    let u0 = 0.35;
+    let mut flux: Vec<f32> = hours.iter().map(|&t| paczynski_amp(t, t0, te, u0) as f32).collect();
+    let err = vec![0.01f32; n];
+    let valid = vec![true; n];
+    // Inject 1 spike right before the 0.40h gap and 1 spike right after!
+    flux[44] += 0.25;
+    flux[45] += 0.25;
+
+    let ml = fit_paczynski_microlensing(&hours, &flux, &err, &valid, 0.5)
+        .expect("resolved Paczyński host event should still fit");
+    assert!(
+        ml.anomaly_duration_hr.is_none(),
+        "Two spikes across an 8-cadence (0.40h) gap must NOT merge into an anomaly: {:?}",
+        ml
+    );
+}
+
+#[test]
+fn bls_recovers_200ppm_terrestrial_vetoes_period_doubled_binary_and_skips_zero_err() {
+    // 1. 200 ppm terrestrial transit with 50 ppm uncertainties over 30 days (15-min cadence)
+    let period = 19.37f64;
+    let dur = 1.6f64;
+    let t0 = 6.2f64;
+    let n = (30.0 * 24.0 / 0.25) as usize;
+    let mut hours = Vec::with_capacity(n);
+    let mut flux = Vec::with_capacity(n);
+    let mut err = Vec::with_capacity(n);
+    let valid = vec![true; n];
+    for i in 0..n {
+        let t = i as f64 * 0.25;
+        let cyc = ((t - t0) / period).round();
+        let in_tr = (t - (t0 + cyc * period)).abs() <= 0.5 * dur;
+        hours.push(t);
+        flux.push(if in_tr { 0.9998 } else { 1.0 });
+        err.push(0.00005); // 50 ppm
+    }
+    let fit200 = fit_transit_bls(&hours, &flux, &err, &valid, 1.0)
+        .expect("200 ppm terrestrial transit with 50 ppm errors must be recovered");
+    assert_eq!(fit200.regime, "terrestrial");
+
+    // 2. Alternating 2% primary / 0.4% secondary eclipsing binary (previously doubled period to 12h & returned jupiter!)
+    let n_eb = 200usize;
+    let hrs_eb: Vec<f64> = (0..n_eb).map(|i| i as f64 * 0.25).collect();
+    let mut fl_eb = vec![1.0f32; n_eb];
+    let err_eb = vec![0.001f32; n_eb];
+    let val_eb = vec![true; n_eb];
+    for i in 0..n_eb {
+        let ph = (hrs_eb[i] - 2.0).rem_euclid(12.0);
+        if (ph - 0.0).abs() <= 0.45 || (ph - 12.0).abs() <= 0.45 {
+            fl_eb[i] = 0.980; // 2.0% primary eclipse
+        } else if (ph - 6.0).abs() <= 0.45 {
+            fl_eb[i] = 0.996; // 0.4% secondary eclipse at phase 0.5
+        }
+    }
+    let fit_eb = fit_transit_bls(&hrs_eb, &fl_eb, &err_eb, &val_eb, 1.0)
+        .expect("alternating eclipsing binary should fit");
+    assert_eq!(
+        fit_eb.regime, "eclipsing_binary",
+        "Alternating 2%/0.4% binary must be vetoed as eclipsing_binary, got {:?}",
+        fit_eb
+    );
+
+    // 3. Single transit with one zero-uncertainty point inside window must NOT inflate valid_in_transit!
+    let hrs_s: Vec<f64> = (0..20).map(|i| i as f64 * 0.25).collect();
+    let mut fl_s = vec![1.0f32; 20];
+    let mut err_s = vec![0.003f32; 20];
+    let val_s = vec![true; 20];
+    fl_s[8] = 0.97;
+    fl_s[9] = 0.97;
+    fl_s[10] = 0.97;
+    err_s[9] = 0.0; // invalid uncertainty!
+    let fit_s = fit_transit_bls(&hrs_s, &fl_s, &err_s, &val_s, 1.0)
+        .expect("single transit should fit");
+    assert_eq!(
+        fit_s.valid_in_transit, 2,
+        "Zero-uncertainty sample must not inflate valid_in_transit"
+    );
+}

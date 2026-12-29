@@ -109,6 +109,29 @@ impl Affine2D {
             b2,
         })
     }
+
+    /// Exact inverse 2D affine transform `(xp, yp) -> (x, y)` for accurate DIA subpixel mapping.
+    pub fn inverse(&self) -> Option<Self> {
+        let det = self.a1 * self.b2 - self.a2 * self.b1;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let ia1 = self.b2 * inv_det;
+        let ia2 = -self.a2 * inv_det;
+        let ib1 = -self.b1 * inv_det;
+        let ib2 = self.a1 * inv_det;
+        let ia0 = -(ia1 * self.a0 + ia2 * self.b0);
+        let ib0 = -(ib1 * self.a0 + ib2 * self.b0);
+        Some(Self {
+            a0: ia0,
+            a1: ia1,
+            a2: ia2,
+            b0: ib0,
+            b1: ib1,
+            b2: ib2,
+        })
+    }
 }
 
 fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
@@ -451,9 +474,19 @@ pub fn ingest_l2_series(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Archive extraction profile mismatch: existing={} vs current={}",
-                    m.profile_digest, profile_digest
+                    "Archive extraction profile mismatch (calibration/format version changed: existing={} [{}] vs current={} [{}]). Re-extract archive cleanly in v3 rather than mixing incompatible epochs.",
+                    m.profile_digest,
+                    m.extraction_profile.algorithm_version,
+                    profile_digest,
+                    profile.algorithm_version
                 ),
+            ));
+        }
+        if m.epochs.iter().any(|e| e.epoch_file.ends_with(".rce2.lz4")) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Archive contains legacy RCE2 epochs incompatible with calibrated RCE3 ingestion; re-extract archive cleanly instead of mixing formats.",
             ));
         }
         let cat = archive.load_catalog()?;
@@ -499,6 +532,43 @@ pub fn ingest_l2_series(
     // for self-consistent 2D local Difference Image Analysis (never substitute an arbitrary frame!).
     let mut ref_frame_cache: Option<(Vec<f32>, Vec<u8>, Vec<f32>, Vec<f32>, usize, usize)> = None;
     let mut master_obs_cache: Option<Vec<RawStarEpoch>> = None;
+
+    // If appending to an existing archive whose master raw exposure was retained under `raw/`,
+    // reload the master reference frame so DIA remains genuinely active across incremental runs!
+    if !manifest.master_obs_id.is_empty() && !catalog.is_empty() {
+        let raw_master = archive_dir
+            .join("raw")
+            .join(format!("{}.asdf", manifest.master_obs_id));
+        if raw_master.exists() {
+            if let Ok(m_img) = load_science_image(&raw_master) {
+                let (m_clean, m_valid, m_bg) = preprocess_l2_frame(&m_img);
+                let (m_obs, _) = extract_multi_aperture_epoch(
+                    &m_clean,
+                    &m_valid,
+                    m_img.err.as_deref(),
+                    m_img.dq.as_deref(),
+                    m_img.width,
+                    m_img.height,
+                    m_bg,
+                    &catalog,
+                    Affine2D::identity(),
+                    None,
+                    false,
+                );
+                let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
+                let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+                ref_frame_cache = Some((
+                    m_clean,
+                    m_valid,
+                    ref_local_bgs,
+                    ref_flux_psf,
+                    m_img.width,
+                    m_img.height,
+                ));
+                master_obs_cache = Some(m_obs);
+            }
+        }
+    }
 
     for (idx, src) in sources.iter().enumerate() {
         let obs_id = source_obs_id(src);
@@ -590,7 +660,7 @@ pub fn ingest_l2_series(
             .map(|(rc, rv, rbgs, rpsf, _, _)| {
                 (rc.as_slice(), rv.as_slice(), rbgs.as_slice(), rpsf.as_slice())
             });
-        let (raw_obs, stamps) = extract_multi_aperture_epoch(
+        let (mut raw_obs, stamps) = extract_multi_aperture_epoch(
             &clean,
             &valid,
             img.err.as_deref(),
@@ -605,10 +675,16 @@ pub fn ingest_l2_series(
         );
 
         if is_master_init {
-            for (star, r) in catalog.iter_mut().zip(raw_obs.iter()) {
+            for (star, r) in catalog.iter_mut().zip(raw_obs.iter_mut()) {
                 star.ref_flux_r15 = r.flux_r15;
                 star.ref_flux_r25 = r.flux_r25;
                 star.ref_flux_r35 = r.flux_r35;
+                // On the master reference epoch itself, difference image D = 0 so F_dia == F_psf!
+                if r.in_bounds() && r.flux_psf.is_finite() && r.flux_psf > 0.0 {
+                    r.flux_dia = r.flux_psf;
+                    r.err_dia = r.err_psf;
+                    r.flags |= RawStarEpoch::FLAG_HAS_DIA;
+                }
             }
             manifest.catalog_digest = archive.save_catalog(&catalog)?;
             manifest.master_obs_id = obs_id.clone();
@@ -790,6 +866,50 @@ pub fn verify_archive_with_replay(
     let mut replays = Vec::with_capacity(chosen.len());
     let mut all_pass = true;
 
+    // Load master reference frame once if any chosen non-master epoch recorded genuine DIA (`FLAG_HAS_DIA`)
+    // so scientific replay authenticates `flux_psf` AND `flux_dia`, not just `flux_r25`!
+    let mut replay_ref_cache: Option<(Vec<f32>, Vec<u8>, Vec<f32>, Vec<f32>, usize, usize)> = None;
+    let needs_master_ref = chosen.iter().any(|&ei| {
+        let ep = &manifest.epochs[ei];
+        ep.obs_id != manifest.master_obs_id
+            && archive
+                .load_epoch_records(&ep.epoch_file)
+                .map(|recs| recs.iter().any(|r| r.has_dia()))
+                .unwrap_or(false)
+    });
+    if needs_master_ref {
+        if let Some(m_ep) = manifest
+            .epochs
+            .iter()
+            .find(|e| e.obs_id == manifest.master_obs_id)
+        {
+            if let Ok(m_dl) = materialize_source(&m_ep.source_uri, &tmp_dir, 9999) {
+                if let Ok(m_img) = load_science_image(&m_dl.local_path) {
+                    let (mc, mv, mbg) = preprocess_l2_frame(&m_img);
+                    let (m_obs, _) = extract_multi_aperture_epoch(
+                        &mc,
+                        &mv,
+                        m_img.err.as_deref(),
+                        m_img.dq.as_deref(),
+                        m_img.width,
+                        m_img.height,
+                        mbg,
+                        &catalog,
+                        Affine2D::identity(),
+                        None,
+                        false,
+                    );
+                    let rbgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
+                    let rpsf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+                    replay_ref_cache = Some((mc, mv, rbgs, rpsf, m_img.width, m_img.height));
+                }
+                if m_dl.is_temp {
+                    let _ = fs::remove_file(&m_dl.local_path);
+                }
+            }
+        }
+    }
+
     for (ri, ei) in chosen.into_iter().enumerate() {
         let ep = &manifest.epochs[ei];
         let submitted = archive.load_epoch_records(&ep.epoch_file)?;
@@ -802,7 +922,8 @@ pub fn verify_archive_with_replay(
 
         let input_sha256_match = ep.input_sha256.is_empty() || dl.input_sha256 == ep.input_sha256;
         let (clean, valid, bg_global) = preprocess_l2_frame(&img);
-        let (affine, _, _, _) = if ep.obs_id == manifest.master_obs_id {
+        let is_master = ep.obs_id == manifest.master_obs_id;
+        let (affine, _, _, _) = if is_master {
             (Affine2D::identity(), 0.0, catalog.len(), true)
         } else {
             align_epoch_affine(
@@ -814,7 +935,18 @@ pub fn verify_archive_with_replay(
                 &manifest.extraction_profile,
             )
         };
-        let (replayed, _) = extract_multi_aperture_epoch(
+        let sub_has_dia = submitted.iter().any(|r| r.has_dia());
+        let ref_slice = if !is_master && sub_has_dia {
+            replay_ref_cache
+                .as_ref()
+                .filter(|(_, _, _, _, rw, rh)| *rw == img.width && *rh == img.height)
+                .map(|(rc, rv, rbgs, rpsf, _, _)| {
+                    (rc.as_slice(), rv.as_slice(), rbgs.as_slice(), rpsf.as_slice())
+                })
+        } else {
+            None
+        };
+        let (mut replayed, _) = extract_multi_aperture_epoch(
             &clean,
             &valid,
             img.err.as_deref(),
@@ -824,9 +956,18 @@ pub fn verify_archive_with_replay(
             bg_global,
             &catalog,
             affine,
-            None,
+            ref_slice,
             false,
         );
+        if is_master {
+            for r in &mut replayed {
+                if r.in_bounds() && r.flux_psf.is_finite() && r.flux_psf > 0.0 {
+                    r.flux_dia = r.flux_psf;
+                    r.err_dia = r.err_psf;
+                    r.flags |= RawStarEpoch::FLAG_HAS_DIA;
+                }
+            }
+        }
 
         let replayed_sha = crate::archive::hash_raw_records(&replayed);
         let exact_payload_match =
@@ -841,11 +982,25 @@ pub fn verify_archive_with_replay(
             if s.flags != r.flags {
                 flag_mismatches += 1;
             }
-            let f_diff = (s.flux_r25 - r.flux_r25).abs() as f64;
-            let f_ref = r.flux_r25.abs() as f64;
-            let sig_ref = r.err_r25.abs() as f64;
-            let tol = (1e-4_f64).max(1e-3 * f_ref).max(0.05 * sig_ref);
-            let rel = f_diff / f_ref.max(1e-4);
+            let check_flux = |sf: f32, rf: f32, se: f32| -> (bool, f64) {
+                let f_diff = (sf - rf).abs() as f64;
+                let f_ref = rf.abs() as f64;
+                let sig_ref = se.abs() as f64;
+                let tol = (1e-4_f64).max(1e-3 * f_ref).max(0.05 * sig_ref);
+                (f_diff <= tol, f_diff / f_ref.max(1e-4))
+            };
+            let (ok_r25, rel_r25) = check_flux(s.flux_r25, r.flux_r25, r.err_r25);
+            let (ok_psf, rel_psf) = if s.has_psf_dia() {
+                check_flux(s.flux_psf, r.flux_psf, r.err_psf)
+            } else {
+                (true, 0.0)
+            };
+            let (ok_dia, rel_dia) = if s.has_dia() {
+                check_flux(s.flux_dia, r.flux_dia, r.err_dia)
+            } else {
+                (true, 0.0)
+            };
+            let rel = rel_r25.max(rel_psf).max(rel_dia);
             if rel > max_rel {
                 max_rel = rel;
             }
@@ -853,7 +1008,7 @@ pub fn verify_archive_with_replay(
             if c_diff > max_cent {
                 max_cent = c_diff;
             }
-            if f_diff <= tol && c_diff <= 0.01 && s.flags == r.flags {
+            if ok_r25 && ok_psf && ok_dia && c_diff <= 0.01 && s.flags == r.flags {
                 within += 1;
             }
         }
@@ -1019,6 +1174,7 @@ pub fn reanalyze_archive(
     let mut median_mags = vec![25.0f32; n_stars];
     let mut star_var_chi2 = vec![0.0f32; n_stars];
     let mut all_rms_pct: Vec<f64> = Vec::with_capacity(n_stars);
+    let mut quiet_rms_pct: Vec<f64> = Vec::with_capacity(n_stars);
     let mut transit_candidates_found = 0usize;
 
     let mut rel_buf = vec![1.0f32; n_epochs];
@@ -1102,6 +1258,9 @@ pub fn reanalyze_archive(
         }
         let chi2_red = (chi2 / (n_good - 1) as f64) as f32;
         star_var_chi2[si] = chi2_red;
+        if chi2_red < 2.2 {
+            quiet_rms_pct.push(var_r.sqrt() * 100.0);
+        }
         let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
 
         // Screen shallow periodic transits even when overall chi2_red is modest!
@@ -1136,11 +1295,16 @@ pub fn reanalyze_archive(
         }
     }
 
-    all_rms_pct.sort_by(|a, b| a.total_cmp(b));
-    let median_quiet_rms_pct = if all_rms_pct.is_empty() {
+    let rms_pool = if !quiet_rms_pct.is_empty() {
+        &mut quiet_rms_pct
+    } else {
+        &mut all_rms_pct
+    };
+    rms_pool.sort_by(|a, b| a.total_cmp(b));
+    let median_quiet_rms_pct = if rms_pool.is_empty() {
         0.0
     } else {
-        (all_rms_pct[all_rms_pct.len() / 2] * 100.0).round() / 100.0
+        (rms_pool[rms_pool.len() / 2] * 100.0).round() / 100.0
     };
 
     star_scores.sort_by(|a, b| {
@@ -1222,27 +1386,13 @@ pub fn reanalyze_archive(
         // STRICT VALIDITY MASK: invalid/DQ-flagged epochs NEVER enter BLS or Paczynski fitting!
         let planet_analysis = analyze_light_curve(&hrs, &rfl, &rer, &val_mask, 1.0, 0.5);
 
-        let classification = if let Some(ref tr) = planet_analysis.transit {
-            if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
-                "transit_candidate"
-            } else if sc.max_dip_sig >= 6.0 && sc.max_dip_sig > sc.max_spike_sig * 1.25 {
-                "eclipsing_binary"
-            } else if sc.max_spike_sig >= 6.0 && sc.max_spike_sig > sc.max_dip_sig * 1.25 {
-                "brightening_or_lens"
-            } else if sc.eta < 1.1 {
-                "pulsating_variable"
-            } else {
-                "variable_star"
-            }
-        } else if sc.max_spike_sig >= 6.0 && sc.max_spike_sig > sc.max_dip_sig * 1.25 {
-            "brightening_or_lens"
-        } else if sc.max_dip_sig >= 6.0 && sc.max_dip_sig > sc.max_spike_sig * 1.25 {
-            "eclipsing_binary"
-        } else if sc.eta < 1.1 {
-            "pulsating_variable"
-        } else {
-            "variable_star"
-        }
+        let classification = classify_proof_signal(
+            &planet_analysis,
+            sc.max_dip_sig,
+            sc.max_spike_sig,
+            sc.eta,
+            sc.chi2_red,
+        )
         .to_string();
 
         let mut ratios_blend: Vec<f32> = (0..n_epochs)
@@ -1586,7 +1736,46 @@ fn normalize_epoch_chronology(manifest: &mut ArchiveManifest) {
     }
 }
 
-fn compute_differential_zeropoint(
+/// Canonical shared signal classifier used identically by `reanalyze_archive` and `lookup_object`.
+pub fn classify_proof_signal(
+    planet_analysis: &PlanetAnalysis,
+    max_dip_sig: f32,
+    max_spike_sig: f32,
+    eta: f32,
+    chi2_red: f32,
+) -> &'static str {
+    if let Some(ref tr) = planet_analysis.transit {
+        if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
+            return "transit_candidate";
+        }
+        if tr.regime == "eclipsing_binary" {
+            return "eclipsing_binary";
+        }
+    }
+    if let Some(ref ml) = planet_analysis.microlensing {
+        if ml.a_max >= 1.15 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0 {
+            if ml.anomaly_duration_hr.is_some() {
+                return "microlensing_planet_candidate";
+            }
+            return "microlensing_candidate";
+        }
+    }
+    if max_dip_sig >= 6.0 && max_dip_sig > max_spike_sig * 1.25 {
+        "eclipsing_binary"
+    } else if max_spike_sig >= 6.0 && max_spike_sig > max_dip_sig * 1.25 {
+        "brightening_or_lens"
+    } else if eta < 1.1 && chi2_red >= 2.5 {
+        "pulsating_variable"
+    } else if chi2_red >= 4.0 {
+        "variable_star"
+    } else {
+        "quiet_star"
+    }
+}
+
+/// Computes identical-estimator differential zeropoint scale factors across epochs,
+/// shared verbatim between `reanalyze_archive` and `lookup_object`!
+pub fn compute_differential_zeropoint(
     catalog: &[ArchiveStar],
     master_recs: Option<&[RawStarEpoch]>,
     recs: &[RawStarEpoch],
@@ -1898,7 +2087,7 @@ fn subpixel_circle_frac(dxf: f64, dyf: f64, r: f64) -> f64 {
 /// subtraction and photometric scale `p_t`, per-aperture propagated uncertainties, DQ bitmasks,
 /// and optional bilinearly-aligned `15 x 15` cutouts.
 #[allow(clippy::too_many_arguments)]
-fn extract_multi_aperture_epoch(
+pub fn extract_multi_aperture_epoch(
     clean: &[f32],
     valid: &[u8],
     err: Option<&[f32]>,
@@ -2123,8 +2312,9 @@ fn extract_multi_aperture_epoch(
             flags,
             flux_psf,
             err_psf,
-            flux_dia: flux_psf,
-            err_dia: err_psf,
+            // Explicitly zero until real reference-frame DIA subtraction succeeds (`FLAG_HAS_DIA`)!
+            flux_dia: 0.0,
+            err_dia: 0.0,
         });
 
         let _ = si;
@@ -2163,12 +2353,64 @@ fn extract_multi_aperture_epoch(
         }
     }
 
-    // P0.2 FIX: Second-pass self-consistent 2D Local Difference Image Analysis (DIA):
-    // Compute global epoch-to-reference photometric scale `p_t = median(flux_psf / ref_flux_psf)`
-    // across clean bright stars, subtract `(I_t - B_local,t) - p_t * (I_ref - B_local,ref)` using
-    // matched local backgrounds, and reconstruct `F_dia = F_ref_psf + delta_F / p_t` on the EXACT
-    // same PSF scale as the master reference! Identical frames yield `p_t = 1.0`, `D_t = 0`, `F_dia = F_ref_psf`!
+    // P0.2 FIX: Second-pass self-consistent 2D Local Difference Image Analysis (DIA) using
+    // exact inverse affine Jacobian mapping + 2D Lanczos-3 (6x6 sinc-windowed) resampling!
+    // Eliminates bilinear smoothing bias on undersampled Roman PSFs under subpixel dithers
+    // AND explicitly sets `FLAG_HAS_DIA` only when a real reference frame was subtracted.
     if let Some((rc, rv, ref_local_bgs, ref_flux_psf)) = ref_frame {
+        let lanczos3_w = |x: f64| -> f64 {
+            let ax = x.abs();
+            if ax < 1e-12 {
+                1.0
+            } else if ax < 3.0 {
+                let px = std::f64::consts::PI * ax;
+                let px3 = px / 3.0;
+                (px.sin() / px) * (px3.sin() / px3)
+            } else {
+                0.0
+            }
+        };
+        let sample_lanczos3 = |rx: f64, ry: f64| -> Option<f64> {
+            if rx < 3.0 || ry < 3.0 || rx + 3.0 >= w as f64 || ry + 3.0 >= h as f64 {
+                return None;
+            }
+            let x0 = rx.floor() as isize;
+            let y0 = ry.floor() as isize;
+            let mut wx = [0.0f64; 6];
+            let mut wy = [0.0f64; 6];
+            for k in 0..6 {
+                wx[k] = lanczos3_w(rx - (x0 - 2 + k as isize) as f64);
+                wy[k] = lanczos3_w(ry - (y0 - 2 + k as isize) as f64);
+            }
+            let mut sum = 0.0f64;
+            let mut wtot = 0.0f64;
+            for ky in 0..6 {
+                let py = (y0 - 2 + ky as isize) as usize;
+                let row = py * w;
+                let wy_k = wy[ky];
+                for kx in 0..6 {
+                    let px = (x0 - 2 + kx as isize) as usize;
+                    let idx = row + px;
+                    if rv[idx] == 0 {
+                        // Reject if any pixel in the central 4x4 support is invalid
+                        if (1..=4).contains(&kx) && (1..=4).contains(&ky) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let ww = wx[kx] * wy_k;
+                    sum += rc[idx] as f64 * ww;
+                    wtot += ww;
+                }
+            }
+            if wtot.abs() > 1e-6 {
+                Some(sum / wtot)
+            } else {
+                None
+            }
+        };
+
+        let affine_inv = affine.inverse().unwrap_or_else(Affine2D::identity);
         let mut p_ratios = Vec::with_capacity(catalog.len());
         for (si, (ms, r)) in catalog.iter().zip(obs.iter()).enumerate() {
             let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0);
@@ -2187,6 +2429,53 @@ fn extract_multi_aperture_epoch(
             (*m as f64).clamp(0.85, 1.15)
         } else {
             1.0
+        };
+
+        // Estimate global PSF-matched kernel scale `k_t = median( <g, net> / <g, ref_lanczos> )`
+        // across clean bright stars so any tiny subpixel-resampling Nyquist attenuation cancels out!
+        let mut k_ratios = Vec::with_capacity(catalog.len());
+        for (si, (ms, r)) in catalog.iter().zip(obs.iter()).enumerate() {
+            if !r.dq_clean(ApertureChoice::Psf) || ms.ref_snr < 40.0 || ms.is_extended {
+                continue;
+            }
+            let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0);
+            let (tx, ty) = affine.apply(ms.x_ref, ms.y_ref);
+            let cx = tx.round() as isize;
+            let cy = ty.round() as isize;
+            let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
+            let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
+            let mut dot_net = 0.0f64;
+            let mut dot_ref = 0.0f64;
+            for dy in -3isize..=3 {
+                let sy = (cy + dy) as usize;
+                let row = sy * w;
+                for dx in -3isize..=3 {
+                    let sx = (cx + dx) as usize;
+                    let idx = row + sx;
+                    let dxf = sx as f64 - tx;
+                    let dyf = sy as f64 - ty;
+                    if dxf.hypot(dyf) > 3.0 || valid[idx] == 0 {
+                        continue;
+                    }
+                    let (rx, ry) = affine_inv.apply(sx as f64, sy as f64);
+                    let Some(ref_val) = sample_lanczos3(rx, ry) else {
+                        continue;
+                    };
+                    let g = (-(dxf * dxf + dyf * dyf) * inv_2sig2).exp();
+                    dot_net += g * (clean[idx] - r.sky_bg) as f64;
+                    dot_ref += g * (ref_val - r_bg as f64);
+                }
+            }
+            if dot_net > 0.0 && dot_ref > 0.0 {
+                k_ratios.push(dot_net / dot_ref);
+            }
+        }
+        let k_t = if k_ratios.len() >= 20 {
+            let mid = k_ratios.len() / 2;
+            let (_, m, _) = k_ratios.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            (*m).clamp(0.80, 1.25)
+        } else {
+            p_t
         };
 
         for (si, (ms, r)) in catalog.iter().zip(obs.iter_mut()).enumerate() {
@@ -2224,27 +2513,14 @@ fn extract_multi_aperture_epoch(
                     if (px_dq & 0x0000_0003) != 0 {
                         continue;
                     }
-                    let rx = ms.x_ref + dxf;
-                    let ry = ms.y_ref + dyf;
-                    if rx < 1.0 || ry < 1.0 || rx + 1.0 >= w as f64 || ry + 1.0 >= h as f64 {
+                    // Map target pixel (sx, sy) back to reference frame via exact inverse affine Jacobian!
+                    let (rx, ry) = affine_inv.apply(sx as f64, sy as f64);
+                    let Some(ref_val) = sample_lanczos3(rx, ry) else {
                         continue;
-                    }
-                    let rx0 = rx.floor() as usize;
-                    let ry0 = ry.floor() as usize;
-                    let txf = rx - rx0 as f64;
-                    let tyf = ry - ry0 as f64;
-                    let ri00 = ry0 * w + rx0;
-                    let ri10 = ri00 + 1;
-                    let ri01 = ri00 + w;
-                    let ri11 = ri01 + 1;
-                    if rv[ri00] == 0 || rv[ri10] == 0 || rv[ri01] == 0 || rv[ri11] == 0 {
-                        continue;
-                    }
-                    let top = rc[ri00] as f64 + (rc[ri10] - rc[ri00]) as f64 * txf;
-                    let bot = rc[ri01] as f64 + (rc[ri11] - rc[ri01]) as f64 * txf;
-                    let ref_net = (top + (bot - top) * tyf) - r_bg as f64;
+                    };
+                    let ref_net = ref_val - r_bg as f64;
                     let net = (clean[idx] - r.sky_bg) as f64;
-                    let diff = net - p_t * ref_net;
+                    let diff = net - k_t * ref_net;
 
                     let sig = err
                         .map(|e| {
@@ -2255,8 +2531,8 @@ fn extract_multi_aperture_epoch(
                             }
                         })
                         .unwrap_or(r.sky_rms as f64);
-                    // Include both epoch variance and scaled reference variance (`1 + p_t^2`)
-                    let var_tot = (sig * sig * (1.0 + p_t * p_t)).max(1e-8);
+                    // Include both epoch variance and scaled reference variance (`1 + k_t^2`)
+                    let var_tot = (sig * sig * (1.0 + k_t * k_t)).max(1e-8);
                     let g = (-(dxf * dxf + dyf * dyf) * inv_2sig2).exp();
                     let inv_v = 1.0 / var_tot;
                     dia_num += g * diff * inv_v;
@@ -2270,6 +2546,7 @@ fn extract_multi_aperture_epoch(
                 let err_d = (1.0 / dia_den).sqrt() * wsum / p_t;
                 r.flux_dia = (f_ref as f64 + delta_f / p_t).max(1e-6) as f32;
                 r.err_dia = err_d as f32;
+                r.flags |= RawStarEpoch::FLAG_HAS_DIA;
             }
         }
     }
