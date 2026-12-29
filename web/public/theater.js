@@ -55,12 +55,17 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const skyHudDotEl = document.getElementById('sky-hud-dot');
   const skyHudTextEl = document.getElementById('sky-hud-text');
 
-  // Single Progress Bar below the sky image
+  // Single Data-Coverage-Honest Progress Bar below the sky image
   const singleBarEl = document.getElementById('scan-single-bar');
   const singleBarStatusEl = document.getElementById('single-bar-status');
   const singleBarPctEl = document.getElementById('single-bar-pct');
   const singleBarFillEl = document.getElementById('single-bar-fill');
   const singleBarSubEl = document.getElementById('single-bar-sub');
+  const covAvailZoneEl = document.getElementById('coverage-avail-zone');
+  const covMissingLabelEl = document.getElementById('coverage-missing-label');
+  const covChipTimeEl = document.getElementById('cov-chip-time');
+  const covChipDetEl = document.getElementById('cov-chip-det');
+  const covChipStarsEl = document.getElementById('cov-chip-stars');
 
   // Deep 5-Step Algorithm elements
   const romanBoxEl = document.getElementById('theater-roman-box');
@@ -130,14 +135,16 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     scanComplete: false,
     scanSpeed: 1,
 
-    // Live markers painted directly on the sky image!
+    // Live markers & sparkling discovery bursts painted directly on the sky image!
     currentTarget: null,
     quietPulse: null, // { x, y, bornAt }
-    lockOnCandidate: null, // { item, bornAt } -> opens Detailed View after 850ms
+    lockOnCandidate: null, // { item, bornAt, sparks: [...] } -> sparkles + opens Detailed View after 1350ms
     skyMarkers: [], // persistent variations & planet candidates highlighted on sky
     hoveredMarker: null,
 
-    // Strictly honest counters
+    // Strictly honest counters + NASA Exoplanet Archive previously-discovered countdown
+    previouslyDiscovered: { count: 0, names: [], checked: false },
+    dataCompleteness: null,
     planetCandidates: [],
     variations: [],
     statsPlanetCandidates: 0,
@@ -358,6 +365,19 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.statsQuiet = 0;
     t.statsTotalArchive = Number(t.streamData?.totalStarsChecked || 20000);
     t.timeSteps = (t.streamData?.timeSteps || []).slice(0, 20);
+    t.previouslyDiscovered = t.streamData?.previouslyDiscoveredPlanets || { count: 0, names: [], checked: false };
+    t.dataCompleteness = t.streamData?.dataCompleteness || {
+      baselineHours: 5.4,
+      targetSeasonHours: 1728,
+      baselinePct: 0.31,
+      missingDays: 71.8,
+      detectorsAnalyzed: 2,
+      detectorsTotal: 18,
+      missingDetectors: 16,
+      starsTracked: t.statsTotalArchive,
+      estimatedFieldStars: 3600000,
+      missingSummary: 'Missing 71.8d of 72d season cadence & 16 of 18 WFI detectors',
+    };
 
     const patchTitle = t.contextLabel || t.streamData?.regionName || 'The heart of the Milky Way';
     const maxHours = t.timeSteps.length ? t.timeSteps[t.timeSteps.length - 1].hours : 5.4;
@@ -417,9 +437,27 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   }
 
   function updateSingleProgressBar() {
+    const dc = t.dataCompleteness || {};
+    const baseHr = Number(dc.baselineHours || 5.4);
+    const targetHr = Number(dc.targetSeasonHours || 1728);
+    const basePct = Number(dc.baselinePct ?? 0.31);
+    const detHave = Number(dc.detectorsAnalyzed || 2);
+    const detTot = Number(dc.detectorsTotal || 18);
+    const starsHave = Number(dc.starsTracked || t.statsTotalArchive || 20000);
+    const starsEst = Number(dc.estimatedFieldStars || 3600000);
+
+    // Keep the available-on-disk zone visibly proportional (clamped 16%..75% so missing data ALWAYS dominates clearly!)
+    const availZoneWidthPct = Math.max(16, Math.min(75, Math.round((detHave / detTot) * 60 + basePct * 0.4 + 10)));
+    if (covAvailZoneEl) covAvailZoneEl.style.width = `${availZoneWidthPct}%`;
+    if (covMissingLabelEl) {
+      covMissingLabelEl.textContent = `Missing Roman data · ${dc.missingSummary || `Need ${Math.round((targetHr - baseHr) / 24)}d more cadence & ${detTot - detHave} WFI chips`}`;
+    }
+    if (covChipTimeEl) covChipTimeEl.textContent = `Baseline: ${baseHr.toFixed(1)}h / 72d (${basePct.toFixed(2)}%)`;
+    if (covChipDetEl) covChipDetEl.textContent = `Detectors: ${detHave} / ${detTot} WFI chips`;
+    if (covChipStarsEl) covChipStarsEl.textContent = `Stars: ${starsHave.toLocaleString()} / ~${(starsEst / 1e6).toFixed(1)}M`;
+
     let pct = 0;
     if (t.mode === 'downloading') {
-      // Exposure staging maps cleanly to 0% -> 18% of the single unified progress bar
       pct = Math.round((t.dlProgress / 100) * 18);
       const stepIdx = Math.min(
         Math.max(1, t.timeSteps.length),
@@ -427,20 +465,17 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       );
       const stepHr = t.timeSteps[stepIdx - 1]?.hours ?? 0;
       singleBarStatusEl.textContent = `Loading Roman F146 time step ${stepIdx} / ${t.timeSteps.length || 16} (T + ${stepHr.toFixed(2)}h)`;
-      singleBarSubEl.textContent = 'Staging aligned frames from the separate RCI1 image database';
     } else if (t.scanComplete) {
       pct = 100;
-      singleBarStatusEl.textContent = `Scan complete · ${t.statsTotalArchive.toLocaleString()} Roman stars vetted`;
-      singleBarSubEl.textContent = `${t.statsPlanetCandidates} planet ${t.statsPlanetCandidates === 1 ? 'candidate' : 'candidates'} · ${t.statsVariations} variations highlighted on sky · ${t.statsConfirmedWins} confirmed planets`;
+      singleBarStatusEl.textContent = `Available archive scanned (${starsHave.toLocaleString()} stars · ${baseHr.toFixed(1)}h) — awaiting more Roman data`;
     } else {
       const scanFrac = t.scanIdx / Math.max(1, t.scanQueue.length);
       pct = Math.min(99, Math.round(18 + scanFrac * 82));
       const curName = t.currentTarget ? `Checking ${t.currentTarget.friendlyName}` : 'Scanning sky patch';
-      singleBarStatusEl.textContent = `${curName} · ${t.statsVariations} variations · ${t.statsPlanetCandidates} planet ${t.statsPlanetCandidates === 1 ? 'candidate' : 'candidates'}`;
-      singleBarSubEl.textContent = 'Variations highlight directly in the sky · Planet candidates pause to open looping timeline & plots';
+      singleBarStatusEl.textContent = `${curName} · ${t.statsVariations} variations · ${t.statsPlanetCandidates} possible new ${t.statsPlanetCandidates === 1 ? 'planet' : 'planets'}`;
     }
 
-    singleBarPctEl.textContent = `${pct}%`;
+    singleBarPctEl.textContent = `${pct}% of available slice (${basePct.toFixed(2)}% of 72d season)`;
     singleBarFillEl.style.width = `${pct}%`;
   }
 
@@ -468,9 +503,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   function updateSkyScan(now, dt) {
     if (t.mode !== 'scanning' || t.scanPaused || t.detailOpen || t.scanComplete) return;
 
-    // If locked onto a planet candidate, hold cleanly for ~850ms on the sky image, then open Detailed View!
+    // If locked onto a planet candidate, show refined sparkling burst + "Possible new planet detected" callout for 1.35s, then open Detailed View!
     if (t.lockOnCandidate) {
-      if (now - t.lockOnCandidate.bornAt >= 850 / t.scanSpeed) {
+      if (now - t.lockOnCandidate.bornAt >= 1350 / t.scanSpeed) {
         const cand = t.lockOnCandidate.item;
         t.lockOnCandidate = null;
         openCandidateDetailView(cand);
@@ -499,17 +534,27 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.currentTarget = item;
 
     if (item.streamRole === 'planetCandidate') {
-      // Planet candidate (or confirmed planet win)! Highlight on sky AND lock-on -> open Detailed View!
+      // Planet candidate (or confirmed planet win)! Sparkle burst on sky + callout -> open Detailed View!
       t.statsPlanetCandidates += 1;
       if (item.detectionTier === 'confirmed_planet') t.statsConfirmedWins += 1;
       t.planetCandidates.unshift(item);
       t.skyMarkers.push({ item, kind: item.detectionTier === 'confirmed_planet' ? 'confirmed' : 'planetCandidate', bornAt: now });
-      t.lockOnCandidate = { item, bornAt: now };
+
+      // Generate 18 deterministic starlight sparkle particles radiating from this star!
+      const sparks = Array.from({ length: 18 }, (_, i) => ({
+        angle: (i / 18) * Math.PI * 2 + (i % 3) * 0.14,
+        speed: 22 + ((i * 19) % 34),
+        size: i % 3 === 0 ? 4.2 : 2.4,
+        twinkleOffset: i * 0.7,
+      }));
+      t.lockOnCandidate = { item, bornAt: now, sparks };
 
       skyHudTextEl.textContent = item.detectionTier === 'confirmed_planet'
-        ? `★ Confirmed planet re-detected: ${item.friendlyName} — opening plots…`
-        : `✦ Planet candidate flagged: ${item.friendlyName} — opening timeline & plots…`;
-      scanLiveLabel.textContent = `Candidate · ${item.friendlyName}`;
+        ? `★ Confirmed planet re-detected: ${item.friendlyName}!`
+        : `✦ Possible new planet detected: ${item.friendlyName} (unconfirmed)`;
+      scanLiveLabel.textContent = item.detectionTier === 'confirmed_planet'
+        ? `★ Win · ${item.friendlyName}`
+        : `✦ Possible new planet`;
       updateSingleProgressBar();
       updateIntuitionStrip();
       renderPanel();
@@ -666,25 +711,98 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       }
     }
 
-    // Active lock-on crosshair when pausing on a planet candidate before opening Detailed View
+    // Sparkling "Possible new planet detected" burst + lock-on effect right on the star!
     if (t.lockOnCandidate) {
-      const px = t.lockOnCandidate.item.xNorm * w;
-      const py = t.lockOnCandidate.item.yNorm * h;
-      const k = clamp01((now - t.lockOnCandidate.bornAt) / 850);
-      const r = 34 - k * 16;
-      ctx.strokeStyle = '#FFF0D6';
-      ctx.lineWidth = 1.6;
+      const item = t.lockOnCandidate.item;
+      const isWin = item.detectionTier === 'confirmed_planet';
+      const px = item.xNorm * w;
+      const py = item.yNorm * h;
+      const k = clamp01((now - t.lockOnCandidate.bornAt) / (1350 / t.scanSpeed));
+      const mainCol = isWin ? '#7CE2B2' : '#F4D9AC';
+
+      // Soft radiant starburst aura
+      const auraR = 24 + Math.sin(k * Math.PI) * 34;
+      const aura = ctx.createRadialGradient(px, py, 1, px, py, auraR);
+      aura.addColorStop(0, isWin ? 'rgba(124, 226, 178, 0.55)' : 'rgba(255, 240, 214, 0.58)');
+      aura.addColorStop(0.5, isWin ? 'rgba(124, 226, 178, 0.16)' : 'rgba(244, 217, 172, 0.18)');
+      aura.addColorStop(1, 'rgba(7, 9, 13, 0)');
+      ctx.fillStyle = aura;
       ctx.beginPath();
-      ctx.arc(px, py, r, 0, Math.PI * 2);
-      ctx.stroke();
-      // 4 crisp corner ticks
-      const tick = 7;
+      ctx.arc(px, py, auraR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Delicate 4-point starlight diffraction spike at the star center
+      const spikeLen = 14 + Math.sin(k * Math.PI) * 20;
+      ctx.strokeStyle = 'rgba(255, 248, 232, 0.85)';
+      ctx.lineWidth = 1.25;
       ctx.beginPath();
-      ctx.moveTo(px - r - tick, py); ctx.lineTo(px - r + 2, py);
-      ctx.moveTo(px + r - 2, py); ctx.lineTo(px + r + tick, py);
-      ctx.moveTo(px, py - r - tick); ctx.lineTo(px, py - r + 2);
-      ctx.moveTo(px, py + r - 2); ctx.lineTo(px, py + r + tick);
+      ctx.moveTo(px - spikeLen, py); ctx.lineTo(px + spikeLen, py);
+      ctx.moveTo(px, py - spikeLen); ctx.lineTo(px, py + spikeLen);
       ctx.stroke();
+
+      // Radiating twinkling 4-point starlight sparkles!
+      for (const sp of (t.lockOnCandidate.sparks || [])) {
+        const dist = 6 + k * sp.speed;
+        const sx = px + Math.cos(sp.angle) * dist;
+        const sy = py + Math.sin(sp.angle) * dist;
+        const twinkle = 0.5 + 0.5 * Math.sin(now * 0.02 + sp.twinkleOffset);
+        const alpha = (1 - k * 0.85) * (0.45 + 0.55 * twinkle);
+        const sr = sp.size * (0.7 + 0.5 * twinkle);
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.fillStyle = isWin
+          ? `rgba(195, 255, 226, ${alpha.toFixed(3)})`
+          : `rgba(255, 244, 218, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(0, -sr);
+        ctx.lineTo(sr * 0.32, -sr * 0.32);
+        ctx.lineTo(sr, 0);
+        ctx.lineTo(sr * 0.32, sr * 0.32);
+        ctx.lineTo(0, sr);
+        ctx.lineTo(-sr * 0.32, sr * 0.32);
+        ctx.lineTo(-sr, 0);
+        ctx.lineTo(-sr * 0.32, -sr * 0.32);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Expanding delicate lock ring
+      const ringR = 30 - k * 14;
+      ctx.strokeStyle = mainCol;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(px, py, Math.max(12, ringR), 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Luminous floating callout pill right beside the star
+      const titleTxt = isWin
+        ? `★ Confirmed planet re-detected!`
+        : `✦ Possible new planet detected`;
+      const subTxt = `${item.friendlyName} · Opening timeline & plots…`;
+      ctx.font = '650 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      const w1 = ctx.measureText(titleTxt).width;
+      ctx.font = '450 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      const w2 = ctx.measureText(subTxt).width;
+      const boxW = Math.max(w1, w2) + 26;
+      const boxH = 42;
+      const bx = Math.min(w - boxW - 14, Math.max(14, px + 22));
+      const by = Math.min(h - boxH - 54, Math.max(14, py - boxH * 0.5));
+
+      ctx.fillStyle = 'rgba(11, 14, 21, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, boxW, boxH, 14);
+      ctx.fill();
+      ctx.strokeStyle = isWin ? 'rgba(124, 226, 178, 0.72)' : 'rgba(244, 217, 172, 0.78)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.font = '650 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      ctx.fillStyle = mainCol;
+      ctx.fillText(titleTxt, bx + 13, by + 18);
+      ctx.font = '450 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      ctx.fillStyle = 'rgba(235, 235, 245, 0.78)';
+      ctx.fillText(subTxt, bx + 13, by + 33);
     }
   }
 
@@ -1150,12 +1268,40 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         : `✦ Live Roman F146 scan (${t.statsTotalArchive.toLocaleString()} stars)`;
     panelBodyEl.appendChild(pill);
 
+    // Previously Discovered Planets Countdown Card (real NASA Exoplanet Archive count!)
+    const prevCount = Number(t.previouslyDiscovered?.count || 0);
+    const remainingToRedetect = Math.max(0, prevCount - t.statsConfirmedWins);
+    const countdownCard = document.createElement('div');
+    countdownCard.className = 'countdown-card';
+    countdownCard.innerHTML = `
+      <div class="countdown-head">
+        <span>Exoplanet Discovery Countdown</span>
+        <span>${t.previouslyDiscovered?.checked ? 'NASA Archive' : 'Offline'}</span>
+      </div>
+      <div class="countdown-row">
+        <div class="countdown-cell">
+          <span class="countdown-num">${remainingToRedetect} / ${prevCount}</span>
+          <span class="countdown-lbl">Known left to re-detect</span>
+        </div>
+        <div class="countdown-cell highlight">
+          <span class="countdown-num">${t.statsPlanetCandidates}</span>
+          <span class="countdown-lbl">Possible new planets</span>
+        </div>
+      </div>
+      <div class="countdown-note">${
+        prevCount > 0
+          ? `${prevCount} confirmed exoplanet${prevCount === 1 ? '' : 's'} previously cataloged in this sky patch (${escapeHtml((t.previouslyDiscovered.names || []).slice(0, 2).join(', '))}).`
+          : `0 previously confirmed exoplanets inside this Roman WFI footprint — any confirmed detection here would be a new discovery.`
+      }</div>
+    `;
+    panelBodyEl.appendChild(countdownCard);
+
     const statsGrid = document.createElement('div');
     statsGrid.className = 'research-stats-grid';
     statsGrid.innerHTML = `
       <div class="research-stat-box accent">
         <span class="research-stat-val">${t.statsPlanetCandidates}</span>
-        <span class="research-stat-lbl">Planet cand.</span>
+        <span class="research-stat-lbl">Possible new</span>
       </div>
       <div class="research-stat-box win">
         <span class="research-stat-val">${t.statsVariations}</span>
@@ -1163,7 +1309,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       </div>
       <div class="research-stat-box ${t.statsConfirmedWins > 0 ? 'win' : ''}">
         <span class="research-stat-val">${t.statsConfirmedWins}</span>
-        <span class="research-stat-lbl">Confirmed</span>
+        <span class="research-stat-lbl">Confirmed wins</span>
       </div>
     `;
     panelBodyEl.appendChild(statsGrid);

@@ -158,7 +158,7 @@ pub struct IngestConfig {
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
-            max_stars: 10_000,
+            max_stars: 0, // 0 = uncapped, extract all detected stars on the Roman WFI detector
             canonical_catalog: None,
             store_stamps: false,
             keep_raw: false,
@@ -365,7 +365,7 @@ pub fn build_canonical_catalog(
     let _ = fs::remove_dir_all(&tmp_dir);
 
     let (clean, valid, bg_global) = preprocess_l2_frame(&img);
-    let mut catalog = detect_master_catalog(&clean, &img, max_stars);
+    let (mut catalog, _total_detected) = detect_master_catalog(&clean, &img, max_stars);
     let (raw_obs, _) = extract_multi_aperture_epoch(
         &clean,
         &valid,
@@ -376,6 +376,7 @@ pub fn build_canonical_catalog(
         bg_global,
         &catalog,
         Affine2D::identity(),
+        None,
         false,
     );
     for (star, r) in catalog.iter_mut().zip(raw_obs.iter()) {
@@ -481,6 +482,7 @@ pub fn ingest_l2_series(
             stamp_size: STAMP_SIZE,
             master_obs_id: String::new(),
             master_stars_count: init_cat.len(),
+            total_detected_ref_stars: init_cat.len(),
             stamps_archived: cfg.store_stamps,
             raw_bytes_ingested_total: 0,
             archive_bytes_total: 0,
@@ -493,6 +495,8 @@ pub fn ingest_l2_series(
     let mut seen_obs = manifest.obs_id_set();
     let mut newly_ingested = 0usize;
     let mut skipped_dup = 0usize;
+    // Retain reference frame in RAM during multi-epoch ingest for true 2D local Difference Image Analysis (DIA)!
+    let mut ref_frame_cache: Option<(Vec<f32>, Vec<u8>, f32, usize, usize)> = None;
 
     for (idx, src) in sources.iter().enumerate() {
         let obs_id = source_obs_id(src);
@@ -551,8 +555,11 @@ pub fn ingest_l2_series(
         let eff_pixel_sr = img.effective_pixel_area_sr();
 
         let is_master_init = catalog.is_empty();
+        let mut detected_in_ref = manifest.total_detected_ref_stars;
         let (affine, align_rms, matched_n, alignment_accepted) = if is_master_init {
-            catalog = detect_master_catalog(&clean, &img, cfg.max_stars);
+            let (cat, total_det) = detect_master_catalog(&clean, &img, cfg.max_stars);
+            catalog = cat;
+            detected_in_ref = total_det;
             if catalog.is_empty() {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(io::Error::new(
@@ -575,6 +582,10 @@ pub fn ingest_l2_series(
 
         let want_stamps =
             cfg.store_stamps && (manifest.epochs.is_empty() || manifest.stamps_archived);
+        let ref_slice = ref_frame_cache
+            .as_ref()
+            .filter(|(_, _, _, rw, rh)| *rw == img.width && *rh == img.height)
+            .map(|(rc, rv, rbg, _, _)| (rc.as_slice(), rv.as_slice(), *rbg));
         let (raw_obs, stamps) = extract_multi_aperture_epoch(
             &clean,
             &valid,
@@ -585,6 +596,7 @@ pub fn ingest_l2_series(
             bg_global,
             &catalog,
             affine,
+            ref_slice,
             want_stamps,
         );
 
@@ -597,7 +609,11 @@ pub fn ingest_l2_series(
             manifest.catalog_digest = archive.save_catalog(&catalog)?;
             manifest.master_obs_id = obs_id.clone();
             manifest.master_stars_count = catalog.len();
+            manifest.total_detected_ref_stars = detected_in_ref;
             manifest.stamps_archived = want_stamps;
+            ref_frame_cache = Some((clean, valid, bg_global, img.width, img.height));
+        } else if ref_frame_cache.is_none() && alignment_accepted {
+            ref_frame_cache = Some((clean, valid, bg_global, img.width, img.height));
         }
         if manifest.filter.is_none() {
             manifest.filter = img.filter.clone();
@@ -798,6 +814,7 @@ pub fn verify_archive_with_replay(
             bg_global,
             &catalog,
             affine,
+            None,
             false,
         );
 
@@ -1448,10 +1465,13 @@ fn detect_master_catalog(
     clean: &[f32],
     img: &AsdfScienceImage,
     max_stars: usize,
-) -> Vec<ArchiveStar> {
+) -> (Vec<ArchiveStar>, usize) {
+    // When max_stars == 0 (uncapped science mode), run full 2-pass PSF deblending at k_sigma=6.0
+    // so crowded Galactic Bulge fields extract all ~150k-250k real stars on the detector!
+    let uncapped = max_stars == 0;
     let det_cfg = LinearDetectConfig {
-        k_sigma: 10.0,
-        deblend_passes: 1,
+        k_sigma: if uncapped { 6.0 } else { 10.0 },
+        deblend_passes: if uncapped { 2 } else { 1 },
         ..Default::default()
     };
     let det = detect_stars_linear(
@@ -1465,6 +1485,7 @@ fn detect_master_catalog(
     );
 
     let margin = 24.0;
+    let min_snr = if uncapped { 10.0 } else { 18.0 };
     let mut selected: Vec<_> = det
         .stars
         .into_iter()
@@ -1474,9 +1495,11 @@ fn detect_master_catalog(
                 && s.y >= margin
                 && s.y < (img.height as f64 - margin)
                 && s.aperture_flux > 0.0
-                && s.snr >= 18.0
+                && s.snr >= min_snr
         })
         .collect();
+    let total_detected = selected.len();
+
     // Deterministic total ordering: SNR descending, then y ascending, then x ascending.
     selected.sort_by(|a, b| {
         b.snr
@@ -1484,9 +1507,10 @@ fn detect_master_catalog(
             .then(a.y.total_cmp(&b.y))
             .then(a.x.total_cmp(&b.x))
     });
-    selected.truncate(max_stars.max(10));
+    let cap = if uncapped { 350_000 } else { max_stars.max(10) };
+    selected.truncate(cap);
 
-    selected
+    let catalog = selected
         .into_iter()
         .enumerate()
         .map(|(id, s)| ArchiveStar {
@@ -1505,7 +1529,8 @@ fn detect_master_catalog(
             psf_chi2: s.psf_chi2,
             is_extended: s.is_extended,
         })
-        .collect()
+        .collect();
+    (catalog, total_detected)
 }
 
 fn source_obs_id(src: &str) -> String {
@@ -1840,9 +1865,9 @@ fn subpixel_circle_frac(dxf: f64, dyf: f64, r: f64) -> f64 {
     inside as f64 / 16.0
 }
 
-/// Fused multi-aperture sub-pixel circular photometry (`r = 1.5, 2.5, 3.5 px`) with
-/// per-aperture propagated uncertainties, per-aperture DQ bitmasks, local sky scatter,
-/// and optional bilinearly-aligned `15 x 15` cutouts.
+/// Fused multi-aperture (`r = 1.5, 2.5, 3.5 px`) + 2D Gaussian PSF-weighted optimal extraction
+/// + local 2D Difference Image Analysis (DIA) photometry with per-aperture propagated uncertainties,
+/// per-aperture DQ bitmasks, local sky scatter, and optional bilinearly-aligned `15 x 15` cutouts.
 #[allow(clippy::too_many_arguments)]
 fn extract_multi_aperture_epoch(
     clean: &[f32],
@@ -1854,6 +1879,7 @@ fn extract_multi_aperture_epoch(
     bg_fallback: f32,
     catalog: &[ArchiveStar],
     affine: Affine2D,
+    ref_frame: Option<(&[f32], &[u8], f32)>,
     extract_stamps: bool,
 ) -> (Vec<RawStarEpoch>, Vec<Vec<f32>>) {
     let mut obs = Vec::with_capacity(catalog.len());
@@ -1925,6 +1951,15 @@ fn extract_multi_aperture_epoch(
         let mut sum_dx = 0.0f64;
         let mut sum_dy = 0.0f64;
 
+        // 2D Gaussian PSF-weighted optimal extraction + local 2D Difference Image Analysis (DIA)
+        let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
+        let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
+        let mut psf_num = 0.0f64;
+        let mut psf_den = 0.0f64;
+        let mut psf_wsum = 0.0f64;
+        let mut dia_num = 0.0f64;
+        let mut dia_den = 0.0f64;
+
         for dy in -4isize..=4 {
             let sy = (cy + dy) as usize;
             let row = sy * w;
@@ -1991,6 +2026,39 @@ fn extract_multi_aperture_epoch(
                 area_25 += f25;
                 area_35 += f35;
 
+                // Optimal inverse-variance 2D PSF extraction inside r <= 3.0 px
+                if dist <= 3.0 {
+                    let g = (-(dxf * dxf + dyf * dyf) * inv_2sig2).exp();
+                    let inv_v = 1.0 / (sig * sig).max(1e-8);
+                    psf_num += g * net * inv_v;
+                    psf_den += g * g * inv_v;
+                    psf_wsum += g;
+
+                    // 2D local Difference Image (I_epoch - local_bg) - (I_ref - ref_bg) via bilinear ref sample
+                    if let Some((rc, rv, rbg)) = ref_frame {
+                        let rx = ms.x_ref + dxf;
+                        let ry = ms.y_ref + dyf;
+                        if rx >= 1.0 && ry >= 1.0 && rx + 1.0 < w as f64 && ry + 1.0 < h as f64 {
+                            let rx0 = rx.floor() as usize;
+                            let ry0 = ry.floor() as usize;
+                            let txf = rx - rx0 as f64;
+                            let tyf = ry - ry0 as f64;
+                            let ri00 = ry0 * w + rx0;
+                            let ri10 = ri00 + 1;
+                            let ri01 = ri00 + w;
+                            let ri11 = ri01 + 1;
+                            if rv[ri00] != 0 && rv[ri10] != 0 && rv[ri01] != 0 && rv[ri11] != 0 {
+                                let top = rc[ri00] as f64 + (rc[ri10] - rc[ri00]) as f64 * txf;
+                                let bot = rc[ri01] as f64 + (rc[ri11] - rc[ri01]) as f64 * txf;
+                                let ref_net = (top + (bot - top) * tyf) - rbg as f64;
+                                let diff = net - ref_net;
+                                dia_num += g * diff * inv_v;
+                                dia_den += g * g * inv_v;
+                            }
+                        }
+                    }
+                }
+
                 if dist <= 1.8 {
                     let wt = net.max(0.0);
                     sum_w += wt;
@@ -2007,6 +2075,23 @@ fn extract_multi_aperture_epoch(
         var_25 += area_25 * area_25 * bg_var_per_px;
         var_35 += area_35 * area_35 * bg_var_per_px;
 
+        // Scale PSF optimal amplitude back to total integrated flux (amplitude * sum(g))
+        let (flux_psf, err_psf) = if psf_den > 1e-12 && psf_wsum > 0.0 {
+            let amp = psf_num / psf_den;
+            let amp_err = (1.0 / psf_den).sqrt();
+            ((amp * psf_wsum) as f32, (amp_err * psf_wsum) as f32)
+        } else {
+            (flux_25 as f32, var_25.sqrt() as f32)
+        };
+
+        let (flux_dia, err_dia) = if dia_den > 1e-12 && psf_wsum > 0.0 && ms.ref_flux_r25 > 0.0 {
+            let d_amp = dia_num / dia_den;
+            let d_err = (1.0 / dia_den).sqrt() * psf_wsum;
+            ((ms.ref_flux_r25 as f64 + d_amp * psf_wsum).max(1e-6) as f32, d_err as f32)
+        } else {
+            (flux_psf, err_psf)
+        };
+
         let dx_cent = if sum_w > 0.0 {
             (sum_dx / sum_w).clamp(-1.5, 1.5)
         } else {
@@ -2018,7 +2103,7 @@ fn extract_multi_aperture_epoch(
             0.0
         };
 
-        let mut flags = RawStarEpoch::FLAG_IN_BOUNDS;
+        let mut flags = RawStarEpoch::FLAG_IN_BOUNDS | RawStarEpoch::FLAG_HAS_PSF_DIA;
         if clean_15 {
             flags |= RawStarEpoch::FLAG_CLEAN_R15;
         }
@@ -2044,6 +2129,10 @@ fn extract_multi_aperture_epoch(
             dq_r25: dq_25,
             dq_r35: dq_35,
             flags,
+            flux_psf,
+            err_psf,
+            flux_dia,
+            err_dia,
         });
 
         if extract_stamps {

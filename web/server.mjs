@@ -62,7 +62,53 @@ const FAMOUS_STARS_PATH = path.join(DATA_DIR, 'famous_stars_100.json');
 const KNOWN_EXOPLANETS_PATH = path.join(DATA_DIR, 'known_exoplanets.json');
 const ROMAN_IMAGE_DB_DIR = path.join(REPO_ROOT, 'out', 'v3_sectors', 'roman_images');
 const STSCI_L17_BASE = 'https://stsci-opo.org/STScI-01M8S7KHFSSGZG3Y26GBBRKDS8/manifest_files/17';
+const NASA_EXO_TAP_URL = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync';
 const cutoutCache = new Map();
+const nasaFieldExoCache = new Map();
+
+function fetchJsonText(url, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { timeout: timeoutMs }, (up) => {
+      if (up.statusCode !== 200) {
+        up.resume();
+        reject(new Error(`HTTP ${up.statusCode}`));
+        return;
+      }
+      let data = '';
+      up.on('data', (chunk) => { data += chunk; });
+      up.on('end', () => resolve(data));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+  });
+}
+
+async function queryNasaExoplanetsInField(cacheKey, raCenter, decCenter, halfDeg = 0.25) {
+  if (nasaFieldExoCache.has(cacheKey)) return nasaFieldExoCache.get(cacheKey);
+  if (!Number.isFinite(raCenter) || !Number.isFinite(decCenter)) {
+    return { count: 0, names: [], source: 'NASA Exoplanet Archive', checked: false };
+  }
+  const cosD = Math.max(0.1, Math.abs(Math.cos((decCenter * Math.PI) / 180)));
+  const dra = halfDeg / cosD;
+  const adql = `SELECT pl_name, hostname, ra, dec, discoverymethod, disc_year FROM pscomppars WHERE ra BETWEEN ${(raCenter - dra).toFixed(5)} AND ${(raCenter + dra).toFixed(5)} AND dec BETWEEN ${(decCenter - halfDeg).toFixed(5)} AND ${(decCenter + halfDeg).toFixed(5)}`;
+  const url = `${NASA_EXO_TAP_URL}?format=json&query=${encodeURIComponent(adql)}`;
+  try {
+    const text = await fetchJsonText(url, 6000);
+    const rows = JSON.parse(text);
+    const list = Array.isArray(rows) ? rows : [];
+    const result = {
+      count: list.length,
+      names: list.slice(0, 12).map((r) => r.pl_name).filter(Boolean),
+      source: 'NASA Exoplanet Archive (pscomppars)',
+      checked: true,
+      radiusDeg: halfDeg,
+    };
+    nasaFieldExoCache.set(cacheKey, result);
+    return result;
+  } catch {
+    return { count: 0, names: [], source: 'NASA Exoplanet Archive (offline)', checked: false, radiusDeg: halfDeg };
+  }
+}
 
 // Friendly Planet Hunter region catalog backed by real Roman L2 archives
 const PLANET_REGIONS = [
@@ -638,12 +684,12 @@ async function handlePlanetScanSse(req, res, regionId) {
       status: `Comparing pictures across ${archiveStars.toLocaleString()} stars...`,
     });
 
-    // Run real native Rust `reanalyze` offline on the Roman archive!
+    // Run real native Rust `reanalyze --aperture psf` offline on the Roman archive!
     if (RUST_BIN) {
       await new Promise((resolve) => {
         activeChild = spawn(
           RUST_BIN,
-          ['reanalyze', '--archive', archiveDir],
+          ['reanalyze', '--archive', archiveDir, '--aperture', 'psf'],
           { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
         );
         activeChild.on('close', () => {
@@ -840,7 +886,8 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/planets/star-stream') {
     // Returns a 100% real interleaved star-by-star research queue combining real quiet
-    // Roman comparison stars, real vetted signals, and real rejected impostors from disk.
+    // Roman comparison stars, real vetted signals, real data-completeness metrics,
+    // and live NASA Exoplanet Archive count of previously discovered planets in this field!
     const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
     const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
     const analyzed = loadRegionCandidates(region);
@@ -849,10 +896,24 @@ const server = http.createServer((req, res) => {
     const seenQuiet = new Set();
     const rejectedImpostors = [];
     const timeSteps = [];
+    const detectorsSeen = new Set();
+    let raSum = 0;
+    let decSum = 0;
+    let coordCount = 0;
+    let totalDetectedRef = 0;
 
     for (const dir of region.archives) {
       const archiveName = path.basename(dir);
       const manifest = safeReadJson(path.join(dir, 'manifest.json'));
+      if (manifest) {
+        if (manifest.detector) detectorsSeen.add(String(manifest.detector).toUpperCase());
+        if (Number.isFinite(manifest.raV1) && Number.isFinite(manifest.decV1)) {
+          raSum += Number(manifest.raV1);
+          decSum += Number(manifest.decV1);
+          coordCount += 1;
+        }
+        totalDetectedRef += Number(manifest.totalDetectedRefStars || 0);
+      }
       if (timeSteps.length === 0 && manifest && Array.isArray(manifest.epochs)) {
         manifest.epochs.forEach((ep, idx) => {
           timeSteps.push({
@@ -948,17 +1009,49 @@ const server = http.createServer((req, res) => {
       if (ri < rejectedImpostors.length && (vi % 4 === 0)) queue.push(rejectedImpostors[ri++]);
     }
 
-    sendJson(res, 200, {
-      regionId: analyzed.regionId,
-      regionName: analyzed.regionName,
-      totalStarsChecked: analyzed.totalStarsChecked,
-      totalSignals: analyzed.totalSignals,
-      confirmedPlanetCount: analyzed.confirmedPlanetCount,
-      planetCandidateCount: analyzed.planetCandidateCount,
-      knownRedetectedCount: analyzed.knownRedetectedCount,
-      candidateCount: analyzed.candidateCount,
-      timeSteps,
-      queue,
+    const baselineHours = timeSteps.length ? timeSteps[timeSteps.length - 1].hours : 0;
+    const targetSeasonHours = 72 * 24; // 72-day Roman GBTDS season = 1,728 hours
+    const detectorsAnalyzed = Math.max(1, detectorsSeen.size || region.archives.length);
+    const detectorsTotal = 18;
+    const estimatedFieldStars = detectorsTotal * 200_000; // ~200k detectable stars per Roman WFI detector
+    const baselinePct = Math.round((baselineHours / targetSeasonHours) * 10000) / 100;
+    const detectorPct = Math.round((detectorsAnalyzed / detectorsTotal) * 1000) / 10;
+    const starsPct = Math.round((analyzed.totalStarsChecked / estimatedFieldStars) * 10000) / 100;
+    const missingDays = Math.max(0, Math.round((targetSeasonHours - baselineHours) / 24 * 10) / 10);
+    const missingDetectors = Math.max(0, detectorsTotal - detectorsAnalyzed);
+
+    const raCenter = coordCount > 0 ? raSum / coordCount : (region.id === 'lmc' ? 80.5 : 268.5);
+    const decCenter = coordCount > 0 ? decSum / coordCount : (region.id === 'lmc' ? -69.5 : -28.7);
+
+    queryNasaExoplanetsInField(`field:${region.id}`, raCenter, decCenter, 0.35).then((prevExo) => {
+      sendJson(res, 200, {
+        regionId: analyzed.regionId,
+        regionName: analyzed.regionName,
+        totalStarsChecked: analyzed.totalStarsChecked,
+        totalSignals: analyzed.totalSignals,
+        confirmedPlanetCount: analyzed.confirmedPlanetCount,
+        planetCandidateCount: analyzed.planetCandidateCount,
+        knownRedetectedCount: analyzed.knownRedetectedCount,
+        candidateCount: analyzed.candidateCount,
+        previouslyDiscoveredPlanets: prevExo,
+        dataCompleteness: {
+          baselineHours,
+          targetSeasonHours,
+          baselinePct,
+          missingDays,
+          detectorsAnalyzed,
+          detectorsTotal,
+          detectorPct,
+          missingDetectors,
+          starsTracked: analyzed.totalStarsChecked,
+          totalDetectedRef: totalDetectedRef || null,
+          estimatedFieldStars,
+          starsPct,
+          missingSummary: `Missing ${missingDays}d of 72d season cadence & ${missingDetectors} of 18 WFI detectors`,
+        },
+        timeSteps,
+        queue,
+      });
     });
     return;
   }

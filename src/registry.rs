@@ -10,8 +10,9 @@ use std::time::Duration;
 
 const ESA_GAIA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
 const VIZIER_TSV_URL: &str = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv";
+const NASA_EXOPLANET_TAP_URL: &str = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync";
 
-/// Configuration for cross-matching Proof Packet candidates against Gaia DR3, 2MASS, and AAVSO VSX.
+/// Configuration for cross-matching Proof Packet candidates against Gaia DR3, 2MASS, AAVSO VSX, and NASA Exoplanet Archive.
 #[derive(Debug, Clone)]
 pub struct CrossmatchConfig {
     pub radius_arcsec: f64,
@@ -20,6 +21,8 @@ pub struct CrossmatchConfig {
     pub query_vsx: bool,
     /// Query 2MASS IR (`II/246/out`) automatically for optical dropouts (`gaia` missing or `sep > 0.5"`).
     pub query_2mass: bool,
+    /// Query NASA Exoplanet Archive (`pscomppars`) to flag independently re-detected confirmed exoplanets as wins.
+    pub query_nasa_exoplanets: bool,
 }
 
 impl Default for CrossmatchConfig {
@@ -30,8 +33,32 @@ impl Default for CrossmatchConfig {
             query_gaia: true,
             query_vsx: true,
             query_2mass: true,
+            query_nasa_exoplanets: true,
         }
     }
+}
+
+/// Closest confirmed exoplanet match from NASA Exoplanet Archive (`pscomppars`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedExoplanetMatch {
+    pub name: String,
+    pub host_name: String,
+    pub sep_arcsec: f64,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_days: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_earth: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_earth: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_pc: Option<f64>,
 }
 
 /// Closest Gaia DR3 catalog match within the search radius.
@@ -147,6 +174,8 @@ pub struct CandidateRegistryEntry {
     pub two_mass: Option<TwoMassMatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsx: Option<VsxMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_exoplanet: Option<ConfirmedExoplanetMatch>,
 }
 
 /// Complete shareable candidate registry bound to an archive snapshot digest.
@@ -163,8 +192,12 @@ pub struct CandidateRegistry {
     pub detector: Option<String>,
     pub search_radius_arcsec: f64,
     pub gaia_provider: String,
+    #[serde(default)]
+    pub nasa_exoplanet_checked: bool,
     pub total_checked: usize,
     pub gaia_matched: usize,
+    #[serde(default)]
+    pub confirmed_exoplanets: usize,
     pub known_variables: usize,
     pub novel_candidates: usize,
     pub catalog_errors: usize,
@@ -240,9 +273,30 @@ pub fn crossmatch_archive(
         }
     }
 
-    // 2. Match each candidate to its closest Gaia DR3 source and query AAVSO VSX.
+    // 1b. Batch-query NASA Exoplanet Archive (`pscomppars`) to flag any real pre-discovered exoplanet
+    //     that our Roman multi-epoch pipeline independently re-detected!
+    let mut exoplanet_pool: Vec<ConfirmedExoplanetMatch> = Vec::new();
+    let mut nasa_exoplanet_checked = false;
+    let exo_radius = cfg.radius_arcsec.max(3.0);
+    if cfg.query_nasa_exoplanets {
+        let mut all_ok = true;
+        for chunk in coords.chunks(15) {
+            match query_nasa_exoplanets_batch(chunk, exo_radius) {
+                Ok(mut rows) => exoplanet_pool.append(&mut rows),
+                Err(e) => {
+                    eprintln!("Warning: NASA Exoplanet Archive TAP query failed ({e})");
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        nasa_exoplanet_checked = all_ok;
+    }
+
+    // 2. Match each candidate to its closest Gaia DR3 source, NASA Exoplanet Archive, and AAVSO VSX.
     let mut entries = Vec::with_capacity(targets.len());
     let mut gaia_matched = 0usize;
+    let mut confirmed_exoplanets = 0usize;
     let mut known_variables = 0usize;
     let mut novel_candidates = 0usize;
     let mut catalog_errors = 0usize;
@@ -306,6 +360,15 @@ pub fn crossmatch_archive(
             (None, true)
         };
 
+        let exo_match = if cfg.query_nasa_exoplanets {
+            closest_exoplanet_match(&exoplanet_pool, ra, dec, exo_radius)
+        } else {
+            None
+        };
+        if exo_match.is_some() {
+            confirmed_exoplanets += 1;
+        }
+
         if !gaia_ok || !vsx_ok {
             catalog_errors += 1;
         }
@@ -315,10 +378,17 @@ pub fn crossmatch_archive(
         } else {
             classify_host_star(gaia_match.as_ref())
         };
-        let novelty_status = if !vsx_ok && vsx_match.is_none() {
+        let novelty_status = if exo_match.is_some() {
+            "CONFIRMED_EXOPLANET_REDETECTED".to_string()
+        } else if !vsx_ok && vsx_match.is_none() {
             "UNVERIFIED_CATALOG_ERROR".to_string()
         } else {
-            classify_novelty(&p.vetting_status, gaia_match.as_ref(), vsx_match.as_ref())
+            classify_novelty_with_exoplanet(
+                &p.vetting_status,
+                gaia_match.as_ref(),
+                vsx_match.as_ref(),
+                exo_match.as_ref(),
+            )
         };
         if novelty_status == "KNOWN_VARIABLE" {
             known_variables += 1;
@@ -356,11 +426,12 @@ pub fn crossmatch_archive(
             gaia_dr3: gaia_match,
             two_mass: two_mass_match,
             vsx: vsx_match,
+            confirmed_exoplanet: exo_match,
         });
     }
 
     let registry = CandidateRegistry {
-        schema_version: 1,
+        schema_version: 2,
         archive_dir: archive.root().display().to_string(),
         catalog_digest: manifest.catalog_digest,
         snapshot_digest: manifest.snapshot_digest,
@@ -368,8 +439,10 @@ pub fn crossmatch_archive(
         detector: manifest.detector,
         search_radius_arcsec: cfg.radius_arcsec,
         gaia_provider,
+        nasa_exoplanet_checked,
         total_checked: entries.len(),
         gaia_matched,
+        confirmed_exoplanets,
         known_variables,
         novel_candidates,
         catalog_errors,
@@ -394,18 +467,19 @@ pub fn write_registry_csv(path: &Path, reg: &CandidateRegistry) -> io::Result<()
     let mut w = BufWriter::new(File::create(path)?);
     writeln!(
         w,
-        "star_id,candidate_id,j2000,ra_deg,dec_deg,gal_l_deg,gal_b_deg,dist_pc,helio_x_pc,helio_y_pc,helio_z_pc,classification,vetting,novelty,host_type,ab_mag,amp_mag,eta,shift_px,bls_depth_pct,bls_snr,gaia_dr3_id,gaia_sep_arcsec,gaia_g_mag,gaia_teff_k,gaia_logg,gaia_dist_pc,gaia_var,twomass_id,twomass_k_mag,vsx_name,vsx_type,vsx_period_d"
+        "star_id,candidate_id,j2000,ra_deg,dec_deg,gal_l_deg,gal_b_deg,dist_pc,helio_x_pc,helio_y_pc,helio_z_pc,classification,vetting,novelty,host_type,ab_mag,amp_mag,eta,shift_px,bls_depth_pct,bls_snr,gaia_dr3_id,gaia_sep_arcsec,gaia_g_mag,gaia_teff_k,gaia_logg,gaia_dist_pc,gaia_var,twomass_id,twomass_k_mag,vsx_name,vsx_type,vsx_period_d,confirmed_exoplanet,exoplanet_method,exoplanet_period_d,exoplanet_rade"
     )?;
     for e in &reg.entries {
         let g = e.gaia_dr3.as_ref();
         let tm = e.two_mass.as_ref();
         let v = e.vsx.as_ref();
+        let ex = e.confirmed_exoplanet.as_ref();
         let c3 = e.coords_3d.as_ref();
         let opt_f = |o: Option<f64>| o.map(|x| format!("{x:.4}")).unwrap_or_default();
         let xyz = c3.and_then(|c| c.heliocentric_xyz_pc);
         writeln!(
             w,
-            "{},\"{}\",\"{}\",{:.7},{:.7},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.2},{:.3},{},{},{},{},{},{},{},{},{},\"{}\",{},\"{}\",{},{}",
+            "{},\"{}\",\"{}\",{:.7},{:.7},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.2},{:.3},{},{},{},{},{},{},{},{},{},\"{}\",{},\"{}\",{},{},\"{}\",\"{}\",{},{}",
             e.star_id,
             e.candidate_id,
             e.j2000_coord,
@@ -439,6 +513,10 @@ pub fn write_registry_csv(path: &Path, reg: &CandidateRegistry) -> io::Result<()
             v.map(|x| x.name.as_str()).unwrap_or(""),
             v.map(|x| x.var_type.as_str()).unwrap_or(""),
             opt_f(v.and_then(|x| x.period_days)),
+            ex.map(|x| x.name.as_str()).unwrap_or(""),
+            ex.and_then(|x| x.discovery_method.as_deref()).unwrap_or(""),
+            opt_f(ex.and_then(|x| x.period_days)),
+            opt_f(ex.and_then(|x| x.radius_earth)),
         )?;
     }
     w.flush()
@@ -726,12 +804,24 @@ pub fn classify_host_star(gaia: Option<&GaiaMatch>) -> String {
     "faint_gaia_untyped".to_string()
 }
 
-/// Determines whether a candidate matches a previously cataloged variable star or is potentially novel.
+/// Determines whether a candidate matches a confirmed exoplanet, a previously cataloged variable, or is potentially novel.
 pub fn classify_novelty(
     vetting_status: &str,
     gaia: Option<&GaiaMatch>,
     vsx: Option<&VsxMatch>,
 ) -> String {
+    classify_novelty_with_exoplanet(vetting_status, gaia, vsx, None)
+}
+
+pub fn classify_novelty_with_exoplanet(
+    vetting_status: &str,
+    gaia: Option<&GaiaMatch>,
+    vsx: Option<&VsxMatch>,
+    exoplanet: Option<&ConfirmedExoplanetMatch>,
+) -> String {
+    if exoplanet.is_some_and(|e| e.sep_arcsec <= 3.0) {
+        return "CONFIRMED_EXOPLANET_REDETECTED".to_string();
+    }
     let vsx_hit = vsx.is_some_and(|v| v.sep_arcsec <= 1.5);
     let gaia_var = gaia.is_some_and(|g| {
         g.sep_arcsec <= 0.5
@@ -746,6 +836,130 @@ pub fn classify_novelty(
     } else {
         "NEEDS_FOLLOWUP".to_string()
     }
+}
+
+fn closest_exoplanet_match(
+    pool: &[ConfirmedExoplanetMatch],
+    ra: f64,
+    dec: f64,
+    max_arcsec: f64,
+) -> Option<ConfirmedExoplanetMatch> {
+    let mut best: Option<ConfirmedExoplanetMatch> = None;
+    for row in pool {
+        let sep = angular_sep_arcsec(ra, dec, row.ra_deg, row.dec_deg);
+        if sep <= max_arcsec && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
+            let mut m = row.clone();
+            m.sep_arcsec = (sep * 1000.0).round() / 1000.0;
+            best = Some(m);
+        }
+    }
+    best
+}
+
+/// Batch-queries the NASA Exoplanet Archive TAP (`pscomppars`) for any confirmed exoplanets
+/// within `radius_arcsec` of the supplied ICRS `(ra, dec)` coordinates.
+pub fn query_nasa_exoplanets_batch(
+    coords: &[(f64, f64)],
+    radius_arcsec: f64,
+) -> io::Result<Vec<ConfirmedExoplanetMatch>> {
+    if coords.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r_deg = radius_arcsec / 3600.0;
+    let conds: Vec<String> = coords
+        .iter()
+        .map(|&(ra, dec)| {
+            let cos_d = dec.to_radians().cos().abs().max(0.1);
+            let dra = r_deg / cos_d;
+            format!(
+                "(ra BETWEEN {:.7} AND {:.7} AND dec BETWEEN {:.7} AND {:.7})",
+                ra - dra,
+                ra + dra,
+                dec - r_deg,
+                dec + r_deg
+            )
+        })
+        .collect();
+    let adql = format!(
+        "SELECT pl_name, hostname, ra, dec, discoverymethod, disc_year, pl_orbper, pl_rade, pl_bmasse, sy_dist FROM pscomppars WHERE {}",
+        conds.join(" OR ")
+    );
+
+    let mut last_err = io::Error::other("NASA Exoplanet Archive TAP request failed");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(800 * attempt as u64));
+        }
+        let out = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "20",
+                "--data-urlencode",
+                "format=json",
+                "--data-urlencode",
+                &format!("query={adql}"),
+                NASA_EXOPLANET_TAP_URL,
+            ])
+            .output()?;
+        if out.status.success() {
+            return parse_nasa_exoplanet_json(&out.stdout);
+        }
+        last_err = io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Err(last_err)
+}
+
+/// Parses a JSON array response from NASA Exoplanet Archive `pscomppars` TAP sync.
+pub fn parse_nasa_exoplanet_json(bytes: &[u8]) -> io::Result<Vec<ConfirmedExoplanetMatch>> {
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("NASA TAP JSON: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(name) = row.get("pl_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ra_deg) = row.get("ra").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(dec_deg) = row.get("dec").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !ra_deg.is_finite() || !dec_deg.is_finite() {
+            continue;
+        }
+        let host_name = row
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or(name)
+            .to_string();
+        let opt_f = |k: &str| {
+            row.get(k)
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite())
+                .map(|x| (x * 10000.0).round() / 10000.0)
+        };
+        out.push(ConfirmedExoplanetMatch {
+            name: name.to_string(),
+            host_name,
+            sep_arcsec: 0.0,
+            ra_deg,
+            dec_deg,
+            discovery_method: row
+                .get("discoverymethod")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            discovery_year: row
+                .get("disc_year")
+                .and_then(|v| v.as_i64())
+                .map(|y| y as i32),
+            period_days: opt_f("pl_orbper"),
+            radius_earth: opt_f("pl_rade"),
+            mass_earth: opt_f("pl_bmasse"),
+            distance_pc: opt_f("sy_dist"),
+        });
+    }
+    Ok(out)
 }
 
 fn closest_gaia_match(pool: &[GaiaMatch], ra: f64, dec: f64, max_arcsec: f64) -> Option<GaiaMatch> {

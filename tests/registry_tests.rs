@@ -211,8 +211,10 @@ fn writes_valid_registry_csv() {
         detector: Some("WFI01".into()),
         search_radius_arcsec: 2.0,
         gaia_provider: "esa_gaia_tap".into(),
+        nasa_exoplanet_checked: true,
         total_checked: 1,
         gaia_matched: 1,
+        confirmed_exoplanets: 0,
         known_variables: 0,
         novel_candidates: 1,
         catalog_errors: 0,
@@ -249,6 +251,7 @@ fn writes_valid_registry_csv() {
             }),
             two_mass: None,
             vsx: None,
+            confirmed_exoplanet: None,
         }],
     };
 
@@ -332,4 +335,35 @@ fn parses_candidate_ids_and_2mass_and_computes_exact_galactic_3d_coords() {
     assert_eq!(tm.designation, "2MASS J17541796-2841124");
     assert_eq!(tm.k_mag, Some(13.654));
     assert_eq!(tm.sep_arcsec, 0.142);
+}
+
+
+#[test]
+fn nasa_exoplanet_archive_json_and_win_promotion() {
+    use roman_star_analyzer::registry::{
+        classify_novelty_with_exoplanet, parse_nasa_exoplanet_json,
+    };
+    let sample = br#"[
+        {
+            "pl_name": "OGLE-2016-BLG-1195L b",
+            "hostname": "OGLE-2016-BLG-1195L",
+            "ra": 268.8492,
+            "dec": -30.2064,
+            "discoverymethod": "Microlensing",
+            "disc_year": 2017,
+            "pl_orbper": null,
+            "pl_rade": 1.12,
+            "pl_bmasse": 1.43,
+            "sy_dist": 3910.0
+        }
+    ]"#;
+    let parsed = parse_nasa_exoplanet_json(sample).expect("parse NASA TAP JSON");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "OGLE-2016-BLG-1195L b");
+    assert_eq!(parsed[0].discovery_method.as_deref(), Some("Microlensing"));
+    assert_eq!(parsed[0].discovery_year, Some(2017));
+    assert_eq!(
+        classify_novelty_with_exoplanet("PASS", None, None, Some(&parsed[0])),
+        "CONFIRMED_EXOPLANET_REDETECTED"
+    );
 }

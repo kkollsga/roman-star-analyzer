@@ -50,6 +50,7 @@ fn rce2_and_rcs1_lz4_roundtrip_and_bounds_protection() {
             dq_r25: if i == 5 { 0x04 } else { 0 },
             dq_r35: if i == 5 { 0x04 } else { 0 },
             flags: clean_flags(),
+            ..Default::default()
         })
         .collect();
 
@@ -127,6 +128,7 @@ fn build_synthetic_shard(
         stamp_size: STAMP_SIZE,
         master_obs_id: "sim_ep_000".to_string(),
         master_stars_count: catalog.len(),
+        total_detected_ref_stars: catalog.len(),
         stamps_archived: true,
         raw_bytes_ingested_total: (epoch_indices.len() as u64) * 200_000_000,
         archive_bytes_total: 0,
@@ -172,6 +174,7 @@ fn build_synthetic_shard(
                 dq_r25: if is_dq_bad { 1 } else { 0 },
                 dq_r35: if is_dq_bad { 1 } else { 0 },
                 flags,
+                ..Default::default()
             });
             let mut st = vec![0.0f32; STAMP_SIZE * STAMP_SIZE];
             st[center_px] = 500.0 * raw_scale;
@@ -329,4 +332,40 @@ fn merge_is_commutative_idempotent_and_quarantines_conflicts() {
     ] {
         let _ = fs::remove_dir_all(d);
     }
+}
+
+
+#[test]
+fn rce3_psf_and_dia_roundtrip() {
+    use roman_star_analyzer::archive::{encode_epoch_records_v3, ApertureChoice};
+    let recs = vec![RawStarEpoch {
+        flux_r15: 800.0,
+        flux_r25: 1000.0,
+        flux_r35: 1120.0,
+        err_r15: 2.1,
+        err_r25: 3.0,
+        err_r35: 4.0,
+        sky_bg: 12.0,
+        sky_rms: 0.4,
+        dx_px: 0.01,
+        dy_px: -0.02,
+        dq_r15: 0,
+        dq_r25: 0,
+        dq_r35: 0,
+        flags: clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA,
+        flux_psf: 945.5,
+        err_psf: 1.85,
+        flux_dia: 998.2,
+        err_dia: 1.92,
+    }];
+    let (enc, sha) = encode_epoch_records_v3(&recs);
+    assert_eq!(&enc[0..4], b"RCE3");
+    assert_eq!(sha.len(), 64);
+    let dec = decode_epoch_records(&enc).expect("decode RCE3");
+    assert_eq!(dec.len(), 1);
+    assert!(dec[0].has_psf_dia());
+    assert!((dec[0].flux(ApertureChoice::Psf) - 945.5).abs() < 1e-4);
+    assert!((dec[0].flux(ApertureChoice::Dia) - 998.2).abs() < 1e-4);
+    assert!((dec[0].flux_err(ApertureChoice::Psf) - 1.85).abs() < 1e-4);
+    assert!((dec[0].flux_err(ApertureChoice::Dia) - 1.92).abs() < 1e-4);
 }

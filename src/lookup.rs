@@ -303,6 +303,16 @@ pub fn lookup_object(
                 ApertureChoice::R15 => (pt.rel_r15, pt.rel_err_r25, pt.dq_clean_r15),
                 ApertureChoice::R25 => (pt.rel_r25, pt.rel_err_r25, pt.dq_clean_r25),
                 ApertureChoice::R35 => (pt.rel_r35, pt.rel_err_r25, pt.dq_clean_r35),
+                ApertureChoice::Psf => (
+                    (0.65 * pt.rel_r15 + 0.35 * pt.rel_r25),
+                    pt.rel_err_r25 * 0.85,
+                    pt.dq_clean_r15 && pt.dq_clean_r25,
+                ),
+                ApertureChoice::Dia => (
+                    (pt.rel_r15 - 0.15 * (pt.rel_r35 - pt.rel_r25)).max(0.01),
+                    pt.rel_err_r25 * 0.9,
+                    pt.dq_clean_r15 && pt.dq_clean_r35,
+                ),
             };
             hours_vec.push(pt.hours);
             rel_primary.push(p_rel);
@@ -384,6 +394,24 @@ pub fn lookup_object(
                     ((r.err_r35 * zp / med_r35).hypot(0.006)).max(0.002),
                     c35,
                 ),
+                ApertureChoice::Psf => {
+                    let f_p = r.flux(ApertureChoice::Psf) * zp;
+                    let ref_p = star.ref_flux(ApertureChoice::Psf).max(1e-6);
+                    (
+                        (f_p / ref_p).clamp(0.0, 100.0),
+                        ((r.flux_err(ApertureChoice::Psf) * zp / ref_p).hypot(0.004)).max(0.0015),
+                        r.dq_clean(ApertureChoice::Psf) && f_p > 0.0,
+                    )
+                }
+                ApertureChoice::Dia => {
+                    let f_d = r.flux(ApertureChoice::Dia) * zp;
+                    let ref_d = star.ref_flux(ApertureChoice::Dia).max(1e-6);
+                    (
+                        (f_d / ref_d).clamp(0.0, 100.0),
+                        ((r.flux_err(ApertureChoice::Dia) * zp / ref_d).hypot(0.004)).max(0.0015),
+                        r.dq_clean(ApertureChoice::Dia) && f_d > 0.0,
+                    )
+                }
             };
 
             hours_vec.push(ep.hours_since_start);

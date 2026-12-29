@@ -68,6 +68,7 @@ fn rcts1_delta_compression_exact_escape_and_sub_ms_seek() {
                     | RawStarEpoch::FLAG_CLEAN_R15
                     | RawStarEpoch::FLAG_CLEAN_R25
                     | RawStarEpoch::FLAG_CLEAN_R35,
+                ..Default::default()
             });
         }
         epoch_records.push(recs);

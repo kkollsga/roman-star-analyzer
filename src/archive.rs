@@ -15,12 +15,14 @@ use std::path::{Component, Path, PathBuf};
 pub const ARCHIVE_SCHEMA_VERSION: u32 = 2;
 const RCE1_MAGIC: &[u8; 4] = b"RCE1";
 const RCE2_MAGIC: &[u8; 4] = b"RCE2";
+const RCE3_MAGIC: &[u8; 4] = b"RCE3";
 const RCS_MAGIC: &[u8; 4] = b"RCS1";
 pub const RCE1_RECORD_BYTES: usize = 36;
 pub const RCE2_RECORD_BYTES: usize = 56;
+pub const RCE3_RECORD_BYTES: usize = 72;
 const MAX_STARS_LIMIT: usize = 1_000_000;
 const MAX_STAMP_SIZE: usize = 63;
-const MAX_EPOCH_RAW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EPOCH_RAW_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STAMP_RAW_BYTES: usize = 256 * 1024 * 1024;
 
 /// Computes lowercase hex SHA-256 digest of a byte slice.
@@ -58,7 +60,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(s)
 }
 
-/// Aperture choice when loading / re-analyzing condensed light curves from an archive.
+/// Aperture / photometric extraction choice when loading or re-analyzing condensed light curves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApertureChoice {
@@ -68,6 +70,10 @@ pub enum ApertureChoice {
     R25,
     /// Wide `r = 3.5 px` aperture (useful for blend / neighbor contamination checks).
     R35,
+    /// Crowded-field 2D PSF-weighted optimal extraction (uses `RCE3` 2D PSF flux or wing-deblended core on `RCE2`).
+    Psf,
+    /// Local Difference Image Analysis (`RCE3` 2D `I_epoch - s*I_ref` PSF flux or local annulus-subtracted flux on `RCE2`).
+    Dia,
 }
 
 impl ApertureChoice {
@@ -76,6 +82,8 @@ impl ApertureChoice {
             "r15" | "1.5" | "core" => Some(Self::R15),
             "r25" | "2.5" | "nominal" => Some(Self::R25),
             "r35" | "3.5" | "wide" => Some(Self::R35),
+            "psf" | "optimal" => Some(Self::Psf),
+            "dia" | "diff" | "difference" => Some(Self::Dia),
             _ => None,
         }
     }
@@ -85,6 +93,8 @@ impl ApertureChoice {
             Self::R15 => "r15",
             Self::R25 => "r25",
             Self::R35 => "r35",
+            Self::Psf => "psf",
+            Self::Dia => "dia",
         }
     }
 }
@@ -154,11 +164,21 @@ impl ArchiveStar {
             ApertureChoice::R15 => self.ref_flux_r15,
             ApertureChoice::R25 => self.ref_flux_r25,
             ApertureChoice::R35 => self.ref_flux_r35,
+            ApertureChoice::Psf => {
+                let ring = (self.ref_flux_r35 - self.ref_flux_r25).max(0.0);
+                let excess = (ring - 0.15 * self.ref_flux_r25.max(0.0)).max(0.0);
+                (self.ref_flux_r15 + 0.35 * (self.ref_flux_r25 - self.ref_flux_r15) - 0.18 * excess)
+                    .max(1e-6)
+            }
+            ApertureChoice::Dia => {
+                let local_bg = 0.375 * (self.ref_flux_r35 - self.ref_flux_r25);
+                (self.ref_flux_r15 - 0.55 * local_bg).max(1e-6)
+            }
         }
     }
 }
 
-/// Raw un-zeropointed calibrated (`MJy/sr`) per-star observables stored in `epochs/<obs_id>.rce2.lz4` (56 bytes).
+/// Raw un-zeropointed calibrated (`MJy/sr`) per-star observables stored in `epochs/<obs_id>.rce2.lz4` (56B) or `.rce3.lz4` (72B).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawStarEpoch {
     pub flux_r15: f32,
@@ -174,8 +194,16 @@ pub struct RawStarEpoch {
     pub dq_r15: u32,
     pub dq_r25: u32,
     pub dq_r35: u32,
-    /// Bit 0 = `in_bounds`, Bit 1 = `clean_r15`, Bit 2 = `clean_r25`, Bit 3 = `clean_r35`.
+    /// Bit 0 = `in_bounds`, Bit 1 = `clean_r15`, Bit 2 = `clean_r25`, Bit 3 = `clean_r35`, Bit 4 = `has_psf_dia`.
     pub flags: u32,
+    /// Optimal 2D Gaussian PSF-weighted flux (`RCE3` only; `0.0` on legacy `RCE2`).
+    pub flux_psf: f32,
+    /// 1-sigma uncertainty of optimal 2D PSF flux (`RCE3` only).
+    pub err_psf: f32,
+    /// 2D local Difference Image flux (`F_ref + delta_DIA`, `RCE3` only).
+    pub flux_dia: f32,
+    /// 1-sigma uncertainty of local Difference Image flux (`RCE3` only).
+    pub err_dia: f32,
 }
 
 impl RawStarEpoch {
@@ -183,10 +211,16 @@ impl RawStarEpoch {
     pub const FLAG_CLEAN_R15: u32 = 1 << 1;
     pub const FLAG_CLEAN_R25: u32 = 1 << 2;
     pub const FLAG_CLEAN_R35: u32 = 1 << 3;
+    pub const FLAG_HAS_PSF_DIA: u32 = 1 << 4;
 
     #[inline]
     pub fn in_bounds(&self) -> bool {
         (self.flags & Self::FLAG_IN_BOUNDS) != 0
+    }
+
+    #[inline]
+    pub fn has_psf_dia(&self) -> bool {
+        (self.flags & Self::FLAG_HAS_PSF_DIA) != 0
     }
 
     #[inline]
@@ -196,8 +230,8 @@ impl RawStarEpoch {
         }
         let bit = match ap {
             ApertureChoice::R15 => Self::FLAG_CLEAN_R15,
-            ApertureChoice::R25 => Self::FLAG_CLEAN_R25,
-            ApertureChoice::R35 => Self::FLAG_CLEAN_R35,
+            ApertureChoice::R25 | ApertureChoice::Psf => Self::FLAG_CLEAN_R25,
+            ApertureChoice::R35 | ApertureChoice::Dia => Self::FLAG_CLEAN_R35,
         };
         (self.flags & bit) != 0
     }
@@ -208,6 +242,26 @@ impl RawStarEpoch {
             ApertureChoice::R15 => self.flux_r15,
             ApertureChoice::R25 => self.flux_r25,
             ApertureChoice::R35 => self.flux_r35,
+            ApertureChoice::Psf => {
+                if self.has_psf_dia() && self.flux_psf.is_finite() && self.flux_psf > 0.0 {
+                    self.flux_psf
+                } else {
+                    // Crowded-field PSF-core wing-deblended estimator for legacy RCE2 archives
+                    let ring = (self.flux_r35 - self.flux_r25).max(0.0);
+                    let excess = (ring - 0.15 * self.flux_r25.max(0.0)).max(0.0);
+                    (self.flux_r15 + 0.35 * (self.flux_r25 - self.flux_r15) - 0.18 * excess)
+                        .max(1e-6)
+                }
+            }
+            ApertureChoice::Dia => {
+                if self.has_psf_dia() && self.flux_dia.is_finite() && self.flux_dia > 0.0 {
+                    self.flux_dia
+                } else {
+                    // Local concentric-annulus background-cancelled flux for legacy RCE2 archives
+                    let local_bg = 0.375 * (self.flux_r35 - self.flux_r25);
+                    (self.flux_r15 - 0.55 * local_bg).max(1e-6)
+                }
+            }
         }
     }
 
@@ -217,6 +271,20 @@ impl RawStarEpoch {
             ApertureChoice::R15 => self.err_r15,
             ApertureChoice::R25 => self.err_r25,
             ApertureChoice::R35 => self.err_r35,
+            ApertureChoice::Psf => {
+                if self.has_psf_dia() && self.err_psf.is_finite() && self.err_psf > 0.0 {
+                    self.err_psf
+                } else {
+                    (0.75 * self.err_r15).hypot(0.35 * self.err_r25)
+                }
+            }
+            ApertureChoice::Dia => {
+                if self.has_psf_dia() && self.err_dia.is_finite() && self.err_dia > 0.0 {
+                    self.err_dia
+                } else {
+                    self.err_r15.hypot(0.21 * self.err_r35)
+                }
+            }
         }
     }
 
@@ -224,8 +292,8 @@ impl RawStarEpoch {
     pub fn dq_flags(&self, ap: ApertureChoice) -> u32 {
         match ap {
             ApertureChoice::R15 => self.dq_r15,
-            ApertureChoice::R25 => self.dq_r25,
-            ApertureChoice::R35 => self.dq_r35,
+            ApertureChoice::R25 | ApertureChoice::Psf => self.dq_r25,
+            ApertureChoice::R35 | ApertureChoice::Dia => self.dq_r35,
         }
     }
 }
@@ -309,6 +377,8 @@ pub struct ArchiveManifest {
     pub stamp_size: usize,
     pub master_obs_id: String,
     pub master_stars_count: usize,
+    #[serde(default)]
+    pub total_detected_ref_stars: usize,
     pub stamps_archived: bool,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
@@ -388,6 +458,8 @@ pub struct ArchiveStatusReport {
     pub dec_v1: Option<f64>,
     pub master_obs_id: String,
     pub master_stars_count: usize,
+    #[serde(default)]
+    pub total_detected_ref_stars: usize,
     pub epochs_ingested: usize,
     pub epochs_alignment_accepted: usize,
     pub time_span_hours: f64,
@@ -732,15 +804,21 @@ impl RomanArchive {
         Ok((stars, digest))
     }
 
-    /// Saves one epoch's packed `RCE2` observables atomically and returns `(rel_path, payload_sha256, artifact_sha256)`.
+    /// Saves one epoch's packed observables (`RCE3` when PSF/DIA present, `RCE2` otherwise) atomically.
     pub fn save_epoch_records(
         &self,
         obs_id: &str,
         records: &[RawStarEpoch],
     ) -> io::Result<(String, String, String)> {
         let safe_id = sanitize_obs_id(obs_id)?;
-        let rel = format!("epochs/{safe_id}.rce2.lz4");
-        let (encoded, payload_sha) = encode_epoch_records_v2(records);
+        let has_v3 = records.iter().any(|r| r.has_psf_dia());
+        let (rel, encoded, payload_sha) = if has_v3 {
+            let (enc, sha) = encode_epoch_records_v3(records);
+            (format!("epochs/{safe_id}.rce3.lz4"), enc, sha)
+        } else {
+            let (enc, sha) = encode_epoch_records_v2(records);
+            (format!("epochs/{safe_id}.rce2.lz4"), enc, sha)
+        };
         let artifact_sha = sha256_hex(&encoded);
         write_atomic(&self.root.join(&rel), &encoded)?;
         Ok((rel, payload_sha, artifact_sha))
@@ -1003,6 +1081,7 @@ impl RomanArchive {
             dec_v1: m.dec_v1,
             master_obs_id: m.master_obs_id,
             master_stars_count: m.master_stars_count,
+            total_detected_ref_stars: m.total_detected_ref_stars,
             epochs_ingested: m.epochs.len(),
             epochs_alignment_accepted: accepted,
             time_span_hours: span_hr,
@@ -1262,9 +1341,39 @@ fn serialize_raw_records_v2(records: &[RawStarEpoch]) -> Vec<u8> {
     raw
 }
 
-/// Computes canonical SHA-256 over the uncompressed `RCE2` measurement payload.
+fn serialize_raw_records_v3(records: &[RawStarEpoch]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(records.len() * RCE3_RECORD_BYTES);
+    for r in records {
+        let c = |v: f32| if v == 0.0 { 0.0f32 } else { v };
+        raw.extend_from_slice(&c(r.flux_r15).to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_r25).to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_r35).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r15).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r25).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_r35).to_le_bytes());
+        raw.extend_from_slice(&c(r.sky_bg).to_le_bytes());
+        raw.extend_from_slice(&c(r.sky_rms).to_le_bytes());
+        raw.extend_from_slice(&c(r.dx_px).to_le_bytes());
+        raw.extend_from_slice(&c(r.dy_px).to_le_bytes());
+        raw.extend_from_slice(&r.dq_r15.to_le_bytes());
+        raw.extend_from_slice(&r.dq_r25.to_le_bytes());
+        raw.extend_from_slice(&r.dq_r35.to_le_bytes());
+        raw.extend_from_slice(&r.flags.to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_psf).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_psf).to_le_bytes());
+        raw.extend_from_slice(&c(r.flux_dia).to_le_bytes());
+        raw.extend_from_slice(&c(r.err_dia).to_le_bytes());
+    }
+    raw
+}
+
+/// Computes canonical SHA-256 over the uncompressed `RCE3` (if PSF/DIA populated) or `RCE2` payload.
 pub fn hash_raw_records(records: &[RawStarEpoch]) -> String {
-    sha256_hex(&serialize_raw_records_v2(records))
+    if records.iter().any(|r| r.has_psf_dia()) {
+        sha256_hex(&serialize_raw_records_v3(records))
+    } else {
+        sha256_hex(&serialize_raw_records_v2(records))
+    }
 }
 
 /// Encodes `RawStarEpoch` slice into `RCE2` + `u32 count` + LZ4 block, returning `(bytes, payload_sha256)`.
@@ -1279,7 +1388,19 @@ pub fn encode_epoch_records_v2(records: &[RawStarEpoch]) -> (Vec<u8>, String) {
     (out, payload_sha)
 }
 
-/// Decodes either `RCE2` (56 B/star) or legacy `RCE1` (36 B/star) with strict pre-allocation bounds.
+/// Encodes `RawStarEpoch` slice with 2D PSF + DIA photometry into `RCE3` + `u32 count` + LZ4 block.
+pub fn encode_epoch_records_v3(records: &[RawStarEpoch]) -> (Vec<u8>, String) {
+    let raw = serialize_raw_records_v3(records);
+    let payload_sha = sha256_hex(&raw);
+    let comp = compress_prepend_size(&raw);
+    let mut out = Vec::with_capacity(8 + comp.len());
+    out.extend_from_slice(RCE3_MAGIC);
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&comp);
+    (out, payload_sha)
+}
+
+/// Decodes `RCE3` (72 B/star), `RCE2` (56 B/star), or legacy `RCE1` (36 B/star) with strict pre-allocation bounds.
 pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
     if bytes.len() < 12 {
         return Err(io::Error::new(
@@ -1288,14 +1409,16 @@ pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
         ));
     }
     let magic = &bytes[0..4];
-    let is_v2 = if magic == RCE2_MAGIC {
-        true
+    let version = if magic == RCE3_MAGIC {
+        3
+    } else if magic == RCE2_MAGIC {
+        2
     } else if magic == RCE1_MAGIC {
-        false
+        1
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid epoch archive magic (expected RCE2 or RCE1)",
+            "Invalid epoch archive magic (expected RCE3, RCE2, or RCE1)",
         ));
     };
 
@@ -1306,10 +1429,10 @@ pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
             format!("Epoch star count {n} exceeds safety limit {MAX_STARS_LIMIT}"),
         ));
     }
-    let rec_size = if is_v2 {
-        RCE2_RECORD_BYTES
-    } else {
-        RCE1_RECORD_BYTES
+    let rec_size = match version {
+        3 => RCE3_RECORD_BYTES,
+        2 => RCE2_RECORD_BYTES,
+        _ => RCE1_RECORD_BYTES,
     };
     let expected_raw = n
         .checked_mul(rec_size)
@@ -1343,7 +1466,34 @@ pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
     }
 
     let mut out = Vec::with_capacity(n);
-    if is_v2 {
+    if version == 3 {
+        for chunk in raw.as_chunks::<RCE3_RECORD_BYTES>().0 {
+            let f32_at =
+                |o: usize| f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            let u32_at =
+                |o: usize| u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            out.push(RawStarEpoch {
+                flux_r15: f32_at(0),
+                flux_r25: f32_at(4),
+                flux_r35: f32_at(8),
+                err_r15: f32_at(12),
+                err_r25: f32_at(16),
+                err_r35: f32_at(20),
+                sky_bg: f32_at(24),
+                sky_rms: f32_at(28),
+                dx_px: f32_at(32),
+                dy_px: f32_at(36),
+                dq_r15: u32_at(40),
+                dq_r25: u32_at(44),
+                dq_r35: u32_at(48),
+                flags: u32_at(52),
+                flux_psf: f32_at(56),
+                err_psf: f32_at(60),
+                flux_dia: f32_at(64),
+                err_dia: f32_at(68),
+            });
+        }
+    } else if version == 2 {
         for chunk in raw.as_chunks::<RCE2_RECORD_BYTES>().0 {
             let f32_at =
                 |o: usize| f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
@@ -1364,6 +1514,10 @@ pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
                 dq_r25: u32_at(44),
                 dq_r35: u32_at(48),
                 flags: u32_at(52),
+                flux_psf: 0.0,
+                err_psf: 0.0,
+                flux_dia: 0.0,
+                err_dia: 0.0,
             });
         }
     } else {
@@ -1399,6 +1553,10 @@ pub fn decode_epoch_records(bytes: &[u8]) -> io::Result<Vec<RawStarEpoch>> {
                 dq_r25: dq,
                 dq_r35: dq,
                 flags,
+                flux_psf: 0.0,
+                err_psf: 0.0,
+                flux_dia: 0.0,
+                err_dia: 0.0,
             });
         }
     }

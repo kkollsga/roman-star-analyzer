@@ -73,6 +73,7 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
                     | RawStarEpoch::FLAG_CLEAN_R15
                     | RawStarEpoch::FLAG_CLEAN_R25
                     | RawStarEpoch::FLAG_CLEAN_R35,
+                ..Default::default()
             },
             RawStarEpoch {
                 flux_r15: 75.0,
@@ -92,6 +93,7 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
                     | RawStarEpoch::FLAG_CLEAN_R15
                     | RawStarEpoch::FLAG_CLEAN_R25
                     | RawStarEpoch::FLAG_CLEAN_R35,
+                ..Default::default()
             },
         ];
         let obs_id = format!("obs_syn_{ei:02}");
@@ -141,6 +143,7 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
         stamp_size: 15,
         master_obs_id: "obs_syn_00".into(),
         master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
         stamps_archived: false,
         raw_bytes_ingested_total: 10_000_000,
         archive_bytes_total: 0,
@@ -173,8 +176,10 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
         detector: Some("WFI01".into()),
         search_radius_arcsec: 2.0,
         gaia_provider: "esa_gaia_tap".into(),
+        nasa_exoplanet_checked: true,
         total_checked: 1,
         gaia_matched: 1,
+        confirmed_exoplanets: 0,
         known_variables: 1,
         novel_candidates: 0,
         catalog_errors: 0,
@@ -205,6 +210,7 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
                 min_mag: None,
                 sep_arcsec: 0.03,
             }),
+            confirmed_exoplanet: None,
         }],
     };
     fs::write(

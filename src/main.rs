@@ -223,8 +223,8 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
 
-        /// Maximum number of stars to include in the canonical catalog
-        #[arg(long, default_value_t = 10_000)]
+        /// Maximum number of stars to include in the canonical catalog (0 = uncapped, all detected stars)
+        #[arg(long, default_value_t = 0)]
         max_stars: usize,
     },
 
@@ -276,12 +276,12 @@ enum Commands {
         #[arg(long)]
         catalog: Option<PathBuf>,
 
-        /// Maximum number of bright stars tracked if initializing a new master catalog
-        #[arg(long, default_value_t = 10_000)]
+        /// Maximum number of bright stars tracked if initializing a new master catalog (0 = uncapped, all detected stars)
+        #[arg(long, default_value_t = 0)]
         max_stars: usize,
 
-        /// Aperture for initial analysis (`r15`, `r25`, or `r35`; all 3 are always archived)
-        #[arg(long, default_value = "r25")]
+        /// Photometry mode for initial analysis (`psf`, `dia`, `r15`, `r25`, or `r35`)
+        #[arg(long, default_value = "psf")]
         aperture: String,
 
         /// Maximum number of top variable/transit/lens Proof Packets to save
@@ -301,6 +301,26 @@ enum Commands {
         no_analyze: bool,
 
         /// List of S3 URLs or local `.asdf` paths to ingest (duplicates already in manifest are skipped)
+        #[arg(required = true)]
+        sources: Vec<String>,
+    },
+
+    /// Multi-detector Roman field ingestion: automatically groups L2 `.asdf` exposures across all 18 WFI
+    /// detectors (`wfi01`..`wfi18`), extracts uncapped star catalogs with PSF + DIA photometry, and tracks field completeness
+    IngestField {
+        /// Output parent directory where per-detector archives (`<out>/wfi01`..`wfi18`) will be created/updated
+        #[arg(long, alias = "out")]
+        dir: PathBuf,
+
+        /// Maximum stars per detector (0 = uncapped, extract all detected stars on each WFI chip)
+        #[arg(long, default_value_t = 0)]
+        max_stars: usize,
+
+        /// Photometry mode (`psf`, `dia`, `r15`, `r25`, or `r35`)
+        #[arg(long, default_value = "psf")]
+        aperture: String,
+
+        /// List of multi-detector Roman L2 `.asdf` S3 URLs or local paths (auto-grouped by `_wfiNN_`)
         #[arg(required = true)]
         sources: Vec<String>,
     },
@@ -352,8 +372,8 @@ enum Commands {
         #[arg(long)]
         archive: PathBuf,
 
-        /// Aperture to analyze (`r15`, `r25`, or `r35`)
-        #[arg(long, default_value = "r25")]
+        /// Photometry mode to analyze (`psf`, `dia`, `r15`, `r25`, or `r35`)
+        #[arg(long, default_value = "psf")]
         aperture: String,
 
         /// Maximum number of top variable/transit/lens Proof Packets to save
@@ -399,6 +419,10 @@ enum Commands {
         /// Skip querying 2MASS IR (`II/246/out`) for optical dropouts
         #[arg(long, default_value_t = false)]
         skip_2mass: bool,
+
+        /// Skip querying NASA Exoplanet Archive (`pscomppars`) for confirmed exoplanet re-detections
+        #[arg(long, default_value_t = false)]
+        skip_exoplanets: bool,
 
         /// Print a compact human-readable table instead of JSON
         #[arg(long, default_value_t = false)]
@@ -1332,6 +1356,70 @@ fn main() {
             }
         }
 
+        Commands::IngestField {
+            dir,
+            max_stars,
+            aperture,
+            sources,
+        } => {
+            let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
+                eprintln!("Unknown photometry mode '{aperture}' (use psf, dia, r15, r25, or r35)");
+                std::process::exit(1);
+            });
+            let mut by_det: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for s in sources {
+                let lower = s.to_ascii_lowercase();
+                let det = (1..=18)
+                    .map(|i| format!("wfi{i:02}"))
+                    .find(|tag| lower.contains(tag))
+                    .unwrap_or_else(|| "wfi01".to_string());
+                by_det.entry(det).or_default().push(s);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            let mut summaries = Vec::new();
+            for (det, det_sources) in &by_det {
+                let arc_dir = dir.join(det);
+                let cfg = IngestConfig {
+                    max_stars,
+                    run_analysis: true,
+                    reanalyze: ReanalyzeConfig {
+                        aperture: ap,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                match ingest_l2_series(det_sources, &arc_dir, &cfg) {
+                    Ok((sum_opt, _, newly, skipped)) => {
+                        summaries.push(serde_json::json!({
+                            "detector": det,
+                            "archiveDir": arc_dir.display().to_string(),
+                            "newlyIngested": newly,
+                            "skippedDuplicate": skipped,
+                            "summary": sum_opt,
+                        }));
+                    }
+                    Err(e) => {
+                        eprintln!("Detector {det} ingest failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let field_report = serde_json::json!({
+                "fieldDir": dir.display().to_string(),
+                "detectorsCovered": by_det.len(),
+                "detectorsTotal": 18,
+                "maxStarsPerDetector": max_stars,
+                "photometryMode": ap.as_str(),
+                "detectors": summaries,
+            });
+            let _ = std::fs::write(
+                dir.join("field_manifest.json"),
+                serde_json::to_string_pretty(&field_report).unwrap(),
+            );
+            println!("{}", serde_json::to_string_pretty(&field_report).unwrap());
+        }
+
         Commands::Status { archive, table } => {
             let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
                 eprintln!("Failed to open archive: {e}");
@@ -1477,6 +1565,7 @@ fn main() {
             skip_gaia,
             skip_vsx,
             skip_2mass,
+            skip_exoplanets,
             table,
             export_csv,
         } => {
@@ -1490,6 +1579,7 @@ fn main() {
                 query_gaia: !skip_gaia,
                 query_vsx: !skip_vsx,
                 query_2mass: !skip_2mass,
+                query_nasa_exoplanets: !skip_exoplanets,
             };
             let reg = crossmatch_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Crossmatch failed: {e}");
@@ -1511,11 +1601,12 @@ fn main() {
                     reg.detector.as_deref().unwrap_or("unknown"),
                 );
                 println!(
-                    "Snapshot: {}.. | Gaia: {} | Checked: {} | Gaia matched: {} | Known Var: {} | Novel Candidates: {}\n",
+                    "Snapshot: {}.. | Gaia: {} | Checked: {} | Gaia: {} | Confirmed Exoplanets: {} | Known Var: {} | Novel: {}\n",
                     reg.snapshot_digest.chars().take(12).collect::<String>(),
                     reg.gaia_provider,
                     reg.total_checked,
                     reg.gaia_matched,
+                    reg.confirmed_exoplanets,
                     reg.known_variables,
                     reg.novel_candidates,
                 );

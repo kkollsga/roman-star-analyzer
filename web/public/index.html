@@ -344,23 +344,34 @@
           </div>
         </div>
 
-        <!-- Single Calm Progress Bar Below the Sky Image -->
+        <!-- Single Calm Data-Coverage-Honest Progress Bar Below the Sky Image -->
         <div id="scan-single-bar" class="scan-single-bar glass" hidden>
           <div class="single-bar-top">
             <span id="single-bar-status" class="single-bar-status">Staging Roman F146 exposures…</span>
-            <span id="single-bar-pct" class="single-bar-pct">0%</span>
+            <span id="single-bar-pct" class="single-bar-pct">0% of available data</span>
           </div>
-          <div class="progress-track single-bar-track">
-            <div id="single-bar-fill" class="progress-fill"></div>
-          </div>
-          <div class="single-bar-foot">
-            <span id="single-bar-sub" class="single-bar-sub">Variations highlight directly in the image · Planet candidates open full timeline &amp; plots</span>
-            <div class="single-bar-legend">
-              <span><i class="sleg-dot var"></i>Variation</span>
-              <span><i class="sleg-dot win"></i>Known system</span>
-              <span><i class="sleg-dot cand"></i>Planet candidate</span>
+
+          <!-- Two-zone bar: left = available data on disk being scanned, right hatched = missing Roman data! -->
+          <div class="coverage-bar-shell" aria-label="Roman data coverage and scan progress">
+            <div id="coverage-avail-zone" class="coverage-avail-zone" style="width: 24%;">
+              <div id="single-bar-fill" class="coverage-scan-fill" style="width: 0%;"></div>
+            </div>
+            <div id="coverage-missing-zone" class="coverage-missing-zone">
+              <span id="coverage-missing-label" class="coverage-missing-label">Missing data · Awaiting multi-day Roman cadence &amp; WFI03–WFI18</span>
             </div>
           </div>
+
+          <div class="single-bar-metrics" id="single-bar-metrics">
+            <span class="cov-chip missing" id="cov-chip-time">Baseline: 5.4h / 72d (0.3%)</span>
+            <span class="cov-chip missing" id="cov-chip-det">Detectors: 2 / 18 WFI</span>
+            <span class="cov-chip missing" id="cov-chip-stars">Stars: 20k / ~3.6M</span>
+            <div class="single-bar-legend" style="margin-left:auto;">
+              <span><i class="sleg-dot var"></i>Variation</span>
+              <span><i class="sleg-dot win"></i>Known system</span>
+              <span><i class="sleg-dot cand"></i>Possible new planet</span>
+            </div>
+          </div>
+          <span id="single-bar-sub" class="single-bar-sub" hidden></span>
         </div>
 
         <!-- Synchronized Timeline (only shown in Deep 5-Step Algorithm Inspect) -->
