@@ -646,18 +646,27 @@ body.chrome-hidden #hud {
 #tile-card {
   position: fixed;
   width: 360px;
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100dvh - 264px);
   overflow-y: auto;
   border-radius: var(--radius-card);
   padding: 16px;
   z-index: 35;
   display: flex;
   flex-direction: column;
-  gap: 15px;
+  gap: 12px;
   opacity: 0;
   pointer-events: none;
   transform: translateY(8px) scale(0.97);
   transition: opacity 240ms var(--ease-out), transform 260ms var(--ease-out);
+}
+
+#tile-card::-webkit-scrollbar {
+  width: 5px;
+}
+
+#tile-card::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 99px;
 }
 
 #tile-card.open {

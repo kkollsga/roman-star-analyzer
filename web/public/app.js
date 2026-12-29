@@ -1260,15 +1260,19 @@ function positionPopoverBeside(el, anchorX, anchorY, cardW, cardH) {
   if (state.vw <= 640) return; // Mobile uses CSS bottom sheet
   const gap = 22;
   const pad = 20;
+  const topMin = 76;
+  const bottomReserve = 178; // Always clear of the floating bottom HUD
+  const availH = Math.max(280, state.vh - topMin - bottomReserve);
+  const effectiveH = Math.min(cardH, availH);
+
   let left = anchorX + gap;
   if (left + cardW > state.vw - pad) {
     left = anchorX - cardW - gap;
   }
   left = Math.max(pad, Math.min(state.vw - cardW - pad, left));
 
-  let top = anchorY - cardH * 0.4;
-  top = Math.max(76, Math.min(state.vh - cardH - 150, top));
-  if (top < 76) top = 76;
+  let top = anchorY - effectiveH * 0.45;
+  top = Math.max(topMin, Math.min(state.vh - effectiveH - bottomReserve, top));
 
   el.style.left = `${Math.round(left)}px`;
   el.style.top = `${Math.round(top)}px`;
@@ -1306,7 +1310,7 @@ function openTileInspector(cell, clickX, clickY) {
 
   // Brightest stars chips (click to spotlight exact star!)
   tileBrightestList.innerHTML = '';
-  const topStars = (cell.topStars || []).slice(0, 6);
+  const topStars = (cell.topStars || []).slice(0, 4);
   if (topStars.length === 0) {
     const empty = document.createElement('span');
     empty.className = 'dust-note';
@@ -1321,7 +1325,7 @@ function openTileInspector(cell, clickX, clickY) {
       swatch.className = 'swatch';
       swatch.style.background = STAR_COLORS[dot.c] || '#FFF0D6';
       btn.appendChild(swatch);
-      btn.appendChild(document.createTextNode(`Bright star #${i + 1} · ${COLOR_NAMES[dot.c] || 'Ivory'}`));
+      btn.appendChild(document.createTextNode(`Star #${i + 1} · ${COLOR_NAMES[dot.c] || 'Ivory'}`));
       btn.addEventListener('click', () => {
         tileBrightestList.querySelectorAll('.star-chip').forEach((c) => c.classList.remove('active'));
         btn.classList.add('active');
@@ -1363,7 +1367,7 @@ function openTileInspector(cell, clickX, clickY) {
     tileFamousSection.hidden = true;
   }
 
-  positionPopoverBeside(tileCard, clickX, clickY, 360, 480);
+  positionPopoverBeside(tileCard, clickX, clickY, 360, 640);
   tileCard.classList.add('open');
   requestRender();
 }
