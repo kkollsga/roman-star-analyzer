@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
-use roman_star_analyzer::archive::{merge_archives, ApertureChoice, RomanArchive};
-use roman_star_analyzer::catalog::pack_json_catalog_file;
+use roman_star_analyzer::archive::{merge_archives, ApertureChoice, ArchiveStar, RomanArchive};
+use roman_star_analyzer::catalog::{encode_rcc1, pack_json_catalog_file, RCC1_DEFAULT_BLOCK_STARS};
 use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::imgdb::pack_asdf_to_rci1;
@@ -112,6 +112,10 @@ enum Commands {
         /// Optional CSV path to export the full detected star catalog (x, y, RA, Dec, AB mag, SNR, morphology)
         #[arg(long)]
         export_csv: Option<PathBuf>,
+
+        /// Optional `RCC1` spatially indexed binary catalog path to export all detected stars (~38 B/star)
+        #[arg(long)]
+        export_rcc1: Option<PathBuf>,
     },
 
     /// Cross-match our linear ASDF PSF-photometry detector against an official STScI L4 `_cat.parquet` catalog
@@ -523,6 +527,7 @@ fn main() {
             k_sigma,
             deblend_passes,
             export_csv,
+            export_rcc1,
         } => {
             let t0 = Instant::now();
             let img = load_science_image(&path).unwrap_or_else(|e| {
@@ -550,6 +555,46 @@ fn main() {
                 if let Err(e) = write_linear_stars_csv(&csv_path, &out.stars) {
                     eprintln!("Failed to write star catalog {}: {e}", csv_path.display());
                     std::process::exit(1);
+                }
+            }
+            if let Some(rcc_path) = export_rcc1 {
+                let archive_stars: Vec<ArchiveStar> = out
+                    .stars
+                    .iter()
+                    .enumerate()
+                    .map(|(id, s)| ArchiveStar {
+                        id,
+                        x_ref: s.x,
+                        y_ref: s.y,
+                        ra_deg: s.ra_deg,
+                        dec_deg: s.dec_deg,
+                        ref_flux_r15: s.aperture_flux,
+                        ref_flux_r25: s.aperture_flux,
+                        ref_flux_r35: s.aperture_flux,
+                        ref_snr: s.snr,
+                        fwhm_px: s.fwhm_px,
+                        sharpness: s.sharpness,
+                        roundness: s.roundness,
+                        psf_chi2: s.psf_chi2,
+                        is_extended: s.is_extended,
+                    })
+                    .collect();
+                match encode_rcc1(&archive_stars, RCC1_DEFAULT_BLOCK_STARS) {
+                    Ok((bytes, _)) => {
+                        if let Some(parent) = rcc_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        if let Err(e) = std::fs::write(&rcc_path, bytes) {
+                            eprintln!("Failed to write RCC1 {}: {e}", rcc_path.display());
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to encode RCC1: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
 
