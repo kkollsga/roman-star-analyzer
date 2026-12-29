@@ -11,11 +11,12 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 
 ## Key Capabilities
 
-### 1. Verifiable Condensed L2 Archive (`v2`: `catalog-build`, `ingest-l2`, `validate`, `verify`, `merge`, `status`, `reanalyze`)
+### 1. Verifiable Condensed L2 Archive (`v2`: `catalog-build`, `ingest-l2`, `validate`, `verify`, `merge`, `status`, `reanalyze`, `crossmatch`)
 - **Zero-trust volunteer load sharing:** Publish one canonical SHA-256-fingerprinted `catalog.json` per `(field, detector, filter)` via `catalog-build`. Independent contributors process disjoint epoch slices (`ingest-l2 --catalog <canonical.json> --no-analyze`), producing `56 B/star` LZ4 `RCE2` shards (~295 KB/epoch per 10k stars) bound to `catalog_digest`, `profile_digest`, STScI S3 `ETag` / `x-amz-version-id`, `input_sha256`, and `payload_sha256`.
 - **Cryptographic validation & independent S3 replay:** `validate` enforces strict path-traversal and decompression-bomb bounds before allocating; `verify --replay <k>` re-downloads `k` post-commitment challenge exposures from STScI S3 and checks exact payload parity and scientific tolerance bounds.
 - **Deterministic merge with conflict quarantine:** `merge --into <dataset> <shard_a> <shard_b>` is commutative, associative, and idempotent — deduplicating identical epochs, rejecting catalog/profile mismatches, and quarantining payload conflicts into `conflicts/` without ever silently overwriting accepted data.
 - **Calibrated L2 physics + offline reanalysis:** Converts L2 `DN/s` into physical `MJy/sr` via STScI `photometry.conversion_megajanskys` and `pixel_area`, enforces unique one-to-one iteratively clipped `Affine2D` alignment quality gates, stores **three concentric sub-pixel apertures (`r = 1.5, 2.5, 3.5 px`) with per-aperture uncertainties and per-aperture DQ bitmasks**, and runs offline `reanalyze` in ~90 ms (10,000 stars × 20 epochs).
+- **Built-in Gaia DR3 & AAVSO VSX Candidate Registry (`crossmatch`):** Cross-matches top Proof Packet candidates against ESA Gaia DR3 TAP and AAVSO VSX (via CDS VizieR), computes J2000 sexagesimal coordinates, classifies host stars (`main_sequence_dwarf`, `giant_or_supergiant`, `optical_dropout_ir_only`, etc.) and novelty (`KNOWN_VARIABLE` vs. `NOVEL_CANDIDATE`), and writes a citable, snapshot-bound `analysis/candidate_registry.json` (plus optional CSV) so contributors can record and share verified candidates.
 - See [docs/ARCHIVE_FORMAT.md](docs/ARCHIVE_FORMAT.md) for the complete `RCE2` v2 binary specification and Python reader.
 
 ### 2. Exoplanet Transit & Microlensing Physics (`src/planet.rs`)
@@ -81,10 +82,11 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 ./target/release/roman-star-analyzer validate --archive shard_a
 ./target/release/roman-star-analyzer verify --archive shard_a --replay 2
 
-# 4. Deterministically merge verified shards & run offline planet analysis
+# 4. Deterministically merge verified shards, run offline planet analysis, & build the Gaia DR3 + VSX candidate registry
 ./target/release/roman-star-analyzer merge --into dataset_f1_wfi01 shard_a shard_b
 ./target/release/roman-star-analyzer status --archive dataset_f1_wfi01 --table
 ./target/release/roman-star-analyzer reanalyze --archive dataset_f1_wfi01 --aperture r25 --top-candidates 20
+./target/release/roman-star-analyzer crossmatch --archive dataset_f1_wfi01 --limit 25 --table --export-csv dataset_f1_wfi01/analysis/candidate_registry.csv
 ```
 
 ### Count & Validate Single Roman L2/L3 ASDF Frames

@@ -4,6 +4,7 @@ use roman_star_analyzer::config::Preset;
 use roman_star_analyzer::detect::{detect_stars_linear, run_completeness_test, LinearDetectConfig};
 use roman_star_analyzer::io::asdf::{inspect_asdf, load_science_image};
 use roman_star_analyzer::io::parquet_cat::load_parquet_catalog;
+use roman_star_analyzer::registry::{crossmatch_archive, write_registry_csv, CrossmatchConfig};
 use roman_star_analyzer::stats::{write_linear_stars_csv, write_tiles_csv, LinearFrameSummary};
 use roman_star_analyzer::timeseries::{
     build_canonical_catalog, ingest_l2_series, reanalyze_archive, verify_archive_with_replay,
@@ -271,6 +272,38 @@ enum Commands {
         /// Export flat `analysis/lightcurves.csv` (opt-in to avoid large CSV writes on big archives)
         #[arg(long, default_value_t = false)]
         export_csv: bool,
+    },
+
+    /// Cross-match Proof Packet candidates against ESA Gaia DR3 TAP and AAVSO VSX (via VizieR)
+    /// to generate a citable, shareable `analysis/candidate_registry.json`
+    Crossmatch {
+        /// Path to a condensed archive directory containing `analysis/proof_packets.json`
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Search cone radius in arcseconds for Gaia DR3 matching (default: 2.0")
+        #[arg(long, default_value_t = 2.0)]
+        radius_arcsec: f64,
+
+        /// Maximum number of top Proof Packet candidates to cross-match
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+
+        /// Skip querying ESA Gaia DR3 TAP
+        #[arg(long, default_value_t = false)]
+        skip_gaia: bool,
+
+        /// Skip querying AAVSO VSX via VizieR
+        #[arg(long, default_value_t = false)]
+        skip_vsx: bool,
+
+        /// Print a compact human-readable table instead of JSON
+        #[arg(long, default_value_t = false)]
+        table: bool,
+
+        /// Optional path to also export the candidate registry as a flat CSV
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
     },
 }
 
@@ -812,6 +845,94 @@ fn main() {
                 std::process::exit(1);
             });
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        }
+
+        Commands::Crossmatch {
+            archive,
+            radius_arcsec,
+            limit,
+            skip_gaia,
+            skip_vsx,
+            table,
+            export_csv,
+        } => {
+            let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to open archive: {e}");
+                std::process::exit(1);
+            });
+            let cfg = CrossmatchConfig {
+                radius_arcsec: radius_arcsec.max(0.1),
+                limit: limit.max(1),
+                query_gaia: !skip_gaia,
+                query_vsx: !skip_vsx,
+            };
+            let reg = crossmatch_archive(&arc, &cfg).unwrap_or_else(|e| {
+                eprintln!("Crossmatch failed: {e}");
+                std::process::exit(1);
+            });
+
+            if let Some(csv_path) = export_csv {
+                if let Err(e) = write_registry_csv(&csv_path, &reg) {
+                    eprintln!("Failed to write CSV {}: {e}", csv_path.display());
+                    std::process::exit(1);
+                }
+            }
+
+            if table {
+                println!(
+                    "Candidate Registry: {} | Filter: {} | Detector: {}",
+                    reg.archive_dir,
+                    reg.filter.as_deref().unwrap_or("unknown"),
+                    reg.detector.as_deref().unwrap_or("unknown"),
+                );
+                println!(
+                    "Snapshot: {}.. | Gaia: {} | Checked: {} | Gaia matched: {} | Known Var: {} | Novel Candidates: {}\n",
+                    reg.snapshot_digest.chars().take(12).collect::<String>(),
+                    reg.gaia_provider,
+                    reg.total_checked,
+                    reg.gaia_matched,
+                    reg.known_variables,
+                    reg.novel_candidates,
+                );
+                println!(
+                    "{:<6} {:<26} {:<15} {:<16} {:<22} {:<20} {:>6} {:>6} vsx",
+                    "star", "J2000", "class", "novelty", "host_type", "gaia_dr3_id", "sep\"", "G"
+                );
+                for e in &reg.entries {
+                    let (gid, gsep, gmag) = match &e.gaia_dr3 {
+                        Some(g) => (
+                            g.source_id.as_str(),
+                            format!("{:.2}\"", g.sep_arcsec),
+                            g.g_mag
+                                .map(|m| format!("{m:.2}"))
+                                .unwrap_or_else(|| "-".into()),
+                        ),
+                        None => ("-", "-".into(), "-".into()),
+                    };
+                    let vsx_str = match &e.vsx {
+                        Some(v) => match v.period_days {
+                            Some(p) => format!("{} ({}, P={:.4}d)", v.name, v.var_type, p),
+                            None => format!("{} ({})", v.name, v.var_type),
+                        },
+                        None => "-".to_string(),
+                    };
+                    let host_short: String = e.host_classification.chars().take(21).collect();
+                    println!(
+                        "{:<6} {:<26} {:<15} {:<16} {:<22} {:<20} {:>6} {:>6} {}",
+                        e.star_id,
+                        e.j2000_coord,
+                        e.classification,
+                        e.novelty_status,
+                        host_short,
+                        gid,
+                        gsep,
+                        gmag,
+                        vsx_str,
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&reg).unwrap());
+            }
         }
     }
 }

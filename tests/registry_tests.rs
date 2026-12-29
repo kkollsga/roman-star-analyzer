@@ -1,0 +1,259 @@
+use roman_star_analyzer::registry::{
+    angular_sep_arcsec, classify_host_star, classify_novelty, format_sexagesimal_j2000,
+    is_vizier_backend_error, parse_gaia_tap_json, parse_vizier_gaia_tsv, parse_vizier_vsx_tsv,
+    write_registry_csv, CandidateRegistry, CandidateRegistryEntry, GaiaMatch, VsxMatch,
+};
+
+#[test]
+fn parses_gaia_dr3_tap_json_with_populated_and_null_fields() {
+    let payload = br#"{
+        "metadata": [
+            {"name": "source_id"},
+            {"name": "ra"},
+            {"name": "dec"},
+            {"name": "phot_g_mean_mag"},
+            {"name": "bp_rp"},
+            {"name": "parallax"},
+            {"name": "parallax_error"},
+            {"name": "teff_gspphot"},
+            {"name": "logg_gspphot"},
+            {"name": "distance_gspphot"},
+            {"name": "phot_variable_flag"}
+        ],
+        "data": [
+            [4657988205468741632, 79.892341, -69.123456, 17.5512, -0.0064, 0.0412, 0.0891, 9850.44, 4.2134, 49812.34, "VARIABLE"],
+            ["4056614654344132096", 268.52298, -28.77718, 20.114, null, null, null, null, null, null, "NOT_AVAILABLE"]
+        ]
+    }"#;
+
+    let rows = parse_gaia_tap_json(payload).expect("Gaia JSON should parse");
+    assert_eq!(rows.len(), 2);
+
+    assert_eq!(rows[0].source_id, "4657988205468741632");
+    assert!((rows[0].ra_deg - 79.892341).abs() < 1e-9);
+    assert_eq!(rows[0].g_mag, Some(17.551));
+    assert_eq!(rows[0].bp_rp, Some(-0.006));
+    assert_eq!(rows[0].teff_k, Some(9850.4));
+    assert_eq!(rows[0].logg, Some(4.213));
+    assert_eq!(rows[0].distance_pc, Some(49812.3));
+    assert_eq!(rows[0].phot_variable_flag.as_deref(), Some("VARIABLE"));
+
+    assert_eq!(rows[1].source_id, "4056614654344132096");
+    assert_eq!(rows[1].g_mag, Some(20.114));
+    assert_eq!(rows[1].bp_rp, None);
+    assert_eq!(rows[1].teff_k, None);
+    assert_eq!(rows[1].logg, None);
+    assert_eq!(rows[1].phot_variable_flag.as_deref(), Some("NOT_AVAILABLE"));
+}
+
+#[test]
+fn parses_vizier_vsx_tsv_match_and_empty_document_ref() {
+    let real_tsv = "\
+#Title: AAVSO International Variable Star Index VSX (Watson+, 2006-)
+#Table: B/vsx/vsx
+Name\tType\tPeriod\tmax\tmin\t_r
+\t\td\tmag\tmag\tarcsec
+----------------------\t----\t----------\t------\t------\t------
+OGLE-BLG-ECL-168808   \tE   \t  0.598067\t18.210\t19.040\t 0.331
+";
+    let m = parse_vizier_vsx_tsv(real_tsv).expect("should parse VSX row");
+    assert_eq!(m.name, "OGLE-BLG-ECL-168808");
+    assert_eq!(m.var_type, "E");
+    assert_eq!(m.period_days, Some(0.598067));
+    assert_eq!(m.max_mag.as_deref(), Some("18.210"));
+    assert_eq!(m.min_mag.as_deref(), Some("19.040"));
+    assert_eq!(m.sep_arcsec, 0.331);
+
+    // VizieR returns a DocumentRef footer when zero stars match inside the cone.
+    let empty_tsv = "\
+#Title: AAVSO International Variable Star Index VSX
+#INFO -c=268.522980 -28.777180, rm=2.50 arcsec
+DocumentRef: VOTx1234567890
+";
+    assert!(parse_vizier_vsx_tsv(empty_tsv).is_none());
+
+    // Multi-row unsorted response picks the closest match by _r.
+    let multi_tsv = "\
+Name\tType\tPeriod\tmax\tmin\t_r
+\t\td\tmag\tmag\tarcsec
+---\t---\t---\t---\t---\t---
+FAR-STAR\tE\t1.2\t19.0\t20.0\t1.90
+CLOSE-STAR\tRRAB\t0.55\t18.1\t18.9\t0.07
+";
+    let closest = parse_vizier_vsx_tsv(multi_tsv).expect("should pick closest VSX match");
+    assert_eq!(closest.name, "CLOSE-STAR");
+    assert_eq!(closest.sep_arcsec, 0.07);
+
+    // Backend STDB_ERR or empty #RESOURCE= banner must be flagged as an error, never treated as "no star found".
+    let stdb_err = "#   VizieR Astronomical Server\n# -- no connection\n# Report from: stdb_conn_dbms, Status: STDB_ERR\n";
+    let empty_res = "#   VizieR Astronomical Server\n#RESOURCE=\n#Name:\n";
+    assert!(is_vizier_backend_error(stdb_err));
+    assert!(is_vizier_backend_error(empty_res));
+    assert!(!is_vizier_backend_error(empty_tsv));
+}
+
+#[test]
+fn parses_vizier_gaia_dr3_tsv_fallback() {
+    let tsv = "\
+#Title: Gaia DR3 Part 1. Main source (Gaia Collaboration, 2022)
+Source\tRA_ICRS\tDE_ICRS\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\tVarFlag\t_r
+ \tdeg\tdeg\tmag\tmag\tmas\tmas\tK\t[cm/s2]\tpc\t \tarcsec
+-------------------\t---------------\t---------------\t---------\t---------\t---------\t-------\t-------\t-------\t----------\t-------------\t-----
+4657986835382969728\t080.50805256589\t-69.54157215491\t19.913730\t         \t         \t       \t       \t       \t          \tNOT_AVAILABLE\t1.034
+4657986835433208192\t080.50770811444\t-69.54184853071\t17.549067\t-0.005835\t   0.1075\t 0.1135\t 9850.4\t 4.2130\t 49812.3  \tVARIABLE     \t0.056
+";
+    let rows = parse_vizier_gaia_tsv(tsv);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].source_id, "4657986835382969728");
+    assert_eq!(rows[0].bp_rp, None);
+    assert_eq!(rows[1].source_id, "4657986835433208192");
+    assert_eq!(rows[1].g_mag, Some(17.549));
+    assert_eq!(rows[1].bp_rp, Some(-0.006));
+    assert_eq!(rows[1].teff_k, Some(9850.4));
+    assert_eq!(rows[1].logg, Some(4.213));
+    assert_eq!(rows[1].distance_pc, Some(49812.3));
+    assert_eq!(rows[1].phot_variable_flag.as_deref(), Some("VARIABLE"));
+}
+
+#[test]
+fn formats_j2000_sexagesimal_and_angular_separation() {
+    let s = format_sexagesimal_j2000(268.52298, -28.77718);
+    assert_eq!(s, "17h54m05.52s -28d46m37.8s");
+
+    let north = format_sexagesimal_j2000(15.0, 45.5);
+    assert_eq!(north, "01h00m00.00s +45d30m00.0s");
+
+    // 1 arcsec offset in declination
+    let sep_dec = angular_sep_arcsec(268.5, -28.0, 268.5, -28.0 + 1.0 / 3600.0);
+    assert!((sep_dec - 1.0).abs() < 1e-4);
+
+    // RA wraparound across 0/360 deg at Dec = 0
+    let sep_wrap = angular_sep_arcsec(359.9997222222, 0.0, 0.0002777778, 0.0);
+    assert!((sep_wrap - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn classifies_host_stars_and_novelty() {
+    let dwarf = GaiaMatch {
+        source_id: "1".into(),
+        sep_arcsec: 0.05,
+        ra_deg: 0.0,
+        dec_deg: 0.0,
+        g_mag: Some(18.0),
+        bp_rp: Some(1.1),
+        parallax_mas: Some(1.0),
+        parallax_err_mas: Some(0.1),
+        teff_k: Some(5200.0),
+        logg: Some(4.45),
+        distance_pc: Some(1000.0),
+        phot_variable_flag: Some("NOT_AVAILABLE".into()),
+    };
+    let giant = GaiaMatch {
+        logg: Some(2.6),
+        ..dwarf.clone()
+    };
+    let neighbor = GaiaMatch {
+        sep_arcsec: 1.11,
+        ..dwarf.clone()
+    };
+    let gaia_var = GaiaMatch {
+        phot_variable_flag: Some("VARIABLE".into()),
+        ..dwarf.clone()
+    };
+    let vsx_hit = VsxMatch {
+        name: "OGLE-BLG-ECL-168808".into(),
+        var_type: "E".into(),
+        period_days: Some(0.598),
+        max_mag: None,
+        min_mag: None,
+        sep_arcsec: 0.33,
+    };
+
+    assert_eq!(classify_host_star(None), "optical_dropout_ir_only");
+    assert_eq!(
+        classify_host_star(Some(&neighbor)),
+        "optical_dropout_nearby_gaia_neighbor"
+    );
+    assert_eq!(classify_host_star(Some(&dwarf)), "main_sequence_dwarf");
+    assert_eq!(classify_host_star(Some(&giant)), "giant_or_supergiant");
+
+    assert_eq!(
+        classify_novelty("PASS", Some(&dwarf), Some(&vsx_hit)),
+        "KNOWN_VARIABLE"
+    );
+    assert_eq!(
+        classify_novelty("PASS", Some(&gaia_var), None),
+        "KNOWN_VARIABLE"
+    );
+    assert_eq!(
+        classify_novelty("PASS", Some(&dwarf), None),
+        "NOVEL_CANDIDATE"
+    );
+    assert_eq!(
+        classify_novelty("CHECK_CENTROID", Some(&dwarf), None),
+        "NEEDS_FOLLOWUP"
+    );
+}
+
+#[test]
+fn writes_valid_registry_csv() {
+    let dir = std::env::temp_dir().join("roman_registry_csv_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let csv_path = dir.join("registry.csv");
+
+    let reg = CandidateRegistry {
+        schema_version: 1,
+        archive_dir: "/tmp/test_arc".into(),
+        catalog_digest: "abc123".into(),
+        snapshot_digest: "def456".into(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        search_radius_arcsec: 2.0,
+        gaia_provider: "esa_gaia_tap".into(),
+        total_checked: 1,
+        gaia_matched: 1,
+        known_variables: 0,
+        novel_candidates: 1,
+        catalog_errors: 0,
+        entries: vec![CandidateRegistryEntry {
+            star_id: 4070,
+            j2000_coord: "05h19m34.16s -69d07m24.4s".into(),
+            ra_deg: 79.892341,
+            dec_deg: -69.123456,
+            classification: "VARIABLE".into(),
+            vetting_status: "PASS".into(),
+            novelty_status: "NOVEL_CANDIDATE".into(),
+            host_classification: "hot_blue_star".into(),
+            median_ab_mag: 17.85,
+            amplitude_mag: 0.24,
+            von_neumann_eta: 0.42,
+            event_centroid_shift_px: 0.05,
+            bls_depth_pct: Some(2.4),
+            bls_snr: Some(8.7),
+            gaia_dr3: Some(GaiaMatch {
+                source_id: "4657986835433208192".into(),
+                sep_arcsec: 0.02,
+                ra_deg: 79.89234,
+                dec_deg: -69.12345,
+                g_mag: Some(17.55),
+                bp_rp: Some(-0.006),
+                parallax_mas: None,
+                parallax_err_mas: None,
+                teff_k: None,
+                logg: None,
+                distance_pc: None,
+                phot_variable_flag: Some("NOT_AVAILABLE".into()),
+            }),
+            vsx: None,
+        }],
+    };
+
+    write_registry_csv(&csv_path, &reg).expect("CSV write should succeed");
+    let text = std::fs::read_to_string(&csv_path).expect("CSV should be readable");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("star_id,j2000,ra_deg,dec_deg,"));
+    assert!(lines[1].contains("4657986835433208192"));
+    assert!(lines[1].contains("NOVEL_CANDIDATE"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

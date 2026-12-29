@@ -3,6 +3,7 @@ pub mod config;
 pub mod detect;
 pub mod io;
 pub mod planet;
+pub mod registry;
 pub mod stats;
 pub mod timeseries;
 
