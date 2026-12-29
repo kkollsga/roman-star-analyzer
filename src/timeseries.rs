@@ -2293,10 +2293,32 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Returns `true` if `path` or any of its ancestor components is a symlink
+/// (excluding macOS standard OS-level `/tmp -> private/tmp` and `/var -> private/var` aliases).
+pub fn path_has_symlink_component(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if cfg!(target_os = "macos") && (cur == Path::new("/tmp") || cur == Path::new("/var")) {
+            continue;
+        }
+        if fs::symlink_metadata(&cur)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sweeps any orphaned `_stream_tmp_*`, `tmp_ingest_*`, or `tmp_verify_*` staging directories
 /// and stray `.hdr`/`.asdf.part` files left inside an archive directory, returning bytes freed.
-/// Strictly refuses to follow or delete through symlinks.
+/// Strictly refuses to follow or delete through symlinks or paths with symlinked ancestors.
 pub fn cleanup_archive_scratch(archive_dir: &Path) -> io::Result<u64> {
+    if path_has_symlink_component(archive_dir) {
+        return Ok(0);
+    }
     let Ok(root_md) = fs::symlink_metadata(archive_dir) else {
         return Ok(0);
     };

@@ -532,44 +532,23 @@ pub fn export_contribution_shard_with_options(
         }
         if is_non_empty {
             // Strictly require a valid existing contribution shard (MUST have parseable
-            // `contribution.json` AND zero unrelated/foreign files) before allowing --force!
+            // `contribution.json` AND zero symlinks or foreign files anywhere in the tree)
+            // before allowing --force!
             let contrib_path = out_dir.join("contribution.json");
             let valid_existing_shard = contrib_path.is_file()
                 && fs::read(&contrib_path)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<ContributionMetadata>(&b).ok())
                     .is_some_and(|m| m.schema_version == 1);
-            const ALLOWED_SHARD_ENTRIES: &[&str] = &[
-                "contribution.json",
-                "manifest.json",
-                "catalog.rcc1",
-                "catalog.json",
-                "epochs",
-                "stamps",
-                "analysis",
-                "verification.json",
-            ];
-            let mut foreign_entry: Option<String> = None;
-            for entry in fs::read_dir(out_dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if !ALLOWED_SHARD_ENTRIES.contains(&s.as_ref()) {
-                    foreign_entry = Some(s.into_owned());
-                    break;
-                }
-            }
-            if !valid_existing_shard || foreign_entry.is_some() {
+            let foreign_reason = find_foreign_shard_entry(out_dir)?;
+            if !valid_existing_shard || foreign_reason.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "Refusing to overwrite populated directory '{}' even with --force ({})",
                         out_dir.display(),
-                        if let Some(f) = foreign_entry {
-                            format!("contains non-shard entry '{f}'")
-                        } else {
-                            "missing valid contribution.json".to_string()
-                        }
+                        foreign_reason
+                            .unwrap_or_else(|| "missing valid contribution.json".to_string())
                     ),
                 ));
             }
@@ -758,6 +737,68 @@ pub fn export_contribution_shard_with_options(
     Ok(meta)
 }
 
+fn find_foreign_shard_entry(shard_root: &Path) -> io::Result<Option<String>> {
+    const ALLOWED_ROOT_FILES: &[&str] = &[
+        "contribution.json",
+        "manifest.json",
+        "catalog.rcc1",
+        "catalog.json",
+        "verification.json",
+    ];
+    const ALLOWED_ANALYSIS_FILES: &[&str] = &[
+        "proof_packets.json",
+        "candidate_registry.json",
+        "run_summary.json",
+        "lightcurves.csv",
+    ];
+    for entry in fs::read_dir(shard_root)? {
+        let entry = entry?;
+        let p = entry.path();
+        let md = fs::symlink_metadata(&p)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if md.file_type().is_symlink() {
+            return Ok(Some(format!("contains symlink '{name}'")));
+        }
+        if md.is_file() {
+            if !ALLOWED_ROOT_FILES.contains(&name.as_str()) {
+                return Ok(Some(format!("contains non-shard file '{name}'")));
+            }
+            continue;
+        }
+        if md.is_dir() && matches!(name.as_str(), "epochs" | "stamps" | "analysis") {
+            for sub in fs::read_dir(&p)? {
+                let sub = sub?;
+                let sp = sub.path();
+                let smd = fs::symlink_metadata(&sp)?;
+                let sname = sub.file_name().to_string_lossy().into_owned();
+                if smd.file_type().is_symlink() || !smd.is_file() {
+                    return Ok(Some(format!(
+                        "contains unexpected nested entry '{name}/{sname}'"
+                    )));
+                }
+                let allowed = match name.as_str() {
+                    "epochs" => {
+                        sname.ends_with(".rce3.lz4")
+                            || sname.ends_with(".rce2.lz4")
+                            || sname.ends_with(".rce1.lz4")
+                    }
+                    "stamps" => sname.ends_with(".stamps.lz4"),
+                    "analysis" => ALLOWED_ANALYSIS_FILES.contains(&sname.as_str()),
+                    _ => false,
+                };
+                if !allowed {
+                    return Ok(Some(format!(
+                        "contains non-shard nested file '{name}/{sname}'"
+                    )));
+                }
+            }
+            continue;
+        }
+        return Ok(Some(format!("contains non-shard entry '{name}'")));
+    }
+    Ok(None)
+}
+
 fn extract_detector_token(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -840,24 +881,73 @@ fn verify_contribution_shard_inner(
         ));
     }
 
-    // Verify detector metadata consistency (contribution.json, manifest.json, and sector_id token)
-    if let (Some(ref md), Some(ref cd)) = (manifest.detector.as_ref(), meta.detector.as_ref()) {
-        if !md.eq_ignore_ascii_case(cd) {
-            errors.push(format!(
-                "Detector mismatch between manifest ('{md}') and contribution.json ('{cd}')"
-            ));
+    // Require complete, consistent identity metadata (detector, filter, digests, master_obs_id)
+    let man_det = manifest
+        .detector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let meta_det = meta
+        .detector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (man_det, meta_det) {
+        (Some(md), Some(cd)) => {
+            if !md.eq_ignore_ascii_case(cd) {
+                errors.push(format!(
+                    "Detector mismatch between manifest ('{md}') and contribution.json ('{cd}')"
+                ));
+            }
+            if let Some(sec_det) = extract_detector_token(&meta.sector_id) {
+                if !sec_det.eq_ignore_ascii_case(md) {
+                    errors.push(format!(
+                        "Sector ID '{}' names detector {} but manifest detector is {}",
+                        meta.sector_id, sec_det, md
+                    ));
+                }
+            }
+        }
+        _ => {
+            errors.push(
+                "Missing required detector metadata in manifest.json or contribution.json"
+                    .to_string(),
+            );
         }
     }
-    if let (Some(sec_det), Some(ref man_det)) = (
-        extract_detector_token(&meta.sector_id),
-        manifest.detector.as_ref(),
-    ) {
-        if !sec_det.eq_ignore_ascii_case(man_det) {
-            errors.push(format!(
-                "Sector ID '{}' names detector {} but manifest detector is {}",
-                meta.sector_id, sec_det, man_det
-            ));
+    let man_filt = manifest
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let meta_filt = meta
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (man_filt, meta_filt) {
+        (Some(mf), Some(cf)) => {
+            if !mf.eq_ignore_ascii_case(cf) {
+                errors.push(format!(
+                    "Filter mismatch between manifest ('{mf}') and contribution.json ('{cf}')"
+                ));
+            }
         }
+        _ => {
+            errors.push(
+                "Missing required filter metadata in manifest.json or contribution.json"
+                    .to_string(),
+            );
+        }
+    }
+    if manifest.master_obs_id.trim().is_empty()
+        || manifest.catalog_digest.trim().is_empty()
+        || manifest.snapshot_digest.trim().is_empty()
+    {
+        errors.push(
+            "Archive manifest is missing required master_obs_id, catalog_digest, or snapshot_digest"
+                .to_string(),
+        );
     }
 
     let mut origin_allowlist_ok = !manifest.epochs.is_empty();
@@ -1109,7 +1199,9 @@ pub fn verify_contribution_batch(
     let mut shard_reports = Vec::with_capacity(shard_dirs.len());
     let mut seen_sectors = BTreeSet::<String>::new();
     let mut seen_snapshots = BTreeMap::<String, String>::new();
+    let mut seen_catalogs = BTreeMap::<String, String>::new();
     let mut seen_physical = BTreeMap::<(String, String, String), String>::new();
+    let mut seen_input_sets = BTreeMap::<Vec<String>, String>::new();
     let mut total_bytes = 0u64;
 
     // Phase 1: cheap zero-network preflight & batch policy checks (0 S3 downloads!)
@@ -1140,6 +1232,41 @@ pub fn verify_contribution_batch(
                         let msg = format!(
                             "Duplicate science snapshot '{}' submitted under both '{}' and '{}'",
                             manifest.snapshot_digest, prev_sec, rep.sector_id
+                        );
+                        rep.errors.push(msg.clone());
+                        rep.passed = false;
+                        rep.trust_tier = "rejected".to_string();
+                        batch_errors.push(msg);
+                    }
+                }
+                if !manifest.catalog_digest.is_empty() {
+                    if let Some(prev_sec) =
+                        seen_catalogs.insert(manifest.catalog_digest.clone(), rep.sector_id.clone())
+                    {
+                        let msg = format!(
+                            "Duplicate master catalog '{}' submitted under both '{}' and '{}'",
+                            manifest.catalog_digest, prev_sec, rep.sector_id
+                        );
+                        rep.errors.push(msg.clone());
+                        rep.passed = false;
+                        rep.trust_tier = "rejected".to_string();
+                        batch_errors.push(msg);
+                    }
+                }
+                let mut input_hashes: Vec<String> = manifest
+                    .epochs
+                    .iter()
+                    .map(|e| e.input_sha256.clone())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                input_hashes.sort();
+                if !input_hashes.is_empty() {
+                    if let Some(prev_sec) =
+                        seen_input_sets.insert(input_hashes, rep.sector_id.clone())
+                    {
+                        let msg = format!(
+                            "Duplicate exposure set submitted under both '{}' and '{}'",
+                            prev_sec, rep.sector_id
                         );
                         rep.errors.push(msg.clone());
                         rep.passed = false;

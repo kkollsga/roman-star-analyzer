@@ -613,8 +613,8 @@ enum Commands {
         #[arg(long, default_value = roman_star_analyzer::share::DEFAULT_COMMUNITY_INVENTORY_URL)]
         url: String,
 
-        /// Local cached path to update
-        #[arg(long, default_value = "inventory/community_inventory.json")]
+        /// Local cached path to update (defaults to gitignored runtime cache under `out/`)
+        #[arg(long, default_value = "out/community_inventory_cache.json")]
         out: PathBuf,
     },
 
@@ -2093,9 +2093,10 @@ fn main() {
             let mut stack: Vec<PathBuf> = roots
                 .into_iter()
                 .filter(|r| {
-                    std::fs::symlink_metadata(r)
-                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                        .unwrap_or(false)
+                    !roman_star_analyzer::timeseries::path_has_symlink_component(r)
+                        && std::fs::symlink_metadata(r)
+                            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                            .unwrap_or(false)
                 })
                 .collect();
             while let Some(dir) = stack.pop() {

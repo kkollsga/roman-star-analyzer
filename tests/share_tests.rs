@@ -196,7 +196,7 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
                 id,
                 x_ref: 80.0 + id as f64 * 40.0,
                 y_ref: 100.0 + id as f64 * 20.0,
-                ra_deg: Some(268.5 + id as f64 * 0.001),
+                ra_deg: Some(268.5 + s_idx as f64 * 0.1 + id as f64 * 0.001),
                 dec_deg: Some(-28.7 - id as f64 * 0.001),
                 ref_flux_r15: 800.0,
                 ref_flux_r25: 1000.0,
@@ -592,9 +592,10 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(fast_rep.shard_reports[0].epochs_replayed, 0);
 
     // 5. Offline batch sector discovery & planning with preloaded S3 keys (0 network!)
+    //    Program-filtered report & plan MUST still enforce the GLOBAL open sector threshold (36 -> 4)!
     let list_rep = list_survey_sectors(&root.join("missing_inv.json"), true, Some("1054")).unwrap();
     assert_eq!(list_rep.open_sectors, 18);
-    assert_eq!(list_rep.recommended_min_batch, 2);
+    assert_eq!(list_rep.recommended_min_batch, 4);
 
     let keys: Vec<String> = (1..=14)
         .map(|i| format!("roman/public/1054/L2/r0105402002001002001_{i:04}_wfi01_f146_cal.asdf"))
@@ -619,6 +620,7 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].sector_id, "gbtds_f1_wfi01");
     assert_eq!(plan.tasks[0].urls.len(), 7);
+    assert_eq!(plan.open_sectors_at_plan_time, 36);
 
     // 6. Forced export MUST refuse a directory containing only manifest.json + unrelated file,
     //    AND refuse an existing shard containing a foreign file!
@@ -653,6 +655,25 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     .is_err());
     assert!(shard_out.join("foreign.txt").exists());
     fs::remove_file(shard_out.join("foreign.txt")).unwrap();
+
+    // Nested foreign files inside analysis/ or epochs/ MUST also be protected under --force!
+    for nested_rel in ["analysis/sentinel.txt", "epochs/sentinel.txt"] {
+        let nested_p = shard_out.join(nested_rel);
+        fs::write(&nested_p, b"nested sentinel").unwrap();
+        assert!(export_contribution_shard_with_options(
+            &src_dir,
+            &shard_out,
+            "alice",
+            "sec_0",
+            "milky-way-heart",
+            None,
+            None,
+            true
+        )
+        .is_err());
+        assert!(nested_p.exists(), "{nested_rel} must survive forced export");
+        fs::remove_file(&nested_p).unwrap();
+    }
 
     // 7. Duplicate snapshot_digest relabeled under a different sector_id MUST be rejected!
     let dup_shard = root.join("contributions").join("sec_dup").join("alice");
@@ -720,23 +741,51 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     fs::write(&bad_inv, b"{ not valid json").unwrap();
     assert!(list_survey_sectors(&bad_inv, true, None).is_err());
 
-    // 11. Cleanup MUST NOT follow directory symlinks outside the requested root!
+    // 11. Cleanup MUST NOT follow direct symlinks OR symlinked ancestor paths!
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
         let outside = root.join("outside_victim");
-        fs::create_dir_all(&outside).unwrap();
+        let outside_sub = outside.join("sub");
+        fs::create_dir_all(&outside_sub).unwrap();
         let victim_hdr = outside.join("precious.hdr");
+        let victim_sub_hdr = outside_sub.join("nested_precious.hdr");
         fs::write(&victim_hdr, b"do not delete").unwrap();
+        fs::write(&victim_sub_hdr, b"do not delete nested").unwrap();
         let sweep_root = root.join("sweep_root");
         fs::create_dir_all(&sweep_root).unwrap();
-        symlink(&outside, sweep_root.join("_stream_tmp_link")).unwrap();
+        let link_dir = sweep_root.join("_stream_tmp_link");
+        symlink(&outside, &link_dir).unwrap();
         let _ = roman_star_analyzer::timeseries::cleanup_archive_scratch(&sweep_root).unwrap();
+        let _ = roman_star_analyzer::timeseries::cleanup_archive_scratch(&link_dir.join("sub"))
+            .unwrap();
         assert!(
             victim_hdr.exists(),
-            "cleanup_archive_scratch must NEVER delete files through symlinks!"
+            "cleanup_archive_scratch must NEVER delete files through direct symlinks!"
+        );
+        assert!(
+            victim_sub_hdr.exists(),
+            "cleanup_archive_scratch must NEVER delete files through symlinked ancestors!"
         );
     }
+
+    // 12. Missing required detector metadata in manifest.json MUST fail preflight!
+    let mut bad_man = RomanArchive::open_existing(&mismatch_shard)
+        .unwrap()
+        .load_manifest()
+        .unwrap();
+    bad_man.detector = None;
+    RomanArchive::open_existing(&mismatch_shard)
+        .unwrap()
+        .save_manifest(&mut bad_man)
+        .unwrap();
+    let missing_det_rep =
+        roman_star_analyzer::share::verify_contribution_shard(&mismatch_shard, 0).unwrap();
+    assert!(!missing_det_rep.passed);
+    assert!(missing_det_rep
+        .errors
+        .iter()
+        .any(|e| e.contains("Missing required detector metadata")));
 
     let _ = fs::remove_dir_all(&root);
 }

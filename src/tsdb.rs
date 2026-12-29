@@ -302,60 +302,37 @@ pub fn encode_rcts1(
         let s1 = (s0 + blk_stars).min(n_stars);
         let ns = s1 - s0;
 
-        // 1. Compute per-star calibrated baseline medians strictly across DQ-clean epochs
-        //    (matching `lookup_object` & `reanalyze_archive`; falling back to all positive
-        //    finite fluxes only if a star has zero DQ-clean epochs).
+        // 1. Compute per-star calibrated baseline medians strictly across DQ-clean epochs,
+        //    falling back to catalog `ref_flux_*` when zero DQ-clean epochs exist (exact parity
+        //    with `lookup_object` & `reanalyze_archive`).
         let mut bases = vec![[1.0f32; 3]; ns];
         for (local_i, sid) in (s0..s1).enumerate() {
             let star = &catalog[sid];
             let mut f15_clean = Vec::with_capacity(n_epochs);
             let mut f25_clean = Vec::with_capacity(n_epochs);
             let mut f35_clean = Vec::with_capacity(n_epochs);
-            let mut f15_any = Vec::with_capacity(n_epochs);
-            let mut f25_any = Vec::with_capacity(n_epochs);
-            let mut f35_any = Vec::with_capacity(n_epochs);
             for ei in 0..n_epochs {
                 let zp = epochs[ei].zeropoint_r25 as f32;
                 if let Some(r) = epoch_records[ei].get(sid) {
-                    if r.flux_r15.is_finite() && r.flux_r15 > 0.0 {
-                        let v = r.flux_r15 * zp;
-                        f15_any.push(v);
-                        if r.dq_clean(ApertureChoice::R15) {
-                            f15_clean.push(v);
-                        }
+                    if r.dq_clean(ApertureChoice::R15) && r.flux_r15.is_finite() && r.flux_r15 > 0.0
+                    {
+                        f15_clean.push(r.flux_r15 * zp);
                     }
-                    if r.flux_r25.is_finite() && r.flux_r25 > 0.0 {
-                        let v = r.flux_r25 * zp;
-                        f25_any.push(v);
-                        if r.dq_clean(ApertureChoice::R25) {
-                            f25_clean.push(v);
-                        }
+                    if r.dq_clean(ApertureChoice::R25) && r.flux_r25.is_finite() && r.flux_r25 > 0.0
+                    {
+                        f25_clean.push(r.flux_r25 * zp);
                     }
-                    if r.flux_r35.is_finite() && r.flux_r35 > 0.0 {
-                        let v = r.flux_r35 * zp;
-                        f35_any.push(v);
-                        if r.dq_clean(ApertureChoice::R35) {
-                            f35_clean.push(v);
-                        }
+                    if r.dq_clean(ApertureChoice::R35) && r.flux_r35.is_finite() && r.flux_r35 > 0.0
+                    {
+                        f35_clean.push(r.flux_r35 * zp);
                     }
                 }
             }
-            let b15 = if !f15_clean.is_empty() {
-                median_or(&mut f15_clean, star.ref_flux_r15.max(1e-6))
-            } else {
-                median_or(&mut f15_any, star.ref_flux_r15.max(1e-6))
-            };
-            let b25 = if !f25_clean.is_empty() {
-                median_or(&mut f25_clean, star.ref_flux_r25.max(1e-6))
-            } else {
-                median_or(&mut f25_any, star.ref_flux_r25.max(1e-6))
-            };
-            let b35 = if !f35_clean.is_empty() {
-                median_or(&mut f35_clean, star.ref_flux_r35.max(1e-6))
-            } else {
-                median_or(&mut f35_any, star.ref_flux_r35.max(1e-6))
-            };
-            bases[local_i] = [b15, b25, b35];
+            bases[local_i] = [
+                median_or(&mut f15_clean, star.ref_flux_r15.max(1e-6)),
+                median_or(&mut f25_clean, star.ref_flux_r25.max(1e-6)),
+                median_or(&mut f35_clean, star.ref_flux_r35.max(1e-6)),
+            ];
         }
 
         // 2. Pack star-major block: [ns * 12 B bases] + [11 byte-transposed SoA planes of ns * n_epochs].

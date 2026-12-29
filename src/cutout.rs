@@ -56,11 +56,7 @@ pub fn materialize_asdf_cached_with_policy(
         .filter(|s| !s.is_empty())
         .unwrap_or("frame.asdf");
     let local = cache_dir.join(fname);
-    if local.exists()
-        && fs::metadata(&local)
-            .map(|m| m.len() > 10_000)
-            .unwrap_or(false)
-    {
+    if local.exists() && crate::io::asdf::is_valid_complete_asdf(&local) {
         return Ok(local);
     }
 

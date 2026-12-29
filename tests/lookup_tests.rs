@@ -460,9 +460,9 @@ fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s
                 err_dia: 2.0,
             },
             RawStarEpoch {
-                flux_r15: 800.0,
-                flux_r25: 1000.0,
-                flux_r35: 1100.0,
+                flux_r15: 200.0,
+                flux_r25: 250.0,
+                flux_r35: 275.0,
                 err_r15: 2.0,
                 err_r25: 2.5,
                 err_r35: 3.0,
@@ -470,16 +470,13 @@ fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s
                 sky_rms: 0.5,
                 dx_px: 0.0,
                 dy_px: 0.0,
-                dq_r15: 0,
-                dq_r25: 0,
-                dq_r35: 0,
-                flags: RawStarEpoch::FLAG_IN_BOUNDS
-                    | RawStarEpoch::FLAG_CLEAN_R15
-                    | RawStarEpoch::FLAG_CLEAN_R25
-                    | RawStarEpoch::FLAG_CLEAN_R35,
-                flux_psf: 1000.0,
+                dq_r15: 4,
+                dq_r25: 4,
+                dq_r35: 4,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS,
+                flux_psf: 250.0,
                 err_psf: 2.0,
-                flux_dia: 1000.0,
+                flux_dia: 250.0,
                 err_dia: 2.0,
             },
         ];
@@ -526,16 +523,33 @@ fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s
         image_db_dir: None,
     };
 
-    // Unpacked lookup vs packed RCTS1 lookup MUST agree on clean epoch relative flux (1.0000)!
-    let unpacked = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    // Unpacked lookup vs packed RCTS1 lookup MUST agree for BOTH partial-clean (#0) AND zero-clean (#1)!
+    let unpacked_0 = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    let unpacked_1 = lookup_object(std::slice::from_ref(&arc_a), "#1", &cfg).unwrap();
     pack_archive_to_rcts1(&arc).unwrap();
     assert!(rcts1_matches_manifest(&arc, &m));
-    let packed = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    let packed_0 = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    let packed_1 = lookup_object(std::slice::from_ref(&arc_a), "#1", &cfg).unwrap();
     assert!(
-        (unpacked.light_curve[0].rel_flux_r25 - packed.light_curve[0].rel_flux_r25).abs() < 0.002,
+        (unpacked_0.light_curve[0].rel_flux_r25 - packed_0.light_curve[0].rel_flux_r25).abs()
+            < 0.002,
         "Packed RCTS1 rel_flux_r25 ({}) disagreed with unpacked ({})",
-        packed.light_curve[0].rel_flux_r25,
-        unpacked.light_curve[0].rel_flux_r25
+        packed_0.light_curve[0].rel_flux_r25,
+        unpacked_0.light_curve[0].rel_flux_r25
+    );
+    assert!(
+        (unpacked_1.light_curve[0].rel_flux_r25 - packed_1.light_curve[0].rel_flux_r25).abs()
+            < 0.002,
+        "Zero-clean-epoch packed RCTS1 rel_flux_r25 ({}) disagreed with unpacked ({})",
+        packed_1.light_curve[0].rel_flux_r25,
+        unpacked_1.light_curve[0].rel_flux_r25
+    );
+    assert!(
+        (unpacked_1.light_curve[0].rel_flux_r35 - packed_1.light_curve[0].rel_flux_r35).abs()
+            < 0.002,
+        "Zero-clean-epoch packed RCTS1 rel_flux_r35 ({}) disagreed with unpacked ({})",
+        packed_1.light_curve[0].rel_flux_r35,
+        unpacked_1.light_curve[0].rel_flux_r35
     );
 
     // Swapping timeseries.rcts1 payload hash in header MUST be detected and rejected!
@@ -548,30 +562,23 @@ fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s
         "Swapped/mismatched RCTS1 payload_sha256 must be rejected!"
     );
 
-    // Strict offline download boundary blocks `s3://` AND truncated cached files!
+    // Strict offline download boundary blocks `s3://` AND incomplete/garbage cached files of ANY size!
     let cache_dir = root.join("raw_cache");
     fs::create_dir_all(&cache_dir).unwrap();
     fs::write(cache_dir.join("trunc.asdf"), b"too small").unwrap();
-    let s3_err = materialize_asdf_cached_with_policy(
+    fs::write(cache_dir.join("trunc_64k.asdf"), vec![b'#'; 65_536]).unwrap();
+    for src in [
         "s3://stpubdata/roman/public/foo.asdf",
-        &cache_dir,
-        false,
-    );
-    assert!(s3_err.is_err());
-    assert_eq!(
-        s3_err.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    let trunc_err = materialize_asdf_cached_with_policy(
         "https://example.invalid/trunc.asdf",
-        &cache_dir,
-        false,
-    );
-    assert!(trunc_err.is_err());
-    assert_eq!(
-        trunc_err.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+        "https://example.invalid/trunc_64k.asdf",
+    ] {
+        let err = materialize_asdf_cached_with_policy(src, &cache_dir, false);
+        assert!(err.is_err(), "Expected offline rejection for {src}");
+        assert_eq!(
+            err.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

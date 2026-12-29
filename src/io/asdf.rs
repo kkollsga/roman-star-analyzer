@@ -343,6 +343,47 @@ impl AsdfScienceImage {
     }
 }
 
+/// Quickly validates structural completeness of a cached `.asdf` file without decoding pixel
+/// arrays: verifies `#ASDF ` header, YAML tree, every declared binary block fitting inside
+/// `file_len`, and presence of a valid 2D `float32` science array referencing an in-bounds block.
+pub fn is_valid_complete_asdf(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let Ok((yaml_text, first_block_offset)) = read_asdf_header(&mut file) else {
+        return false;
+    };
+    if first_block_offset >= file_len {
+        return false;
+    }
+    let Ok(blocks) = scan_binary_blocks(&mut file, first_block_offset) else {
+        return false;
+    };
+    if blocks.is_empty() {
+        return false;
+    }
+    for blk in &blocks {
+        let used_end = blk.offset.saturating_add(blk.used_size);
+        let alloc_end = blk.offset.saturating_add(blk.allocated_size);
+        if blk.used_size > blk.allocated_size || used_end > file_len || alloc_end > file_len {
+            return false;
+        }
+    }
+    let parsed = parse_yaml_summary(&yaml_text);
+    parsed.arrays.iter().any(|a| {
+        a.shape.len() == 2
+            && a.datatype == "float32"
+            && a.shape[0] > 0
+            && a.shape[1] > 0
+            && a.shape[0] <= MAX_ASDF_DIM
+            && a.shape[1] <= MAX_ASDF_DIM
+            && a.source_block < blocks.len()
+    })
+}
+
 /// Inspects an ASDF file's YAML tree and binary block table without loading
 /// the full pixel buffers into memory.
 pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {

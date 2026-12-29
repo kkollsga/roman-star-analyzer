@@ -1376,14 +1376,16 @@ const server = http.createServer((req, res) => {
       }
       let meta = null;
       try { meta = JSON.parse(resRun.out); } catch {}
+      const invNow = readCurrentCommunityInventory();
+      const openNow = Math.max(1, 36 - Number(invNow?.totalSectors || 0));
       sendJson(res, 200, {
         ok: true,
         shardPath: `contributions/${archiveName}/${handle}`,
         metadata: meta,
         nextSteps: [
-          'Check minimum batch size for PRs: ./target/release/roman-star-analyzer sectors --open --table',
-          'For multi-sector PRs, prefer: roman-star-analyzer batch plan && batch run --resume && batch export --contributor ' + handle,
-          'Verify your full batch locally before pushing: roman-star-analyzer verify-batch --shards contributions/<sector1>/' + handle + ' --shards ... --replay 1',
+          './target/release/roman-star-analyzer sectors --open --table',
+          `./target/release/roman-star-analyzer batch plan --out out/batch_plan.json && ./target/release/roman-star-analyzer batch run --plan out/batch_plan.json --resume && ./target/release/roman-star-analyzer batch export --plan out/batch_plan.json --contributor ${handle}`,
+          `./target/release/roman-star-analyzer verify-batch --shards contributions/${archiveName}/${handle} --shards contributions/<other_sector>/${handle} --open-sectors ${openNow} --replay 1`,
           'Open ONE batched Pull Request on GitHub — CI automatically replays & verifies against NASA STScI S3!',
         ],
       });

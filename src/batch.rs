@@ -238,8 +238,23 @@ pub fn list_survey_sectors(
         }
     }
 
+    // Always compute `recommended_min_batch` from the GLOBAL unfiltered open sector count
+    // so program-filtered views match CI's global PR batch policy!
+    let global_open_count = if program_filter.is_some() {
+        canonical_survey_sectors(None)
+            .into_iter()
+            .filter(|spec| {
+                !verified_by_id.contains_key(&spec.sector_id)
+                    && !verified_by_region_det
+                        .contains_key(&(spec.region_id.clone(), spec.detector.clone()))
+            })
+            .count()
+    } else {
+        open_count
+    };
+
     let policy = BatchPolicy {
-        open_sectors: Some(open_count),
+        open_sectors: Some(global_open_count),
         ..Default::default()
     };
 
@@ -351,6 +366,11 @@ pub fn plan_contributor_batch(
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
     let report = list_survey_sectors(inventory_path, true, program_filter)?;
+    let global_open_sectors = if program_filter.is_some() {
+        list_survey_sectors(inventory_path, true, None)?.open_sectors
+    } else {
+        report.open_sectors
+    };
     let target_epochs = epochs_per_sector.max(DEFAULT_MIN_EPOCHS_PER_SECTOR);
     let target_count = count.max(1);
 
@@ -417,7 +437,7 @@ pub fn plan_contributor_batch(
         schema_version: 1,
         work_dir: work_dir.display().to_string(),
         epochs_per_sector: target_epochs,
-        open_sectors_at_plan_time: report.open_sectors,
+        open_sectors_at_plan_time: global_open_sectors,
         tasks,
     };
 
