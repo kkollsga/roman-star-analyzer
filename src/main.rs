@@ -1945,11 +1945,8 @@ fn main() {
                     std::process::exit(1);
                 });
             if write_receipt && rep.passed && rep.epochs_replayed > 0 {
-                let _ = roman_star_analyzer::share::write_verification_receipt(
-                    &shard,
-                    &rep.sector_id,
-                    &rep.contributor,
-                    replay,
+                let _ = roman_star_analyzer::share::write_verification_receipt_from_report(
+                    &shard, &rep,
                 )
                 .unwrap_or_else(|e| {
                     eprintln!("Failed to write verification receipt: {e}");

@@ -1823,7 +1823,32 @@ pub fn reanalyze_archive(
         };
         let d_psf = core_depth(true).unwrap_or(0.0);
         let d_r15 = core_depth(false).unwrap_or(0.0);
-        if d_psf > 0.045 || d_r15 > 0.045 {
+        // Also check the full clean PSF dip depth `(med_psf - min_psf) / med_psf` so close visual
+        // doubles (~0.35" apart, like LMC #4495) whose deep PSF eclipse (> 6.0%) is diluted into
+        // a ~3.5% r25 dip are automatically caught as `BLENDED_BINARY`!
+        let mut psf_vals: Vec<f64> = (0..n_epochs)
+            .filter_map(|ei| {
+                let r = &loaded_epochs[ei][si];
+                if r.dq_clean(ApertureChoice::Psf) && r.flux_psf.is_finite() && r.flux_psf > 0.0 {
+                    Some((r.flux_psf * zp_scales[ei]) as f64)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let psf_full_dip = if psf_vals.len() >= 6 {
+            psf_vals.sort_by(|a, b| a.total_cmp(b));
+            let med = psf_vals[psf_vals.len() / 2];
+            let min_v = psf_vals[0];
+            if med > 0.0 {
+                (med - min_v) / med
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        if d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06 {
             pkt.vetting_status = "BLENDED_BINARY".to_string();
         }
     }

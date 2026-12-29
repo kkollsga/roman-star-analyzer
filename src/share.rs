@@ -764,6 +764,47 @@ pub fn write_verification_receipt(
     Ok(receipt)
 }
 
+/// Persists a snapshot-bound `verification.json` directly from an already-passed
+/// `ContributionVerifyReport` (avoids running a redundant second STScI S3 download in CI!).
+pub fn write_verification_receipt_from_report(
+    shard_dir: &Path,
+    rep: &ContributionVerifyReport,
+) -> io::Result<VerificationReceipt> {
+    if !rep.passed || !rep.replay_passed || rep.epochs_replayed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Refusing to write verification receipt for an unverified contribution report",
+        ));
+    }
+    let archive = RomanArchive::open_existing(shard_dir)?;
+    let manifest = archive.load_manifest()?;
+    let canonical_digest = ExtractionProfile::default().digest();
+    if manifest.profile_digest != canonical_digest {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Archive profile_digest does not match current canonical profile",
+        ));
+    }
+    let receipt = VerificationReceipt {
+        schema_version: 1,
+        sector_id: rep.sector_id.clone(),
+        contributor: rep.contributor.clone(),
+        profile_digest: manifest.profile_digest,
+        catalog_digest: manifest.catalog_digest,
+        snapshot_digest: manifest.snapshot_digest,
+        trust_tier: rep.trust_tier.clone(),
+        epochs_replayed: rep.epochs_replayed,
+        all_exact_payload_match: rep.trust_tier == "full_replay_verified",
+        replay_passed: true,
+        verified_at: utc_iso_now(),
+    };
+    fs::write(
+        shard_dir.join("verification.json"),
+        serde_json::to_vec_pretty(&receipt).map_err(io::Error::other)?,
+    )?;
+    Ok(receipt)
+}
+
 /// Verifies a full community PR contribution batch: enforces minimum sector count (or minimum
 /// fraction of open survey sectors), minimum exposures per sector, rejects contributor-forged
 /// `verification.json` receipts, and runs zero-trust STScI S3 replay on every shard.
