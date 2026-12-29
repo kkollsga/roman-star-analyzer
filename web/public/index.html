@@ -196,7 +196,13 @@
       <div id="tile-famous-list" class="chip-list"></div>
     </div>
 
-    <button id="tile-zoom-btn" class="btn btn-subtle full-width" type="button">Zoom in</button>
+    <div class="card-cta-stack">
+      <button id="tile-planet-btn" class="btn btn-primary full-width" type="button">
+        <span aria-hidden="true">✦</span>
+        <span>Search this patch for planets</span>
+      </button>
+      <button id="tile-zoom-btn" class="btn btn-subtle full-width" type="button">Zoom in</button>
+    </div>
   </aside>
 
   <!-- Famous Star Editorial Story Card (332px) -->
@@ -225,7 +231,13 @@
       <div class="fact-row"><span class="label">Sky region</span><span id="star-region" class="value"></span></div>
     </div>
 
-    <button id="star-zoom-btn" class="btn btn-subtle full-width" type="button">Take a closer look</button>
+    <div class="card-cta-stack">
+      <button id="star-planet-btn" class="btn btn-primary full-width" type="button">
+        <span aria-hidden="true">✦</span>
+        <span>Search this patch for planets</span>
+      </button>
+      <button id="star-zoom-btn" class="btn btn-subtle full-width" type="button">Take a closer look</button>
+    </div>
 
     <div class="star-nav">
       <button id="star-prev-btn" class="link-btn" type="button">← Previous star</button>
@@ -244,6 +256,116 @@
 
     <div id="planet-body" class="sheet-body"></div>
   </aside>
+
+  <!-- Full-Screen Per-Tile Planet Scan — The Starlight Theater -->
+  <section id="theater-view" aria-label="Planet Scan Starlight Theater" hidden>
+    <div id="theater-backdrop"></div>
+
+    <header class="theater-topbar">
+      <button id="theater-back-btn" class="pill-btn glass" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 18l-6-6 6-6" />
+        </svg>
+        <span>Milky Way</span>
+      </button>
+      <button id="theater-close-btn" class="icon-btn glass" type="button" aria-label="Close Planet Scan">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </header>
+
+    <div class="theater-grid">
+      <!-- Left Two-Thirds: Borderless Live Starlight Theater -->
+      <div class="theater-main">
+        <div class="theater-story-head">
+          <div id="theater-kicker" class="theater-kicker">THE HEART OF THE MILKY WAY</div>
+          <h1 id="theater-headline" class="theater-headline">Looking for changes in starlight</h1>
+          <p id="theater-subcopy" class="theater-subcopy">Comparing photographs taken at different times.</p>
+        </div>
+
+        <div id="theater-stage" class="theater-stage">
+          <img id="theater-tile-bg" class="theater-tile-bg" alt="" />
+          <canvas id="theater-canvas" class="theater-canvas"></canvas>
+
+          <div id="theater-stage-badge" class="theater-stage-badge">Illustration · Based on the fitted model</div>
+
+          <div id="theater-mode-tabs" class="theater-segmented" role="tablist" hidden></div>
+
+          <!-- Native 0.11"/px Roman Pixel Viewer (What Roman saw) -->
+          <div id="theater-roman-box" class="theater-roman-box glass" hidden>
+            <div class="roman-box-head">
+              <span>What Roman saw</span>
+              <span id="roman-frame-tag" class="roman-frame-tag">Original</span>
+            </div>
+            <div class="roman-img-frame">
+              <img id="roman-cutout-img" alt="Original Roman Space Telescope observation" />
+              <div id="roman-pulse-ring" class="roman-pulse-ring"></div>
+            </div>
+            <div id="roman-tabs" class="roman-tabs">
+              <button type="button" class="roman-tab active" data-view="original">Original</button>
+              <button type="button" class="roman-tab" data-view="model">Star model</button>
+              <button type="button" class="roman-tab" data-view="blink">Blink</button>
+            </div>
+            <p id="roman-caption" class="roman-caption">Native 0.11″/px Roman telescope image.</p>
+          </div>
+
+          <div id="theater-peak-callout" class="theater-peak-callout" hidden></div>
+
+          <!-- 5-Act Star-by-Star Algorithm Film Stepper & Caption -->
+          <div id="algo-film-bar" class="algo-film-bar glass" hidden>
+            <div class="algo-film-top">
+              <p id="algo-film-caption" class="algo-film-caption">Step 1 · Isolating this star from its crowded neighbors.</p>
+              <button id="algo-record-btn" class="algo-rec-btn" type="button" title="Download a video clip of this star's analysis">↓ Save clip</button>
+            </div>
+            <div id="algo-steps" class="algo-steps" role="tablist" aria-label="Algorithm steps">
+              <button type="button" class="algo-step active" data-act="0">1 Find</button>
+              <button type="button" class="algo-step" data-act="1">2 Measure</button>
+              <button type="button" class="algo-step" data-act="2">3 Compare</button>
+              <button type="button" class="algo-step" data-act="3">4 Test</button>
+              <button type="button" class="algo-step" data-act="4">5 Verify</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Synchronized Scrubbable Light Curve / Orbital Timeline -->
+        <div id="theater-timeline" class="theater-timeline">
+          <div class="timeline-head">
+            <span id="timeline-y-label" class="timeline-axis-label">Brightness</span>
+            <span id="timeline-legend" class="timeline-legend">
+              <span><i class="leg-dot"></i>Telescope measurements</span>
+              <span><i class="leg-line"></i>Possible explanation</span>
+            </span>
+          </div>
+          <div id="timeline-svg-wrap" class="timeline-svg-wrap" title="Drag across the curve to scrub through time">
+            <svg id="timeline-svg" viewBox="0 0 820 124" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="timeline-controls">
+            <div class="timeline-btns">
+              <button id="timeline-play-btn" class="btn btn-subtle" type="button" style="height:34px; padding:0 14px;">
+                <span id="timeline-play-label">⏸ Pause</span>
+              </button>
+              <button id="timeline-replay-btn" class="btn btn-ghost" type="button" style="height:34px; padding:0 12px;">↻ Replay</button>
+            </div>
+            <span id="timeline-readout" class="timeline-readout">Drag curve to scrub time</span>
+            <span id="timeline-x-label" class="timeline-axis-label">Time since first observation</span>
+          </div>
+        </div>
+
+        <!-- Human-Scale Intuition Strip -->
+        <div id="theater-intuition" class="theater-intuition"></div>
+      </div>
+
+      <!-- Right Third: Single Apple Frosted-Glass Discovery Panel -->
+      <aside id="theater-panel" class="theater-panel glass">
+        <div class="theater-panel-head">
+          <div>
+            <div class="theater-panel-kicker">Planet Scan</div>
+            <h2 id="theater-panel-title" class="sheet-heading">The heart of the Milky Way</h2>
+          </div>
+        </div>
+        <div id="theater-panel-body" class="theater-panel-body"></div>
+      </aside>
+    </div>
+  </section>
 
   <script type="module" src="/app.js"></script>
 </body>

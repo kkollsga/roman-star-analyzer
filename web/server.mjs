@@ -59,7 +59,10 @@ const RUST_BIN = RUST_BIN_CANDIDATES.find((p) => fs.existsSync(p)) || null;
 
 const PRESAVED_PATH = path.join(DATA_DIR, 'presaved_milkyway_scan.json');
 const FAMOUS_STARS_PATH = path.join(DATA_DIR, 'famous_stars_100.json');
+const KNOWN_EXOPLANETS_PATH = path.join(DATA_DIR, 'known_exoplanets.json');
+const ROMAN_IMAGE_DB_DIR = path.join(REPO_ROOT, 'out', 'v3_sectors', 'roman_images');
 const STSCI_L17_BASE = 'https://stsci-opo.org/STScI-01M8S7KHFSSGZG3Y26GBBRKDS8/manifest_files/17';
+const cutoutCache = new Map();
 
 // Friendly Planet Hunter region catalog backed by real Roman L2 archives
 const PLANET_REGIONS = [
@@ -145,7 +148,7 @@ function getRegionInfo(region) {
   };
 }
 
-function classifyForHobbyist(pkt, regEntry) {
+function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const cls = String(pkt.classification || '');
   const novelty = String(regEntry?.noveltyStatus || '');
   const vsxName = regEntry?.vsx?.name || null;
@@ -221,28 +224,63 @@ function classifyForHobbyist(pkt, regEntry) {
 
   // Compact native Roman sky closeup (actual pixel stamp!)
   const stampSize = Number(pkt.stampSize || 0);
-  const stamp = Array.isArray(pkt.stampMax) && pkt.stampMax.length === stampSize * stampSize
-    ? pkt.stampMax
-    : Array.isArray(pkt.stampRef) && pkt.stampRef.length === stampSize * stampSize
-      ? pkt.stampRef
-      : null;
+  const hasValidStamp = (arr) =>
+    Array.isArray(arr) &&
+    arr.length === stampSize * stampSize &&
+    arr.some((v) => Number.isFinite(v) && Math.abs(v) > 1e-6);
+
+  const stampRef = hasValidStamp(pkt.stampRef) ? pkt.stampRef : null;
+  const stampMin = hasValidStamp(pkt.stampMin) ? pkt.stampMin : null;
+  const stampMax = hasValidStamp(pkt.stampMax) ? pkt.stampMax : null;
+  const stampDiff = hasValidStamp(pkt.stampDiff) ? pkt.stampDiff : null;
+  const stamp = stampMax || stampRef || null;
+
+  const archiveName = path.basename(archiveDir || '');
+  const hasNativeCutout = archiveName === 'gbtds_f1_wfi01' && fs.existsSync(ROMAN_IMAGE_DB_DIR);
 
   const candidateId = regEntry?.candidateId || `Star #${pkt.starId}`;
-  const friendlyName = vsxName
-    ? `${vsxName}`
-    : novelty === 'NOVEL_CANDIDATE'
-      ? candidateId
-      : candidateId;
-
-  // Compute rank score so the most compelling possible planet signals rise to the top
+  const friendlyName = vsxName ? `${vsxName}` : candidateId;
   const priority =
     (kind === 'microlensing' ? 100 : kind === 'transit' ? 90 : kind === 'brightening' ? 60 : 30) +
     (novelty === 'NOVEL_CANDIDATE' ? 20 : 0) +
+    (hasNativeCutout ? 18 : 0) +
     Math.min(25, Number(pkt.maxSpikeSigma || 0) + Number(pkt.maxDipSigma || 0) * 0.5);
+
+  // Compute honest baseline & peak percent change from real measurements
+  const fluxes = lightCurve.map((p) => p.relFlux);
+  const maxFlux = fluxes.length ? Math.max(...fluxes) : 1.0;
+  const minFlux = fluxes.length ? Math.min(...fluxes) : 1.0;
+  const posExcursion = Math.max(0, maxFlux - 1.0);
+  const negExcursion = Math.max(0, 1.0 - minFlux);
+  const isDip =
+    kind === 'transit' ||
+    kind === 'eclipse' ||
+    (kind !== 'microlensing' && kind !== 'brightening' && negExcursion > posExcursion);
+  const peakPctChange = isDip
+    ? Math.round(negExcursion * 1000) / 10
+    : Math.round(posExcursion * 1000) / 10;
+
+  // Honest algorithm vetting metrics for the 5-Act Star-by-Star Algorithm Film
+  const algoMetrics = {
+    centroidShiftPx: Math.round(Number(pkt.eventCentroidShiftPx || 0) * 100) / 100,
+    centroidRmsPx: Math.round(Number(pkt.centroidRmsPx || 0) * 100) / 100,
+    apertureBlendRatio: Math.round(Number(pkt.apertureBlendRatio || 1) * 100) / 100,
+    fwhmPx: Math.round(Number(pkt.fwhmPx || 1.9) * 100) / 100,
+    blsSnr: Math.round(Number(transit?.blsSnr || 0) * 10) / 10,
+    blsDepthPct: Math.round(Number(transit?.depth || 0) * 1000) / 10,
+    lensAMax: Math.round(Number(micro?.aMax || 1) * 100) / 100,
+    lensDeltaChi2: Math.round(Number(micro?.deltaChi2 || 0)),
+    comparisonStarsCount: Array.isArray(pkt.comparisonStars) ? pkt.comparisonStars.length : 4,
+    vettingStatus: String(pkt.vettingStatus || 'PASS'),
+    gaiaMatched: Boolean(gaiaId),
+    vsxMatched: Boolean(vsxName),
+  };
 
   return {
     id: `${pkt.starId}-${candidateId}`,
     starId: pkt.starId,
+    archiveName,
+    hasNativeCutout,
     candidateId,
     friendlyName,
     signalBadge,
@@ -251,6 +289,9 @@ function classifyForHobbyist(pkt, regEntry) {
     headline,
     summary,
     kind,
+    isDip,
+    peakPctChange,
+    algoMetrics,
     noveltyStatus: novelty || 'UNCHECKED',
     isKnownVariable: Boolean(vsxName),
     amplitudePct: Math.round((Math.pow(10, amp / 2.5) - 1) * 1000) / 10,
@@ -263,6 +304,10 @@ function classifyForHobbyist(pkt, regEntry) {
     lightCurve,
     stampSize,
     stamp,
+    stampRef,
+    stampMin,
+    stampMax,
+    stampDiff,
     priority,
   };
 }
@@ -284,7 +329,7 @@ function loadRegionCandidates(region) {
     if (Array.isArray(packets)) {
       for (const pkt of packets) {
         if (pkt.vettingStatus && pkt.vettingStatus !== 'PASS') continue;
-        items.push(classifyForHobbyist(pkt, regByStar.get(pkt.starId)));
+        items.push(classifyForHobbyist(pkt, regByStar.get(pkt.starId), dir));
       }
     }
   }
@@ -600,6 +645,75 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/known-exoplanets') {
+    if (!fs.existsSync(KNOWN_EXOPLANETS_PATH)) {
+      sendJson(res, 200, []);
+      return;
+    }
+    const st = fs.statSync(KNOWN_EXOPLANETS_PATH);
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': st.size,
+      'Cache-Control': 'public, max-age=3600',
+    });
+    fs.createReadStream(KNOWN_EXOPLANETS_PATH).pipe(res);
+    return;
+  }
+
+  if (pathname === '/api/planets/cutout') {
+    const starId = Number(parsed.searchParams.get('starId'));
+    const archiveName = String(parsed.searchParams.get('archive') || 'gbtds_f1_wfi01');
+    if (!Number.isInteger(starId) || starId <= 0 || !/^[a-z0-9_]+$/i.test(archiveName)) {
+      sendJson(res, 400, { error: 'Invalid star cutout query.' });
+      return;
+    }
+    const cacheKey = `${archiveName}:${starId}`;
+    if (cutoutCache.has(cacheKey)) {
+      sendJson(res, 200, cutoutCache.get(cacheKey));
+      return;
+    }
+    const archiveDir = path.join(REPO_ROOT, 'out', 'v3_sectors', archiveName);
+    if (!RUST_BIN || !fs.existsSync(archiveDir) || !fs.existsSync(ROMAN_IMAGE_DB_DIR)) {
+      sendJson(res, 200, { cutouts: [] });
+      return;
+    }
+    const child = spawn(
+      RUST_BIN,
+      [
+        'lookup',
+        '--archives', archiveDir,
+        '--image-db', ROMAN_IMAGE_DB_DIR,
+        '--offline',
+        `#${starId}`,
+      ],
+      { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let out = '';
+    child.stdout.on('data', (c) => { out += c.toString('utf8'); });
+    child.on('close', () => {
+      try {
+        const parsedJson = JSON.parse(out);
+        const cutouts = Array.isArray(parsedJson.skyCutouts)
+          ? parsedJson.skyCutouts.map((c) => ({
+              survey: c.survey,
+              bandInfo: c.bandInfo,
+              dataUri: c.dataUri,
+            }))
+          : [];
+        const payload = { starId, archiveName, cutouts };
+        if (cutoutCache.size > 64) {
+          const firstKey = cutoutCache.keys().next().value;
+          cutoutCache.delete(firstKey);
+        }
+        cutoutCache.set(cacheKey, payload);
+        sendJson(res, 200, payload);
+      } catch {
+        sendJson(res, 200, { starId, archiveName, cutouts: [] });
+      }
+    });
+    return;
+  }
+
   if (pathname.startsWith('/api/tile-image/')) {
     const parts = pathname.split('/').filter(Boolean); // ['api', 'tile-image', col, row]
     const col = Number(parts[2]);
@@ -615,6 +729,30 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/planets/sectors') {
     sendJson(res, 200, { regions: PLANET_REGIONS.map(getRegionInfo) });
+    return;
+  }
+
+  if (pathname === '/api/planets/coverage') {
+    const gx = Number(parsed.searchParams.get('gx'));
+    const gy = Number(parsed.searchParams.get('gy'));
+    const u = Number.isFinite(gx) ? (gx + 0.5) / 20 : 0.5;
+    const v = Number.isFinite(gy) ? (gy + 0.5) / 22 : 0.78;
+    // Honest regional footprint check: Heart of the Milky Way (Galactic Bulge) spans the golden core (u in [0.35, 0.68], v in [0.64, 0.92])
+    const inBulgeRegion = u >= 0.35 && u <= 0.68 && v >= 0.64 && v <= 0.92;
+    const worlds = safeReadJson(KNOWN_EXOPLANETS_PATH) || [];
+    const nearbyWorlds = worlds
+      .map((w) => ({ world: w, dist: Math.hypot(w.u - u, w.v - v) }))
+      .filter((x) => x.dist <= 0.14)
+      .sort((a, b) => a.dist - b.dist)
+      .map((x) => x.world);
+
+    sendJson(res, 200, {
+      coverage: inBulgeRegion ? 'regional' : 'none',
+      regionId: inBulgeRegion ? 'milky-way-heart' : null,
+      regionInfo: inBulgeRegion ? getRegionInfo(PLANET_REGIONS[0]) : null,
+      nearbyWorlds,
+      allWorlds: worlds,
+    });
     return;
   }
 

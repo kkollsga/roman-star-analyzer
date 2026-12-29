@@ -7,6 +7,8 @@
  * tile inspection, fullscreen immersion, and integrated Roman planet searches.
  */
 
+import { createStarlightTheater } from '/theater.js';
+
 const GRID_COLS = 20;
 const GRID_ROWS = 22;
 const TOTAL_CELLS = GRID_COLS * GRID_ROWS;
@@ -75,6 +77,7 @@ const pctRed = document.getElementById('pct-red');
 const tileBrightestList = document.getElementById('tile-brightest-list');
 const tileFamousSection = document.getElementById('tile-famous-section');
 const tileFamousList = document.getElementById('tile-famous-list');
+const tilePlanetBtn = document.getElementById('tile-planet-btn');
 const tileZoomBtn = document.getElementById('tile-zoom-btn');
 
 const starCard = document.getElementById('star-card');
@@ -87,6 +90,7 @@ const starDistanceEl = document.getElementById('star-distance');
 const starColorEl = document.getElementById('star-color');
 const starConstellationEl = document.getElementById('star-constellation');
 const starRegionEl = document.getElementById('star-region');
+const starPlanetBtn = document.getElementById('star-planet-btn');
 const starZoomBtn = document.getElementById('star-zoom-btn');
 const starPrevBtn = document.getElementById('star-prev-btn');
 const starNextBtn = document.getElementById('star-next-btn');
@@ -2131,6 +2135,20 @@ tipStartBtn.addEventListener('click', () => {
 });
 
 tileCloseBtn.addEventListener('click', closeTileInspector);
+tilePlanetBtn.addEventListener('click', () => {
+  if (state.selectedTileIdx === null || !state.cells[state.selectedTileIdx]) return;
+  const cell = state.cells[state.selectedTileIdx];
+  const uCenter = (cell.gx + 0.5) / GRID_COLS;
+  const vCenter = (cell.gy + 0.5) / GRID_ROWS;
+  const nearestFamous = state.famousStars
+    .map((s) => ({ s, d: Math.hypot(s.u - uCenter, s.v - vCenter) }))
+    .sort((a, b) => a.d - b.d)[0];
+  const label = nearestFamous && nearestFamous.d < 0.085
+    ? `${nearestFamous.s.name} neighborhood`
+    : '';
+  closeTileInspector();
+  theater.openForTile(cell, label);
+});
 tileZoomBtn.addEventListener('click', () => {
   if (state.selectedTileIdx === null || !state.cells[state.selectedTileIdx]) return;
   const c = state.cells[state.selectedTileIdx];
@@ -2140,6 +2158,22 @@ tileZoomBtn.addEventListener('click', () => {
 starCloseBtn.addEventListener('click', closeStarCard);
 starPrevBtn.addEventListener('click', () => browseFamousStar(-1));
 starNextBtn.addEventListener('click', () => browseFamousStar(1));
+starPlanetBtn.addEventListener('click', () => {
+  const star = state.famousStars.find((s) => s.id === state.selectedStarId);
+  if (!star) return;
+  const gx = Math.min(GRID_COLS - 1, Math.max(0, Math.floor(star.u * GRID_COLS)));
+  const gy = Math.min(GRID_ROWS - 1, Math.max(0, Math.floor(star.v * GRID_ROWS)));
+  const cell = state.cells[gy * GRID_COLS + gx] || {
+    gx,
+    gy,
+    sampleCol: Math.round(star.u * 380),
+    sampleRow: Math.round(star.v * 421),
+    stars: 0,
+    topStars: [],
+  };
+  closeStarCard();
+  theater.openForTile(cell, `${star.name} neighborhood`);
+});
 starZoomBtn.addEventListener('click', () => {
   const star = state.famousStars.find((s) => s.id === state.selectedStarId);
   if (star) animateCameraTo(star.u, star.v, Math.max(state.cam.scale * 1.9, 4.2), 680);
@@ -2189,7 +2223,8 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     animateCameraTo(0.5, 0.55, 1.0, 500);
   } else if (e.key === 'Escape') {
-    if (skyMenu.classList.contains('open')) closeSkyMenu();
+    if (theater.isOpen()) theater.close();
+    else if (skyMenu.classList.contains('open')) closeSkyMenu();
     else if (state.planetOpen) closePlanetSheet();
     else if (starCard.classList.contains('open')) closeStarCard();
     else if (tileCard.classList.contains('open')) closeTileInspector();
@@ -2230,6 +2265,16 @@ function escapeHtml(str) {
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 }
+
+// ---------------------------------------------------------------------------
+// Starlight Theater Controller
+// ---------------------------------------------------------------------------
+const theater = createStarlightTheater({
+  getCamera: () => state.cam,
+  animateCameraTo,
+  getTileByGrid: (gx, gy) => state.cells[gy * GRID_COLS + gx] || null,
+  requestSkyRender: requestRender,
+});
 
 // ---------------------------------------------------------------------------
 // Bootstrap

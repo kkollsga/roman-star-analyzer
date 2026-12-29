@@ -554,8 +554,10 @@ body.chrome-hidden #hud {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 38px;
+  height: 40px;
+  min-height: 40px;
   padding: 0 16px;
+  flex-shrink: 0;
   border-radius: var(--radius-button);
   border: 1px solid transparent;
   font-family: var(--font);
@@ -1258,6 +1260,740 @@ body.chrome-hidden #hud {
 
 .full-width {
   width: 100%;
+}
+
+.card-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* ==========================================================================
+   Per-Tile Planet Scan — The Starlight Theater (Astra Design Blueprint)
+   ========================================================================== */
+
+body.theater-mode .chrome,
+body.theater-mode #sky-caption,
+body.theater-mode #fs-mini-pill {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+#theater-view {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 480ms var(--ease-out);
+}
+
+#theater-view:not([hidden]) {
+  display: flex;
+}
+
+body.theater-mode #theater-view {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Dim the surrounding Milky Way panorama smoothly to ~24% brightness */
+#theater-backdrop {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(circle at 34% 48%, rgba(7, 9, 13, 0.56) 0%, rgba(7, 9, 13, 0.84) 68%, rgba(5, 7, 11, 0.92) 100%);
+  pointer-events: none;
+  z-index: -1;
+}
+
+.theater-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: max(22px, env(safe-area-inset-top)) max(28px, env(safe-area-inset-right)) 10px max(28px, env(safe-area-inset-left));
+  flex-shrink: 0;
+}
+
+.theater-topbar .icon-btn.glass {
+  width: 44px;
+  height: 44px;
+}
+
+.theater-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 24px;
+  padding: 6px max(28px, env(safe-area-inset-right)) max(22px, env(safe-area-inset-bottom)) max(36px, env(safe-area-inset-left));
+  align-items: stretch;
+}
+
+/* Left Two-Thirds: Borderless Starlight Theater */
+.theater-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.theater-story-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.theater-kicker {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.theater-headline {
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 600;
+  letter-spacing: -0.028em;
+  color: var(--primary);
+}
+
+.theater-subcopy {
+  font-size: 15px;
+  line-height: 21px;
+  color: rgba(235, 235, 245, 0.72);
+  max-width: 680px;
+}
+
+/* Centerpiece Interactive Stage (borderless suspended photograph & physics canvas) */
+.theater-stage {
+  position: relative;
+  flex: 1;
+  min-height: 290px;
+  border-radius: 26px;
+  overflow: hidden;
+  background: radial-gradient(circle at 46% 50%, rgba(28, 32, 44, 0.42) 0%, rgba(7, 9, 13, 0.88) 80%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.theater-tile-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.24;
+  filter: saturate(1.15) contrast(1.04);
+  transition: opacity 500ms var(--ease-soft);
+  pointer-events: none;
+}
+
+.theater-stage.photo-focus .theater-tile-bg {
+  opacity: 0.94;
+}
+
+.theater-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.theater-stage-badge {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(12, 14, 20, 0.62);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(235, 235, 245, 0.78);
+  pointer-events: none;
+}
+
+/* Segmented Control inside Stage */
+.theater-segmented {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(14, 17, 24, 0.72);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  gap: 2px;
+  z-index: 4;
+}
+
+.theater-segmented[hidden] {
+  display: none;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-weight: 550;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background 160ms var(--ease-soft), color 160ms var(--ease-soft);
+}
+
+.seg-btn:hover {
+  color: var(--primary);
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* Floating "What Roman saw" Native 0.11"/px Pixel Viewer */
+.theater-roman-box {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  width: 212px;
+  padding: 12px;
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 4;
+}
+
+.theater-roman-box[hidden] {
+  display: none;
+}
+
+.roman-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.roman-frame-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.roman-img-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #06080d;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+#roman-cutout-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: filter 180ms linear;
+}
+
+.roman-pulse-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 240, 214, 0.72);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  box-shadow: 0 0 12px rgba(244, 217, 172, 0.35);
+}
+
+.roman-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.roman-tab {
+  border: none;
+  background: transparent;
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 5px 4px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 140ms var(--ease-soft), color 140ms var(--ease-soft);
+}
+
+.roman-tab.active {
+  background: rgba(244, 217, 172, 0.22);
+  color: var(--accent-bright);
+}
+
+.roman-caption {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--tertiary);
+}
+
+.theater-peak-callout {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  background: rgba(244, 217, 172, 0.18);
+  border: 1px solid rgba(244, 217, 172, 0.42);
+  backdrop-filter: blur(16px);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--accent-bright);
+  pointer-events: none;
+}
+
+/* 5-Act Star-by-Star Algorithm Film Bar */
+.algo-film-bar {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 5;
+}
+
+.algo-film-bar[hidden] {
+  display: none;
+}
+
+.algo-film-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.algo-film-caption {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--primary);
+  font-weight: 450;
+}
+
+.algo-rec-btn {
+  border: 1px solid rgba(244, 217, 172, 0.35);
+  background: rgba(244, 217, 172, 0.12);
+  color: var(--accent-bright);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 150ms var(--ease-soft);
+}
+
+.algo-rec-btn:hover {
+  background: rgba(244, 217, 172, 0.24);
+}
+
+.algo-rec-btn.recording {
+  background: rgba(243, 138, 114, 0.28);
+  border-color: rgba(243, 138, 114, 0.65);
+  color: #FFD9CF;
+}
+
+.algo-steps {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.algo-step {
+  border: none;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--secondary);
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 6px 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 160ms var(--ease-soft), color 160ms var(--ease-soft);
+}
+
+.algo-step:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--primary);
+}
+
+.algo-step.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* Synchronized Scrubbable Light Curve / Orbital Timeline */
+.theater-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 22px;
+  background: rgba(18, 21, 28, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.timeline-axis-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--tertiary);
+}
+
+.timeline-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.timeline-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.leg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  display: inline-block;
+}
+
+.leg-line {
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.timeline-svg-wrap {
+  width: 100%;
+  height: 112px;
+  cursor: ew-resize;
+  touch-action: none;
+  position: relative;
+}
+
+#timeline-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.timeline-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.timeline-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.timeline-readout {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Human-Scale Intuition Strip */
+.theater-intuition {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  padding: 4px 6px 0;
+  flex-shrink: 0;
+}
+
+.intuition-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.intuition-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tertiary);
+}
+
+.intuition-val {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.intuition-sub {
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+/* Right Third: Single Frosted-Glass Discovery Panel */
+.theater-panel {
+  border-radius: 28px;
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  overflow: hidden;
+  transform: translateY(14px);
+  transition: transform 480ms var(--ease-out);
+}
+
+body.theater-mode .theater-panel {
+  transform: translateY(0);
+}
+
+.theater-panel-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 2px;
+}
+
+.theater-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+}
+
+.theater-panel-body::-webkit-scrollbar {
+  width: 5px;
+}
+
+.theater-panel-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 99px;
+}
+
+.coverage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  font-weight: 550;
+  width: fit-content;
+}
+
+.coverage-pill.roman {
+  background: var(--accent-wash);
+  color: var(--accent-bright);
+  border: 1px solid rgba(244, 217, 172, 0.35);
+}
+
+.coverage-pill.known {
+  background: rgba(183, 216, 255, 0.14);
+  color: var(--star-blue);
+  border: 1px solid rgba(183, 216, 255, 0.32);
+}
+
+.signal-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tertiary);
+  margin-top: 4px;
+}
+
+.signal-row {
+  width: 100%;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 16px;
+  padding: 11px 13px;
+  color: var(--primary);
+  font-family: var(--font);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms var(--ease-soft), border-color 150ms var(--ease-soft);
+}
+
+.signal-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.signal-row.active {
+  background: var(--accent-wash);
+  border-color: rgba(244, 217, 172, 0.52);
+}
+
+.signal-row-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.signal-row-title {
+  font-size: 13.5px;
+  font-weight: 580;
+  color: var(--primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.signal-row-sub {
+  font-size: 12px;
+  color: var(--secondary);
+  margin-top: 2px;
+}
+
+.signal-spark {
+  width: 64px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.world-hero-card {
+  padding: 16px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--glass-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.world-hero-card h3 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.world-hero-card p {
+  font-size: 13.5px;
+  line-height: 19px;
+  color: var(--secondary);
+}
+
+.world-link {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 550;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.world-link:hover {
+  text-decoration: underline;
+}
+
+.panel-divider {
+  height: 1px;
+  background: var(--divider);
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+
+.jump-box {
+  padding: 14px;
+  border-radius: 18px;
+  background: rgba(244, 217, 172, 0.07);
+  border: 1px solid rgba(244, 217, 172, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.jump-box strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.jump-box p {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--secondary);
+}
+
+@media (max-width: 960px) {
+  .theater-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) 260px;
+    padding: 4px 14px max(14px, env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+  .theater-headline { font-size: 24px; line-height: 28px; }
+  .theater-roman-box { width: 156px; padding: 8px; }
 }
 
 /* Reduced motion & mobile responsiveness */
