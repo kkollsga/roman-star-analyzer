@@ -1200,10 +1200,11 @@ fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<V
 }
 
 /// Parses a CDS VizieR `asu-tsv` response for `I/355/gaiadr3` into `Vec<GaiaMatch>`
-/// (supporting both 14-column TSV with `pmRA`/`pmDE` and legacy 12-column TSV).
+/// (supporting cone queries with `_r` AND exact-ID queries without `_r`, with or without `pmRA`/`pmDE`).
 pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
     let mut header_seen = false;
     let mut has_pm = false;
+    let mut has_r = false;
     let mut sep_seen = false;
     let mut out = Vec::new();
 
@@ -1216,6 +1217,7 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
             if trimmed.starts_with("Source\t") && trimmed.contains("\tRA_ICRS\t") {
                 header_seen = true;
                 has_pm = trimmed.contains("\tpmRA\t") && trimmed.contains("\tpmDE\t");
+                has_r = trimmed.ends_with("\t_r") || trimmed.contains("\t_r\t");
             }
             continue;
         }
@@ -1226,15 +1228,19 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
-        let min_cols = if has_pm { 14 } else { 12 };
+        let off = if has_pm { 2 } else { 0 };
+        let min_cols = 11 + off + if has_r { 1 } else { 0 };
         if cols.len() >= min_cols && !cols[0].is_empty() {
-            let off = if has_pm { 2 } else { 0 };
-            let (Ok(ra_deg), Ok(dec_deg), Ok(sep_arcsec)) = (
-                cols[1].parse::<f64>(),
-                cols[2].parse::<f64>(),
-                cols[11 + off].parse::<f64>(),
-            ) else {
+            let (Ok(ra_deg), Ok(dec_deg)) = (cols[1].parse::<f64>(), cols[2].parse::<f64>()) else {
                 continue;
+            };
+            let sep_arcsec = if has_r {
+                let Ok(r) = cols[11 + off].parse::<f64>() else {
+                    continue;
+                };
+                r
+            } else {
+                0.0
             };
             let opt_f = |s: &str, scale: f64| {
                 s.parse::<f64>()

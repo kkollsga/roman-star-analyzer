@@ -630,15 +630,19 @@ pub fn ingest_l2_series(
         let mut detected_in_ref = manifest.total_detected_ref_stars;
         let (affine, align_rms, matched_n, alignment_accepted) = if is_master_init {
             let (cat, total_det) = detect_master_catalog(&clean, &img, cfg.max_stars);
-            catalog = cat;
             detected_in_ref = total_det;
-            if catalog.is_empty() {
+            if cat.is_empty() {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Zero valid master stars detected in initial exposure {obs_id}"),
                 ));
             }
+            // P0 REPLAY FIX: Round-trip the master catalog through RCC1 quantization BEFORE
+            // extracting epoch 0 so coordinates & half-precision FWHM match `verify --replay`
+            // 100% bit-for-bit on both master and subsequent exposures!
+            let _ = archive.save_catalog(&cat)?;
+            catalog = archive.load_catalog()?;
             (Affine2D::identity(), 0.0, catalog.len(), true)
         } else {
             let (aff, rms, n_match, ok) = align_epoch_affine(
@@ -687,6 +691,8 @@ pub fn ingest_l2_series(
                 }
             }
             manifest.catalog_digest = archive.save_catalog(&catalog)?;
+            // Reload canonical quantized catalog so `ref_flux_*` in RAM also match RCC1 bit-for-bit!
+            catalog = archive.load_catalog()?;
             manifest.master_obs_id = obs_id.clone();
             manifest.master_stars_count = catalog.len();
             manifest.total_detected_ref_stars = detected_in_ref;
@@ -1736,7 +1742,147 @@ fn normalize_epoch_chronology(manifest: &mut ArchiveManifest) {
     }
 }
 
+/// Canonical per-star light-curve summary & centroid vetting statistics, shared verbatim
+/// between `reanalyze_archive` and `lookup_object` so uncached lookup matches reanalysis 100%!
+#[derive(Debug, Clone)]
+pub struct StarCurveStats {
+    pub med_f: f32,
+    pub med_mag: f32,
+    pub amp_mag: f32,
+    pub eta: f32,
+    pub chi2_red: f32,
+    pub max_dip_sig: f32,
+    pub max_spike_sig: f32,
+    pub min_ep: usize,
+    pub max_ep: usize,
+    pub centroid_rms_px: f32,
+    pub event_centroid_shift_px: f32,
+    pub vetting_status: &'static str,
+}
+
+/// Computes exact per-star variability, magnitude, amplitude, and centroid vetting statistics
+/// identically for `reanalyze_archive` and `lookup_object`.
+pub fn compute_star_curve_stats(
+    flux: &[f32],
+    err: &[f32],
+    dx: &[f32],
+    dy: &[f32],
+    clean: &[bool],
+    sys_floor_frac: f32,
+    pixel_area_sr: f64,
+) -> Option<StarCurveStats> {
+    let n = flux.len();
+    if n < 2 || err.len() != n || dx.len() != n || dy.len() != n || clean.len() != n {
+        return None;
+    }
+    let mut clean_fluxes: Vec<f32> = (0..n)
+        .filter(|&ei| clean[ei] && flux[ei].is_finite() && flux[ei] > 0.0)
+        .map(|ei| flux[ei])
+        .collect();
+    if clean_fluxes.len() < 2 {
+        return None;
+    }
+    clean_fluxes.sort_by(|a, b| a.total_cmp(b));
+    let med_f = clean_fluxes[clean_fluxes.len() / 2];
+    let med_mag = flux_to_ab_mag(med_f, pixel_area_sr);
+
+    let rels: Vec<f64> = (0..n)
+        .filter(|&ei| clean[ei] && flux[ei].is_finite() && flux[ei] > 0.0)
+        .map(|ei| (flux[ei] / med_f) as f64)
+        .collect();
+    let mean_r = rels.iter().sum::<f64>() / rels.len() as f64;
+    let var_r =
+        rels.iter().map(|r| (r - mean_r).powi(2)).sum::<f64>() / (rels.len() - 1).max(1) as f64;
+    let diff_sq = rels.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>()
+        / (rels.len() - 1).max(1) as f64;
+    let eta = if var_r > 1e-9 {
+        (diff_sq / var_r) as f32
+    } else {
+        2.0
+    };
+
+    let sys_err = med_f * sys_floor_frac;
+    let mut chi2 = 0.0f64;
+    let mut n_good = 0usize;
+    let mut max_dip_sig = 0.0f32;
+    let mut max_spike_sig = 0.0f32;
+    let mut min_f = f32::INFINITY;
+    let mut max_f = f32::NEG_INFINITY;
+    let mut min_ep = 0usize;
+    let mut max_ep = 0usize;
+    let mut cent_sq = 0.0f64;
+    let mut cent_n = 0usize;
+
+    for ei in 0..n {
+        let f = flux[ei];
+        let fe = err[ei];
+        if !clean[ei] || !f.is_finite() || f <= 0.0 {
+            continue;
+        }
+        let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
+        let dev = (f - med_f) / sig;
+        chi2 += (dev as f64) * (dev as f64);
+        n_good += 1;
+        if -dev > max_dip_sig {
+            max_dip_sig = -dev;
+        }
+        if dev > max_spike_sig {
+            max_spike_sig = dev;
+        }
+        if f < min_f {
+            min_f = f;
+            min_ep = ei;
+        }
+        if f > max_f {
+            max_f = f;
+            max_ep = ei;
+        }
+        cent_sq += (dx[ei] * dx[ei] + dy[ei] * dy[ei]) as f64;
+        cent_n += 1;
+    }
+    if n_good < 2 || min_f <= 0.0 {
+        return None;
+    }
+    let chi2_red = (chi2 / (n_good - 1) as f64) as f32;
+    let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
+    let extreme_ep = if max_dip_sig >= max_spike_sig {
+        min_ep
+    } else {
+        max_ep
+    };
+    let centroid_rms_px = if cent_n > 0 {
+        (cent_sq / cent_n as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let event_centroid_shift_px = dx[extreme_ep].hypot(dy[extreme_ep]);
+    let vetting_status = if event_centroid_shift_px <= 0.25 && centroid_rms_px <= 0.25 {
+        "PASS"
+    } else if event_centroid_shift_px <= 0.50 {
+        "CHECK_CENTROID"
+    } else {
+        "BLEND_WARNING"
+    };
+
+    Some(StarCurveStats {
+        med_f,
+        med_mag: (med_mag * 100.0).round() / 100.0,
+        amp_mag: (amp_mag * 1000.0).round() / 1000.0,
+        eta: (eta * 1000.0).round() / 1000.0,
+        chi2_red: (chi2_red * 100.0).round() / 100.0,
+        max_dip_sig,
+        max_spike_sig,
+        min_ep,
+        max_ep,
+        centroid_rms_px: (centroid_rms_px * 1000.0).round() / 1000.0,
+        event_centroid_shift_px: (event_centroid_shift_px * 1000.0).round() / 1000.0,
+        vetting_status,
+    })
+}
+
 /// Canonical shared signal classifier used identically by `reanalyze_archive` and `lookup_object`.
+/// Competes microlensing vs transit models and requires a genuine downward excursion below baseline
+/// before promoting a transit so pure smooth brightenings NEVER trigger false transit planets!
 pub fn classify_proof_signal(
     planet_analysis: &PlanetAnalysis,
     max_dip_sig: f32,
@@ -1744,22 +1890,42 @@ pub fn classify_proof_signal(
     eta: f32,
     chi2_red: f32,
 ) -> &'static str {
-    if let Some(ref tr) = planet_analysis.transit {
-        if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
-            return "transit_candidate";
-        }
-        if tr.regime == "eclipsing_binary" {
-            return "eclipsing_binary";
-        }
-    }
-    if let Some(ref ml) = planet_analysis.microlensing {
-        if ml.a_max >= 1.15 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0 {
+    let clean_micro = planet_analysis.microlensing.as_ref().filter(|ml| {
+        ml.a_max >= 1.05 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0
+    });
+
+    // Model competition: if the light curve is clearly brightening-dominated (+spike > 1.25x -dip)
+    // and cleanly explained by a resolved Paczyński microlensing curve, microlensing wins!
+    // (Prevents BLS from mistaking the flat baseline around a brightening for a fake "transit"!)
+    if let Some(ml) = clean_micro {
+        if max_spike_sig > max_dip_sig * 1.25 || max_dip_sig < 3.5 {
             if ml.anomaly_duration_hr.is_some() {
                 return "microlensing_planet_candidate";
             }
             return "microlensing_candidate";
         }
     }
+
+    // Require genuine downward dip significance below median baseline for transit/eclipse classification!
+    let genuine_dip = max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75;
+    if genuine_dip {
+        if let Some(ref tr) = planet_analysis.transit {
+            if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
+                return "transit_candidate";
+            }
+            if tr.regime == "eclipsing_binary" {
+                return "eclipsing_binary";
+            }
+        }
+    }
+
+    if let Some(ml) = clean_micro {
+        if ml.anomaly_duration_hr.is_some() {
+            return "microlensing_planet_candidate";
+        }
+        return "microlensing_candidate";
+    }
+
     if max_dip_sig >= 6.0 && max_dip_sig > max_spike_sig * 1.25 {
         "eclipsing_binary"
     } else if max_spike_sig >= 6.0 && max_spike_sig > max_dip_sig * 1.25 {

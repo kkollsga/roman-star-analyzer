@@ -484,6 +484,72 @@ enum Commands {
         #[arg(long)]
         export_json: Option<PathBuf>,
     },
+
+    /// Export a strictly sanitized, privacy-stripped Contribution Shard for optional GitHub PR sharing
+    ExportShard {
+        /// Verified local calibrated RCE3 archive directory to share
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Output directory for the sanitized contribution shard (e.g. `contributions/<sector>/<handle>`)
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Public contributor handle (1-24 ASCII letters, digits, `_`, or `-`)
+        #[arg(long, default_value = "anonymous")]
+        contributor: String,
+
+        /// Sector identifier (defaults to archive directory name)
+        #[arg(long)]
+        sector_id: Option<String>,
+
+        /// Region identifier (`milky-way-heart` or `lmc`)
+        #[arg(long, default_value = "milky-way-heart")]
+        region_id: String,
+
+        /// Optional Milky Way grid X coordinate (0-19)
+        #[arg(long)]
+        tile_gx: Option<u32>,
+
+        /// Optional Milky Way grid Y coordinate (0-21)
+        #[arg(long)]
+        tile_gy: Option<u32>,
+    },
+
+    /// Zero-trust verifier for untrusted community contribution shards (used in GitHub Actions CI).
+    /// Enforces STScI S3 allowlist, size bounds, canonical profile digest, and deterministic S3 replay
+    /// (automatically forcing 100% full-epoch replay if any planet candidate is claimed!).
+    VerifyContribution {
+        /// Contribution shard directory to verify
+        #[arg(long)]
+        shard: PathBuf,
+
+        /// Number of random epochs to replay from NASA STScI S3 (default: 1; planet claims force 100%!)
+        #[arg(long, default_value_t = 1)]
+        replay: usize,
+    },
+
+    /// Build canonical `inventory/community_inventory.json` from verified archives and contributions
+    BuildInventory {
+        /// One or more root folders to scan for verified archives (`contributions/`, `out/v3_sectors/`, etc.)
+        #[arg(long, required = true)]
+        roots: Vec<PathBuf>,
+
+        /// Output path for `community_inventory.json`
+        #[arg(long, default_value = "inventory/community_inventory.json")]
+        out: PathBuf,
+    },
+
+    /// Automatically sync local community inventory from GitHub using ETag conditional GET
+    SyncInventory {
+        /// HTTPS URL of `community_inventory.json`
+        #[arg(long, default_value = roman_star_analyzer::share::DEFAULT_COMMUNITY_INVENTORY_URL)]
+        url: String,
+
+        /// Local cached path to update
+        #[arg(long, default_value = "inventory/community_inventory.json")]
+        out: PathBuf,
+    },
 }
 
 #[derive(Serialize)]
@@ -1732,6 +1798,68 @@ fn main() {
             }
 
             println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
+        }
+
+        Commands::ExportShard {
+            archive,
+            out,
+            contributor,
+            sector_id,
+            region_id,
+            tile_gx,
+            tile_gy,
+        } => {
+            let sid = sector_id.unwrap_or_else(|| {
+                archive
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sector")
+                    .to_string()
+            });
+            let meta = roman_star_analyzer::share::export_contribution_shard(
+                &archive,
+                &out,
+                &contributor,
+                &sid,
+                &region_id,
+                tile_gx,
+                tile_gy,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Export shard failed: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&meta).unwrap());
+        }
+
+        Commands::VerifyContribution { shard, replay } => {
+            let rep = roman_star_analyzer::share::verify_contribution_shard(&shard, replay)
+                .unwrap_or_else(|e| {
+                    eprintln!("Contribution verification failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.passed {
+                std::process::exit(2);
+            }
+        }
+
+        Commands::BuildInventory { roots, out } => {
+            let inv = roman_star_analyzer::share::build_community_inventory(&roots, &out)
+                .unwrap_or_else(|e| {
+                    eprintln!("Build inventory failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&inv).unwrap());
+        }
+
+        Commands::SyncInventory { url, out } => {
+            let rep = roman_star_analyzer::share::sync_community_inventory(&url, &out)
+                .unwrap_or_else(|e| {
+                    eprintln!("Sync inventory failed: {e}");
+                    std::process::exit(1);
+                });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         }
     }
 }

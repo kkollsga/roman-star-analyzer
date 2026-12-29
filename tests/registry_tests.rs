@@ -409,4 +409,18 @@ Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\
     assert_eq!(vrows.len(), 1);
     assert_eq!(vrows[0].pmra_mas_yr, Some(-12.5));
     assert_eq!(vrows[0].pmdec_mas_yr, Some(24.0));
+
+    // Verify 13-column VizieR exact-ID response (with pmRA/pmDE and NO `_r` column)!
+    let vizier_exact_id = "\
+# VizieR exact Source= lookup
+Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\tVarFlag
+------\t-------\t-------\t----\t----\t----\t-----\t---\t-----\t----\t----\t----\t-------
+4657988205468741632\t80.507708\t-69.541833\t1.850\t0.240\t17.12\t0.15\t0.02\t0.08\t9800\t4.1\t49000\tVARIABLE
+";
+    let exact_rows = parse_vizier_gaia_tsv(vizier_exact_id);
+    assert_eq!(exact_rows.len(), 1, "13-column VizieR exact-ID TSV without _r must parse");
+    assert_eq!(exact_rows[0].source_id, "4657988205468741632");
+    assert_eq!(exact_rows[0].sep_arcsec, 0.0);
+    assert_eq!(exact_rows[0].pmra_mas_yr, Some(1.85));
+    assert_eq!(exact_rows[0].pmdec_mas_yr, Some(0.24));
 }

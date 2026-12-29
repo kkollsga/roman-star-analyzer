@@ -506,14 +506,27 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const transit = pkt.planetAnalysis?.transit || null;
   const micro = pkt.planetAnalysis?.microlensing || null;
 
-  // Rust's ACTUAL transit planet regimes (never emit `eclipsing_binary` as planet!)
+  // Count DQ-clean points upfront so all-DQ-invalid packets NEVER get planet promotion!
+  const rawLc = Array.isArray(pkt.lightCurve) ? pkt.lightCurve : [];
+  const hasCleanData = rawLc.length === 0 || rawLc.some((pt) => pt && pt.dqClean !== false);
+
+  // Rust's ACTUAL transit planet regimes (never emit `eclipsing_binary` as planet,
+  // and never promote brightening-only curves where BLS mistook flat baseline for a dip!)
   const PLANET_TRANSIT_REGIMES = new Set(['terrestrial', 'sub_neptune', 'neptune', 'jupiter']);
+  const maxDipSig = Number(pkt.maxDipSigma || 0);
+  const maxSpikeSig = Number(pkt.maxSpikeSigma || 0);
+  const isBrighteningDominated = maxSpikeSig > maxDipSig * 1.25 && maxDipSig < 3.5;
   const hasPlanetTransitRegime = Boolean(
-    transit && PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) && Number(transit.blsSnr || 0) >= 6.0
+    hasCleanData &&
+      !isBrighteningDominated &&
+      transit &&
+      PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) &&
+      Number(transit.blsSnr || 0) >= 6.0
   );
   const hasCleanLensFit = Boolean(
-    micro &&
-      Number(micro.aMax || 1) >= 1.15 &&
+    hasCleanData &&
+      micro &&
+      Number(micro.aMax || 1) >= 1.05 &&
       Number(micro.deltaChi2 || 0) >= 25.0 &&
       Number(micro.outsideChi2Red ?? 99) <= 3.0
   );
@@ -521,8 +534,12 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   // requires a coherent multi-epoch planetary caustic anomaly (`anomalyDurationHr` present)!
   const hasPlanetaryMicrolensing = Boolean(hasCleanLensFit && Number(micro?.anomalyDurationHr || 0) > 0);
 
-  // Never promote legacy `CONFIRMED_EXOPLANET_REDETECTED` without actual vetted planet signal evidence!
+  // Never promote legacy `CONFIRMED_EXOPLANET_REDETECTED` if known variable/binary, all-DQ-invalid,
+  // or lacking vetted planet signal evidence!
   const isConfirmedRecovery =
+    hasCleanData &&
+    !isKnownVariable &&
+    !vsxIsEclipsing &&
     novelty === 'CONFIRMED_EXOPLANET_REDETECTED' &&
     Boolean(nearbyExo?.name) &&
     (hasPlanetTransitRegime || hasPlanetaryMicrolensing);
@@ -561,8 +578,30 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     signalBadge = 'Confirmed planet re-detected · WIN';
     headline = `Independently re-detected ${confirmedPlanetName}`;
     summary = `Our Roman multi-epoch pipeline independently recovered the previously confirmed exoplanet ${confirmedPlanetName}.`;
-    kind = transit ? 'transit' : 'microlensing';
-  } else if (cls === 'eclipsing_binary' || vsxIsEclipsing) {
+    kind = hasPlanetaryMicrolensing ? 'microlensing' : transit ? 'transit' : 'microlensing';
+  } else if (vsxIsEclipsing) {
+    signalBadge = 'Known eclipsing binary (re-detected)';
+    headline = `Re-detected known eclipsing binary ${vsxName}`;
+    summary = `Our Roman F146 pipeline independently re-detected the known eclipsing system ${vsxName}.`;
+    kind = 'eclipse';
+  } else if (
+    (cls === 'microlensing_planet_candidate' ||
+      cls === 'microlensing_candidate' ||
+      (hasPlanetaryMicrolensing && isBrighteningDominated)) &&
+    hasCleanLensFit &&
+    !isKnownVariable
+  ) {
+    signalBadge = hasPlanetaryMicrolensing
+      ? 'Planetary microlensing candidate (unconfirmed)'
+      : 'Single-lens microlensing candidate (stellar)';
+    headline = hasPlanetaryMicrolensing
+      ? 'A distant star brightened with a coherent anomaly.'
+      : 'A distant star smoothly brightened and faded.';
+    summary = hasPlanetaryMicrolensing
+      ? 'Smooth Paczyński lensing with a coherent multi-epoch residual anomaly — awaits binary-lens modeling.'
+      : 'Smooth brightening consistent with single-lens Paczyński lensing — no planetary anomaly detected yet.';
+    kind = 'microlensing';
+  } else if (cls === 'eclipsing_binary') {
     signalBadge = vsxName ? 'Known eclipsing binary (re-detected)' : 'Eclipsing binary candidate';
     headline = vsxName
       ? `Re-detected known eclipsing binary ${vsxName}`
@@ -580,7 +619,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       ? `Our Roman F146 pipeline independently re-detected the cataloged variable ${vsxName}.`
       : 'Measured brightness pulsation in our Roman exposures — stellar variability candidate.';
     kind = 'pulsing';
-  } else if (cls === 'transit_candidate' || hasPlanetTransitRegime) {
+  } else if (hasPlanetTransitRegime || (cls === 'transit_candidate' && hasCleanData && !isBrighteningDominated)) {
     const isPeriodic = Boolean(transit?.periodHr);
     signalBadge = isKnownVariable
       ? 'Known variable (re-detected)'
@@ -592,21 +631,6 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
       ? 'Measured repeating brightness dips in our Roman F146 exposures — candidate awaiting follow-up vetting.'
       : 'Measured single-window brightness dip in our Roman F146 exposures. Repeat transits are required to confirm a planet.';
     kind = 'transit';
-  } else if (
-    (cls === 'microlensing_planet_candidate' || cls === 'microlensing_candidate') &&
-    hasCleanLensFit &&
-    !isKnownVariable
-  ) {
-    signalBadge = hasPlanetaryMicrolensing
-      ? 'Planetary microlensing candidate (unconfirmed)'
-      : 'Single-lens microlensing candidate (stellar)';
-    headline = hasPlanetaryMicrolensing
-      ? 'A distant star brightened with a coherent anomaly.'
-      : 'A distant star smoothly brightened and faded.';
-    summary = hasPlanetaryMicrolensing
-      ? 'Smooth Paczyński lensing with a coherent multi-epoch residual anomaly — awaits binary-lens modeling.'
-      : 'Smooth brightening consistent with single-lens Paczyński lensing — no planetary anomaly detected yet.';
-    kind = 'microlensing';
   } else if (cls === 'brightening_or_lens' || pkt.maxSpikeSigma > pkt.maxDipSigma) {
     signalBadge = isKnownVariable ? 'Known variable (re-detected)' : 'Unexplained brightening candidate';
     headline = 'A distant star brightened across exposures.';
@@ -628,13 +652,14 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   }
 
   // Strictly require vetted planetary transit OR coherent planetary microlensing anomaly for `isPlanetCandidate`
-  // (NEVER plain single-lens brightening, isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
+  // (NEVER all-DQ-invalid packets, plain single-lens brightening, isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
   const isPlanetCandidate =
-    detectionTier === 'confirmed_planet' ||
-    (detectionTier === 'candidate' &&
-      !isKnownVariable &&
-      !vsxIsEclipsing &&
-      ((cls === 'transit_candidate' && hasPlanetTransitRegime) || hasPlanetaryMicrolensing));
+    hasCleanData &&
+    (detectionTier === 'confirmed_planet' ||
+      (detectionTier === 'candidate' &&
+        !isKnownVariable &&
+        !vsxIsEclipsing &&
+        ((cls === 'transit_candidate' && hasPlanetTransitRegime) || hasPlanetaryMicrolensing)));
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
@@ -1109,7 +1134,83 @@ const server = http.createServer((req, res) => {
       localSystem: db.localSystem,
       discoverySummary: summarizeDiscoveriesDb(db),
       scannedTiles: db.scannedTiles,
+      communityInventory: getCommunityInventoryStatus(),
       romanMosaicStars: l3Summary ? l3Summary.totalStars : null,
+    });
+    return;
+  }
+
+  if (pathname === '/api/inventory') {
+    sendJson(res, 200, getCommunityInventoryStatus());
+    return;
+  }
+
+  if (pathname === '/api/inventory/sync' && (req.method === 'POST' || req.method === 'GET')) {
+    syncCommunityInventoryFromRepo().then((rep) => {
+      sendJson(res, 200, rep);
+    });
+    return;
+  }
+
+  if (pathname === '/api/share/export' && req.method === 'POST') {
+    readJsonBody(req).then(async (body) => {
+      const handle = String(body.contributor || 'anonymous').trim();
+      const archiveName = String(body.archive || 'gbtds_f1_wfi01').trim();
+      const regionId = String(body.regionId || (archiveName.startsWith('lmc') ? 'lmc' : 'milky-way-heart')).trim();
+      if (!/^[A-Za-z0-9_-]{1,24}$/.test(handle)) {
+        sendJson(res, 400, { error: 'Contributor handle must be 1-24 ASCII letters, digits, _ or -.' });
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{1,40}$/.test(archiveName)) {
+        sendJson(res, 400, { error: 'Invalid archive name.' });
+        return;
+      }
+      const archiveDir = path.join(REPO_ROOT, 'out', 'v3_sectors', archiveName);
+      if (!fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
+        sendJson(res, 404, { error: `Local archive '${archiveName}' not found.` });
+        return;
+      }
+      if (!RUST_BIN) {
+        sendJson(res, 503, { error: 'Rust binary not built; run cargo build --release first.' });
+        return;
+      }
+      const outDir = path.join(REPO_ROOT, 'contributions', archiveName, handle);
+      const args = [
+        'export-shard',
+        '--archive', archiveDir,
+        '--out', outDir,
+        '--contributor', handle,
+        '--sector-id', archiveName,
+        '--region-id', regionId,
+      ];
+      if (Number.isInteger(Number(body.tileGx))) args.push('--tile-gx', String(body.tileGx));
+      if (Number.isInteger(Number(body.tileGy))) args.push('--tile-gy', String(body.tileGy));
+
+      const resRun = await new Promise((resolve) => {
+        const ch = spawn(RUST_BIN, args, { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '', err = '';
+        ch.stdout.on('data', (d) => (out += d.toString()));
+        ch.stderr.on('data', (d) => (err += d.toString()));
+        ch.on('close', (code) => resolve({ code, out, err }));
+        ch.on('error', (e) => resolve({ code: 1, out: '', err: String(e) }));
+      });
+      if (resRun.code !== 0) {
+        sendJson(res, 400, { error: resRun.err.trim() || 'Export failed.' });
+        return;
+      }
+      let meta = null;
+      try { meta = JSON.parse(resRun.out); } catch {}
+      sendJson(res, 200, {
+        ok: true,
+        shardPath: `contributions/${archiveName}/${handle}`,
+        metadata: meta,
+        nextSteps: [
+          `git checkout -b share/${archiveName}-${handle}`,
+          `git add contributions/${archiveName}/${handle}`,
+          `git commit -m "Share verified sector ${archiveName} (${handle})"`,
+          'Open a Pull Request on GitHub — CI automatically replays & verifies against NASA STScI S3!',
+        ],
+      });
     });
     return;
   }
@@ -1678,9 +1779,181 @@ const server = http.createServer((req, res) => {
   serveStatic(req, res, pathname);
 });
 
+const COMMUNITY_INVENTORY_PATH = path.join(REPO_ROOT, 'inventory', 'community_inventory.json');
+const COMMUNITY_INVENTORY_ETAG_PATH = path.join(REPO_ROOT, 'inventory', 'community_inventory.etag');
+const COMMUNITY_INVENTORY_URL =
+  process.env.ROMAN_INVENTORY_URL ||
+  'https://raw.githubusercontent.com/kkollsga/roman-star-analyzer/main/inventory/community_inventory.json';
+let lastInventorySyncState = {
+  lastSyncAt: null,
+  status: 'idle',
+  newSectorsFound: [],
+  error: null,
+};
+
+function getCommunityInventoryStatus() {
+  const inv = safeReadJson(COMMUNITY_INVENTORY_PATH);
+  return {
+    available: Boolean(inv),
+    sourceUrl: COMMUNITY_INVENTORY_URL,
+    updatedAt: inv?.updatedAt || null,
+    profileVersion: inv?.profileVersion || null,
+    totalSectors: Number(inv?.totalSectors || 0),
+    totalEpochs: Number(inv?.totalEpochs || 0),
+    totalStarsTracked: Number(inv?.totalStarsTracked || 0),
+    totalPlanetCandidates: Number(inv?.totalPlanetCandidates || 0),
+    totalKnownSystems: Number(inv?.totalKnownSystems || 0),
+    contributors: Array.isArray(inv?.contributors) ? inv.contributors : [],
+    sectors: Array.isArray(inv?.sectors) ? inv.sectors : [],
+    sync: lastInventorySyncState,
+  };
+}
+
+function mergeCommunityInventoryIntoDb(inv) {
+  if (!inv || !Array.isArray(inv.sectors)) return { newSectors: [], mergedDiscoveries: 0 };
+  const db = loadOrInitDiscoveriesDb();
+  let dirty = false;
+  const newSectors = [];
+  let mergedDiscoveries = 0;
+
+  if (!db.scannedTiles) db.scannedTiles = {};
+  for (const s of inv.sectors) {
+    if (Number.isInteger(s.tileGx) && Number.isInteger(s.tileGy)) {
+      const key = `${s.tileGx},${s.tileGy}`;
+      if (!db.scannedTiles[key]) {
+        db.scannedTiles[key] = {
+          gx: s.tileGx,
+          gy: s.tileGy,
+          status: 'roman_multi_epoch',
+          regionId: s.regionId || 'milky-way-heart',
+          epochsCount: Number(s.epochsCount || 0),
+          starsChecked: Number(s.masterStarsCount || 0),
+          trustTier: s.trustTier || 'verified_community',
+          contributors: s.contributors || [],
+          scannedAt: inv.updatedAt || new Date().toISOString(),
+          note: `Community-verified ${s.sectorId} (${s.epochsCount} epochs, ${(s.masterStarsCount || 0).toLocaleString()} stars)`,
+        };
+        newSectors.push(s.sectorId);
+        dirty = true;
+      }
+    }
+  }
+
+  const existingIds = new Set((db.discoveries || []).map((d) => d.id));
+  for (const d of inv.discoveries || []) {
+    if (!d?.id || existingIds.has(d.id)) continue;
+    db.discoveries.push({
+      id: d.id,
+      starId: d.starId,
+      name: d.name,
+      candidateId: d.candidateId,
+      tier: d.tier,
+      classification: d.classification,
+      signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
+      regionId: d.regionId,
+      regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+      archiveName: d.sectorId,
+      raDeg: d.raDeg,
+      decDeg: d.decDeg,
+      medianAbMag: d.medianAbMag,
+      epochCount: d.epochCount,
+      trustTier: d.trustTier || 'verified_community',
+      discoveredBy: {
+        host: d.contributor || 'community',
+        platform: 'github-verified',
+        isLocalSystem: false,
+      },
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
+    });
+    existingIds.add(d.id);
+    mergedDiscoveries += 1;
+    dirty = true;
+  }
+
+  if (dirty) {
+    db.updatedAt = new Date().toISOString();
+    saveDiscoveriesDb(db);
+  }
+  return { newSectors, mergedDiscoveries };
+}
+
+async function syncCommunityInventoryFromRepo() {
+  const prevInv = safeReadJson(COMMUNITY_INVENTORY_PATH);
+  const prevSectorIds = new Set((prevInv?.sectors || []).map((s) => s.sectorId));
+  let prevEtag = null;
+  try {
+    prevEtag = fs.readFileSync(COMMUNITY_INVENTORY_ETAG_PATH, 'utf8').trim() || null;
+  } catch {}
+
+  try {
+    const headers = { 'User-Agent': 'roman-star-analyzer/0.3' };
+    if (prevEtag) headers['If-None-Match'] = prevEtag;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const resp = await fetch(COMMUNITY_INVENTORY_URL, { headers, signal: ctrl.signal });
+    clearTimeout(timer);
+
+    if (resp.status === 304) {
+      lastInventorySyncState = {
+        lastSyncAt: new Date().toISOString(),
+        status: 'up_to_date',
+        newSectorsFound: [],
+        error: null,
+      };
+      return { status: 'up_to_date', inventory: getCommunityInventoryStatus() };
+    }
+    if (!resp.ok) {
+      lastInventorySyncState = {
+        lastSyncAt: new Date().toISOString(),
+        status: 'offline_cached',
+        newSectorsFound: [],
+        error: `HTTP ${resp.status}`,
+      };
+      return { status: 'offline_cached', error: `HTTP ${resp.status}`, inventory: getCommunityInventoryStatus() };
+    }
+    const inv = await resp.json();
+    if (!inv || inv.schemaVersion !== 1 || !Array.isArray(inv.sectors)) {
+      throw new Error('Invalid community inventory schema');
+    }
+    fs.mkdirSync(path.dirname(COMMUNITY_INVENTORY_PATH), { recursive: true });
+    fs.writeFileSync(COMMUNITY_INVENTORY_PATH, JSON.stringify(inv, null, 2));
+    const etag = resp.headers.get('etag');
+    if (etag) fs.writeFileSync(COMMUNITY_INVENTORY_ETAG_PATH, etag);
+
+    const newlyAdded = inv.sectors
+      .map((s) => s.sectorId)
+      .filter((id) => !prevSectorIds.has(id));
+    mergeCommunityInventoryIntoDb(inv);
+
+    lastInventorySyncState = {
+      lastSyncAt: new Date().toISOString(),
+      status: 'updated',
+      newSectorsFound: newlyAdded,
+      error: null,
+    };
+    return { status: 'updated', newSectorsFound: newlyAdded, inventory: getCommunityInventoryStatus() };
+  } catch (e) {
+    lastInventorySyncState = {
+      lastSyncAt: new Date().toISOString(),
+      status: 'offline_cached',
+      newSectorsFound: [],
+      error: String(e?.message || e),
+    };
+    return { status: 'offline_cached', error: lastInventorySyncState.error, inventory: getCommunityInventoryStatus() };
+  }
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`\n  ✦ Milky Way Explorer running at http://${HOST}:${PORT}`);
   console.log(`    Startup mode : ${START_PRESAVED ? 'Pre-saved scan loaded' : 'Fresh scan'}`);
   console.log(`    Live Rust    : ${RUST_BIN && TILES_DIR ? 'Ready (160,782 Milky Way tiles)' : 'Pre-saved replay mode'}`);
-  console.log(`    Planet DB    : ${PLANET_REGIONS.filter((r) => getRegionInfo(r).available).length} Roman regions ready\n`);
+  console.log(`    Planet DB    : ${PLANET_REGIONS.filter((r) => getRegionInfo(r).available).length} Roman regions ready`);
+  console.log(`    Auto Sync    : Community inventory sync enabled (15 min interval)\n`);
+  // Non-blocking startup & periodic automatic community inventory sync!
+  setTimeout(() => {
+    syncCommunityInventoryFromRepo().catch(() => {});
+  }, 2500);
+  setInterval(() => {
+    syncCommunityInventoryFromRepo().catch(() => {});
+  }, 15 * 60 * 1000).unref();
 });

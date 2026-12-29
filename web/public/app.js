@@ -2574,6 +2574,74 @@ document.getElementById('menu-planets-btn').addEventListener('click', () => {
   openPlanetSheet();
 });
 
+document.getElementById('menu-sync-inventory-btn')?.addEventListener('click', async () => {
+  const sub = document.getElementById('menu-inventory-sub');
+  if (sub) sub.textContent = 'Checking GitHub community inventory...';
+  try {
+    const resp = await fetch('/api/inventory/sync', { method: 'POST' });
+    const data = await resp.json();
+    const inv = data.inventory || {};
+    const nSec = Number(inv.totalSectors || 0);
+    const nNew = Array.isArray(data.newSectorsFound) ? data.newSectorsFound.length : 0;
+    if (sub) {
+      sub.textContent = nNew > 0
+        ? `Updated · +${nNew} new (${nSec} verified sectors)`
+        : `${nSec} verified sectors · ${data.status === 'up_to_date' ? 'Up to date' : data.status || 'Synced'}`;
+    }
+    showSkyCaption(
+      nNew > 0
+        ? `Synced ${nNew} newly verified community Roman sector${nNew === 1 ? '' : 's'}!`
+        : `Community inventory up to date (${nSec} verified sectors).`,
+      3600
+    );
+    // Refresh discoveries & scanned tiles seamlessly
+    try {
+      const cfg = await fetch('/api/config').then((r) => r.json());
+      if (cfg.scannedTiles) state.config.scannedTiles = cfg.scannedTiles;
+      if (cfg.discoverySummary) state.config.discoverySummary = cfg.discoverySummary;
+      updateHud();
+      requestRender();
+    } catch {}
+  } catch {
+    if (sub) sub.textContent = 'Offline · using local cached inventory';
+    showSkyCaption('Could not reach GitHub — using cached community inventory.', 3200);
+  }
+});
+
+document.getElementById('menu-share-sector-btn')?.addEventListener('click', async () => {
+  closeSkyMenu();
+  const handle = window.prompt(
+    'Opt-in Progress Sharing (zero data sent automatically).\nEnter a public contributor handle (1-24 letters/digits/_/-) to export a sanitized, privacy-stripped shard:',
+    'citizen-scientist'
+  );
+  if (!handle) return;
+  const cleanHandle = handle.trim();
+  if (!/^[A-Za-z0-9_-]{1,24}$/.test(cleanHandle)) {
+    showSkyCaption('Handle must be 1–24 ASCII letters, digits, _ or -.', 3500);
+    return;
+  }
+  showSkyCaption(`Exporting sanitized RCE3 shard for ${cleanHandle}...`, 2600);
+  try {
+    const resp = await fetch('/api/share/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contributor: cleanHandle, archive: 'gbtds_f1_wfi01', regionId: 'milky-way-heart', tileGx: 10, tileGy: 17 }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      showSkyCaption(`Export rejected: ${data.error || 'Unknown error'}`, 4500);
+      return;
+    }
+    const kb = Math.round((data.metadata?.totalBytes || 0) / 1024);
+    showSkyCaption(
+      `Exported ${data.shardPath} (${kb} KB, privacy-stripped). Open a GitHub PR for automatic NASA S3 verification!`,
+      6000
+    );
+  } catch {
+    showSkyCaption('Failed to export sanitized sector shard.', 3500);
+  }
+});
+
 document.getElementById('btn-zoom-in').addEventListener('click', () => {
   animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.65, 360);
 });

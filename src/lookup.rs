@@ -7,7 +7,8 @@ use crate::registry::{
     TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{
-    classify_proof_signal, compute_differential_zeropoint, ComparisonStarCurve, ProofPacket,
+    classify_proof_signal, compute_differential_zeropoint, compute_star_curve_stats,
+    ComparisonStarCurve, ProofPacket,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -235,7 +236,7 @@ pub fn lookup_object(
     let candidate_id = format_candidate_id(ra_deg, dec_deg);
     let j2000_coord = format_sexagesimal_j2000(ra_deg, dec_deg);
 
-    // Load ProofPacket ONLY if it matches BOTH the star ID AND the requested aperture & catalog digest!
+    // Load ProofPacket ONLY if it matches star ID, requested aperture, catalog digest, AND snapshot digest!
     let existing_packet: Option<ProofPacket> = {
         let pp_path = arc.analysis_dir().join("proof_packets.json");
         fs::read(&pp_path)
@@ -247,6 +248,9 @@ pub fn lookup_object(
                         && p.aperture_used.eq_ignore_ascii_case(cfg.aperture.as_str())
                         && (p.catalog_digest.is_empty()
                             || p.catalog_digest == manifest.catalog_digest)
+                        && (p.snapshot_digest.is_empty()
+                            || manifest.snapshot_digest.is_empty()
+                            || p.snapshot_digest == manifest.snapshot_digest)
                 })
             })
     };
@@ -292,6 +296,10 @@ pub fn lookup_object(
     let mut rel_primary = Vec::with_capacity(accepted_epochs.len());
     let mut err_primary = Vec::with_capacity(accepted_epochs.len());
     let mut clean_primary = Vec::with_capacity(accepted_epochs.len());
+    let mut raw_primary_all = Vec::with_capacity(accepted_epochs.len());
+    let mut err_primary_all = Vec::with_capacity(accepted_epochs.len());
+    let mut dx_all = Vec::with_capacity(accepted_epochs.len());
+    let mut dy_all = Vec::with_capacity(accepted_epochs.len());
     let mut dx_clean = Vec::new();
     let mut dy_clean = Vec::new();
     let mut mags_clean = Vec::new();
@@ -343,6 +351,10 @@ pub fn lookup_object(
             rel_primary.push(p_rel);
             err_primary.push(p_err);
             clean_primary.push(p_clean);
+            raw_primary_all.push(p_rel * med_r25);
+            err_primary_all.push(p_err * med_r25);
+            dx_all.push(pt.dx_px);
+            dy_all.push(pt.dy_px);
             if p_clean {
                 dx_clean.push(pt.dx_px);
                 dy_clean.push(pt.dy_px);
@@ -476,6 +488,10 @@ pub fn lookup_object(
             rel_primary.push(p_rel);
             err_primary.push(p_err);
             clean_primary.push(p_clean);
+            raw_primary_all.push(raw_primary[ei]);
+            err_primary_all.push(err_primary_raw[ei]);
+            dx_all.push(r.dx_px);
+            dy_all.push(r.dy_px);
             if p_clean {
                 dx_clean.push(r.dx_px);
                 dy_clean.push(r.dy_px);
@@ -553,42 +569,64 @@ pub fn lookup_object(
             1.0,
             0.5,
         );
-        let (med_mag, amp_mag) = if mags_clean.is_empty() {
-            (to_ab_mag(med_r25), 0.0)
-        } else {
-            mags_clean.sort_by(|a, b| a.total_cmp(b));
-            let med = mags_clean[mags_clean.len() / 2];
-            let amp = mags_clean.last().copied().unwrap_or(med)
-                - mags_clean.first().copied().unwrap_or(med);
-            (
-                (med * 100.0).round() / 100.0,
-                (amp * 1000.0).round() / 1000.0,
-            )
-        };
-        let (eta, chi2) = compute_variability_stats(&rel_primary, &err_primary, &clean_primary);
-        let mut max_dip_sig = 0.0f32;
-        let mut max_spike_sig = 0.0f32;
-        for i in 0..rel_primary.len() {
-            if clean_primary[i] && err_primary[i] > 0.0 {
-                let dev = (rel_primary[i] - 1.0) / err_primary[i];
-                if -dev > max_dip_sig {
-                    max_dip_sig = -dev;
+        // Use the EXACT same `compute_star_curve_stats` helper as `reanalyze_archive`
+        // so magnitude, amplitude, χ², η, centroid RMS, event shift, and vetting status agree 100%!
+        let (med_mag, amp_mag, eta, chi2, c_rms, ev_shift, class, vetting) =
+            if let Some(st) = compute_star_curve_stats(
+                &raw_primary_all,
+                &err_primary_all,
+                &dx_all,
+                &dy_all,
+                &clean_primary,
+                0.006,
+                sr_per_px,
+            ) {
+                let cls = classify_proof_signal(
+                    &pa,
+                    st.max_dip_sig,
+                    st.max_spike_sig,
+                    st.eta,
+                    st.chi2_red,
+                )
+                .to_string();
+                (
+                    st.med_mag,
+                    st.amp_mag,
+                    st.eta,
+                    st.chi2_red,
+                    st.centroid_rms_px,
+                    st.event_centroid_shift_px,
+                    cls,
+                    st.vetting_status.to_string(),
+                )
+            } else {
+                let (m_mag, a_mag) = if mags_clean.is_empty() {
+                    (to_ab_mag(med_r25), 0.0)
+                } else {
+                    mags_clean.sort_by(|a, b| a.total_cmp(b));
+                    let med = mags_clean[mags_clean.len() / 2];
+                    let amp = mags_clean.last().copied().unwrap_or(med)
+                        - mags_clean.first().copied().unwrap_or(med);
+                    (
+                        (med * 100.0).round() / 100.0,
+                        (amp * 1000.0).round() / 1000.0,
+                    )
+                };
+                let (e_fb, c_fb) =
+                    compute_variability_stats(&rel_primary, &err_primary, &clean_primary);
+                let cr_fb = compute_centroid_rms(&dx_clean, &dy_clean);
+                let es_fb = compute_event_centroid_shift(&light_curve);
+                let cls_fb = classify_proof_signal(&pa, 0.0, 0.0, e_fb, c_fb).to_string();
+                let vet_fb = if es_fb <= 0.25 && cr_fb <= 0.25 {
+                    "PASS"
+                } else if es_fb <= 0.50 {
+                    "CHECK_CENTROID"
+                } else {
+                    "BLEND_WARNING"
                 }
-                if dev > max_spike_sig {
-                    max_spike_sig = dev;
-                }
-            }
-        }
-        let c_rms = compute_centroid_rms(&dx_clean, &dy_clean);
-        let ev_shift = compute_event_centroid_shift(&light_curve);
-        let class = classify_proof_signal(&pa, max_dip_sig, max_spike_sig, eta, chi2).to_string();
-        let vetting = if ev_shift <= 0.25 {
-            "PASS".to_string()
-        } else if ev_shift <= 0.55 {
-            "CHECK_CENTROID".to_string()
-        } else {
-            "BLEND_WARNING".to_string()
-        };
+                .to_string();
+                (m_mag, a_mag, e_fb, c_fb, cr_fb, es_fb, cls_fb, vet_fb)
+            };
         let nearby_pool: Vec<ArchiveStar> =
             if let (Some(ra), Some(dec)) = (star.ra_deg, star.dec_deg) {
                 arc.cone_search_catalog(ra, dec, 45.0)
@@ -863,8 +901,15 @@ fn resolve_in_archives(
 ) -> io::Result<MatchedTarget> {
     let q_norm = normalize_id_token(query);
 
-    // 1. Direct match inside any local `analysis/candidate_registry.json`.
+    // 1. Direct match inside any local `analysis/candidate_registry.json`
+    //    (strictly guarded by `catalog_digest` matching the archive's manifest!).
     for arc_dir in archives {
+        let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
+            continue;
+        };
+        let Ok(manifest) = arc.load_manifest() else {
+            continue;
+        };
         let reg_path = arc_dir.join("analysis").join("candidate_registry.json");
         let Ok(bytes) = fs::read(&reg_path) else {
             continue;
@@ -872,6 +917,12 @@ fn resolve_in_archives(
         let Ok(reg) = serde_json::from_slice::<CandidateRegistry>(&bytes) else {
             continue;
         };
+        if !reg.catalog_digest.is_empty()
+            && !manifest.catalog_digest.is_empty()
+            && reg.catalog_digest != manifest.catalog_digest
+        {
+            continue;
+        }
         for entry in reg.entries {
             let cid = if entry.candidate_id.is_empty() {
                 format_candidate_id(entry.ra_deg, entry.dec_deg)

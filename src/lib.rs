@@ -8,6 +8,7 @@ pub mod io;
 pub mod lookup;
 pub mod planet;
 pub mod registry;
+pub mod share;
 pub mod stats;
 pub mod timeseries;
 pub mod tsdb;

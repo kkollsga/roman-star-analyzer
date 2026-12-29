@@ -1,0 +1,50 @@
+name: Verify Community Sector Contributions
+
+on:
+  pull_request:
+    paths:
+      - 'contributions/**'
+  push:
+    branches: [main]
+    paths:
+      - 'contributions/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-shards:
+    name: Zero-Trust STScI S3 Replay Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted main verifier code
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: verifier
+
+      - name: Checkout PR data files only (contributions/)
+        uses: actions/checkout@v4
+        with:
+          path: pr_data
+          sparse-checkout: |
+            contributions
+
+      - name: Build pinned verifier from main (never executes untrusted PR code!)
+        working-directory: verifier
+        run: cargo build --release --locked
+
+      - name: Verify all contributed shards against NASA STScI S3
+        run: |
+          set -euo pipefail
+          BIN="$PWD/verifier/target/release/roman-star-analyzer"
+          FOUND=0
+          for meta in $(find pr_data/contributions -name "contribution.json" | sort); do
+            SHARD_DIR="$(dirname "$meta")"
+            FOUND=1
+            echo "=== Verifying $SHARD_DIR ==="
+            "$BIN" verify-contribution --shard "$SHARD_DIR" --replay 1
+          done
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No contribution.json shards found under contributions/"
+          fi

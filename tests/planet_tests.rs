@@ -398,3 +398,48 @@ fn bls_recovers_200ppm_terrestrial_vetoes_period_doubled_binary_and_skips_zero_e
         "Zero-uncertainty sample must not inflate valid_in_transit"
     );
 }
+
+#[test]
+fn smooth_blended_microlensing_never_triggers_false_transit_classification() {
+    // Reproduces Astra P0 stress test: smooth blended Paczyński event (5% source, 32 epochs,
+    // tE = 4h, u0 = 0.35) MUST classify as `microlensing_candidate`, NEVER `transit_candidate`!
+    use roman_star_analyzer::timeseries::classify_proof_signal;
+    let n = 32usize;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * 0.5).collect();
+    let t0 = 8.0;
+    let te = 4.0;
+    let u0 = 0.35;
+    let fs = 0.05;
+    let fb = 0.95;
+    let flux: Vec<f32> = hours
+        .iter()
+        .map(|&t| (fs * paczynski_amp(t, t0, te, u0) + fb) as f32)
+        .collect();
+    let err = vec![0.006f32; n];
+    let valid = vec![true; n];
+
+    let mut sorted = flux.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = sorted[n / 2];
+    let rel: Vec<f32> = flux.iter().map(|&f| f / med).collect();
+    let rel_err: Vec<f32> = err.iter().map(|&e| e / med).collect();
+    let mut max_dip = 0.0f32;
+    let mut max_spike = 0.0f32;
+    for i in 0..n {
+        let dev = (rel[i] - 1.0) / rel_err[i];
+        if -dev > max_dip {
+            max_dip = -dev;
+        }
+        if dev > max_spike {
+            max_spike = dev;
+        }
+    }
+
+    let analysis = analyze_light_curve(&hours, &rel, &rel_err, &valid, 1.0, 0.5);
+    let cls = classify_proof_signal(&analysis, max_dip, max_spike, 0.15, 25.0);
+    assert_eq!(
+        cls, "microlensing_candidate",
+        "Pure smooth blended microlensing must classify as microlensing_candidate, got {cls} (transit={:?}, micro={:?})",
+        analysis.transit, analysis.microlensing
+    );
+}
