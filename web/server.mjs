@@ -225,6 +225,13 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     detectionTier = 'known_system_redetected';
   }
 
+  const isPlanetCandidate =
+    detectionTier === 'confirmed_planet' ||
+    (detectionTier === 'candidate' &&
+      (cls === 'microlensing_candidate' ||
+        cls === 'brightening_or_lens' ||
+        (transit && transit.regime === 'planet_candidate')));
+
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
   if (kind === 'microlensing' && Array.isArray(micro?.modelRelFlux)) {
@@ -233,17 +240,38 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     modelCurve = transit.modelRelFlux;
   }
 
-  // Sort light curve chronologically & preserve real timestamps / gaps
+  // Sort light curve chronologically & preserve real timestamps, error bars, and sub-pixel centroids
   const lightCurve = Array.isArray(pkt.lightCurve)
     ? pkt.lightCurve
         .filter((pt) => Number.isFinite(pt.hours) && Number.isFinite(pt.relFlux))
-        .map((pt, i) => ({
-          hours: Number(pt.hours),
-          relFlux: Number(pt.relFlux),
-          modelFlux: modelCurve && Number.isFinite(modelCurve[i]) ? Number(modelCurve[i]) : null,
-          clean: pt.dqClean !== false,
-        }))
+        .map((pt, i) => {
+          const flux = Number(pt.flux || 0);
+          const fluxErr = Number(pt.fluxErr || 0);
+          const relErr = flux > 0 && fluxErr > 0 ? Math.min(0.25, fluxErr / flux) : 0.015;
+          return {
+            epochIdx: Number.isFinite(pt.epochIdx) ? Number(pt.epochIdx) : i,
+            hours: Number(pt.hours),
+            relFlux: Number(pt.relFlux),
+            relFluxErr: Math.round(relErr * 10000) / 10000,
+            abMag: Number.isFinite(pt.abMag) ? Math.round(Number(pt.abMag) * 1000) / 1000 : null,
+            dxPx: Number.isFinite(pt.dxPx) ? Math.round(Number(pt.dxPx) * 1000) / 1000 : 0,
+            dyPx: Number.isFinite(pt.dyPx) ? Math.round(Number(pt.dyPx) * 1000) / 1000 : 0,
+            modelFlux: modelCurve && Number.isFinite(modelCurve[i]) ? Number(modelCurve[i]) : null,
+            clean: pt.dqClean !== false,
+          };
+        })
         .sort((a, b) => a.hours - b.hours)
+    : [];
+
+  // Quiet nearby comparison star light curves for analytical plot overlay
+  const comparisonCurves = Array.isArray(pkt.comparisonStars)
+    ? pkt.comparisonStars
+        .filter((cs) => cs && Array.isArray(cs.relFluxes) && cs.relFluxes.length >= 4)
+        .slice(0, 3)
+        .map((cs) => ({
+          starId: cs.starId,
+          relFluxes: cs.relFluxes.map((v) => Math.round(Number(v) * 10000) / 10000),
+        }))
     : [];
 
   // Compact native Roman sky closeup (actual pixel stamp!)
@@ -287,10 +315,13 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
 
   // Honest algorithm vetting metrics for the 5-Act Star-by-Star Algorithm Film
   const algoMetrics = {
-    centroidShiftPx: Math.round(Number(pkt.eventCentroidShiftPx || 0) * 100) / 100,
-    centroidRmsPx: Math.round(Number(pkt.centroidRmsPx || 0) * 100) / 100,
+    centroidShiftPx: Math.round(Number(pkt.eventCentroidShiftPx || 0) * 1000) / 1000,
+    centroidRmsPx: Math.round(Number(pkt.centroidRmsPx || 0) * 1000) / 1000,
     apertureBlendRatio: Math.round(Number(pkt.apertureBlendRatio || 1) * 100) / 100,
     fwhmPx: Math.round(Number(pkt.fwhmPx || 1.9) * 100) / 100,
+    medianSnr: Math.round(Number(pkt.medianSnr || 0) * 10) / 10,
+    varChi2Red: Math.round(Number(pkt.varChi2Red || 0) * 10) / 10,
+    vonNeumannEta: Math.round(Number(pkt.vonNeumannEta || 0) * 1000) / 1000,
     blsSnr: Math.round(Number(transit?.blsSnr || 0) * 10) / 10,
     blsDepthPct: Math.round(Number(transit?.depth || 0) * 1000) / 10,
     lensAMax: Math.round(Number(micro?.aMax || 1) * 100) / 100,
@@ -301,6 +332,13 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     vsxMatched: Boolean(vsxName),
   };
 
+  const xNorm = Number.isFinite(Number(pkt.xRef))
+    ? Math.max(0.07, Math.min(0.93, Number(pkt.xRef) / 4088))
+    : Math.max(0.10, Math.min(0.90, ((pkt.starId * 2654435761) % 1000) / 1000));
+  const yNorm = Number.isFinite(Number(pkt.yRef))
+    ? Math.max(0.10, Math.min(0.88, Number(pkt.yRef) / 4088))
+    : Math.max(0.12, Math.min(0.86, ((pkt.starId * 40503) % 1000) / 1000));
+
   return {
     id: `${pkt.starId}-${candidateId}`,
     starId: pkt.starId,
@@ -309,6 +347,9 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     candidateId,
     friendlyName,
     detectionTier,
+    isPlanetCandidate,
+    xNorm,
+    yNorm,
     signalBadge,
     catalogLabel,
     catalogDetail,
@@ -332,6 +373,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     vsxName: vsxName || null,
     confirmedPlanet: confirmedPlanet || null,
     lightCurve,
+    comparisonCurves,
     stampSize,
     stamp,
     stampRef,
@@ -365,6 +407,7 @@ function loadRegionCandidates(region) {
   }
   items.sort((a, b) => b.priority - a.priority);
   const confirmedPlanetCount = items.filter((i) => i.detectionTier === 'confirmed_planet').length;
+  const planetCandidateCount = items.filter((i) => i.isPlanetCandidate).length;
   const knownRedetectedCount = items.filter((i) => i.detectionTier === 'known_system_redetected').length;
   const candidateCount = items.filter((i) => i.detectionTier === 'candidate').length;
   return {
@@ -373,9 +416,10 @@ function loadRegionCandidates(region) {
     totalStarsChecked,
     totalSignals: items.length,
     confirmedPlanetCount,
+    planetCandidateCount,
     knownRedetectedCount,
     candidateCount,
-    candidates: items.slice(0, 18),
+    candidates: items.slice(0, 24),
   };
 }
 
@@ -870,34 +914,38 @@ const server = http.createServer((req, res) => {
       }
     }
 
-    // Interleave quiet stars, rejected impostors, and real flagged candidates so the research
-    // scanner feels authentically like sifting through real telescope stars and spotting signals!
-    const queue = [];
-    const cands = analyzed.candidates.map((c, idx) => ({
-      ...c,
-      streamRole: 'candidate',
-      xNorm: Math.max(0.12, Math.min(0.88, ((c.starId * 2654435761) % 1000) / 1000)),
-      yNorm: Math.max(0.14, Math.min(0.84, (((c.starId + idx * 17) * 40503) % 1000) / 1000)),
-    }));
+    // Build a calm, scientifically ordered sky-scan queue:
+    // Quiet stars sweep past, variations highlight on the sky image first (no popup),
+    // and true planet candidates trigger the Detailed Candidate View naturally partway through!
+    const planetCands = analyzed.candidates
+      .filter((c) => c.isPlanetCandidate)
+      .map((c) => ({ ...c, streamRole: 'planetCandidate' }));
+    const variations = analyzed.candidates
+      .filter((c) => !c.isPlanetCandidate)
+      .map((c) => ({ ...c, streamRole: 'variation' }));
 
+    const queue = [];
     let qi = 0;
-    let ci = 0;
+    let vi = 0;
+    let pi = 0;
     let ri = 0;
-    while (ci < cands.length || qi < Math.min(quietStars.length, 48)) {
-      // 2–3 real quiet stars checked before each signal or rejected impostor
-      for (let k = 0; k < 2 && qi < quietStars.length; k++) {
-        queue.push(quietStars[qi++]);
+    const targetQuiet = Math.min(quietStars.length, 36);
+
+    // Phase A: Scan initial quiet stars + variations (highlighted directly in image, no popup!)
+    for (let step = 0; step < 3 && (vi < variations.length || qi < targetQuiet); step++) {
+      for (let k = 0; k < 3 && qi < targetQuiet; k++) queue.push(quietStars[qi++]);
+      if (vi < variations.length) queue.push(variations[vi++]);
+    }
+    // Phase B: Interleave remaining variations, rejected impostors, and planet candidates
+    while (vi < variations.length || pi < planetCands.length || qi < targetQuiet) {
+      for (let k = 0; k < 3 && qi < targetQuiet; k++) queue.push(quietStars[qi++]);
+      if (pi < planetCands.length) {
+        queue.push(planetCands[pi++]);
       }
-      if (ri < rejectedImpostors.length && (ci % 3 === 1)) {
-        queue.push(rejectedImpostors[ri++]);
-      }
-      if (ci < cands.length) {
-        queue.push(cands[ci++]);
-      } else if (qi < Math.min(quietStars.length, 48)) {
-        queue.push(quietStars[qi++]);
-      } else {
-        break;
-      }
+      for (let k = 0; k < 2 && qi < targetQuiet; k++) queue.push(quietStars[qi++]);
+      if (vi < variations.length) queue.push(variations[vi++]);
+      if (vi < variations.length) queue.push(variations[vi++]);
+      if (ri < rejectedImpostors.length && (vi % 4 === 0)) queue.push(rejectedImpostors[ri++]);
     }
 
     sendJson(res, 200, {
@@ -906,6 +954,7 @@ const server = http.createServer((req, res) => {
       totalStarsChecked: analyzed.totalStarsChecked,
       totalSignals: analyzed.totalSignals,
       confirmedPlanetCount: analyzed.confirmedPlanetCount,
+      planetCandidateCount: analyzed.planetCandidateCount,
       knownRedetectedCount: analyzed.knownRedetectedCount,
       candidateCount: analyzed.candidateCount,
       timeSteps,

@@ -322,43 +322,10 @@
 
           <div id="theater-peak-callout" class="theater-peak-callout" hidden></div>
 
-          <!-- Stage 1: Live Time-Step Exposure Download Bars -->
-          <div id="stage-downloads" class="stage-overlay-panel" hidden>
-            <div class="dl-head">
-              <div>
-                <div class="dl-kicker">STEP 1 · DOWNLOADING TIME-STEP EXPOSURES</div>
-                <div id="dl-title" class="dl-title">Fetching 16 telescope time steps…</div>
-              </div>
-              <div id="dl-pct" class="dl-pct">0%</div>
-            </div>
-            <div class="progress-track" style="height:6px;"><div id="dl-overall-fill" class="progress-fill"></div></div>
-            <div id="dl-grid" class="dl-grid"></div>
-          </div>
-
-          <!-- Stage 2: Live Multi-Star Time-Lapse Assembly & Detection Grid -->
-          <div id="stage-multistar" class="stage-overlay-panel" hidden>
-            <div class="ms-head">
-              <div class="ms-head-left">
-                <span class="scan-pulse-dot"></span>
-                <span id="ms-status-text">Assembling isolated star videos &amp; hunting planets…</span>
-              </div>
-              <span id="ms-progress-text" class="ms-progress-text">0%</span>
-            </div>
-            <div class="progress-track" style="height:5px;"><div id="ms-overall-fill" class="progress-fill"></div></div>
-
-            <!-- Inline Non-Blocking Spotlight for Top Roman Signals (shares progress bar) -->
-            <div id="ms-spotlight" class="ms-spotlight" hidden>
-              <canvas id="spot-star-canvas" class="spot-star-canvas" width="56" height="56"></canvas>
-              <canvas id="spot-orbit-canvas" class="spot-orbit-canvas" width="128" height="62"></canvas>
-              <div class="spot-info">
-                <div id="spot-badge" class="spot-badge">✦ CANDIDATE SIGNAL · UNCONFIRMED</div>
-                <div id="spot-title" class="spot-title">Awaiting Roman target</div>
-                <div id="spot-meta" class="spot-meta">Roman Space Telescope F146 multi-epoch photometry</div>
-              </div>
-              <button id="spot-details-btn" class="btn btn-subtle" type="button" style="height:34px; min-height:34px; padding:0 12px; font-size:12.5px;">Details ›</button>
-            </div>
-
-            <div id="ms-grid" class="ms-grid"></div>
+          <!-- Minimal translucent status pill on sky image (quiet, zero clutter) -->
+          <div id="sky-scan-hud" class="sky-scan-hud glass" hidden>
+            <span id="sky-hud-dot" class="scan-pulse-dot"></span>
+            <span id="sky-hud-text">Loading Roman F146 exposures…</span>
           </div>
 
           <!-- 5-Act Star-by-Star Algorithm Film Stepper & Caption -->
@@ -377,13 +344,32 @@
           </div>
         </div>
 
-        <!-- Synchronized Scrubbable Light Curve / Orbital Timeline -->
-        <div id="theater-timeline" class="theater-timeline">
+        <!-- Single Calm Progress Bar Below the Sky Image -->
+        <div id="scan-single-bar" class="scan-single-bar glass" hidden>
+          <div class="single-bar-top">
+            <span id="single-bar-status" class="single-bar-status">Staging Roman F146 exposures…</span>
+            <span id="single-bar-pct" class="single-bar-pct">0%</span>
+          </div>
+          <div class="progress-track single-bar-track">
+            <div id="single-bar-fill" class="progress-fill"></div>
+          </div>
+          <div class="single-bar-foot">
+            <span id="single-bar-sub" class="single-bar-sub">Variations highlight directly in the image · Planet candidates open full timeline &amp; plots</span>
+            <div class="single-bar-legend">
+              <span><i class="sleg-dot var"></i>Variation</span>
+              <span><i class="sleg-dot win"></i>Known system</span>
+              <span><i class="sleg-dot cand"></i>Planet candidate</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Synchronized Timeline (only shown in Deep 5-Step Algorithm Inspect) -->
+        <div id="theater-timeline" class="theater-timeline" hidden>
           <div class="timeline-head">
             <span id="timeline-y-label" class="timeline-axis-label">Brightness</span>
             <span id="timeline-legend" class="timeline-legend">
               <span><i class="leg-dot"></i>Telescope measurements</span>
-              <span><i class="leg-line"></i>Possible explanation</span>
+              <span><i class="leg-line"></i>Fitted model</span>
             </span>
           </div>
           <div id="timeline-svg-wrap" class="timeline-svg-wrap" title="Drag across the curve to scrub through time">
@@ -409,7 +395,7 @@
       <aside id="theater-panel" class="theater-panel glass">
         <div class="theater-panel-head">
           <div>
-            <div class="theater-panel-kicker">Planet Scan</div>
+            <div class="theater-panel-kicker">Roman F146 Research</div>
             <h2 id="theater-panel-title" class="sheet-heading">The heart of the Milky Way</h2>
           </div>
         </div>
@@ -417,12 +403,15 @@
       </aside>
     </div>
 
-    <!-- Stage 3 & 4: Pop-Out Research Verification & Candidate Card -->
+    <!-- Detailed Candidate View: Looping Isolated Star Image Timeline + Real Analytical Plots -->
     <div id="planet-popout-backdrop" class="popout-backdrop" hidden>
-      <article id="planet-popout" class="popout-card glass" role="dialog" aria-label="Roman signal details">
+      <article id="planet-popout" class="popout-card detail-modal glass" role="dialog" aria-label="Roman candidate analytical view">
         <div class="popout-top">
-          <span id="popout-badge" class="popout-badge">✦ CANDIDATE SIGNAL · UNCONFIRMED</span>
-          <button id="popout-close-btn" class="icon-btn" type="button" aria-label="Close signal card">
+          <div class="popout-top-left">
+            <span id="popout-badge" class="popout-badge">✦ PLANET CANDIDATE · UNCONFIRMED</span>
+            <span id="popout-honest-tag" class="popout-honest-tag">Unconfirmed candidate · Needs follow-up</span>
+          </div>
+          <button id="popout-close-btn" class="icon-btn" type="button" aria-label="Close detailed view">
             <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
           </button>
         </div>
@@ -432,44 +421,68 @@
             <h2 id="popout-name" class="popout-name">Roman F146 Target</h2>
             <p id="popout-sub" class="popout-sub">Measured multi-epoch Roman Space Telescope signal</p>
           </div>
-          <span id="popout-honest-tag" class="popout-honest-tag">Unconfirmed candidate</span>
         </div>
 
-        <div class="popout-body-grid">
-          <!-- Left: Model Orbit Illustration + Isolated Single-Star Video -->
-          <div class="popout-visual-col">
-            <div class="popout-orbit-box">
-              <canvas id="popout-orbit-canvas" width="420" height="240"></canvas>
-              <div class="popout-orbit-caption">
-                <span id="popout-orbit-caption">Hypothesis model · Unconfirmed candidate</span>
-                <span id="popout-orbit-timer">T + 0.0h</span>
+        <div class="detail-grid">
+          <!-- Left Column: Looping Isolated Single-Star Image Timeline & Filmstrip -->
+          <div class="detail-timeline-col">
+            <div class="detail-loop-box">
+              <div class="detail-loop-head">
+                <span>Isolated Star Image Timeline (Loop)</span>
+                <span id="detail-loop-epoch" class="detail-mono">Epoch 01 / 16 · T + 0.00h</span>
+              </div>
+              <div class="detail-loop-stage">
+                <canvas id="detail-star-canvas" width="220" height="220"></canvas>
+              </div>
+              <div class="detail-loop-meta">
+                <span id="detail-loop-flux" class="detail-mono">Rel. Flux: 1.000×</span>
+                <span id="detail-loop-shift" class="detail-mono">Δr: 0.00 px</span>
+                <button id="detail-loop-toggle" class="scan-ctrl-btn" type="button">Pause loop</button>
               </div>
             </div>
 
-            <div class="popout-star-strip">
-              <canvas id="popout-star-video" class="popout-star-video" width="76" height="76"></canvas>
-              <div class="popout-star-meta">
-                <div id="popout-video-title" class="popout-video-title">Isolated star video (neighbors stripped) · Frame 1 / 16</div>
-                <svg id="popout-lc-svg" class="popout-lc-svg" viewBox="0 0 280 42" preserveAspectRatio="none"></svg>
-              </div>
+            <div class="detail-strip-wrap">
+              <div class="popout-section-label">Epoch filmstrip (neighbors stripped · RCI1)</div>
+              <div id="detail-filmstrip" class="detail-filmstrip"></div>
             </div>
+
+            <div id="popout-status-box" class="detail-status-box"></div>
           </div>
 
-          <!-- Right: Scientific Status + Measured Roman Data -->
-          <div class="popout-info-col">
-            <div class="popout-section">
-              <div id="popout-size-label" class="popout-section-label">Scientific status</div>
-              <div id="popout-size-compare" class="popout-size-compare"></div>
+          <!-- Right Column: Real Roman Analytical Plots & Telemetry -->
+          <div class="detail-plots-col">
+            <div class="plot-card">
+              <div class="plot-head">
+                <span class="plot-title">Photometric Light Curve (Roman F146)</span>
+                <span class="plot-legend">
+                  <span><i class="pleg-dot"></i>Measured ±1σ</span>
+                  <span><i class="pleg-model"></i>Fitted model</span>
+                  <span><i class="pleg-ref"></i>Quiet refs</span>
+                </span>
+              </div>
+              <svg id="detail-lc-plot" class="detail-plot-svg" viewBox="0 0 460 170" preserveAspectRatio="xMidYMid meet"></svg>
             </div>
 
-            <div class="popout-section">
-              <div class="popout-section-label">Measured Roman data</div>
-              <div id="popout-facts" class="popout-facts"></div>
+            <div class="plot-card-split">
+              <div class="plot-card">
+                <div class="plot-head">
+                  <span class="plot-title">Astrometric Centroid Stability</span>
+                  <span id="detail-centroid-badge" class="detail-mono">0.06 px</span>
+                </div>
+                <svg id="detail-centroid-plot" class="detail-centroid-svg" viewBox="0 0 180 148" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+
+              <div class="plot-card">
+                <div class="plot-head">
+                  <span class="plot-title">Measured Roman Data</span>
+                </div>
+                <div id="popout-facts" class="detail-facts"></div>
+              </div>
             </div>
 
             <div class="popout-actions">
               <button id="popout-continue-btn" class="btn btn-primary" type="button" style="flex:1;">Continue scanning →</button>
-              <button id="popout-inspect-btn" class="btn btn-subtle" type="button">Deep inspect</button>
+              <button id="popout-inspect-btn" class="btn btn-subtle" type="button">5-step algorithm</button>
             </div>
           </div>
         </div>
