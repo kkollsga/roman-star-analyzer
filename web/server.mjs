@@ -112,14 +112,17 @@ async function checkNewStsciExposures(region) {
     const det = String(manifest.detector || 'wfi01').toLowerCase();
     const filt = String(manifest.filter || 'f146').toLowerCase();
 
-    // Extract S3 prefix like `roman/public/1054/L2/` from the manifest's real sourceUri
+    // Extract exact field-scoped S3 prefix (e.g. `roman/public/1054/L2/r0105402002001`)
+    // so we ONLY match exposures belonging to THIS exact pointing/field and skip already-archived obsIds!
     const mPref = /stpubdata\.s3\.amazonaws\.com\/(.+\/L2\/)/.exec(sampleUri);
-    const prefix = mPref ? mPref[1] : null;
+    const firstObs = String(manifest.epochs[0].obsId || '');
+    const fieldStem = firstObs.length >= 14 ? firstObs.slice(0, 14) : '';
+    const prefix = mPref ? `${mPref[1]}${fieldStem}` : null;
     if (!prefix) continue;
 
     let keys = s3PrefixCache.get(prefix);
     if (!keys) {
-      keys = await listStsciS3Keys(prefix, 3);
+      keys = await listStsciS3Keys(prefix, 5);
       s3PrefixCache.set(prefix, keys);
     }
 
