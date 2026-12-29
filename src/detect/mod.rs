@@ -6,7 +6,7 @@ pub mod psf_photometry;
 
 use crate::config::{Preset, TileBounds};
 use crate::io::asdf::AsdfWcs;
-use crate::stats::{TileResult, WorkerAgg};
+use crate::stats::{DetectedStarDot, TileResult, WorkerAgg};
 pub use psf_photometry::{
     detect_and_measure_linear, run_completeness_test, LinearDetectConfig, LinearDetectionOutput,
 };
@@ -79,13 +79,15 @@ impl Scratch {
 }
 
 /// Detects, filters, and color-classifies stars inside an 8-bit RGB tile,
-/// optionally accumulating luminosity & 2D Color–Magnitude histograms into `agg`.
-pub fn detect_stars_rgb_with_analytics(
+/// optionally accumulating luminosity & 2D Color–Magnitude histograms into `agg`
+/// and/or capturing the `max_dots` brightest star positions.
+pub fn detect_stars_rgb_full(
     rgb: &[u8],
     bounds: TileBounds,
     preset: Preset,
     sc: &mut Scratch,
     agg: Option<&mut WorkerAgg>,
+    top_dots: Option<(&mut Vec<DetectedStarDot>, usize)>,
 ) -> TileResult {
     let TileBounds {
         w,
@@ -193,7 +195,20 @@ pub fn detect_stars_rgb_with_analytics(
         &mut sc.claimed[..n_pixels],
         sc.generation,
         agg,
+        top_dots,
     )
+}
+
+/// Detects, filters, and color-classifies stars inside an 8-bit RGB tile,
+/// optionally accumulating luminosity & 2D Color–Magnitude histograms into `agg`.
+pub fn detect_stars_rgb_with_analytics(
+    rgb: &[u8],
+    bounds: TileBounds,
+    preset: Preset,
+    sc: &mut Scratch,
+    agg: Option<&mut WorkerAgg>,
+) -> TileResult {
+    detect_stars_rgb_full(rgb, bounds, preset, sc, agg, None)
 }
 
 /// Detects, filters, and color-classifies stars inside an 8-bit RGB tile.
@@ -203,7 +218,7 @@ pub fn detect_stars_rgb(
     preset: Preset,
     sc: &mut Scratch,
 ) -> TileResult {
-    detect_stars_rgb_with_analytics(rgb, bounds, preset, sc, None)
+    detect_stars_rgb_full(rgb, bounds, preset, sc, None, None)
 }
 
 /// Convenience wrapper for calibrated linear float32 star detection & PSF photometry.

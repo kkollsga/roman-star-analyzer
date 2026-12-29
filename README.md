@@ -39,12 +39,28 @@ Designed to stream raw ~207–330 MB Roman L2/L3 `.asdf` science frames directly
 - ARM64 NEON (`vld3q_u8` / `vmaxq_u8` luminance, vectorized 3×3 peak mask), fused streaming PSF + background passes, 64-bucket MSD radix sort, and `openat` + single-`read()` JPEG EOI short-circuiting.
 - Emits per-tile CSV heatmaps, luminosity histograms, color-index distributions, and `8 × 8` Color–Magnitude Diagram grids.
 
+### 5. Interactive Milky Way Explorer (`web/server.mjs`)
+- **Zero-dependency, 60 FPS WebGL2 experience** designed for beginners and hobbyists: starts full-screen on a serene low-saturation Milky Way panorama and blooms vivid color tile-by-tile as native Rust (`scan-grid --stream`) runs out-of-process at full speed.
+- **Strict single-tile brightest-star bursts:** briefly highlights the largest detected stars in only one newly completed tile at a time before moving on.
+- **100 Famous Milky Way Stars:** progressive zoom-disclosed starlight markers with searchable plain-English story cards and silky camera fly-to navigation.
+- **Click any processed tile** for a friendly closeup card (actual `256 × 256` tile photograph, star count, stellar color balance, brightest stars, and nearby famous stars).
+- **Fullscreen immersion (`F`)** with auto-hiding chrome, **pre-saved instant launch (`--presaved`)**, cinematic replay (`R`), and an integrated **Planet Hunter** sheet that runs real native Roman planet searches once the star library is loaded.
+
+```bash
+# Launch immediately with the pre-saved 69.1M-star Milky Way scan loaded (zero npm install!)
+node web/server.mjs --presaved
+
+# Or start fresh in low-saturation mode to run a live scan from scratch
+node web/server.mjs --fresh
+```
+
 ---
 
 ## Verified Real-Data Benchmarks
 
 | Dataset | Scope | Result | Speed / Compression |
 |---|---|---|---|
+| **Roman Program `1054` Full L3 `F146` Mosaic** (Galactic Bulge) | All `193 / 193` skycells (`57.76 GB` raw) | **`37,032,590` stars** (`13.94M` PSF-deblended, `28.87M` point sources); `90–95%` recall vs. STScI L4 Parquet with `45.3 mas` astrometry | **`125.5 s`** Rust compute (`62.5×` smaller `RCC1` at `24.94 B/star`) |
 | **Roman Program `1054` L3 `F146`** (Galactic Center) | 10 skycell tiles (`250M` float32 px, `2.96 GB`) | **`1,777,012` stars** (`673,076` PSF-deblended), **`93.9%` 2-px recall** vs. STScI L4 Parquet | **`4.91 s`** pure compute (`~51M px/s`) |
 | **Roman Program `1018` L2 `F146`** (LMC `wfi01`) | 13 exposures (`15.78 h`, `2.70 GB` raw) | **`0.75%` (`7.5 mmag`)** median quiet-star RMS across 4,000 stars; `1.0003–1.0064` zeropoint stability; real detached eclipsing binary (`0.04 px` centroid shift) | **`120×–1,670×`** condensed archive compression; `10 ms` offline `reanalyze` |
 | **Milky Way Core DeepZoom Mosaic** | 160,782 JPEG tiles (`256 × 256`) | **`69,123,334` stars** (`balanced` preset), exact bit-for-bit parity | **`42,858 tiles/s`** kernel, **`18.69 s`** full E2E |

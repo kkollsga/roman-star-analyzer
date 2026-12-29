@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Milky Way Explorer — Roman Space Telescope</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Full-bleed 60 FPS WebGL2 Sky & Overlay Canvas -->
+  <main id="sky-stage" aria-label="Interactive Milky Way sky">
+    <canvas id="sky-canvas"></canvas>
+    <canvas id="overlay-canvas"></canvas>
+  </main>
+
+  <div id="sky-scrim" aria-hidden="true"></div>
+
+  <!-- Top-Left Sky Menu Pill -->
+  <div class="top-left top-chrome chrome">
+    <button id="sky-menu-btn" class="pill-btn glass" type="button" aria-haspopup="true" aria-expanded="false">
+      <span class="sparkle" aria-hidden="true">✦</span>
+      <span>Milky Way</span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 9l6 6 6-6" />
+      </svg>
+    </button>
+
+    <div id="sky-menu" class="sky-menu glass" role="menu">
+      <div id="sky-menu-main">
+        <div class="menu-section-label">Explore</div>
+        <button id="menu-open-saved" class="menu-item" type="button">
+          <div>
+            Saved Milky Way scan
+            <span class="sub">All 69.1 million stars ready to explore</span>
+          </div>
+        </button>
+        <button id="menu-replay" class="menu-item" type="button">
+          <div>
+            Replay scan animation
+            <span class="sub">Watch the galaxy wake up tile by tile</span>
+          </div>
+        </button>
+        <button id="menu-live-scan" class="menu-item" type="button">
+          <div>
+            Run live star scan
+            <span class="sub" id="menu-live-sub">Scan 160,782 tiles in real time</span>
+          </div>
+        </button>
+        <div class="menu-divider"></div>
+        <button id="menu-famous-btn" class="menu-item" type="button">
+          <div>
+            100 Famous Milky Way Stars
+            <span class="sub" id="menu-famous-count">0 of 100 uncovered</span>
+          </div>
+          <span aria-hidden="true" style="color: var(--tertiary);">›</span>
+        </button>
+        <button id="menu-planets-btn" class="menu-item" type="button">
+          <div>
+            Planet Hunter
+            <span class="sub">Search starlight for hidden worlds</span>
+          </div>
+          <span aria-hidden="true" style="color: var(--tertiary);">›</span>
+        </button>
+      </div>
+
+      <!-- Searchable Famous Stars Sub-Drawer -->
+      <div id="famous-drawer" class="famous-drawer">
+        <div class="famous-drawer-header">
+          <button id="famous-back-btn" class="link-btn" type="button">‹ Back</button>
+          <span class="menu-section-label" style="padding: 0;">Famous Stars</span>
+          <span id="famous-drawer-badge" style="font-size: 12px; color: var(--accent);">100</span>
+        </div>
+        <input id="famous-search" class="famous-search" type="search" placeholder="Search Antares, Sirius, S2..." autocomplete="off" />
+        <div id="famous-list" class="famous-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top-Right Zoom Controls -->
+  <div class="top-right top-chrome chrome">
+    <div class="zoom-group glass" role="group" aria-label="Zoom controls">
+      <button id="btn-zoom-out" class="icon-btn" type="button" title="Zoom out (-)" aria-label="Zoom out">
+        <svg viewBox="0 0 24 24"><path d="M5 12h14" /></svg>
+      </button>
+      <button id="btn-reset-view" class="icon-btn" type="button" title="Whole sky (0)" aria-label="Reset view">
+        <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5" /><path d="M5.5 9.5V20h13V9.5" /></svg>
+      </button>
+      <button id="btn-zoom-in" class="icon-btn" type="button" title="Zoom in (+)" aria-label="Zoom in">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Whisper-quiet caption above HUD -->
+  <div id="sky-caption" class="glass" role="status" aria-live="polite"></div>
+
+  <!-- Fullscreen discreet progress pill when chrome auto-hides during scan -->
+  <div id="fs-mini-pill" class="glass" aria-hidden="true"></div>
+
+  <!-- Floating Bottom HUD -->
+  <section id="hud" class="glass chrome" aria-label="Star scan progress">
+    <div class="hud-top">
+      <div class="hud-hero">
+        <span id="hud-count">Explore the Milky Way</span>
+        <span id="hud-unit"></span>
+      </div>
+      <span id="hud-status"></span>
+    </div>
+
+    <p id="hud-subtitle" class="hud-subtitle" hidden>Discover the stars hidden in this photograph.</p>
+
+    <div id="hud-progress-wrap" class="progress-track">
+      <div id="hud-progress-fill" class="progress-fill"></div>
+    </div>
+
+    <div class="hud-actions">
+      <div class="hud-actions-left">
+        <button id="btn-primary" class="btn btn-primary" type="button">
+          <svg id="btn-primary-icon" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" /></svg>
+          <span id="btn-primary-label">Start scan</span>
+        </button>
+        <button id="btn-secondary" class="btn btn-ghost" type="button">
+          <span id="btn-secondary-label">Replay</span>
+        </button>
+        <button id="btn-tertiary" class="btn btn-ghost" type="button">
+          <span id="btn-tertiary-label">Planets</span>
+        </button>
+      </div>
+      <button id="btn-fullscreen" class="icon-btn" type="button" title="Fullscreen (F)" aria-label="Toggle fullscreen">
+        <svg viewBox="0 0 24 24">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+          <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+          <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+          <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+        </svg>
+      </button>
+    </div>
+  </section>
+
+  <!-- Unprocessed Tile Gentle Tooltip -->
+  <div id="unprocessed-tip" class="glass" role="dialog" aria-label="Unexplored sky patch">
+    <p>This part of the sky is still waiting to be explored.</p>
+    <button id="tip-start-btn" class="btn btn-primary full-width" type="button">Start scan</button>
+  </div>
+
+  <!-- Tile Inspector Card (360px) -->
+  <aside id="tile-card" class="glass" role="dialog" aria-label="Tile details">
+    <div class="card-head">
+      <span class="card-title-sm">A closer look</span>
+      <button id="tile-close-btn" class="icon-btn" type="button" aria-label="Close tile details">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+
+    <div class="tile-photo-wrap">
+      <img id="tile-photo" alt="Closeup of this patch of the Milky Way" loading="eager" />
+      <div id="tile-photo-highlight"></div>
+    </div>
+
+    <div class="tile-stat-hero">
+      <strong id="tile-star-count">0 stars</strong>
+      <span>in this little patch of sky</span>
+    </div>
+
+    <div class="color-section">
+      <div class="section-heading">The colors of these stars</div>
+      <div class="color-bar">
+        <div id="bar-blue" class="seg-blue" style="width: 33%"></div>
+        <div id="bar-sun" class="seg-sun" style="width: 34%"></div>
+        <div id="bar-red" class="seg-red" style="width: 33%"></div>
+      </div>
+      <div class="color-legend">
+        <div class="color-row">
+          <span class="color-row-left"><span class="swatch" style="background: var(--star-blue);"></span>Blue and white</span>
+          <span id="pct-blue" class="color-pct">0%</span>
+        </div>
+        <div class="color-row">
+          <span class="color-row-left"><span class="swatch" style="background: var(--star-sun);"></span>Sun-colored</span>
+          <span id="pct-sun" class="color-pct">0%</span>
+        </div>
+        <div class="color-row">
+          <span class="color-row-left"><span class="swatch" style="background: var(--star-red);"></span>Warm red</span>
+          <span id="pct-red" class="color-pct">0%</span>
+        </div>
+      </div>
+      <p class="dust-note">Dust between us and the stars can change the colors we see.</p>
+    </div>
+
+    <div class="inspector-accordion">
+      <div class="section-heading">Brightest stars here</div>
+      <div id="tile-brightest-list" class="chip-list"></div>
+    </div>
+
+    <div id="tile-famous-section" class="inspector-accordion" hidden>
+      <div class="section-heading">Nearby famous stars</div>
+      <div id="tile-famous-list" class="chip-list"></div>
+    </div>
+
+    <button id="tile-zoom-btn" class="btn btn-subtle full-width" type="button">Zoom in</button>
+  </aside>
+
+  <!-- Famous Star Editorial Story Card (332px) -->
+  <aside id="star-card" class="glass" role="dialog" aria-label="Famous star story">
+    <div class="card-head">
+      <span class="card-kicker"><span>✦</span> Famous Star</span>
+      <button id="star-close-btn" class="icon-btn" type="button" aria-label="Close star story">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+
+    <div class="star-title-block">
+      <div>
+        <h2 id="star-name">Antares</h2>
+        <div id="star-subtitle">The glowing heart of the Scorpion</div>
+      </div>
+      <div id="star-orb" class="star-orb"></div>
+    </div>
+
+    <p id="star-story"></p>
+
+    <div class="fact-table">
+      <div class="fact-row"><span class="label">Distance</span><span id="star-distance" class="value"></span></div>
+      <div class="fact-row"><span class="label">Color</span><span id="star-color" class="value"></span></div>
+      <div class="fact-row"><span class="label">Constellation</span><span id="star-constellation" class="value"></span></div>
+      <div class="fact-row"><span class="label">Sky region</span><span id="star-region" class="value"></span></div>
+    </div>
+
+    <button id="star-zoom-btn" class="btn btn-subtle full-width" type="button">Take a closer look</button>
+
+    <div class="star-nav">
+      <button id="star-prev-btn" class="link-btn" type="button">← Previous star</button>
+      <button id="star-next-btn" class="link-btn" type="button">Next star →</button>
+    </div>
+  </aside>
+
+  <!-- Planet Hunter Right-Hand Floating Sheet (420px) -->
+  <aside id="planet-sheet" class="glass" role="dialog" aria-label="Planet Hunter">
+    <div class="sheet-header">
+      <h2 class="sheet-heading">Planet Hunter</h2>
+      <button id="planet-close-btn" class="icon-btn" type="button" aria-label="Close Planet Hunter">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+
+    <div id="planet-body" class="sheet-body"></div>
+  </aside>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

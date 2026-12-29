@@ -14,6 +14,65 @@ pub struct TileResult {
     pub red: u64,
 }
 
+/// Brightest detected star inside a single DeepZoom tile (used for real-time visualization).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DetectedStarDot {
+    pub x: u16,
+    pub y: u16,
+    pub strength: f32,
+    /// `0 = blue`, `1 = white`, `2 = warm`, `3 = red`
+    pub color: u8,
+}
+
+/// Normalized star dot inside the full Milky Way panorama (`u, v` in `[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MacroStarDot {
+    pub u: f32,
+    pub v: f32,
+    /// Normalized visual prominence in `[0.0, 1.0]`
+    pub r: f32,
+    /// `0 = blue`, `1 = white`, `2 = warm`, `3 = red`
+    pub c: u8,
+}
+
+/// Completed visual macro-tile record streamed in real time and saved for instant replay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroTileCell {
+    pub gx: usize,
+    pub gy: usize,
+    pub index: usize,
+    pub total_cells: usize,
+    pub l17_tiles: u64,
+    pub stars: u64,
+    pub bright: u64,
+    pub colors: [u64; 4],
+    pub sample_col: usize,
+    pub sample_row: usize,
+    pub top_stars: Vec<MacroStarDot>,
+}
+
+/// Full pre-saved or live-completed macro-grid Milky Way scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroGridScan {
+    pub mosaic: String,
+    pub sensitivity: String,
+    pub width: usize,
+    pub height: usize,
+    pub l17_cols: usize,
+    pub l17_rows: usize,
+    pub l17_total_tiles: u64,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub elapsed_ms: f64,
+    pub tiles_per_sec: u64,
+    pub total_stars: u64,
+    pub total_bright: u64,
+    pub colors: [u64; 4],
+    pub cells: Vec<MacroTileCell>,
+}
+
 /// Per-tile record for spatial density heatmaps and CSV/JSON export.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TileRecord {

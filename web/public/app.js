@@ -1,0 +1,2287 @@
+/**
+ * Milky Way Explorer — 60 FPS WebGL2 Interactive Sky & Planet Hunter
+ *
+ * Built around an Apple-minimalist aesthetic: the photograph is the interface.
+ * Native Rust runs out-of-process at full speed while WebGL2 handles smooth
+ * progressive color blooms, a strict single-tile star burst, 100 famous stars,
+ * tile inspection, fullscreen immersion, and integrated Roman planet searches.
+ */
+
+const GRID_COLS = 20;
+const GRID_ROWS = 22;
+const TOTAL_CELLS = GRID_COLS * GRID_ROWS;
+const FIRST_BLOOM_MS = 1600;
+const TILE_BLOOM_MS = 1150;
+const BURST_ARRIVE_MS = 100;
+const BURST_HOLD_MS = 420;
+const BURST_DEPART_MS = 280;
+const BURST_TOTAL_MS = BURST_ARRIVE_MS + BURST_HOLD_MS + BURST_DEPART_MS;
+
+const STAR_COLORS = ['#B7D8FF', '#F5F5F7', '#FFE4AC', '#F3AA8E'];
+const COLOR_NAMES = ['Blue-white', 'Crisp white', 'Sun-colored', 'Warm red'];
+
+const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// ---------------------------------------------------------------------------
+// DOM References
+// ---------------------------------------------------------------------------
+const skyStage = document.getElementById('sky-stage');
+const skyCanvas = document.getElementById('sky-canvas');
+const overlayCanvas = document.getElementById('overlay-canvas');
+const overlayCtx = overlayCanvas.getContext('2d');
+const skyScrim = document.getElementById('sky-scrim');
+
+const skyMenuBtn = document.getElementById('sky-menu-btn');
+const skyMenu = document.getElementById('sky-menu');
+const skyMenuMain = document.getElementById('sky-menu-main');
+const famousDrawer = document.getElementById('famous-drawer');
+const famousSearch = document.getElementById('famous-search');
+const famousListEl = document.getElementById('famous-list');
+const famousBackBtn = document.getElementById('famous-back-btn');
+const menuFamousCount = document.getElementById('menu-famous-count');
+const menuLiveSub = document.getElementById('menu-live-sub');
+
+const hudCountEl = document.getElementById('hud-count');
+const hudUnitEl = document.getElementById('hud-unit');
+const hudStatusEl = document.getElementById('hud-status');
+const hudSubtitleEl = document.getElementById('hud-subtitle');
+const hudProgressWrap = document.getElementById('hud-progress-wrap');
+const hudProgressFill = document.getElementById('hud-progress-fill');
+const btnPrimary = document.getElementById('btn-primary');
+const btnPrimaryLabel = document.getElementById('btn-primary-label');
+const btnPrimaryIcon = document.getElementById('btn-primary-icon');
+const btnSecondary = document.getElementById('btn-secondary');
+const btnSecondaryLabel = document.getElementById('btn-secondary-label');
+const btnTertiary = document.getElementById('btn-tertiary');
+const btnTertiaryLabel = document.getElementById('btn-tertiary-label');
+const btnFullscreen = document.getElementById('btn-fullscreen');
+
+const skyCaption = document.getElementById('sky-caption');
+const fsMiniPill = document.getElementById('fs-mini-pill');
+const unprocessedTip = document.getElementById('unprocessed-tip');
+const tipStartBtn = document.getElementById('tip-start-btn');
+
+const tileCard = document.getElementById('tile-card');
+const tileCloseBtn = document.getElementById('tile-close-btn');
+const tilePhoto = document.getElementById('tile-photo');
+const tilePhotoHighlight = document.getElementById('tile-photo-highlight');
+const tileStarCount = document.getElementById('tile-star-count');
+const barBlue = document.getElementById('bar-blue');
+const barSun = document.getElementById('bar-sun');
+const barRed = document.getElementById('bar-red');
+const pctBlue = document.getElementById('pct-blue');
+const pctSun = document.getElementById('pct-sun');
+const pctRed = document.getElementById('pct-red');
+const tileBrightestList = document.getElementById('tile-brightest-list');
+const tileFamousSection = document.getElementById('tile-famous-section');
+const tileFamousList = document.getElementById('tile-famous-list');
+const tileZoomBtn = document.getElementById('tile-zoom-btn');
+
+const starCard = document.getElementById('star-card');
+const starCloseBtn = document.getElementById('star-close-btn');
+const starNameEl = document.getElementById('star-name');
+const starSubtitleEl = document.getElementById('star-subtitle');
+const starOrbEl = document.getElementById('star-orb');
+const starStoryEl = document.getElementById('star-story');
+const starDistanceEl = document.getElementById('star-distance');
+const starColorEl = document.getElementById('star-color');
+const starConstellationEl = document.getElementById('star-constellation');
+const starRegionEl = document.getElementById('star-region');
+const starZoomBtn = document.getElementById('star-zoom-btn');
+const starPrevBtn = document.getElementById('star-prev-btn');
+const starNextBtn = document.getElementById('star-next-btn');
+
+const planetSheet = document.getElementById('planet-sheet');
+const planetCloseBtn = document.getElementById('planet-close-btn');
+const planetBody = document.getElementById('planet-body');
+
+// ---------------------------------------------------------------------------
+// Application State
+// ---------------------------------------------------------------------------
+const state = {
+  config: {
+    startPresaved: true,
+    hasPresaved: true,
+    hasLiveScan: false,
+    regions: [],
+  },
+  mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
+  scanKind: 'replay', // 'live' | 'replay'
+  starDbLoaded: false,
+
+  // Image & Grid
+  imgWidth: 2400,
+  imgHeight: 2654,
+  imageLoaded: false,
+  presavedData: null,
+
+  // Tile data & reveal timestamps (ms in performance.now(), -1 = unrevealed, 0 = instant revealed)
+  cells: new Array(TOTAL_CELLS).fill(null),
+  cellRevealStart: new Float64Array(TOTAL_CELLS).fill(-1),
+  cellRevealDuration: new Float32Array(TOTAL_CELLS).fill(TILE_BLOOM_MS),
+  cellDownloading: new Uint8Array(TOTAL_CELLS), // subtle pre-glow while active
+  completedCount: 0,
+  firstTileSeen: false,
+
+  // Authoritative & smoothly interpolated star counter
+  targetStars: 0,
+  displayedStars: 0,
+  counterAnimFrom: 0,
+  counterAnimStart: 0,
+  lastCounterDomUpdate: 0,
+
+  // STRICT Single-Tile Brightest-Star Burst (NEVER > 1 tile!)
+  activeBurst: null, // { cellIndex, gx, gy, startedAt, stars }
+  pendingBurst: null, // latest completed cell waiting for activeBurst to clear
+
+  // Famous Stars (100 total)
+  famousStars: [],
+  famousUnlockedAt: new Map(), // star.id -> performance.now() (0 = instant)
+  hoveredStarId: null,
+  selectedStarId: null,
+  lastLandmarkCaptionAt: -99999,
+
+  // Tile Inspector selection
+  selectedTileIdx: null,
+  highlightedDot: null, // { u, v }
+
+  // Camera (normalized image center & zoom factor relative to cover fit)
+  cam: {
+    u: 0.5,
+    v: 0.55, // Frame slightly toward the glowing Milky Way core & dust lanes
+    scale: 1.0,
+    minScale: 0.85,
+    maxScale: 12.0,
+  },
+  camAnim: null, // { fromU, fromV, fromScale, toU, toV, toScale, start, duration }
+
+  // Viewport geometry
+  vw: window.innerWidth,
+  vh: window.innerHeight,
+  dpr: Math.min(window.devicePixelRatio || 1, 2),
+
+  // Live SSE & Replay timers
+  sse: null,
+  replayTimer: null,
+  replayCursor: 0,
+
+  // Planet Hunter state
+  planetOpen: false,
+  selectedRegionId: 'milky-way-heart',
+  planetScanning: false,
+  planetProgress: null,
+  planetResultsByRegion: new Map(),
+  planetSse: null,
+
+  // Fullscreen & chrome idle timer
+  isFullscreen: false,
+  idleTimer: null,
+
+  // Frame loop control
+  rafId: null,
+  needsRender: true,
+};
+
+// ---------------------------------------------------------------------------
+// WebGL2 Renderer (with graceful Canvas2D fallback)
+// ---------------------------------------------------------------------------
+const renderer = {
+  mode: 'none',
+  gl: null,
+  program: null,
+  skyTex: null,
+  revealTex: null,
+  revealBytes: new Uint8Array(GRID_COLS * GRID_ROWS * 4),
+  revealDirty: true,
+  uniforms: {},
+  fallbackCtx: null,
+  fallbackImg: null,
+};
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+const vec2 POS[4] = vec2[4](
+  vec2(-1.0, -1.0),
+  vec2( 1.0, -1.0),
+  vec2(-1.0,  1.0),
+  vec2( 1.0,  1.0)
+);
+out vec2 v_ndc;
+void main() {
+  v_ndc = POS[gl_VertexID];
+  gl_Position = vec4(POS[gl_VertexID], 0.0, 1.0);
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_ndc;
+out vec4 outColor;
+
+uniform sampler2D u_sky;
+uniform sampler2D u_reveal;
+uniform vec2 u_viewport;
+uniform vec2 u_imgSize;
+uniform vec2 u_camCenter;
+uniform float u_camScale;
+uniform vec2 u_gridSize;
+
+void main() {
+  // Compute cover-fit scale so the Milky Way fills 100% of the screen cleanly
+  float baseScale = max(u_viewport.x / u_imgSize.x, u_viewport.y / u_imgSize.y);
+  float pxScale = baseScale * u_camScale;
+
+  // Screen pixel offset from center (Y down in image UV)
+  vec2 screenOffset = vec2(v_ndc.x, -v_ndc.y) * (u_viewport * 0.5);
+  vec2 uv = u_camCenter + screenOffset / (u_imgSize * pxScale);
+
+  // Obsidian sky beyond image borders
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    outColor = vec4(0.0275, 0.0353, 0.0510, 1.0);
+    return;
+  }
+
+  vec3 rgb = texture(u_sky, uv).rgb;
+
+  // Sample per-tile reveal progress with subtle 1-2px feathering between tiles
+  vec2 cellPos = uv * u_gridSize;
+  vec2 cellIdx = floor(cellPos);
+  vec2 cellFrac = fract(cellPos);
+  vec2 centerUv = (cellIdx + 0.5) / u_gridSize;
+
+  vec4 meta = texture(u_reveal, centerUv);
+  float rev = meta.r;
+  float downloading = meta.g;
+
+  // Gentle edge feather with neighboring cells so revealed regions merge organically
+  vec2 texel = 1.0 / u_gridSize;
+  float feather = 0.06;
+  if (cellFrac.x < feather && cellIdx.x > 0.0) {
+    float nb = texture(u_reveal, centerUv - vec2(texel.x, 0.0)).r;
+    rev = mix(nb, rev, smoothstep(0.0, feather, cellFrac.x) * 0.5 + 0.5);
+  } else if (cellFrac.x > 1.0 - feather && cellIdx.x < u_gridSize.x - 1.0) {
+    float nb = texture(u_reveal, centerUv + vec2(texel.x, 0.0)).r;
+    rev = mix(rev, nb, smoothstep(1.0 - feather, 1.0, cellFrac.x) * 0.5);
+  }
+  if (cellFrac.y < feather && cellIdx.y > 0.0) {
+    float nb = texture(u_reveal, centerUv - vec2(0.0, texel.y)).r;
+    rev = mix(nb, rev, smoothstep(0.0, feather, cellFrac.y) * 0.5 + 0.5);
+  } else if (cellFrac.y > 1.0 - feather && cellIdx.y < u_gridSize.y - 1.0) {
+    float nb = texture(u_reveal, centerUv + vec2(0.0, texel.y)).r;
+    rev = mix(rev, nb, smoothstep(1.0 - feather, 1.0, cellFrac.y) * 0.5);
+  }
+
+  // Astra's exact resting low-saturation vs vivid high-saturation shader grading
+  float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  vec3 resting = mix(vec3(lum), rgb, 0.22) * 0.83;
+  vec3 revealed = mix(vec3(lum), rgb, 1.22);
+
+  // Subtle warm lift while a tile is actively downloading/scanning
+  float effectiveRev = clamp(rev + downloading * 0.18, 0.0, 1.0);
+  vec3 color = mix(resting, revealed, effectiveRev);
+
+  // Photographic highlight roll-off
+  color = color / (1.0 + 0.08 * max(color - 0.85, 0.0));
+
+  outColor = vec4(color, 1.0);
+}`;
+
+function initRenderer() {
+  const gl = skyCanvas.getContext('webgl2', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+  });
+
+  if (gl) {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (vs && fs) {
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        renderer.mode = 'webgl2';
+        renderer.gl = gl;
+        renderer.program = prog;
+        renderer.uniforms = {
+          u_sky: gl.getUniformLocation(prog, 'u_sky'),
+          u_reveal: gl.getUniformLocation(prog, 'u_reveal'),
+          u_viewport: gl.getUniformLocation(prog, 'u_viewport'),
+          u_imgSize: gl.getUniformLocation(prog, 'u_imgSize'),
+          u_camCenter: gl.getUniformLocation(prog, 'u_camCenter'),
+          u_camScale: gl.getUniformLocation(prog, 'u_camScale'),
+          u_gridSize: gl.getUniformLocation(prog, 'u_gridSize'),
+        };
+
+        // Create reveal texture (20 x 22 RGBA8, NEAREST so cell metadata stays crisp)
+        renderer.revealTex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, renderer.revealTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(
+          gl.TEXTURE_2D, 0, gl.RGBA, GRID_COLS, GRID_ROWS, 0,
+          gl.RGBA, gl.UNSIGNED_BYTE, renderer.revealBytes
+        );
+        return;
+      }
+    }
+  }
+
+  // Fallback to Canvas2D if WebGL2 unavailable
+  renderer.mode = '2d';
+  renderer.fallbackCtx = skyCanvas.getContext('2d');
+}
+
+function compileShader(gl, type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error('Shader error:', gl.getShaderInfoLog(s));
+    gl.deleteShader(s);
+    return null;
+  }
+  return s;
+}
+
+function uploadSkyImage(img) {
+  state.imgWidth = img.width;
+  state.imgHeight = img.height;
+  state.imageLoaded = true;
+
+  if (renderer.mode === 'webgl2') {
+    const gl = renderer.gl;
+    renderer.skyTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, renderer.skyTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  } else {
+    renderer.fallbackImg = img;
+  }
+  requestRender();
+}
+
+// ---------------------------------------------------------------------------
+// Single World-to-Screen Camera Transform
+// ---------------------------------------------------------------------------
+function getPxScale() {
+  const baseScale = Math.max(state.vw / state.imgWidth, state.vh / state.imgHeight);
+  return baseScale * state.cam.scale;
+}
+
+function worldToScreen(u, v) {
+  const pxScale = getPxScale();
+  const sx = state.vw * 0.5 + (u - state.cam.u) * state.imgWidth * pxScale;
+  const sy = state.vh * 0.5 + (v - state.cam.v) * state.imgHeight * pxScale;
+  return { x: sx, y: sy };
+}
+
+function screenToWorld(sx, sy) {
+  const pxScale = getPxScale();
+  const u = state.cam.u + (sx - state.vw * 0.5) / (state.imgWidth * pxScale);
+  const v = state.cam.v + (sy - state.vh * 0.5) / (state.imgHeight * pxScale);
+  return { u, v };
+}
+
+function clampCamera() {
+  state.cam.scale = Math.max(state.cam.minScale, Math.min(state.cam.maxScale, state.cam.scale));
+  const pxScale = getPxScale();
+  const halfU = (state.vw * 0.5) / (state.imgWidth * pxScale);
+  const halfV = (state.vh * 0.5) / (state.imgHeight * pxScale);
+
+  if (halfU >= 0.5) {
+    state.cam.u = 0.5;
+  } else {
+    state.cam.u = Math.max(halfU - 0.04, Math.min(1.0 - halfU + 0.04, state.cam.u));
+  }
+  if (halfV >= 0.5) {
+    state.cam.v = 0.5;
+  } else {
+    state.cam.v = Math.max(halfV - 0.04, Math.min(1.0 - halfV + 0.04, state.cam.v));
+  }
+}
+
+function animateCameraTo(targetU, targetV, targetScale, duration = 700) {
+  if (prefersReducedMotion) {
+    state.cam.u = targetU;
+    state.cam.v = targetV;
+    state.cam.scale = targetScale;
+    clampCamera();
+    requestRender();
+    return;
+  }
+  state.camAnim = {
+    fromU: state.cam.u,
+    fromV: state.cam.v,
+    fromScale: state.cam.scale,
+    toU: targetU,
+    toV: targetV,
+    toScale: Math.max(state.cam.minScale, Math.min(state.cam.maxScale, targetScale)),
+    start: performance.now(),
+    duration,
+  };
+  requestRender();
+}
+
+// ---------------------------------------------------------------------------
+// Caption & Toast Helpers
+// ---------------------------------------------------------------------------
+let captionTimer = null;
+function showCaption(text, durationMs = 3400) {
+  skyCaption.textContent = text;
+  skyCaption.classList.add('visible');
+  clearTimeout(captionTimer);
+  captionTimer = setTimeout(() => {
+    skyCaption.classList.remove('visible');
+  }, durationMs);
+}
+
+// ---------------------------------------------------------------------------
+// Reveal Texture & Scan State Management
+// ---------------------------------------------------------------------------
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function updateRevealTexture(now) {
+  let anyAnimating = false;
+  const bytes = renderer.revealBytes;
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    const start = state.cellRevealStart[i];
+    let revByte = 0;
+    if (start === 0) {
+      revByte = 255;
+    } else if (start > 0) {
+      const dur = prefersReducedMotion ? 1 : state.cellRevealDuration[i];
+      const elapsed = now - start;
+      if (elapsed >= dur) {
+        state.cellRevealStart[i] = 0; // Settled permanently
+        revByte = 255;
+      } else {
+        const p = smoothstep(0, dur, elapsed);
+        revByte = Math.round(p * 255);
+        anyAnimating = true;
+      }
+    }
+    const dlByte = state.cellDownloading[i] ? 255 : 0;
+    const off = i * 4;
+    if (bytes[off] !== revByte || bytes[off + 1] !== dlByte) {
+      bytes[off] = revByte;
+      bytes[off + 1] = dlByte;
+      renderer.revealDirty = true;
+    }
+  }
+
+  if (renderer.revealDirty && renderer.mode === 'webgl2') {
+    const gl = renderer.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, renderer.revealTex);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D, 0, 0, 0, GRID_COLS, GRID_ROWS,
+      gl.RGBA, gl.UNSIGNED_BYTE, bytes
+    );
+    renderer.revealDirty = false;
+  }
+
+  return anyAnimating;
+}
+
+function resetVisualScanState() {
+  state.cellRevealStart.fill(-1);
+  state.cellRevealDuration.fill(TILE_BLOOM_MS);
+  state.cellDownloading.fill(0);
+  state.completedCount = 0;
+  state.firstTileSeen = false;
+  state.targetStars = 0;
+  state.displayedStars = 0;
+  state.counterAnimFrom = 0;
+  state.activeBurst = null;
+  state.pendingBurst = null;
+  state.famousUnlockedAt.clear();
+  state.selectedTileIdx = null;
+  state.highlightedDot = null;
+  renderer.revealBytes.fill(0);
+  renderer.revealDirty = true;
+  closeInspectors();
+  updateFamousListDom();
+}
+
+function setCounterTarget(newTotal) {
+  if (newTotal <= state.targetStars) return;
+  state.counterAnimFrom = state.displayedStars;
+  state.targetStars = newTotal;
+  state.counterAnimStart = performance.now();
+}
+
+function unlockFamousStarsInCell(gx, gy, now, instant = false) {
+  const u0 = gx / GRID_COLS;
+  const u1 = (gx + 1) / GRID_COLS;
+  const v0 = gy / GRID_ROWS;
+  const v1 = (gy + 1) / GRID_ROWS;
+
+  let newlyDiscovered = null;
+  for (const star of state.famousStars) {
+    if (state.famousUnlockedAt.has(star.id)) continue;
+    if (star.u >= u0 && star.u <= u1 && star.v >= v0 && star.v <= v1) {
+      state.famousUnlockedAt.set(star.id, instant ? 0 : now);
+      if (!instant && (!newlyDiscovered || star.tier < newlyDiscovered.tier)) {
+        newlyDiscovered = star;
+      }
+    }
+  }
+
+  if (newlyDiscovered && now - state.lastLandmarkCaptionAt >= 12000) {
+    state.lastLandmarkCaptionAt = now;
+    showCaption(`You’ve uncovered ${newlyDiscovered.name}.`, 3200);
+  }
+}
+
+function ingestCompletedCell(cell, now, instant = false) {
+  const idx = cell.gy * GRID_COLS + cell.gx;
+  if (idx < 0 || idx >= TOTAL_CELLS) return;
+
+  const wasComplete = state.cellRevealStart[idx] >= 0;
+  state.cells[idx] = cell;
+  state.cellDownloading[idx] = 0;
+
+  // Gently prime next cell as "downloading" during active scan
+  if (!instant && idx + 1 < TOTAL_CELLS && state.cellRevealStart[idx + 1] < 0) {
+    state.cellDownloading[idx + 1] = 1;
+  }
+
+  if (!wasComplete) {
+    state.completedCount += 1;
+    if (instant) {
+      state.cellRevealStart[idx] = 0;
+    } else {
+      const isFirst = !state.firstTileSeen && cell.stars > 0;
+      if (isFirst) {
+        state.firstTileSeen = true;
+        state.cellRevealDuration[idx] = FIRST_BLOOM_MS;
+        showCaption('Your first stars are coming into view.', 3600);
+      } else {
+        state.cellRevealDuration[idx] = TILE_BLOOM_MS;
+      }
+      state.cellRevealStart[idx] = now;
+    }
+
+    // Update authoritative total star count (never moves backward)
+    const nextStars = state.targetStars + Number(cell.stars || 0);
+    if (instant) {
+      state.targetStars = nextStars;
+      state.displayedStars = nextStars;
+    } else {
+      setCounterTarget(nextStars);
+    }
+  }
+
+  // Unlock famous stars inside this tile
+  unlockFamousStarsInCell(cell.gx, cell.gy, now, instant);
+
+  // Queue STRICT single-tile brightest-star burst (coalesce to latest non-empty tile)
+  if (!instant && Array.isArray(cell.topStars) && cell.topStars.length > 0) {
+    if (!state.activeBurst) {
+      state.activeBurst = {
+        cellIndex: idx,
+        gx: cell.gx,
+        gy: cell.gy,
+        startedAt: now,
+        stars: cell.topStars,
+      };
+    } else {
+      // Never crossfade! Keep only the latest completed tile queued for after activeBurst clears.
+      state.pendingBurst = {
+        cellIndex: idx,
+        gx: cell.gx,
+        gy: cell.gy,
+        stars: cell.topStars,
+      };
+    }
+  }
+
+  requestRender();
+}
+
+function loadPresavedInstant() {
+  stopActiveScans();
+  if (!state.presavedData) return;
+
+  resetVisualScanState();
+  const now = performance.now();
+  for (const cell of state.presavedData.cells) {
+    ingestCompletedCell(cell, now, true);
+  }
+  // Ensure every single one of the 100 famous stars is unlocked
+  for (const star of state.famousStars) {
+    if (!state.famousUnlockedAt.has(star.id)) {
+      state.famousUnlockedAt.set(star.id, 0);
+    }
+  }
+  state.targetStars = Number(state.presavedData.totalStars || state.targetStars);
+  state.displayedStars = state.targetStars;
+  state.starDbLoaded = true;
+  state.mode = 'complete';
+  document.body.classList.remove('is-scanning');
+
+  updateHud();
+  updateFamousListDom();
+  if (state.planetOpen) renderPlanetSheet();
+  requestRender();
+}
+
+function startReplayScan() {
+  if (!state.presavedData) return;
+  stopActiveScans();
+  resetVisualScanState();
+
+  state.mode = 'scanning';
+  state.scanKind = 'replay';
+  state.replayCursor = 0;
+  document.body.classList.add('is-scanning');
+  closeSkyMenu();
+  updateHud();
+  scheduleReplayTick();
+}
+
+function scheduleReplayTick() {
+  clearTimeout(state.replayTimer);
+  if (state.mode !== 'scanning' || state.scanKind !== 'replay') return;
+
+  const cells = state.presavedData.cells;
+  if (state.replayCursor >= cells.length) {
+    finishScan(state.presavedData.totalStars);
+    return;
+  }
+
+  const now = performance.now();
+  // Reveal 1–2 macro-tiles per 42ms (~15s total cinematic sweep across the galaxy)
+  const batch = state.replayCursor < 4 ? 1 : 2;
+  for (let b = 0; b < batch && state.replayCursor < cells.length; b++) {
+    ingestCompletedCell(cells[state.replayCursor], now, false);
+    state.replayCursor += 1;
+  }
+
+  updateHud();
+  state.replayTimer = setTimeout(scheduleReplayTick, 46);
+}
+
+function startLiveRustScan() {
+  stopActiveScans();
+  if (!state.config.hasLiveScan) {
+    startReplayScan();
+    return;
+  }
+
+  resetVisualScanState();
+  state.mode = 'scanning';
+  state.scanKind = 'live';
+  document.body.classList.add('is-scanning');
+  closeSkyMenu();
+  updateHud();
+
+  const sse = new EventSource('/api/scan/live');
+  state.sse = sse;
+
+  sse.addEventListener('fallback', () => {
+    sse.close();
+    state.sse = null;
+    startReplayScan();
+  });
+
+  sse.addEventListener('tile', (ev) => {
+    try {
+      const cell = JSON.parse(ev.data);
+      ingestCompletedCell(cell, performance.now(), false);
+    } catch {
+      // Ignore malformed chunk
+    }
+  });
+
+  sse.addEventListener('complete', (ev) => {
+    sse.close();
+    state.sse = null;
+    let finalStars = state.targetStars;
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.totalStars) finalStars = Number(data.totalStars);
+    } catch {
+      // keep running total
+    }
+    finishScan(finalStars);
+  });
+
+  sse.addEventListener('error', () => {
+    if (state.sse) {
+      state.sse.close();
+      state.sse = null;
+    }
+    if (state.completedCount === 0 && state.presavedData) {
+      startReplayScan();
+    } else if (state.mode === 'scanning') {
+      state.mode = 'paused';
+      document.body.classList.remove('is-scanning');
+      updateHud();
+    }
+  });
+}
+
+function finishScan(finalTotalStars) {
+  state.pendingBurst = null;
+  state.cellDownloading.fill(0);
+  if (finalTotalStars > state.targetStars) {
+    setCounterTarget(finalTotalStars);
+  }
+  for (const star of state.famousStars) {
+    if (!state.famousUnlockedAt.has(star.id)) {
+      state.famousUnlockedAt.set(star.id, performance.now());
+    }
+  }
+  state.starDbLoaded = true;
+  state.mode = 'complete';
+  document.body.classList.remove('is-scanning');
+  updateFamousListDom();
+  updateHud();
+  if (state.planetOpen) renderPlanetSheet();
+
+  setTimeout(() => {
+    if (state.mode === 'complete') {
+      showCaption(`${Math.round(state.targetStars).toLocaleString()} stars. Take a look around.`, 4200);
+    }
+  }, 600);
+  requestRender();
+}
+
+function stopActiveScans() {
+  clearTimeout(state.replayTimer);
+  state.replayTimer = null;
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+}
+
+function togglePauseResume() {
+  if (state.mode === 'scanning') {
+    if (state.scanKind === 'live') {
+      // Cancel live stream cleanly and pause where we are
+      stopActiveScans();
+    } else {
+      clearTimeout(state.replayTimer);
+    }
+    state.mode = 'paused';
+    document.body.classList.remove('is-scanning');
+    updateHud();
+  } else if (state.mode === 'paused') {
+    if (state.scanKind === 'replay' && state.presavedData) {
+      state.mode = 'scanning';
+      document.body.classList.add('is-scanning');
+      updateHud();
+      scheduleReplayTick();
+    } else {
+      startLiveRustScan();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HUD Updates (10 Hz throttled during rapid scans)
+// ---------------------------------------------------------------------------
+function formatCompactStars(n) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(Math.round(n));
+}
+
+function setPrimaryIcon(kind) {
+  if (kind === 'play') {
+    btnPrimaryIcon.innerHTML = '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" />';
+  } else if (kind === 'pause') {
+    btnPrimaryIcon.innerHTML = '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none" /><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none" />';
+  } else if (kind === 'planet') {
+    btnPrimaryIcon.innerHTML = '<circle cx="12" cy="12" r="5" /><ellipse cx="12" cy="12" rx="10" ry="3.8" transform="rotate(-22 12 12)" />';
+  }
+}
+
+function updateHud() {
+  const pct = Math.min(100, Math.round((state.completedCount / TOTAL_CELLS) * 100));
+  hudProgressFill.style.width = `${pct}%`;
+
+  if (state.mode === 'idle') {
+    hudCountEl.textContent = 'Explore the Milky Way';
+    hudUnitEl.textContent = '';
+    hudStatusEl.textContent = '';
+    hudStatusEl.className = '';
+    hudSubtitleEl.hidden = false;
+    hudProgressWrap.hidden = true;
+
+    setPrimaryIcon('play');
+    btnPrimaryLabel.textContent = 'Start scan';
+    btnSecondaryLabel.textContent = 'Open saved scan';
+    btnSecondary.hidden = !state.presavedData;
+    btnTertiaryLabel.textContent = 'Planets';
+    btnTertiary.hidden = false;
+  } else if (state.mode === 'scanning' || state.mode === 'paused') {
+    hudCountEl.textContent = Math.round(state.displayedStars).toLocaleString();
+    hudUnitEl.textContent = 'stars';
+    hudStatusEl.textContent = state.mode === 'paused' ? `${pct}% paused` : `${pct}% explored`;
+    hudStatusEl.className = '';
+    hudSubtitleEl.hidden = true;
+    hudProgressWrap.hidden = false;
+
+    setPrimaryIcon(state.mode === 'scanning' ? 'pause' : 'play');
+    btnPrimaryLabel.textContent = state.mode === 'scanning' ? 'Pause' : 'Resume';
+    btnSecondaryLabel.textContent = 'Replay';
+    btnSecondary.hidden = !state.presavedData;
+    btnTertiaryLabel.textContent = 'Planets';
+    btnTertiary.hidden = false;
+
+    fsMiniPill.textContent = `${formatCompactStars(state.displayedStars)} stars · ${pct}%`;
+  } else {
+    // Complete / saved scan loaded
+    hudCountEl.textContent = Math.round(state.displayedStars).toLocaleString();
+    hudUnitEl.textContent = 'stars';
+    hudStatusEl.textContent = '✓ Sky explored';
+    hudStatusEl.className = 'complete';
+    hudSubtitleEl.hidden = true;
+    hudProgressWrap.hidden = false;
+    hudProgressFill.style.width = '100%';
+
+    setPrimaryIcon('planet');
+    btnPrimaryLabel.textContent = 'Find planets';
+    btnSecondaryLabel.textContent = 'Replay';
+    btnSecondary.hidden = !state.presavedData;
+    btnTertiaryLabel.textContent = state.config.hasLiveScan ? 'Live scan' : 'Famous stars';
+    btnTertiary.hidden = false;
+  }
+
+  menuFamousCount.textContent = `${state.famousUnlockedAt.size} of ${state.famousStars.length} uncovered`;
+}
+
+// ---------------------------------------------------------------------------
+// 60 FPS Main Render Loop (Auto-Pauses When Settled!)
+// ---------------------------------------------------------------------------
+function requestRender() {
+  state.needsRender = true;
+  if (!state.rafId) {
+    state.rafId = requestAnimationFrame(renderFrame);
+  }
+}
+
+function renderFrame(now) {
+  state.rafId = null;
+  let keepAnimating = false;
+
+  // 1. Camera glide animation (700ms cubic-out)
+  if (state.camAnim) {
+    const t = Math.min(1, (now - state.camAnim.start) / state.camAnim.duration);
+    const ease = 1 - Math.pow(1 - t, 3);
+    state.cam.u = state.camAnim.fromU + (state.camAnim.toU - state.camAnim.fromU) * ease;
+    state.cam.v = state.camAnim.fromV + (state.camAnim.toV - state.camAnim.fromV) * ease;
+    state.cam.scale = state.camAnim.fromScale + (state.camAnim.toScale - state.camAnim.fromScale) * ease;
+    clampCamera();
+    if (t >= 1) {
+      state.camAnim = null;
+    } else {
+      keepAnimating = true;
+    }
+  }
+
+  // 2. Smooth star counter interpolation (260ms)
+  if (Math.abs(state.targetStars - state.displayedStars) > 0.5) {
+    const t = Math.min(1, (now - state.counterAnimStart) / 260);
+    const ease = 1 - Math.pow(1 - t, 3);
+    state.displayedStars = state.counterAnimFrom + (state.targetStars - state.counterAnimFrom) * ease;
+    if (t >= 1) state.displayedStars = state.targetStars;
+    else keepAnimating = true;
+
+    if (now - state.lastCounterDomUpdate >= 90 || t >= 1) {
+      state.lastCounterDomUpdate = now;
+      if (state.mode !== 'idle') {
+        hudCountEl.textContent = Math.round(state.displayedStars).toLocaleString();
+        const pct = Math.min(100, Math.round((state.completedCount / TOTAL_CELLS) * 100));
+        fsMiniPill.textContent = `${formatCompactStars(state.displayedStars)} stars · ${pct}%`;
+      }
+    }
+  }
+
+  // 3. GPU Reveal Texture update
+  if (updateRevealTexture(now)) {
+    keepAnimating = true;
+  }
+
+  // 4. Draw Layer 1 (Sky + GPU Progressive Bloom)
+  drawSkyPass();
+
+  // 5. Draw Layer 2 & 3 (Strict Single-Tile Star Burst + Famous Stars + Tile Selection)
+  if (drawOverlayPass(now)) {
+    keepAnimating = true;
+  }
+
+  state.needsRender = false;
+  if (keepAnimating) {
+    state.rafId = requestAnimationFrame(renderFrame);
+  }
+}
+
+function drawSkyPass() {
+  if (!state.imageLoaded) return;
+
+  if (renderer.mode === 'webgl2') {
+    const gl = renderer.gl;
+    gl.viewport(0, 0, skyCanvas.width, skyCanvas.height);
+    gl.useProgram(renderer.program);
+    gl.uniform1i(renderer.uniforms.u_sky, 0);
+    gl.uniform1i(renderer.uniforms.u_reveal, 1);
+    gl.uniform2f(renderer.uniforms.u_viewport, state.vw, state.vh);
+    gl.uniform2f(renderer.uniforms.u_imgSize, state.imgWidth, state.imgHeight);
+    gl.uniform2f(renderer.uniforms.u_camCenter, state.cam.u, state.cam.v);
+    gl.uniform1f(renderer.uniforms.u_camScale, state.cam.scale);
+    gl.uniform2f(renderer.uniforms.u_gridSize, GRID_COLS, GRID_ROWS);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  } else if (renderer.fallbackCtx && renderer.fallbackImg) {
+    // Graceful Canvas2D fallback
+    const ctx = renderer.fallbackCtx;
+    ctx.save();
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    ctx.fillStyle = '#07090D';
+    ctx.fillRect(0, 0, state.vw, state.vh);
+    const topLeft = worldToScreen(0, 0);
+    const botRight = worldToScreen(1, 1);
+    const dw = botRight.x - topLeft.x;
+    const dh = botRight.y - topLeft.y;
+    ctx.filter = 'saturate(24%) brightness(82%)';
+    ctx.drawImage(renderer.fallbackImg, topLeft.x, topLeft.y, dw, dh);
+    ctx.filter = 'saturate(120%)';
+    for (let gy = 0; gy < GRID_ROWS; gy++) {
+      for (let gx = 0; gx < GRID_COLS; gx++) {
+        const rev = renderer.revealBytes[(gy * GRID_COLS + gx) * 4] / 255;
+        if (rev <= 0.01) continue;
+        ctx.globalAlpha = rev;
+        const sx = (gx / GRID_COLS) * state.imgWidth;
+        const sy = (gy / GRID_ROWS) * state.imgHeight;
+        const sw = state.imgWidth / GRID_COLS;
+        const sh = state.imgHeight / GRID_ROWS;
+        ctx.drawImage(
+          renderer.fallbackImg,
+          sx, sy, sw, sh,
+          topLeft.x + (gx / GRID_COLS) * dw,
+          topLeft.y + (gy / GRID_ROWS) * dh,
+          dw / GRID_COLS + 0.5,
+          dh / GRID_ROWS + 0.5
+        );
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function drawOverlayPass(now) {
+  let keepAnimating = false;
+  const ctx = overlayCtx;
+  ctx.save();
+  ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+  ctx.clearRect(0, 0, state.vw, state.vh);
+
+  // A. Selected processed tile gentle frame
+  if (state.selectedTileIdx !== null && state.cells[state.selectedTileIdx]) {
+    const cell = state.cells[state.selectedTileIdx];
+    const p0 = worldToScreen(cell.gx / GRID_COLS, cell.gy / GRID_ROWS);
+    const p1 = worldToScreen((cell.gx + 1) / GRID_COLS, (cell.gy + 1) / GRID_ROWS);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(244, 217, 172, 0.55)';
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(p0.x + 1, p0.y + 1, Math.max(2, p1.x - p0.x - 2), Math.max(2, p1.y - p0.y - 2));
+    ctx.restore();
+  }
+
+  // B. Highlighted star from Tile Inspector "Brightest stars"
+  if (state.highlightedDot) {
+    const pt = worldToScreen(state.highlightedDot.u, state.highlightedDot.v);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 11, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 240, 214, 0.92)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFF0D6';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // C. STRICT SINGLE-TILE BRIGHTEST-STAR BURST (MAX ONE TILE AT A TIME!)
+  if (state.activeBurst) {
+    const burst = state.activeBurst;
+    const elapsed = now - burst.startedAt;
+    if (elapsed >= BURST_TOTAL_MS) {
+      // Clear completely BEFORE replacing on next frame (zero crossfade!)
+      state.activeBurst = null;
+      if (state.pendingBurst) {
+        state.activeBurst = {
+          ...state.pendingBurst,
+          startedAt: now,
+        };
+        state.pendingBurst = null;
+        keepAnimating = true;
+      }
+    } else {
+      keepAnimating = true;
+      let alpha = 1.0;
+      let scale = 1.0;
+      if (elapsed < BURST_ARRIVE_MS) {
+        const t = elapsed / BURST_ARRIVE_MS;
+        alpha = smoothstep(0, 1, t);
+        scale = 0.72 + 0.28 * alpha;
+      } else if (elapsed > BURST_ARRIVE_MS + BURST_HOLD_MS) {
+        const t = (elapsed - BURST_ARRIVE_MS - BURST_HOLD_MS) / BURST_DEPART_MS;
+        alpha = 1.0 - smoothstep(0, 1, t);
+      }
+
+      // Clip strictly inside this single tile's rectangle
+      const t0 = worldToScreen(burst.gx / GRID_COLS, burst.gy / GRID_ROWS);
+      const t1 = worldToScreen((burst.gx + 1) / GRID_COLS, (burst.gy + 1) / GRID_ROWS);
+      const tw = t1.x - t0.x;
+      const th = t1.y - t0.y;
+
+      if (t1.x > 0 && t0.x < state.vw && t1.y > 0 && t0.y < state.vh && alpha > 0.01) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(t0.x, t0.y, tw, th);
+        ctx.clip();
+
+        // Whisper-subtle tile completion edge
+        ctx.strokeStyle = `rgba(255, 240, 214, ${(alpha * 0.22).toFixed(3)})`;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(t0.x + 0.5, t0.y + 0.5, tw - 1, th - 1);
+
+        // Brightest detected star dots (0.9–2.1px crisp pinpoints + gentle halo)
+        for (const dot of burst.stars) {
+          const p = worldToScreen(dot.u, dot.v);
+          const radius = (0.95 + dot.r * 1.25) * scale;
+          const tint = STAR_COLORS[dot.c] || '#FFF0D6';
+
+          // Restrained soft halo
+          ctx.globalAlpha = alpha * 0.32;
+          ctx.fillStyle = tint;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius * 2.8, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Crisp ivory-tinted core pinpoint
+          ctx.globalAlpha = alpha * 0.96;
+          ctx.fillStyle = '#FFF7EA';
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+  } else if (state.pendingBurst) {
+    state.activeBurst = {
+      ...state.pendingBurst,
+      startedAt: now,
+    };
+    state.pendingBurst = null;
+    keepAnimating = true;
+  }
+
+  // D. 100 Famous Milky Way Stars (Progressive Disclosure + Collision-Filtered Labels)
+  if (drawFamousStars(ctx, now)) {
+    keepAnimating = true;
+  }
+
+  ctx.restore();
+  return keepAnimating;
+}
+
+function getMaxVisibleTier() {
+  const s = state.cam.scale;
+  if (s >= 2.6) return 3; // All 100 stars in view
+  if (s >= 1.55) return 2; // 40 stars
+  return 1; // 12 iconic marquee stars at 1x overview
+}
+
+function getMaxPersistentLabels() {
+  const s = state.cam.scale;
+  if (s >= 4.0) return 22;
+  if (s >= 2.6) return 14;
+  if (s >= 1.55) return 8;
+  return 5;
+}
+
+function drawFamousStars(ctx, now) {
+  let keepAnimating = false;
+  const maxTier = getMaxVisibleTier();
+  const maxLabels = getMaxPersistentLabels();
+  const placedBoxes = [];
+  let labelsDrawn = 0;
+
+  // Prioritize selected, hovered, then Tier 1 -> 2 -> 3
+  const visible = [];
+  for (const star of state.famousStars) {
+    const unlockedAt = state.famousUnlockedAt.get(star.id);
+    if (unlockedAt === undefined) continue;
+    const isFocused = star.id === state.selectedStarId || star.id === state.hoveredStarId;
+    if (!isFocused && star.tier > maxTier) continue;
+
+    const pt = worldToScreen(star.u, star.v);
+    if (pt.x < -30 || pt.x > state.vw + 30 || pt.y < -30 || pt.y > state.vh + 30) continue;
+    visible.push({ star, pt, unlockedAt, isFocused });
+  }
+
+  visible.sort((a, b) => {
+    if (a.isFocused !== b.isFocused) return a.isFocused ? -1 : 1;
+    return a.star.tier - b.star.tier;
+  });
+
+  ctx.font = '500 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+  ctx.textBaseline = 'middle';
+
+  for (const { star, pt, unlockedAt, isFocused } of visible) {
+    const isSelected = star.id === state.selectedStarId;
+    const isHovered = star.id === state.hoveredStarId;
+
+    // Gentle unlock pulse (900ms) when newly revealed during a scan
+    let pulseScale = 1.0;
+    let appearAlpha = 1.0;
+    if (unlockedAt > 0 && !prefersReducedMotion) {
+      const age = now - unlockedAt;
+      if (age < 900) {
+        keepAnimating = true;
+        appearAlpha = smoothstep(0, 260, age);
+        pulseScale = 1.0 + Math.sin((age / 900) * Math.PI) * 0.7;
+      } else {
+        state.famousUnlockedAt.set(star.id, 0);
+      }
+    }
+
+    const baseRingR = star.tier === 1 ? 5.2 : star.tier === 2 ? 4.3 : 3.6;
+    const ringR = (isSelected || isHovered ? 7.2 : baseRingR) * pulseScale;
+
+    ctx.save();
+    ctx.globalAlpha = appearAlpha * (isFocused ? 1.0 : star.tier === 1 ? 0.92 : 0.72);
+
+    // Subtle dark halo behind ring for contrast over bright star clouds
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, ringR + 1.4, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(7, 9, 13, 0.55)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    // Thin hollow starlight ring
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, ringR, 0, Math.PI * 2);
+    ctx.strokeStyle = isSelected || isHovered ? '#FFF0D6' : '#F4D9AC';
+    ctx.lineWidth = isSelected || isHovered ? 1.5 : 1.1;
+    ctx.stroke();
+
+    // Warm pinpoint center
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, isFocused ? 2.1 : 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = star.colorHex || '#FFF0D6';
+    ctx.fill();
+
+    // Label placement with screen-space collision avoidance
+    const wantsLabel = isFocused || (labelsDrawn < maxLabels && star.tier <= maxTier);
+    if (wantsLabel) {
+      const textW = ctx.measureText(star.name).width;
+      const lx = pt.x + ringR + 8;
+      const ly = pt.y;
+      const box = { x0: lx - 4, y0: ly - 10, x1: lx + textW + 6, y1: ly + 10 };
+
+      // Keep clear of HUD and top chrome
+      const clearOfChrome =
+        ly > 72 &&
+        ly < state.vh - 155 &&
+        box.x1 < state.vw - 24;
+
+      const collides = !isFocused && placedBoxes.some((b) =>
+        !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1)
+      );
+
+      if (isFocused || (clearOfChrome && !collides)) {
+        placedBoxes.push(box);
+        if (!isFocused) labelsDrawn += 1;
+
+        ctx.shadowColor = 'rgba(4, 6, 10, 0.92)';
+        ctx.shadowBlur = 8;
+        ctx.fillStyle = isFocused ? '#FFF0D6' : 'rgba(245, 245, 247, 0.90)';
+        ctx.fillText(star.name, lx, ly);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  return keepAnimating;
+}
+
+// ---------------------------------------------------------------------------
+// Hit Testing (Famous Stars -> Processed Tiles -> Unprocessed Tiles)
+// ---------------------------------------------------------------------------
+function hitTestFamousStar(sx, sy) {
+  const maxTier = getMaxVisibleTier();
+  let best = null;
+  let bestDist2 = 22 * 22; // 44px invisible Apple touch target!
+
+  for (const star of state.famousStars) {
+    if (!state.famousUnlockedAt.has(star.id)) continue;
+    const isFocused = star.id === state.selectedStarId;
+    if (!isFocused && star.tier > maxTier) continue;
+
+    const pt = worldToScreen(star.u, star.v);
+    const dx = pt.x - sx;
+    const dy = pt.y - sy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      best = star;
+    }
+  }
+  return best;
+}
+
+function positionPopoverBeside(el, anchorX, anchorY, cardW, cardH) {
+  if (state.vw <= 640) return; // Mobile uses CSS bottom sheet
+  const gap = 22;
+  const pad = 20;
+  let left = anchorX + gap;
+  if (left + cardW > state.vw - pad) {
+    left = anchorX - cardW - gap;
+  }
+  left = Math.max(pad, Math.min(state.vw - cardW - pad, left));
+
+  let top = anchorY - cardH * 0.4;
+  top = Math.max(76, Math.min(state.vh - cardH - 150, top));
+  if (top < 76) top = 76;
+
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+// ---------------------------------------------------------------------------
+// Tile Inspector Card
+// ---------------------------------------------------------------------------
+function openTileInspector(cell, clickX, clickY) {
+  closeStarCard();
+  hideUnprocessedTip();
+  closeSkyMenu();
+
+  const idx = cell.gy * GRID_COLS + cell.gx;
+  state.selectedTileIdx = idx;
+  state.highlightedDot = null;
+  tilePhotoHighlight.classList.remove('visible');
+
+  // Actual 256x256 Roman/Hubble high-res tile closeup!
+  tilePhoto.src = `/api/tile-image/${cell.sampleCol}/${cell.sampleRow}`;
+  tileStarCount.textContent = `${Number(cell.stars).toLocaleString()} stars`;
+
+  const [blue, white, warm, red] = cell.colors || [0, 0, 0, 0];
+  const sum = Math.max(1, blue + white + warm + red);
+  const pBlue = Math.round(((blue + white) / sum) * 100);
+  const pSun = Math.round((warm / sum) * 100);
+  const pRed = Math.max(0, 100 - pBlue - pSun);
+
+  barBlue.style.width = `${pBlue}%`;
+  barSun.style.width = `${pSun}%`;
+  barRed.style.width = `${pRed}%`;
+  pctBlue.textContent = `${pBlue}%`;
+  pctSun.textContent = `${pSun}%`;
+  pctRed.textContent = `${pRed}%`;
+
+  // Brightest stars chips (click to spotlight exact star!)
+  tileBrightestList.innerHTML = '';
+  const topStars = (cell.topStars || []).slice(0, 6);
+  if (topStars.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'dust-note';
+    empty.textContent = 'Mostly quiet dark dust clouds in this patch.';
+    tileBrightestList.appendChild(empty);
+  } else {
+    topStars.forEach((dot, i) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'star-chip';
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.style.background = STAR_COLORS[dot.c] || '#FFF0D6';
+      btn.appendChild(swatch);
+      btn.appendChild(document.createTextNode(`Bright star #${i + 1} · ${COLOR_NAMES[dot.c] || 'Ivory'}`));
+      btn.addEventListener('click', () => {
+        tileBrightestList.querySelectorAll('.star-chip').forEach((c) => c.classList.remove('active'));
+        btn.classList.add('active');
+        state.highlightedDot = { u: dot.u, v: dot.v };
+        // Also highlight relative spot inside the closeup photograph
+        const relX = Math.max(8, Math.min(92, (dot.u * GRID_COLS - cell.gx) * 100));
+        const relY = Math.max(8, Math.min(92, (dot.v * GRID_ROWS - cell.gy) * 100));
+        tilePhotoHighlight.style.left = `${relX}%`;
+        tilePhotoHighlight.style.top = `${relY}%`;
+        tilePhotoHighlight.classList.add('visible');
+        requestRender();
+      });
+      tileBrightestList.appendChild(btn);
+    });
+  }
+
+  // Nearby famous stars inside or adjacent to this tile
+  const uCenter = (cell.gx + 0.5) / GRID_COLS;
+  const vCenter = (cell.gy + 0.5) / GRID_ROWS;
+  const nearby = state.famousStars
+    .filter((s) => state.famousUnlockedAt.has(s.id))
+    .map((s) => ({ s, d: Math.hypot(s.u - uCenter, s.v - vCenter) }))
+    .filter((x) => x.d < 0.085)
+    .sort((a, b) => a.d - b.d)
+    .slice(0, 4);
+
+  if (nearby.length > 0) {
+    tileFamousSection.hidden = false;
+    tileFamousList.innerHTML = '';
+    for (const { s } of nearby) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'star-chip';
+      btn.innerHTML = `<span class="swatch" style="background:${s.colorHex}"></span>${escapeHtml(s.name)}`;
+      btn.addEventListener('click', () => openFamousStar(s, true));
+      tileFamousList.appendChild(btn);
+    }
+  } else {
+    tileFamousSection.hidden = true;
+  }
+
+  positionPopoverBeside(tileCard, clickX, clickY, 360, 480);
+  tileCard.classList.add('open');
+  requestRender();
+}
+
+function closeTileInspector() {
+  tileCard.classList.remove('open');
+  state.selectedTileIdx = null;
+  state.highlightedDot = null;
+  tilePhotoHighlight.classList.remove('visible');
+  requestRender();
+}
+
+function showUnprocessedTip(sx, sy) {
+  closeInspectors();
+  unprocessedTip.style.left = `${Math.max(140, Math.min(state.vw - 140, sx))}px`;
+  unprocessedTip.style.top = `${Math.max(120, sy)}px`;
+  tipStartBtn.hidden = state.mode === 'scanning';
+  unprocessedTip.classList.add('open');
+  clearTimeout(unprocessedTip._timer);
+  unprocessedTip._timer = setTimeout(hideUnprocessedTip, 3500);
+}
+
+function hideUnprocessedTip() {
+  unprocessedTip.classList.remove('open');
+}
+
+// ---------------------------------------------------------------------------
+// Famous Star Editorial Story Card & Navigation
+// ---------------------------------------------------------------------------
+function openFamousStar(star, glide = true) {
+  closeTileInspector();
+  hideUnprocessedTip();
+  closeSkyMenu();
+
+  state.selectedStarId = star.id;
+  starNameEl.textContent = star.name;
+  starSubtitleEl.textContent = star.subtitle;
+  starOrbEl.style.background = `radial-gradient(circle at 35% 35%, #FFFFFF 0%, ${star.colorHex} 52%, rgba(7,9,13,0.9) 100%)`;
+  starStoryEl.textContent = star.story;
+  starDistanceEl.textContent = star.distanceLy;
+  starColorEl.textContent = star.color;
+  starConstellationEl.textContent = star.constellation;
+  starRegionEl.textContent = star.region;
+
+  if (glide) {
+    const targetScale = Math.max(state.cam.scale, 1.85);
+    // Offset slightly right of center so the star sits gracefully beside the left/right card
+    const pxScale = Math.max(state.vw / state.imgWidth, state.vh / state.imgHeight) * targetScale;
+    const offsetU = state.vw > 640 ? (110 / (state.imgWidth * pxScale)) : 0;
+    animateCameraTo(star.u + offsetU, star.v, targetScale, 700);
+  }
+
+  // Position cleanly on the right-of-center side while keeping star visible
+  const targetX = state.vw > 640 ? state.vw * 0.52 : state.vw * 0.5;
+  const targetY = state.vh * 0.45;
+  positionPopoverBeside(starCard, targetX, targetY, 332, 410);
+  starCard.classList.add('open');
+  requestRender();
+}
+
+function closeStarCard() {
+  starCard.classList.remove('open');
+  state.selectedStarId = null;
+  requestRender();
+}
+
+function browseFamousStar(delta) {
+  const unlocked = state.famousStars.filter((s) => state.famousUnlockedAt.has(s.id));
+  if (unlocked.length === 0) return;
+  const curIdx = unlocked.findIndex((s) => s.id === state.selectedStarId);
+  const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + unlocked.length) % unlocked.length;
+  openFamousStar(unlocked[nextIdx], true);
+}
+
+function closeInspectors() {
+  closeTileInspector();
+  closeStarCard();
+  hideUnprocessedTip();
+}
+
+// ---------------------------------------------------------------------------
+// Searchable 100 Famous Stars List
+// ---------------------------------------------------------------------------
+function updateFamousListDom() {
+  const q = (famousSearch.value || '').trim().toLowerCase();
+  const filtered = state.famousStars.filter((s) =>
+    !q ||
+    s.name.toLowerCase().includes(q) ||
+    s.constellation.toLowerCase().includes(q) ||
+    s.subtitle.toLowerCase().includes(q)
+  );
+
+  famousListEl.innerHTML = '';
+  for (const star of filtered) {
+    const unlocked = state.famousUnlockedAt.has(star.id);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = `famous-row${unlocked ? '' : ' locked'}`;
+    row.innerHTML = `
+      <span class="famous-dot" style="background:${star.colorHex}"></span>
+      <span class="famous-row-meta">
+        <span class="famous-row-name">${escapeHtml(star.name)}</span>
+        <span class="famous-row-sub">${escapeHtml(star.constellation)} · ${escapeHtml(star.distanceLy)}</span>
+      </span>
+    `;
+    row.addEventListener('click', () => {
+      if (!unlocked) {
+        showCaption(`${star.name} will unlock as its sky patch is scanned.`, 2800);
+        return;
+      }
+      openFamousStar(star, true);
+    });
+    famousListEl.appendChild(row);
+  }
+}
+
+function closeSkyMenu() {
+  skyMenu.classList.remove('open');
+  skyMenuBtn.setAttribute('aria-expanded', 'false');
+  famousDrawer.classList.remove('open');
+  skyMenuMain.hidden = false;
+}
+
+// ---------------------------------------------------------------------------
+// Planet Hunter Floating Right-Hand Sheet
+// ---------------------------------------------------------------------------
+function openPlanetSheet() {
+  closeInspectors();
+  closeSkyMenu();
+  state.planetOpen = true;
+  planetSheet.classList.add('open');
+  skyScrim.classList.add('active');
+  renderPlanetSheet();
+
+  // Gently frame the selected sky region on the unobstructed left side
+  const reg = state.config.regions.find((r) => r.id === state.selectedRegionId);
+  if (reg?.skyFocus && state.starDbLoaded) {
+    const pxScale = getPxScale();
+    const shiftU = state.vw > 640 ? (200 / (state.imgWidth * pxScale)) : 0;
+    animateCameraTo(reg.skyFocus.u + shiftU, reg.skyFocus.v, Math.max(state.cam.scale, 1.35), 700);
+  }
+}
+
+function closePlanetSheet() {
+  state.planetOpen = false;
+  planetSheet.classList.remove('open');
+  skyScrim.classList.remove('active');
+}
+
+function renderPlanetSheet() {
+  planetBody.innerHTML = '';
+
+  // State 1: Star DB not loaded yet
+  if (!state.starDbLoaded) {
+    planetBody.innerHTML = `
+      <p class="sheet-intro" style="color: var(--primary); font-weight: 550; font-size: 17px;">First, let’s find the stars.</p>
+      <p class="sheet-intro">Once your star library is ready, you can look for tiny changes in their light that might reveal a hidden planet.</p>
+      <button id="planet-go-explore" class="btn btn-primary full-width" type="button">Explore the sky</button>
+    `;
+    document.getElementById('planet-go-explore').addEventListener('click', () => {
+      closePlanetSheet();
+      if (state.presavedData) loadPresavedInstant();
+      else startLiveRustScan();
+    });
+    return;
+  }
+
+  // State 2: Live Planet Search running
+  if (state.planetScanning) {
+    const prog = state.planetProgress || { pct: 10, starsChecked: 0, totalStars: 20000, signalsSoFar: 0, status: 'Looking for changes in starlight...' };
+    planetBody.innerHTML = `
+      <div class="planet-live-box">
+        <div class="planet-live-title">Looking for changes in starlight</div>
+        <div class="progress-track"><div class="progress-fill" style="width:${prog.pct}%"></div></div>
+        <div class="planet-live-stats">
+          <span>${Number(prog.starsChecked).toLocaleString()} stars checked</span>
+          <span class="sub">${Number(prog.signalsSoFar).toLocaleString()} interesting signals so far</span>
+        </div>
+        <p class="dust-note">${escapeHtml(prog.status || 'We’re comparing pictures taken at different times to see which stars changed.')}</p>
+        <div style="display:flex; gap:10px; margin-top:4px;">
+          <button id="planet-cancel-btn" class="btn btn-subtle" type="button">Stop search</button>
+          <button id="planet-keep-exploring" class="btn btn-ghost" type="button">Continue exploring</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('planet-cancel-btn').addEventListener('click', stopPlanetScan);
+    document.getElementById('planet-keep-exploring').addEventListener('click', closePlanetSheet);
+    return;
+  }
+
+  // State 3: Region Selector + Results (if already scanned)
+  const intro = document.createElement('p');
+  intro.className = 'sheet-intro';
+  intro.textContent = 'Some planets reveal themselves through a brief change in a distant star’s light.';
+  planetBody.appendChild(intro);
+
+  const label = document.createElement('div');
+  label.className = 'section-heading';
+  label.textContent = 'Where would you like to look?';
+  planetBody.appendChild(label);
+
+  const regionList = document.createElement('div');
+  regionList.className = 'region-list';
+  for (const reg of state.config.regions) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `region-option${reg.id === state.selectedRegionId ? ' selected' : ''}`;
+    btn.disabled = !reg.available;
+    btn.innerHTML = `
+      <span class="radio-dot"></span>
+      <span>
+        <span class="region-name">${escapeHtml(reg.name)}</span>
+        <span class="region-desc" style="display:block;">${escapeHtml(reg.description)}${reg.available ? ` · ${reg.totalStars.toLocaleString()} stars ready` : ' · Observations not downloaded yet'}</span>
+      </span>
+    `;
+    btn.addEventListener('click', () => {
+      state.selectedRegionId = reg.id;
+      renderPlanetSheet();
+      if (reg.skyFocus) {
+        const pxScale = getPxScale();
+        const shiftU = state.vw > 640 ? (200 / (state.imgWidth * pxScale)) : 0;
+        animateCameraTo(reg.skyFocus.u + shiftU, reg.skyFocus.v, Math.max(state.cam.scale, 1.35), 700);
+      }
+    });
+    regionList.appendChild(btn);
+  }
+  planetBody.appendChild(regionList);
+
+  const activeRegion = state.config.regions.find((r) => r.id === state.selectedRegionId);
+  const startBtn = document.createElement('button');
+  startBtn.type = 'button';
+  startBtn.className = 'btn btn-primary full-width';
+  startBtn.disabled = !activeRegion || !activeRegion.available;
+  const cached = state.planetResultsByRegion.get(state.selectedRegionId);
+  startBtn.textContent = cached ? 'Run fresh planet search' : 'Start planet search';
+  startBtn.addEventListener('click', () => startPlanetScan(state.selectedRegionId));
+  planetBody.appendChild(startBtn);
+
+  // If results exist (either just scanned or pre-existing), render hobbyist Signal Cards
+  if (cached) {
+    const resHead = document.createElement('div');
+    resHead.className = 'section-heading';
+    resHead.style.marginTop = '6px';
+    resHead.textContent = `${cached.totalSignals} interesting signals across ${cached.totalStarsChecked.toLocaleString()} stars`;
+    planetBody.appendChild(resHead);
+
+    for (const cand of cached.candidates) {
+      planetBody.appendChild(buildSignalCard(cand));
+    }
+  } else if (activeRegion?.existingSignals > 0) {
+    const viewSaved = document.createElement('button');
+    viewSaved.type = 'button';
+    viewSaved.className = 'btn btn-subtle full-width';
+    viewSaved.textContent = `View ${activeRegion.existingSignals} saved signals`;
+    viewSaved.addEventListener('click', () => fetchExistingCandidates(state.selectedRegionId));
+    planetBody.appendChild(viewSaved);
+  }
+}
+
+async function fetchExistingCandidates(regionId) {
+  try {
+    const resp = await fetch(`/api/planets/candidates?sector=${encodeURIComponent(regionId)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    state.planetResultsByRegion.set(regionId, data);
+    renderPlanetSheet();
+  } catch {
+    // ignore
+  }
+}
+
+function startPlanetScan(regionId) {
+  stopPlanetScan();
+  state.planetScanning = true;
+  state.planetProgress = {
+    pct: 6,
+    starsChecked: 0,
+    totalStars: 20000,
+    signalsSoFar: 0,
+    status: 'Opening Roman telescope time-series archive...',
+  };
+  renderPlanetSheet();
+
+  const sse = new EventSource(`/api/planets/scan?sector=${encodeURIComponent(regionId)}`);
+  state.planetSse = sse;
+
+  sse.addEventListener('progress', (ev) => {
+    try {
+      state.planetProgress = JSON.parse(ev.data);
+      renderPlanetSheet();
+    } catch {
+      // ignore
+    }
+  });
+
+  sse.addEventListener('complete', (ev) => {
+    sse.close();
+    state.planetSse = null;
+    state.planetScanning = false;
+    try {
+      const data = JSON.parse(ev.data);
+      state.planetResultsByRegion.set(regionId, data);
+    } catch {
+      // ignore
+    }
+    renderPlanetSheet();
+  });
+
+  sse.addEventListener('error', () => {
+    if (state.planetSse) {
+      state.planetSse.close();
+      state.planetSse = null;
+    }
+    state.planetScanning = false;
+    renderPlanetSheet();
+  });
+}
+
+function stopPlanetScan() {
+  if (state.planetSse) {
+    state.planetSse.close();
+    state.planetSse = null;
+  }
+  state.planetScanning = false;
+  if (state.planetOpen) renderPlanetSheet();
+}
+
+function buildSignalCard(cand) {
+  const card = document.createElement('article');
+  card.className = 'signal-card';
+
+  const badgeClass = cand.kind === 'microlensing' || cand.kind === 'transit' ? 'signal-badge' : 'signal-badge muted';
+
+  card.innerHTML = `
+    <div class="signal-card-top">
+      <span class="${badgeClass}">${escapeHtml(cand.signalBadge)}</span>
+      <span style="font-size:12px; color:var(--tertiary);">${escapeHtml(cand.friendlyName)}</span>
+    </div>
+    <div class="signal-main">
+      <canvas class="stamp-canvas" width="84" height="84" aria-label="Roman telescope closeup of star"></canvas>
+      <div class="signal-copy">
+        <h4>${escapeHtml(cand.headline)}</h4>
+        <p>${escapeHtml(cand.summary)}</p>
+      </div>
+    </div>
+    <div class="lc-wrap">
+      <div class="lc-label">
+        <span>Brightness over time</span>
+        <span>${cand.epochCount} telescope pictures${cand.spanHours > 0 ? ` · ${cand.spanHours}h` : ''}</span>
+      </div>
+      <canvas class="lc-canvas" width="340" height="76"></canvas>
+    </div>
+    <div class="signal-foot">
+      <span>${escapeHtml(cand.catalogLabel)}</span>
+      <span style="color:var(--tertiary);">${cand.amplitudePct > 0 ? `~${cand.amplitudePct}% brightness change` : ''}</span>
+    </div>
+    <details class="signal-explainer">
+      <summary>How could this reveal a planet?</summary>
+      <p>${
+        cand.kind === 'transit' || cand.kind === 'eclipse'
+          ? 'When a planet or companion passes directly in front of its star from our view, it briefly blocks a tiny fraction of starlight—creating a gentle dip before returning to normal.'
+          : 'Gravity can bend light like a magnifying glass. If a planet travels with the object passing in front, it can leave a smaller, extra ripple in the starlight we see.'
+      }</p>
+      <p style="color:var(--tertiary);">${escapeHtml(cand.catalogDetail)} Automated signals always need follow-up observations to confirm.</p>
+    </details>
+  `;
+
+  // Render real native Roman Space Telescope sky closeup!
+  const stampCanvas = card.querySelector('.stamp-canvas');
+  drawRomanStamp(stampCanvas, cand.stamp, cand.stampSize);
+
+  // Render real measured light-curve points + fitted curve (preserving real gaps!)
+  const lcCanvas = card.querySelector('.lc-canvas');
+  drawLightCurve(lcCanvas, cand.lightCurve);
+
+  return card;
+}
+
+function drawRomanStamp(canvas, pixels, size) {
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#0a0c12';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!Array.isArray(pixels) || !size || pixels.length !== size * size) {
+    // Graceful soft star fallback if stamp missing
+    const g = ctx.createRadialGradient(42, 42, 2, 42, 42, 34);
+    g.addColorStop(0, '#FFF7EA');
+    g.addColorStop(0.25, '#F4D9AC');
+    g.addColorStop(1, '#0a0c12');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 84, 84);
+    return;
+  }
+
+  // Robust percentile asinh stretch (makes real Roman float32 pixels look photographic!)
+  const sorted = pixels.filter(Number.isFinite).slice().sort((a, b) => a - b);
+  const lo = sorted[Math.floor(sorted.length * 0.12)] ?? 0;
+  const hi = sorted[Math.floor(sorted.length * 0.992)] ?? (lo + 1);
+  const span = Math.max(1e-5, hi - lo);
+
+  const off = document.createElement('canvas');
+  off.width = size;
+  off.height = size;
+  const octx = off.getContext('2d');
+  const imgData = octx.createImageData(size, size);
+
+  for (let i = 0; i < pixels.length; i++) {
+    const val = Number.isFinite(pixels[i]) ? pixels[i] : lo;
+    const norm = Math.max(0, (val - lo) / span);
+    const s = Math.asinh(norm * 6.0) / Math.asinh(6.0);
+    const v = Math.max(0, Math.min(1, s));
+    // Warm starlight photographic palette
+    imgData.data[i * 4 + 0] = Math.round(10 + v * 245);
+    imgData.data[i * 4 + 1] = Math.round(12 + Math.pow(v, 1.08) * 228);
+    imgData.data[i * 4 + 2] = Math.round(20 + Math.pow(v, 1.28) * 195);
+    imgData.data[i * 4 + 3] = 255;
+  }
+  octx.putImageData(imgData, 0, 0);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+
+  // Subtle target reticle
+  ctx.strokeStyle = 'rgba(244, 217, 172, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(canvas.width / 2, canvas.height / 2, 12, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function drawLightCurve(canvas, points) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  if (!Array.isArray(points) || points.length === 0) return;
+
+  const padX = 14;
+  const padY = 12;
+  const minT = points[0].hours;
+  const maxT = Math.max(minT + 0.01, points[points.length - 1].hours);
+
+  let minF = Infinity;
+  let maxF = -Infinity;
+  for (const p of points) {
+    minF = Math.min(minF, p.relFlux);
+    maxF = Math.max(maxF, p.relFlux);
+    if (p.modelFlux !== null) {
+      minF = Math.min(minF, p.modelFlux);
+      maxF = Math.max(maxF, p.modelFlux);
+    }
+  }
+  const margin = Math.max(0.02, (maxF - minF) * 0.22);
+  minF -= margin;
+  maxF += margin;
+
+  const mapX = (t) => padX + ((t - minT) / (maxT - minT)) * (w - padX * 2);
+  const mapY = (f) => h - padY - ((f - minF) / (maxF - minF)) * (h - padY * 2);
+
+  // Subtle baseline (relFlux = 1.0)
+  const y1 = mapY(1.0);
+  if (y1 >= padY && y1 <= h - padY) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+    ctx.setLineDash([3, 4]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padX, y1);
+    ctx.lineTo(w - padX, y1);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Smooth fitted curve ONLY when valid model points exist (preserving observation gaps)
+  const hasModel = points.some((p) => p.modelFlux !== null);
+  if (hasModel) {
+    ctx.strokeStyle = 'rgba(244, 217, 172, 0.85)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let penDown = false;
+    let prevT = null;
+    const gapLimit = Math.max(1.5, (maxT - minT) * 0.28);
+    for (const p of points) {
+      if (p.modelFlux === null) {
+        penDown = false;
+        continue;
+      }
+      const x = mapX(p.hours);
+      const y = mapY(p.modelFlux);
+      if (!penDown || (prevT !== null && p.hours - prevT > gapLimit)) {
+        ctx.moveTo(x, y);
+        penDown = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      prevT = p.hours;
+    }
+    ctx.stroke();
+  }
+
+  // Real measured starlight points
+  for (const p of points) {
+    const x = mapX(p.hours);
+    const y = mapY(p.relFlux);
+    ctx.beginPath();
+    ctx.arc(x, y, p.clean ? 2.8 : 2.1, 0, Math.PI * 2);
+    ctx.fillStyle = p.clean ? '#FFF0D6' : 'rgba(188, 192, 200, 0.45)';
+    ctx.fill();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen Mode & Auto-Hiding Chrome
+// ---------------------------------------------------------------------------
+function toggleFullscreen() {
+  if (!document.fullscreenElement) {
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {
+        state.isFullscreen = !state.isFullscreen;
+        syncFullscreenState();
+      });
+    } else {
+      state.isFullscreen = !state.isFullscreen;
+      syncFullscreenState();
+    }
+  } else {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
+function syncFullscreenState() {
+  state.isFullscreen = Boolean(document.fullscreenElement);
+  document.body.classList.toggle('is-fullscreen', state.isFullscreen);
+  if (!state.isFullscreen) {
+    clearTimeout(state.idleTimer);
+    document.body.classList.remove('chrome-hidden');
+  } else {
+    resetIdleChromeTimer();
+  }
+}
+
+function resetIdleChromeTimer() {
+  document.body.classList.remove('chrome-hidden');
+  clearTimeout(state.idleTimer);
+  if (!state.isFullscreen) return;
+  // Don't hide chrome while an overlay/menu is open
+  if (
+    skyMenu.classList.contains('open') ||
+    tileCard.classList.contains('open') ||
+    starCard.classList.contains('open') ||
+    state.planetOpen
+  ) {
+    return;
+  }
+  state.idleTimer = setTimeout(() => {
+    if (state.isFullscreen) {
+      document.body.classList.add('chrome-hidden');
+    }
+  }, 2500);
+}
+
+// ---------------------------------------------------------------------------
+// Pointer Pan, Pinch/Wheel Zoom, Hover & Click
+// ---------------------------------------------------------------------------
+let pointerDown = false;
+let pointerDragged = false;
+let lastPointer = { x: 0, y: 0 };
+let downPointer = { x: 0, y: 0 };
+
+skyStage.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  pointerDown = true;
+  pointerDragged = false;
+  lastPointer = { x: e.clientX, y: e.clientY };
+  downPointer = { x: e.clientX, y: e.clientY };
+  state.camAnim = null;
+  skyStage.classList.add('dragging');
+  skyStage.setPointerCapture(e.pointerId);
+  resetIdleChromeTimer();
+});
+
+skyStage.addEventListener('pointermove', (e) => {
+  resetIdleChromeTimer();
+  if (pointerDown) {
+    const dx = e.clientX - lastPointer.x;
+    const dy = e.clientY - lastPointer.y;
+    if (Math.hypot(e.clientX - downPointer.x, e.clientY - downPointer.y) > 5) {
+      pointerDragged = true;
+    }
+    lastPointer = { x: e.clientX, y: e.clientY };
+    const pxScale = getPxScale();
+    state.cam.u -= dx / (state.imgWidth * pxScale);
+    state.cam.v -= dy / (state.imgHeight * pxScale);
+    clampCamera();
+    requestRender();
+    return;
+  }
+
+  // Hover detection for famous star pins (expands ring + reveals name)
+  const hitStar = hitTestFamousStar(e.clientX, e.clientY);
+  const newHover = hitStar ? hitStar.id : null;
+  if (newHover !== state.hoveredStarId) {
+    state.hoveredStarId = newHover;
+    skyStage.style.cursor = newHover ? 'pointer' : 'grab';
+    requestRender();
+  }
+});
+
+skyStage.addEventListener('pointerup', (e) => {
+  if (!pointerDown) return;
+  pointerDown = false;
+  skyStage.classList.remove('dragging');
+  try {
+    skyStage.releasePointerCapture(e.pointerId);
+  } catch {
+    // ignore
+  }
+
+  if (pointerDragged) return;
+
+  // 1. Check famous star hit first
+  const hitStar = hitTestFamousStar(e.clientX, e.clientY);
+  if (hitStar) {
+    openFamousStar(hitStar, true);
+    return;
+  }
+
+  // 2. Check tile grid hit
+  const { u, v } = screenToWorld(e.clientX, e.clientY);
+  if (u < 0 || u > 1 || v < 0 || v > 1) {
+    closeInspectors();
+    closeSkyMenu();
+    return;
+  }
+
+  const gx = Math.min(GRID_COLS - 1, Math.max(0, Math.floor(u * GRID_COLS)));
+  const gy = Math.min(GRID_ROWS - 1, Math.max(0, Math.floor(v * GRID_ROWS)));
+  const idx = gy * GRID_COLS + gx;
+
+  if (state.cellRevealStart[idx] >= 0 && state.cells[idx]) {
+    openTileInspector(state.cells[idx], e.clientX, e.clientY);
+  } else {
+    showUnprocessedTip(e.clientX, e.clientY);
+  }
+});
+
+skyStage.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  resetIdleChromeTimer();
+  state.camAnim = null;
+
+  // Cursor-centered smooth zoom
+  const before = screenToWorld(e.clientX, e.clientY);
+  const factor = Math.exp(-e.deltaY * 0.0018);
+  state.cam.scale = Math.max(state.cam.minScale, Math.min(state.cam.maxScale, state.cam.scale * factor));
+  const after = screenToWorld(e.clientX, e.clientY);
+  state.cam.u += before.u - after.u;
+  state.cam.v += before.v - after.v;
+  clampCamera();
+  requestRender();
+}, { passive: false });
+
+// ---------------------------------------------------------------------------
+// Button & Keyboard Bindings
+// ---------------------------------------------------------------------------
+skyMenuBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const isOpen = skyMenu.classList.toggle('open');
+  skyMenuBtn.setAttribute('aria-expanded', String(isOpen));
+  if (isOpen) {
+    famousDrawer.classList.remove('open');
+    skyMenuMain.hidden = false;
+  }
+});
+
+document.getElementById('menu-open-saved').addEventListener('click', () => {
+  closeSkyMenu();
+  loadPresavedInstant();
+});
+
+document.getElementById('menu-replay').addEventListener('click', () => {
+  closeSkyMenu();
+  startReplayScan();
+});
+
+document.getElementById('menu-live-scan').addEventListener('click', () => {
+  closeSkyMenu();
+  startLiveRustScan();
+});
+
+document.getElementById('menu-famous-btn').addEventListener('click', () => {
+  skyMenuMain.hidden = true;
+  famousDrawer.classList.add('open');
+  updateFamousListDom();
+  famousSearch.focus();
+});
+
+famousBackBtn.addEventListener('click', () => {
+  famousDrawer.classList.remove('open');
+  skyMenuMain.hidden = false;
+});
+
+famousSearch.addEventListener('input', updateFamousListDom);
+
+document.getElementById('menu-planets-btn').addEventListener('click', () => {
+  openPlanetSheet();
+});
+
+document.getElementById('btn-zoom-in').addEventListener('click', () => {
+  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.65, 360);
+});
+
+document.getElementById('btn-zoom-out').addEventListener('click', () => {
+  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale / 1.65, 360);
+});
+
+document.getElementById('btn-reset-view').addEventListener('click', () => {
+  animateCameraTo(0.5, 0.55, 1.0, 520);
+});
+
+btnPrimary.addEventListener('click', () => {
+  if (state.mode === 'idle') {
+    if (state.config.hasLiveScan) startLiveRustScan();
+    else startReplayScan();
+  } else if (state.mode === 'scanning' || state.mode === 'paused') {
+    togglePauseResume();
+  } else {
+    openPlanetSheet();
+  }
+});
+
+btnSecondary.addEventListener('click', () => {
+  if (state.mode === 'idle') {
+    loadPresavedInstant();
+  } else {
+    startReplayScan();
+  }
+});
+
+btnTertiary.addEventListener('click', () => {
+  if (state.mode === 'complete') {
+    if (state.config.hasLiveScan) {
+      startLiveRustScan();
+    } else {
+      skyMenu.classList.add('open');
+      skyMenuMain.hidden = true;
+      famousDrawer.classList.add('open');
+      updateFamousListDom();
+    }
+  } else {
+    openPlanetSheet();
+  }
+});
+
+btnFullscreen.addEventListener('click', toggleFullscreen);
+document.addEventListener('fullscreenchange', syncFullscreenState);
+
+tipStartBtn.addEventListener('click', () => {
+  hideUnprocessedTip();
+  if (state.config.hasLiveScan) startLiveRustScan();
+  else startReplayScan();
+});
+
+tileCloseBtn.addEventListener('click', closeTileInspector);
+tileZoomBtn.addEventListener('click', () => {
+  if (state.selectedTileIdx === null || !state.cells[state.selectedTileIdx]) return;
+  const c = state.cells[state.selectedTileIdx];
+  animateCameraTo((c.gx + 0.5) / GRID_COLS, (c.gy + 0.5) / GRID_ROWS, Math.max(state.cam.scale * 1.9, 3.6), 650);
+});
+
+starCloseBtn.addEventListener('click', closeStarCard);
+starPrevBtn.addEventListener('click', () => browseFamousStar(-1));
+starNextBtn.addEventListener('click', () => browseFamousStar(1));
+starZoomBtn.addEventListener('click', () => {
+  const star = state.famousStars.find((s) => s.id === state.selectedStarId);
+  if (star) animateCameraTo(star.u, star.v, Math.max(state.cam.scale * 1.9, 4.2), 680);
+});
+
+planetCloseBtn.addEventListener('click', closePlanetSheet);
+
+// Close dropdown if clicking outside
+document.addEventListener('click', (e) => {
+  if (skyMenu.classList.contains('open') && !skyMenu.contains(e.target) && !skyMenuBtn.contains(e.target)) {
+    closeSkyMenu();
+  }
+});
+
+// Keyboard shortcuts (respecting focused inputs)
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (e.key === 'Escape') {
+      closeSkyMenu();
+      e.target.blur();
+    }
+    return;
+  }
+
+  resetIdleChromeTimer();
+  const key = e.key.toLowerCase();
+
+  if (key === 'f') {
+    e.preventDefault();
+    toggleFullscreen();
+  } else if (e.key === ' ') {
+    if (state.mode === 'scanning' || state.mode === 'paused') {
+      e.preventDefault();
+      togglePauseResume();
+    }
+  } else if (key === 'r' && state.presavedData) {
+    e.preventDefault();
+    startReplayScan();
+  } else if (e.key === '+' || e.key === '=') {
+    e.preventDefault();
+    animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.5, 320);
+  } else if (e.key === '-' || e.key === '_') {
+    e.preventDefault();
+    animateCameraTo(state.cam.u, state.cam.v, state.cam.scale / 1.5, 320);
+  } else if (e.key === '0') {
+    e.preventDefault();
+    animateCameraTo(0.5, 0.55, 1.0, 500);
+  } else if (e.key === 'Escape') {
+    if (skyMenu.classList.contains('open')) closeSkyMenu();
+    else if (state.planetOpen) closePlanetSheet();
+    else if (starCard.classList.contains('open')) closeStarCard();
+    else if (tileCard.classList.contains('open')) closeTileInspector();
+    else if (unprocessedTip.classList.contains('open')) hideUnprocessedTip();
+  } else if (e.key === 'ArrowRight' && starCard.classList.contains('open')) {
+    e.preventDefault();
+    browseFamousStar(1);
+  } else if (e.key === 'ArrowLeft' && starCard.classList.contains('open')) {
+    e.preventDefault();
+    browseFamousStar(-1);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Resize Handling
+// ---------------------------------------------------------------------------
+function handleResize() {
+  state.vw = window.innerWidth;
+  state.vh = window.innerHeight;
+  state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  skyCanvas.width = Math.round(state.vw * state.dpr);
+  skyCanvas.height = Math.round(state.vh * state.dpr);
+  overlayCanvas.width = Math.round(state.vw * state.dpr);
+  overlayCanvas.height = Math.round(state.vh * state.dpr);
+
+  clampCamera();
+  requestRender();
+}
+
+window.addEventListener('resize', handleResize);
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+async function boot() {
+  initRenderer();
+  handleResize();
+
+  // Load panorama photograph asynchronously
+  const imgPromise = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = '/assets/milkyway_core.jpg';
+  });
+
+  const [cfgResp, famousResp, presavedResp] = await Promise.all([
+    fetch('/api/config'),
+    fetch('/api/famous-stars'),
+    fetch('/api/presaved').catch(() => null),
+  ]);
+
+  if (cfgResp.ok) {
+    state.config = await cfgResp.json();
+    if (state.config.regions.length > 0) {
+      const firstAvail = state.config.regions.find((r) => r.available) || state.config.regions[0];
+      state.selectedRegionId = firstAvail.id;
+    }
+    if (!state.config.hasLiveScan) {
+      menuLiveSub.textContent = 'Replays the saved 69.1M-star Roman scan';
+    }
+  }
+
+  if (famousResp.ok) {
+    state.famousStars = await famousResp.json();
+  }
+
+  if (presavedResp && presavedResp.ok) {
+    state.presavedData = await presavedResp.json();
+  }
+
+  try {
+    const img = await imgPromise;
+    uploadSkyImage(img);
+  } catch (err) {
+    console.error('Failed to load Milky Way panorama:', err);
+  }
+
+  if (state.config.startPresaved && state.presavedData) {
+    loadPresavedInstant();
+  } else {
+    updateHud();
+    updateFamousListDom();
+    requestRender();
+  }
+}
+
+boot();

@@ -16,8 +16,9 @@ use roman_star_analyzer::timeseries::{
     IngestConfig, ReanalyzeConfig,
 };
 use roman_star_analyzer::tsdb::pack_archive_to_rcts1;
-use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic};
+use roman_star_analyzer::{run_kernel_benchmark, run_tile_mosaic, run_tile_mosaic_grid};
 use serde::Serialize;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -61,6 +62,37 @@ enum Commands {
         export_csv: Option<PathBuf>,
 
         /// Optional path to write the run summary as pretty JSON
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+    },
+
+    /// Stream or export a visual macro-tile grid scan (with top brightest star coordinates per cell) at full native Rust speed
+    ScanGrid {
+        /// Directory containing DeepZoom tiles (sharded `r000/0_0.jpg` or flat `0_0.jpg`)
+        #[arg(long)]
+        dir: PathBuf,
+
+        /// Sensitivity preset: conservative, balanced, or deep
+        #[arg(long, default_value = "balanced")]
+        sensitivity: String,
+
+        /// Worker threads (defaults to all available CPU cores)
+        #[arg(long)]
+        threads: Option<usize>,
+
+        /// Number of visual macro-tile columns across the panorama
+        #[arg(long, default_value_t = 20)]
+        grid_cols: usize,
+
+        /// Number of visual macro-tile rows across the panorama
+        #[arg(long, default_value_t = 22)]
+        grid_rows: usize,
+
+        /// Stream each completed macro-tile immediately as compact NDJSON to stdout
+        #[arg(long, default_value_t = false)]
+        stream: bool,
+
+        /// Optional path to save the complete pre-saved macro-grid scan JSON
         #[arg(long)]
         export_json: Option<PathBuf>,
     },
@@ -508,6 +540,84 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
 
+        Commands::ScanGrid {
+            dir,
+            sensitivity,
+            threads,
+            grid_cols,
+            grid_rows,
+            stream,
+            export_json,
+        } => {
+            let preset = Preset::from_name(&sensitivity);
+            let n_threads = default_threads(threads);
+            let stdout = std::io::stdout();
+
+            let scan = run_tile_mosaic_grid(
+                &dir,
+                preset,
+                n_threads,
+                grid_cols,
+                grid_rows,
+                |cell| {
+                    if stream {
+                        let mut out = stdout.lock();
+                        if let Ok(line) = serde_json::to_string(cell) {
+                            let _ = writeln!(out, "{line}");
+                            let _ = out.flush();
+                        }
+                    }
+                },
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
+
+            if let Some(json_path) = export_json {
+                if let Some(parent) = json_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let json = serde_json::to_string(&scan).unwrap();
+                if let Err(e) = std::fs::write(&json_path, json) {
+                    eprintln!("Failed to write grid JSON {}: {e}", json_path.display());
+                    std::process::exit(1);
+                }
+            }
+
+            if stream {
+                let mut out = stdout.lock();
+                let done_evt = serde_json::json!({
+                    "type": "complete",
+                    "mosaic": scan.mosaic,
+                    "elapsedMs": scan.elapsed_ms,
+                    "tilesPerSec": scan.tiles_per_sec,
+                    "l17TotalTiles": scan.l17_total_tiles,
+                    "totalStars": scan.total_stars,
+                    "totalBright": scan.total_bright,
+                    "colors": scan.colors,
+                });
+                let _ = writeln!(out, "{done_evt}");
+                let _ = out.flush();
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mosaic": scan.mosaic,
+                        "grid": format!("{}x{}", scan.grid_cols, scan.grid_rows),
+                        "cells": scan.cells.len(),
+                        "l17TotalTiles": scan.l17_total_tiles,
+                        "totalStars": scan.total_stars,
+                        "totalBright": scan.total_bright,
+                        "colors": scan.colors,
+                        "elapsedMs": scan.elapsed_ms,
+                        "tilesPerSec": scan.tiles_per_sec,
+                    }))
+                    .unwrap()
+                );
+            }
+        }
+
         Commands::Benchmark {
             dir,
             mode,
@@ -664,6 +774,7 @@ fn main() {
             };
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
+
 
         Commands::CompareCatalog {
             asdf,
@@ -1357,6 +1468,7 @@ fn main() {
             });
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
         }
+
 
         Commands::Crossmatch {
             archive,

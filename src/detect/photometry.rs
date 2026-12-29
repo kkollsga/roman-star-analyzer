@@ -1,4 +1,4 @@
-use crate::stats::{TileResult, WorkerAgg};
+use crate::stats::{DetectedStarDot, TileResult, WorkerAgg};
 
 /// Deterministic descending-strength non-maximum suppression (skipping radius-1
 /// writes because adjacent candidates cannot both pass the tie-broken 3×3 test)
@@ -15,6 +15,7 @@ pub fn nms_and_classify_rgb(
     claimed: &mut [u8],
     generation: u8,
     mut agg: Option<&mut WorkerAgg>,
+    mut top_dots: Option<(&mut Vec<DetectedStarDot>, usize)>,
 ) -> TileResult {
     let mut res = TileResult::default();
 
@@ -83,22 +84,37 @@ pub fn nms_and_classify_rgb(
         let db = (rgb[p_c + 2] as f32 - bg_b).max(0.0);
         let sum_rgb = dr + dg + db;
 
-        let diff_rb = if sum_rgb > 3.0 {
+        let (diff_rb, color_code) = if sum_rgb > 3.0 {
             let ci = (dr - db) / sum_rgb;
-            if ci < -0.07 {
+            let code = if ci < -0.07 {
                 res.blue += 1;
+                0u8
             } else if ci > 0.22 {
                 res.red += 1;
+                3u8
             } else if ci > 0.075 {
                 res.warm += 1;
+                2u8
             } else {
                 res.white += 1;
-            }
-            ci
+                1u8
+            };
+            (ci, code)
         } else {
             res.white += 1;
-            0.0
+            (0.0, 1u8)
         };
+
+        if let Some((dots, max_dots)) = top_dots.as_mut() {
+            if dots.len() < *max_dots {
+                dots.push(DetectedStarDot {
+                    x: x as u16,
+                    y: y as u16,
+                    strength: s_val + d_val,
+                    color: color_code,
+                });
+            }
+        }
 
         if let Some(a) = agg.as_deref_mut() {
             let l_bin = ((s_val.clamp(0.0, 255.9) as usize) >> 4).min(15);

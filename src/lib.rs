@@ -13,13 +13,18 @@ pub mod timeseries;
 pub mod tsdb;
 
 use config::{MosaicGeometry, Preset, TileBounds};
-use detect::{detect_stars_rgb, detect_stars_rgb_with_analytics, Scratch};
+use detect::{
+    detect_stars_rgb, detect_stars_rgb_full, detect_stars_rgb_with_analytics, Scratch,
+};
 use io::jpeg::TjDecompressor;
 use io::tiles::{list_available_tiles, TileCoord, TileReader};
-use stats::{MosaicAnalytics, RunSummary, TileRecord, WorkerAgg};
+use stats::{
+    DetectedStarDot, MacroGridScan, MacroStarDot, MacroTileCell, MosaicAnalytics, RunSummary,
+    TileRecord, WorkerAgg,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -375,4 +380,254 @@ fn build_summary(
         checksum: total.checksum.to_string(),
         analytics,
     }
+}
+
+#[derive(Default)]
+struct CellWorkerAcc {
+    l17_tiles: u64,
+    stars: u64,
+    bright: u64,
+    colors: [u64; 4],
+    best_sample_score: u64,
+    sample_col: usize,
+    sample_row: usize,
+    dots: Vec<(f32, f32, f32, u8)>, // (u, v, strength, color)
+}
+
+/// Scans a DeepZoom mosaic grouped into a `grid_cols × grid_rows` visual macro-tile grid
+/// at full multi-threaded Rust speed, invoking `on_cell` as each macro-tile completes.
+pub fn run_tile_mosaic_grid<F>(
+    dir: &Path,
+    preset: Preset,
+    threads: usize,
+    grid_cols: usize,
+    grid_rows: usize,
+    mut on_cell: F,
+) -> std::io::Result<MacroGridScan>
+where
+    F: FnMut(&MacroTileCell),
+{
+    let geom = MosaicGeometry::load_near(dir);
+    let tiles = list_available_tiles(dir, &geom, 0);
+    if tiles.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("No DeepZoom JPEG tiles found in {}", dir.display()),
+        ));
+    }
+
+    let gcols = grid_cols.max(1);
+    let grows = grid_rows.max(1);
+    let total_cells = gcols * grows;
+    let l17_cols = geom.cols().max(1);
+    let l17_rows = geom.rows().max(1);
+
+    // Partition L17 tiles into visual macro-cells in row-major sweep order.
+    let mut cell_tiles: Vec<Vec<TileCoord>> = (0..total_cells).map(|_| Vec::new()).collect();
+    for tc in tiles {
+        let gx = ((tc.col * gcols) / l17_cols).min(gcols - 1);
+        let gy = ((tc.row * grows) / l17_rows).min(grows - 1);
+        cell_tiles[gy * gcols + gx].push(tc);
+    }
+
+    let n_threads = threads.max(1);
+    let cell_cursors: Vec<AtomicUsize> = (0..total_cells).map(|_| AtomicUsize::new(0)).collect();
+    let cell_partials: Mutex<Vec<CellWorkerAcc>> = Mutex::new(Vec::with_capacity(n_threads));
+    let start_barrier = Barrier::new(n_threads + 1);
+    let done_barrier = Barrier::new(n_threads + 1);
+
+    let inv_w = 1.0f32 / (geom.width.max(1) as f32);
+    let inv_h = 1.0f32 / (geom.height.max(1) as f32);
+    let tile_step = geom.tile_size as f32;
+
+    let mut completed_cells = Vec::with_capacity(total_cells);
+    let mut grand_l17 = 0u64;
+    let mut grand_stars = 0u64;
+    let mut grand_bright = 0u64;
+    let mut grand_colors = [0u64; 4];
+
+    let elapsed_secs = thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| {
+                let mut dec = TjDecompressor::new();
+                let mut reader = TileReader::new(dir);
+                let mut rgb_buf = vec![0u8; 264 * 264 * 3];
+                let mut scratch = Scratch::new();
+                let mut tile_dots: Vec<DetectedStarDot> = Vec::with_capacity(4);
+
+                for cell_idx in 0..total_cells {
+                    start_barrier.wait();
+                    let list = &cell_tiles[cell_idx];
+                    let mut acc = CellWorkerAcc::default();
+                    if !list.is_empty() {
+                        acc.sample_col = list[0].col;
+                        acc.sample_row = list[0].row;
+                    }
+
+                    loop {
+                        let start = cell_cursors[cell_idx].fetch_add(4, Ordering::Relaxed);
+                        if start >= list.len() {
+                            break;
+                        }
+                        let end = (start + 4).min(list.len());
+                        for tc in &list[start..end] {
+                            if let Ok(jpg) = reader.read(tc) {
+                                if let Some((w, h)) = dec.decode_rgb(jpg, &mut rgb_buf) {
+                                    let bounds = TileBounds::from_tile(tc.col, tc.row, w, h, &geom);
+                                    tile_dots.clear();
+                                    let res = detect_stars_rgb_full(
+                                        &rgb_buf[..w * h * 3],
+                                        bounds,
+                                        preset,
+                                        &mut scratch,
+                                        None,
+                                        Some((&mut tile_dots, 3)),
+                                    );
+                                    acc.l17_tiles += 1;
+                                    acc.stars += res.count;
+                                    acc.bright += res.bright;
+                                    acc.colors[0] += res.blue;
+                                    acc.colors[1] += res.white;
+                                    acc.colors[2] += res.warm;
+                                    acc.colors[3] += res.red;
+
+                                    let sample_score = res.bright * 4 + res.count;
+                                    if sample_score > acc.best_sample_score {
+                                        acc.best_sample_score = sample_score;
+                                        acc.sample_col = tc.col;
+                                        acc.sample_row = tc.row;
+                                    }
+
+                                    let base_x = tc.col as f32 * tile_step - bounds.trim_left as f32;
+                                    let base_y = tc.row as f32 * tile_step - bounds.trim_top as f32;
+                                    for d in &tile_dots {
+                                        let u = ((base_x + d.x as f32) * inv_w).clamp(0.0, 1.0);
+                                        let v = ((base_y + d.y as f32) * inv_h).clamp(0.0, 1.0);
+                                        acc.dots.push((u, v, d.strength, d.color));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if acc.dots.len() > 32 {
+                        acc.dots.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+                        acc.dots.truncate(32);
+                    }
+                    cell_partials.lock().unwrap().push(acc);
+                    done_barrier.wait();
+                }
+            });
+        }
+
+        let t0 = Instant::now();
+        for cell_idx in 0..total_cells {
+            start_barrier.wait();
+            done_barrier.wait();
+
+            let partials: Vec<CellWorkerAcc> = {
+                let mut guard = cell_partials.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+
+            let mut l17_tiles = 0u64;
+            let mut stars = 0u64;
+            let mut bright = 0u64;
+            let mut colors = [0u64; 4];
+            let mut best_score = 0u64;
+            let mut sample_col = (cell_idx % gcols) * l17_cols / gcols;
+            let mut sample_row = (cell_idx / gcols) * l17_rows / grows;
+            let mut all_dots: Vec<(f32, f32, f32, u8)> = Vec::new();
+
+            for p in partials {
+                l17_tiles += p.l17_tiles;
+                stars += p.stars;
+                bright += p.bright;
+                for c in 0..4 {
+                    colors[c] += p.colors[c];
+                }
+                if p.best_sample_score > best_score {
+                    best_score = p.best_sample_score;
+                    sample_col = p.sample_col;
+                    sample_row = p.sample_row;
+                }
+                all_dots.extend(p.dots);
+            }
+
+            all_dots.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
+            // Keep top 22 visually distinct brightest stars inside this macro-tile.
+            let mut top_stars: Vec<MacroStarDot> = Vec::with_capacity(22);
+            let max_str = all_dots.first().map(|d| d.2).unwrap_or(1.0).max(1.0);
+            let min_sep2 = (0.0045f32).powi(2);
+            for (u, v, strength, c) in all_dots {
+                if top_stars.len() >= 22 {
+                    break;
+                }
+                let too_close = top_stars.iter().any(|ex| {
+                    let du = ex.u - u;
+                    let dv = ex.v - v;
+                    du * du + dv * dv < min_sep2
+                });
+                if too_close {
+                    continue;
+                }
+                top_stars.push(MacroStarDot {
+                    u: (u * 10_000.0).round() / 10_000.0,
+                    v: (v * 10_000.0).round() / 10_000.0,
+                    r: ((strength / max_str).clamp(0.2, 1.0) * 100.0).round() / 100.0,
+                    c,
+                });
+            }
+
+            let cell = MacroTileCell {
+                gx: cell_idx % gcols,
+                gy: cell_idx / gcols,
+                index: cell_idx,
+                total_cells,
+                l17_tiles,
+                stars,
+                bright,
+                colors,
+                sample_col,
+                sample_row,
+                top_stars,
+            };
+
+            grand_l17 += l17_tiles;
+            grand_stars += stars;
+            grand_bright += bright;
+            for c in 0..4 {
+                grand_colors[c] += colors[c];
+            }
+
+            on_cell(&cell);
+            completed_cells.push(cell);
+        }
+        t0.elapsed().as_secs_f64()
+    });
+
+    let elapsed_ms = (elapsed_secs * 1000.0 * 100.0).round() / 100.0;
+    let tiles_per_sec = if elapsed_secs > 0.0 {
+        (grand_l17 as f64 / elapsed_secs).round() as u64
+    } else {
+        0
+    };
+
+    Ok(MacroGridScan {
+        mosaic: geom.id,
+        sensitivity: preset.name.to_string(),
+        width: geom.width,
+        height: geom.height,
+        l17_cols,
+        l17_rows,
+        l17_total_tiles: grand_l17,
+        grid_cols: gcols,
+        grid_rows: grows,
+        elapsed_ms,
+        tiles_per_sec,
+        total_stars: grand_stars,
+        total_bright: grand_bright,
+        colors: grand_colors,
+        cells: completed_cells,
+    })
 }
