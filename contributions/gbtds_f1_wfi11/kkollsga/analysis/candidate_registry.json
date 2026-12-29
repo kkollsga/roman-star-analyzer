@@ -1,0 +1,508 @@
+{
+  "schemaVersion": 2,
+  "archiveDir": "contributions/gbtds_f1_wfi11/kkollsga",
+  "catalogDigest": "46b8b7288e58a949554d7bb64f1fcd7cd4aa804c9ca5f8bc6306cbc90c406d7f",
+  "snapshotDigest": "e7b28e5528c5d1d142ed66670e40714fe4a638be97fa2fde161d822210c21ea1",
+  "filter": "F146",
+  "detector": "WFI11",
+  "searchRadiusArcsec": 2.0,
+  "gaiaProvider": "esa_gaia_tap",
+  "nasaExoplanetChecked": true,
+  "totalChecked": 12,
+  "gaiaMatched": 8,
+  "confirmedExoplanets": 0,
+  "knownVariables": 4,
+  "novelCandidates": 4,
+  "catalogErrors": 3,
+  "entries": [
+    {
+      "starId": 1251,
+      "candidateId": "RSA J175346.82-282735.7",
+      "j2000Coord": "17h53m46.82s -28d27m35.7s",
+      "raDeg": 268.4450826,
+      "decDeg": -28.4599168,
+      "coords3d": {
+        "galacticLDeg": 1.32806,
+        "galacticBDeg": -1.29055,
+        "unitVecIcrs": [
+          -0.023856,
+          -0.878827,
+          -0.476544
+        ],
+        "unitVecGalactic": [
+          0.999478,
+          0.023171,
+          -0.022522
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "transit_candidate",
+      "vettingStatus": "EPOCH_SYSTEMATIC",
+      "noveltyStatus": "UNVERIFIED_CATALOG_ERROR",
+      "hostClassification": "optical_dropout_nearby_gaia_neighbor",
+      "medianAbMag": 17.95,
+      "amplitudeMag": 0.076,
+      "vonNeumannEta": 0.746,
+      "eventCentroidShiftPx": 0.0,
+      "blsDepthPct": 4.038,
+      "blsSnr": 6.56,
+      "gaiaDr3": {
+        "sourceId": "4063378574998190592",
+        "sepArcsec": 1.545,
+        "raDeg": 268.4445979670609,
+        "decDeg": -28.459866451661885,
+        "gMag": 20.325,
+        "photVariableFlag": "NOT_AVAILABLE"
+      }
+    },
+    {
+      "starId": 2220,
+      "candidateId": "RSA J175406.99-283039.9",
+      "j2000Coord": "17h54m06.99s -28d30m39.9s",
+      "raDeg": 268.5291351,
+      "decDeg": -28.5110813,
+      "coords3d": {
+        "galacticLDeg": 1.32134,
+        "galacticBDeg": -1.38017,
+        "unitVecIcrs": [
+          -0.022556,
+          -0.878435,
+          -0.477329
+        ],
+        "unitVecGalactic": [
+          0.999444,
+          0.023053,
+          -0.024086
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "transit_candidate",
+      "vettingStatus": "EPOCH_SYSTEMATIC",
+      "noveltyStatus": "UNVERIFIED_CATALOG_ERROR",
+      "hostClassification": "optical_dropout_ir_only",
+      "medianAbMag": 18.66,
+      "amplitudeMag": 0.058,
+      "vonNeumannEta": 1.624,
+      "eventCentroidShiftPx": 0.166,
+      "blsDepthPct": 3.906,
+      "blsSnr": 6.25
+    },
+    {
+      "starId": 4830,
+      "candidateId": "RSA J175343.62-283400.8",
+      "j2000Coord": "17h53m43.62s -28d34m00.8s",
+      "raDeg": 268.4317517,
+      "decDeg": -28.566901,
+      "coords3d": {
+        "galacticLDeg": 1.22986,
+        "galacticBDeg": -1.33465,
+        "unitVecIcrs": [
+          -0.024036,
+          -0.87793,
+          -0.478185
+        ],
+        "unitVecGalactic": [
+          0.999498,
+          0.021458,
+          -0.023292
+        ],
+        "distanceSource": "unavailable_low_snr_parallax"
+      },
+      "classification": "transit_candidate",
+      "vettingStatus": "EPOCH_SYSTEMATIC",
+      "noveltyStatus": "UNVERIFIED_CATALOG_ERROR",
+      "hostClassification": "faint_gaia_untyped",
+      "medianAbMag": 18.41,
+      "amplitudeMag": 0.059,
+      "vonNeumannEta": 1.154,
+      "eventCentroidShiftPx": 0.099,
+      "blsDepthPct": 3.697,
+      "blsSnr": 6.23,
+      "gaiaDr3": {
+        "sourceId": "4057372080330079616",
+        "sepArcsec": 0.03,
+        "raDeg": 268.4317461378885,
+        "decDeg": -28.566886866067037,
+        "pmraMasYr": 1.902,
+        "pmdecMasYr": -2.001,
+        "gMag": 19.844,
+        "parallaxMas": 1.255,
+        "parallaxErrMas": 1.02,
+        "photVariableFlag": "NOT_AVAILABLE"
+      }
+    },
+    {
+      "starId": 1365,
+      "candidateId": "RSA J175354.92-283358.7",
+      "j2000Coord": "17h53m54.92s -28d33m58.7s",
+      "raDeg": 268.4788447,
+      "decDeg": -28.5662994,
+      "coords3d": {
+        "galacticLDeg": 1.25134,
+        "galacticBDeg": -1.37001,
+        "unitVecIcrs": [
+          -0.023314,
+          -0.877955,
+          -0.478175
+        ],
+        "unitVecGalactic": [
+          0.999476,
+          0.021832,
+          -0.023909
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "transit_candidate",
+      "vettingStatus": "EPOCH_SYSTEMATIC",
+      "noveltyStatus": "NEEDS_FOLLOWUP",
+      "hostClassification": "optical_dropout_ir_only",
+      "medianAbMag": 18.48,
+      "amplitudeMag": 0.068,
+      "vonNeumannEta": 0.764,
+      "eventCentroidShiftPx": 0.054,
+      "blsDepthPct": 4.02,
+      "blsSnr": 6.16
+    },
+    {
+      "starId": 7352,
+      "candidateId": "RSA J175333.13-283154.3",
+      "j2000Coord": "17h53m33.13s -28d31m54.3s",
+      "raDeg": 268.3880545,
+      "decDeg": -28.5317386,
+      "coords3d": {
+        "galacticLDeg": 1.24072,
+        "galacticBDeg": -1.28374,
+        "unitVecIcrs": [
+          -0.024714,
+          -0.878205,
+          -0.477646
+        ],
+        "unitVecGalactic": [
+          0.999515,
+          0.021648,
+          -0.022404
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "brightening_or_lens",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "NOVEL_CANDIDATE",
+      "hostClassification": "faint_gaia_untyped",
+      "medianAbMag": 18.8,
+      "amplitudeMag": 0.201,
+      "vonNeumannEta": 0.516,
+      "eventCentroidShiftPx": 0.103,
+      "blsDepthPct": 9.808,
+      "blsSnr": 12.12,
+      "gaiaDr3": {
+        "sourceId": "4057373179842759040",
+        "sepArcsec": 0.384,
+        "raDeg": 268.38793341633595,
+        "decDeg": -28.531731434760605,
+        "gMag": 20.559,
+        "photVariableFlag": "NOT_AVAILABLE"
+      }
+    },
+    {
+      "starId": 6105,
+      "candidateId": "RSA J175349.28-282933.0",
+      "j2000Coord": "17h53m49.28s -28d29m33.0s",
+      "raDeg": 268.4553458,
+      "decDeg": -28.4924961,
+      "coords3d": {
+        "galacticLDeg": 1.30454,
+        "galacticBDeg": -1.31483,
+        "unitVecIcrs": [
+          -0.023691,
+          -0.87856,
+          -0.477044
+        ],
+        "unitVecGalactic": [
+          0.999478,
+          0.02276,
+          -0.022946
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "brightening_or_lens",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "NOVEL_CANDIDATE",
+      "hostClassification": "optical_dropout_nearby_gaia_neighbor",
+      "medianAbMag": 18.47,
+      "amplitudeMag": 0.107,
+      "vonNeumannEta": 0.654,
+      "eventCentroidShiftPx": 0.072,
+      "blsDepthPct": 3.627,
+      "blsSnr": 6.59,
+      "gaiaDr3": {
+        "sourceId": "4063378265655116032",
+        "sepArcsec": 1.251,
+        "raDeg": 268.4554236025913,
+        "decDeg": -28.492155289779557,
+        "gMag": 20.213,
+        "photVariableFlag": "NOT_AVAILABLE"
+      }
+    },
+    {
+      "starId": 5188,
+      "candidateId": "RSA J175405.39-283112.7",
+      "j2000Coord": "17h54m05.39s -28d31m12.7s",
+      "raDeg": 268.5224408,
+      "decDeg": -28.5201848,
+      "coords3d": {
+        "galacticLDeg": 1.31051,
+        "galacticBDeg": -1.3797,
+        "unitVecIcrs": [
+          -0.022656,
+          -0.878357,
+          -0.477468
+        ],
+        "unitVecGalactic": [
+          0.999449,
+          0.022864,
+          -0.024078
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "brightening_or_lens",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "NOVEL_CANDIDATE",
+      "hostClassification": "faint_gaia_untyped",
+      "medianAbMag": 18.63,
+      "amplitudeMag": 0.092,
+      "vonNeumannEta": 0.589,
+      "eventCentroidShiftPx": 0.079,
+      "blsDepthPct": 3.676,
+      "blsSnr": 6.23,
+      "gaiaDr3": {
+        "sourceId": "4063377200607659136",
+        "sepArcsec": 0.067,
+        "raDeg": 268.5224398797164,
+        "decDeg": -28.520166262607052,
+        "gMag": 20.465,
+        "photVariableFlag": "NOT_AVAILABLE"
+      }
+    },
+    {
+      "starId": 4085,
+      "candidateId": "RSA J175348.33-283005.6",
+      "j2000Coord": "17h53m48.33s -28d30m05.6s",
+      "raDeg": 268.4513819,
+      "decDeg": -28.5015687,
+      "coords3d": {
+        "galacticLDeg": 1.29495,
+        "galacticBDeg": -1.31643,
+        "unitVecIcrs": [
+          -0.02375,
+          -0.878483,
+          -0.477183
+        ],
+        "unitVecGalactic": [
+          0.999481,
+          0.022593,
+          -0.022974
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "eclipsing_binary",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "KNOWN_VARIABLE",
+      "hostClassification": "optical_dropout_nearby_gaia_neighbor",
+      "medianAbMag": 18.33,
+      "amplitudeMag": 0.428,
+      "vonNeumannEta": 0.385,
+      "eventCentroidShiftPx": 0.116,
+      "blsDepthPct": 26.0,
+      "blsSnr": 48.41,
+      "gaiaDr3": {
+        "sourceId": "4057373454720310016",
+        "sepArcsec": 1.658,
+        "raDeg": 268.4510552619222,
+        "decDeg": -28.501928882371203,
+        "gMag": 19.566,
+        "photVariableFlag": "NOT_AVAILABLE"
+      },
+      "vsx": {
+        "name": "OGLE-BLG-ECL-165560",
+        "varType": "E",
+        "periodDays": 0.759575,
+        "maxMag": "18.668",
+        "minMag": "0.535",
+        "sepArcsec": 0.11
+      }
+    },
+    {
+      "starId": 4484,
+      "candidateId": "RSA J175401.09-282941.2",
+      "j2000Coord": "17h54m01.09s -28d29m41.2s",
+      "raDeg": 268.5045314,
+      "decDeg": -28.4947912,
+      "coords3d": {
+        "galacticLDeg": 1.32445,
+        "galacticBDeg": -1.35327,
+        "unitVecIcrs": [
+          -0.022936,
+          -0.878561,
+          -0.477079
+        ],
+        "unitVecGalactic": [
+          0.999454,
+          0.023107,
+          -0.023617
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "eclipsing_binary",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "KNOWN_VARIABLE",
+      "hostClassification": "optical_dropout_ir_only",
+      "medianAbMag": 18.41,
+      "amplitudeMag": 0.412,
+      "vonNeumannEta": 0.351,
+      "eventCentroidShiftPx": 0.104,
+      "blsDepthPct": 19.641,
+      "blsSnr": 29.06,
+      "vsx": {
+        "name": "OGLE-BLG-ECL-168314",
+        "varType": "E",
+        "periodDays": 1.091312,
+        "maxMag": "18.790",
+        "minMag": "0.443",
+        "sepArcsec": 0.15
+      }
+    },
+    {
+      "starId": 8324,
+      "candidateId": "RSA J175334.69-283149.6",
+      "j2000Coord": "17h53m34.69s -28d31m49.6s",
+      "raDeg": 268.3945388,
+      "decDeg": -28.5304417,
+      "coords3d": {
+        "galacticLDeg": 1.24473,
+        "galacticBDeg": -1.288,
+        "unitVecIcrs": [
+          -0.024615,
+          -0.878219,
+          -0.477626
+        ],
+        "unitVecGalactic": [
+          0.999511,
+          0.021717,
+          -0.022478
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "eclipsing_binary",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "NOVEL_CANDIDATE",
+      "hostClassification": "optical_dropout_ir_only",
+      "medianAbMag": 18.82,
+      "amplitudeMag": 0.44,
+      "vonNeumannEta": 0.426,
+      "eventCentroidShiftPx": 0.037,
+      "blsDepthPct": 23.326,
+      "blsSnr": 28.53
+    },
+    {
+      "starId": 7318,
+      "candidateId": "RSA J175340.89-283116.2",
+      "j2000Coord": "17h53m40.89s -28d31m16.2s",
+      "raDeg": 268.4203801,
+      "decDeg": -28.5211565,
+      "coords3d": {
+        "galacticLDeg": 1.26425,
+        "galacticBDeg": -1.30286,
+        "unitVecIcrs": [
+          -0.024221,
+          -0.878307,
+          -0.477483
+        ],
+        "unitVecGalactic": [
+          0.999498,
+          0.022058,
+          -0.022737
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "eclipsing_binary",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "KNOWN_VARIABLE",
+      "hostClassification": "optical_dropout_nearby_gaia_neighbor",
+      "medianAbMag": 18.43,
+      "amplitudeMag": 0.406,
+      "vonNeumannEta": 0.819,
+      "eventCentroidShiftPx": 0.019,
+      "blsDepthPct": 25.503,
+      "blsSnr": 39.28,
+      "gaiaDr3": {
+        "sourceId": "4057373386000932736",
+        "sepArcsec": 1.173,
+        "raDeg": 268.4204321666671,
+        "decDeg": -28.5214587959709,
+        "pmraMasYr": -1.355,
+        "pmdecMasYr": -6.967,
+        "gMag": 18.216,
+        "bpRp": 3.139,
+        "parallaxMas": -0.402,
+        "parallaxErrMas": 0.272,
+        "photVariableFlag": "NOT_AVAILABLE"
+      },
+      "vsx": {
+        "name": "OGLE-BLG-ECL-164076",
+        "varType": "E",
+        "periodDays": 0.598775,
+        "maxMag": "18.817",
+        "minMag": "0.826",
+        "sepArcsec": 0.06
+      }
+    },
+    {
+      "starId": 2320,
+      "candidateId": "RSA J175332.06-283207.6",
+      "j2000Coord": "17h53m32.06s -28d32m07.6s",
+      "raDeg": 268.3836006,
+      "decDeg": -28.5354344,
+      "coords3d": {
+        "galacticLDeg": 1.23555,
+        "galacticBDeg": -1.28224,
+        "unitVecIcrs": [
+          -0.024781,
+          -0.878172,
+          -0.477702
+        ],
+        "unitVecGalactic": [
+          0.999517,
+          0.021557,
+          -0.022378
+        ],
+        "distanceSource": "unavailable_no_gaia_distance"
+      },
+      "classification": "eclipsing_binary",
+      "vettingStatus": "PASS",
+      "noveltyStatus": "KNOWN_VARIABLE",
+      "hostClassification": "faint_gaia_untyped",
+      "medianAbMag": 18.54,
+      "amplitudeMag": 0.229,
+      "vonNeumannEta": 0.436,
+      "eventCentroidShiftPx": 0.037,
+      "blsDepthPct": 13.398,
+      "blsSnr": 21.75,
+      "gaiaDr3": {
+        "sourceId": "4057373145501100672",
+        "sepArcsec": 0.144,
+        "raDeg": 268.3836179798094,
+        "decDeg": -28.53539753768622,
+        "gMag": 20.457,
+        "photVariableFlag": "NOT_AVAILABLE"
+      },
+      "vsx": {
+        "name": "OGLE-BLG-ECL-162269",
+        "varType": "E",
+        "periodDays": 0.531276,
+        "maxMag": "18.954",
+        "minMag": "0.481",
+        "sepArcsec": 0.38
+      }
+    }
+  ]
+}
