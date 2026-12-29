@@ -5,7 +5,10 @@ on:
     branches: [main]
     paths:
       - 'contributions/**'
+      - 'src/archive.rs'
       - 'src/planet.rs'
+      - 'src/registry.rs'
+      - 'src/share.rs'
       - 'src/timeseries.rs'
   workflow_dispatch:
 

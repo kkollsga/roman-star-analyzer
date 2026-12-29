@@ -1004,11 +1004,6 @@ pub fn parse_nasa_exoplanet_json(bytes: &[u8]) -> io::Result<Vec<ConfirmedExopla
     Ok(out)
 }
 
-#[allow(dead_code)]
-fn closest_gaia_match(pool: &[GaiaMatch], ra: f64, dec: f64, max_arcsec: f64) -> Option<GaiaMatch> {
-    closest_gaia_match_at_epoch(pool, ra, dec, max_arcsec, 2026.75)
-}
-
 fn closest_gaia_match_at_epoch(
     pool: &[GaiaMatch],
     ra: f64,

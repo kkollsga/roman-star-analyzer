@@ -293,6 +293,72 @@ fn offline_lookup_matches_by_gaia_vsx_candidate_id_coords_and_renders_html() {
 }
 
 #[test]
+fn discover_archives_recurses_and_rcts1_staleness_guard_falls_back_cleanly() {
+    use roman_star_analyzer::lookup::discover_archives;
+    use roman_star_analyzer::tsdb::{pack_archive_to_rcts1, rcts1_matches_manifest};
+
+    let root = std::env::temp_dir().join(format!("roman_lookup_nested_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let nested = root
+        .join("contributions")
+        .join("lmc_f1_wfi01")
+        .join("alice");
+    build_synthetic_archive(&nested);
+
+    // 1. Recursive discovery finds 2-level nested `contributions/<sector>/<handle>/`
+    let found = discover_archives(&[root.join("contributions")]).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0], nested);
+
+    // 2. Pack RCTS1 + sidecar meta -> valid match
+    let arc = RomanArchive::open_existing(&nested).unwrap();
+    pack_archive_to_rcts1(&arc).unwrap();
+    let mut manifest = arc.load_manifest().unwrap();
+    assert!(rcts1_matches_manifest(&arc, &manifest));
+
+    // 3. Simulate incremental epoch append WITHOUT repacking timeseries.rcts1
+    let mut extra_ep = manifest.epochs[9].clone();
+    extra_ep.obs_id = "syn_ep_010".to_string();
+    extra_ep.hours_since_start = 10.0;
+    let recs = arc
+        .load_epoch_records(&manifest.epochs[0].epoch_file)
+        .unwrap();
+    let (ef, psha, asha) = arc.save_epoch_records("syn_ep_010", &recs).unwrap();
+    extra_ep.epoch_file = ef;
+    extra_ep.payload_sha256 = psha;
+    extra_ep.artifact_sha256 = asha;
+    manifest.epochs.push(extra_ep);
+    arc.save_manifest(&mut manifest).unwrap();
+
+    // Sidecar guard MUST detect staleness immediately and fall back to epochs/*.rce3.lz4!
+    assert!(
+        !rcts1_matches_manifest(&arc, &manifest),
+        "Stale timeseries.rcts1 must be rejected after epoch append"
+    );
+
+    // 4. Offline lookup returns all 11 epochs (NOT stale 10 from RCTS1) and never fetches remote cutouts!
+    let cfg = LookupConfig {
+        radius_arcsec: 2.0,
+        aperture: ApertureChoice::R25,
+        allow_online_resolve: false,
+        enrich_online: false,
+        fetch_rgb_cutouts: false,
+        roman_native_cutout: true,
+        roman_rgb_sources: Some([
+            "https://example.invalid/b.asdf".into(),
+            "https://example.invalid/g.asdf".into(),
+            "https://example.invalid/r.asdf".into(),
+        ]),
+        image_db_dir: None,
+    };
+    let dossier = lookup_object(&[root.join("contributions")], "#0", &cfg).unwrap();
+    assert_eq!(dossier.epochs_count, 11);
+    assert_eq!(dossier.light_curve.len(), 11);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn inverse_wcs_and_lupton_rgb_png_encoding_work() {
     use roman_star_analyzer::cutout::{encode_rgb_png, tone_map_lupton_rgb};
     use roman_star_analyzer::io::asdf::AsdfWcs;

@@ -248,6 +248,14 @@ pub struct InventoryDiscovery {
     pub contributor: String,
 }
 
+/// One archive directory skipped during inventory construction (with explicit diagnostic reason).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedShard {
+    pub path: String,
+    pub reason: String,
+}
+
 /// Canonical machine-readable community progress index (`inventory/community_inventory.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,6 +275,8 @@ pub struct CommunityInventory {
     pub contributors: Vec<String>,
     pub sectors: Vec<InventorySector>,
     pub discoveries: Vec<InventoryDiscovery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_shards: Vec<SkippedShard>,
 }
 
 /// Result of syncing the local inventory against GitHub.
@@ -378,7 +388,63 @@ fn packets_claim_planet(packets: &[ProofPacket], reg: Option<&CandidateRegistry>
     })
 }
 
+fn canonicalize_maybe_missing(path: &Path) -> io::Result<PathBuf> {
+    if path.exists() {
+        return fs::canonicalize(path);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut missing_suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            missing_suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    let mut base = if cur.exists() {
+        fs::canonicalize(cur)?
+    } else {
+        cur.to_path_buf()
+    };
+    for comp in missing_suffix.into_iter().rev() {
+        base.push(comp);
+    }
+    Ok(base)
+}
+
+struct StageDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl StageDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
 /// Exports a strictly sanitized, privacy-stripped, zero-trust Contribution Shard ready for a GitHub PR.
+/// Refuses to overwrite non-empty or overlapping directories unless `force` is enabled via
+/// `export_contribution_shard_with_options`.
 pub fn export_contribution_shard(
     archive_dir: &Path,
     out_dir: &Path,
@@ -387,6 +453,31 @@ pub fn export_contribution_shard(
     region_id: &str,
     tile_gx: Option<u32>,
     tile_gy: Option<u32>,
+) -> io::Result<ContributionMetadata> {
+    export_contribution_shard_with_options(
+        archive_dir,
+        out_dir,
+        contributor,
+        sector_id,
+        region_id,
+        tile_gx,
+        tile_gy,
+        false,
+    )
+}
+
+/// Exports a sanitized Contribution Shard using atomic staging, overlap guards, optional `--force`
+/// overwrite protection, and pre-commit `RomanArchive::validate()` verification.
+#[allow(clippy::too_many_arguments)]
+pub fn export_contribution_shard_with_options(
+    archive_dir: &Path,
+    out_dir: &Path,
+    contributor: &str,
+    sector_id: &str,
+    region_id: &str,
+    tile_gx: Option<u32>,
+    tile_gy: Option<u32>,
+    force: bool,
 ) -> io::Result<ContributionMetadata> {
     if !is_valid_handle(contributor) {
         return Err(io::Error::new(
@@ -402,6 +493,57 @@ pub fn export_contribution_shard(
     }
 
     let src = RomanArchive::open_existing(archive_dir)?;
+    let src_canon = fs::canonicalize(archive_dir)?;
+    let out_canon = canonicalize_maybe_missing(out_dir)?;
+    if out_canon == src_canon
+        || out_canon.starts_with(&src_canon)
+        || src_canon.starts_with(&out_canon)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Output directory '{}' overlaps source archive '{}'; refusing destructive export",
+                out_dir.display(),
+                archive_dir.display()
+            ),
+        ));
+    }
+
+    if out_dir.exists() {
+        let md = fs::symlink_metadata(out_dir)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Output path '{}' exists and is not a regular directory",
+                    out_dir.display()
+                ),
+            ));
+        }
+        let is_non_empty = fs::read_dir(out_dir)?.next().is_some();
+        if is_non_empty && !force {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Output directory '{}' is not empty; pass --force to overwrite an existing shard",
+                    out_dir.display()
+                ),
+            ));
+        }
+        if is_non_empty
+            && !out_dir.join("contribution.json").exists()
+            && !out_dir.join("manifest.json").exists()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to overwrite populated non-shard directory '{}' even with --force",
+                    out_dir.display()
+                ),
+            ));
+        }
+    }
+
     let val = src.validate()?;
     if !val.valid {
         return Err(io::Error::new(
@@ -433,30 +575,52 @@ pub fn export_contribution_shard(
         }
     }
 
-    if out_dir.exists() {
-        fs::remove_dir_all(out_dir)?;
-    }
-    fs::create_dir_all(out_dir.join("epochs"))?;
-    fs::create_dir_all(out_dir.join("analysis"))?;
+    let out_parent = out_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let stage_dir = out_parent.join(format!(
+        ".export_stage_{}_{}_{}",
+        sector_id,
+        std::process::id(),
+        nanos
+    ));
+    let _ = fs::remove_dir_all(&stage_dir);
+    let mut stage_guard = StageDirGuard::new(stage_dir.clone());
+    fs::create_dir_all(stage_dir.join("epochs"))?;
+    fs::create_dir_all(stage_dir.join("analysis"))?;
 
     // Copy canonical manifest + catalog + compressed epoch shards (NEVER raw/ or local paths!).
     fs::copy(
         archive_dir.join("manifest.json"),
-        out_dir.join("manifest.json"),
+        stage_dir.join("manifest.json"),
     )?;
     for cat_name in ["catalog.rcc1", "catalog.json"] {
         let p = archive_dir.join(cat_name);
         if p.exists() {
-            fs::copy(&p, out_dir.join(cat_name))?;
+            fs::copy(&p, stage_dir.join(cat_name))?;
         }
     }
     for ep in &manifest.epochs {
-        let src_ep = archive_dir.join(&ep.epoch_file);
-        let dst_ep = out_dir.join(&ep.epoch_file);
+        let src_ep = src.resolve_safe_rel(&ep.epoch_file)?;
+        let dst_ep = stage_dir.join(&ep.epoch_file);
         if let Some(parent) = dst_ep.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::copy(&src_ep, &dst_ep)?;
+        if let Some(ref sf) = ep.stamp_file {
+            let src_st = src.resolve_safe_rel(sf)?;
+            let dst_st = stage_dir.join(sf);
+            if let Some(parent) = dst_st.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_st, &dst_st)?;
+        }
     }
 
     // Copy sanitized proof_packets.json and candidate_registry.json (stripping local absolute `archiveDir`!)
@@ -465,7 +629,7 @@ pub fn export_contribution_shard(
     if pp_src.exists() {
         let bytes = fs::read(&pp_src)?;
         packets = serde_json::from_slice(&bytes).unwrap_or_default();
-        fs::write(out_dir.join("analysis").join("proof_packets.json"), bytes)?;
+        fs::write(stage_dir.join("analysis").join("proof_packets.json"), bytes)?;
     }
     let mut reg_opt: Option<CandidateRegistry> = None;
     let reg_src = archive_dir.join("analysis").join("candidate_registry.json");
@@ -474,20 +638,37 @@ pub fn export_contribution_shard(
             // Strip absolute local filesystem path for privacy!
             reg.archive_dir = format!("contributions/{sector_id}/{contributor}");
             fs::write(
-                out_dir.join("analysis").join("candidate_registry.json"),
+                stage_dir.join("analysis").join("candidate_registry.json"),
                 serde_json::to_vec_pretty(&reg).map_err(io::Error::other)?,
             )?;
             reg_opt = Some(reg);
         }
     }
 
-    let claims_planet = packets_claim_planet(&packets, reg_opt.as_ref());
-    let (mut total_bytes, size_errs) = check_shard_size_limits(out_dir)?;
-    if !size_errs.is_empty() {
-        let _ = fs::remove_dir_all(out_dir);
+    // Validate the staged shard BEFORE moving into `out_dir` so exported shards are guaranteed self-consistent!
+    let staged_arc = RomanArchive::open_existing(&stage_dir)?;
+    let staged_val = staged_arc.validate()?;
+    if !staged_val.valid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            size_errs.join("; "),
+            format!(
+                "Exported shard failed post-copy validation: {:?}",
+                staged_val.errors
+            ),
+        ));
+    }
+
+    let claims_planet = packets_claim_planet(&packets, reg_opt.as_ref());
+    let (mut total_bytes, size_errs) = check_shard_size_limits(&stage_dir)?;
+    if !size_errs.is_empty() {
+        let hint = if manifest.stamps_archived {
+            " (hint: ingest without --stamps to keep community shards under the 25 MiB GitHub limit)"
+        } else {
+            ""
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}{hint}", size_errs.join("; ")),
         ));
     }
 
@@ -516,9 +697,16 @@ pub fn export_contribution_shard(
     total_bytes += meta_bytes.len() as u64;
     meta.total_bytes = total_bytes;
     fs::write(
-        out_dir.join("contribution.json"),
+        stage_dir.join("contribution.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+
+    // Commit staged shard into `out_dir` atomically after all checks succeeded.
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)?;
+    }
+    fs::rename(&stage_dir, out_dir)?;
+    stage_guard.disarm();
 
     Ok(meta)
 }
@@ -603,24 +791,29 @@ pub fn verify_contribution_shard(
             aperture: ApertureChoice::R25,
             ..Default::default()
         };
-        if let Ok((_sum, packets)) = reanalyze_archive(&archive, &re_cfg) {
-            let reg: Option<CandidateRegistry> =
-                fs::read(shard_dir.join("analysis").join("candidate_registry.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok());
-            if packets_claim_planet(&packets, reg.as_ref()) {
-                full_replay_required = true;
+        match reanalyze_archive(&archive, &re_cfg) {
+            Ok((_sum, packets)) => {
+                let reg: Option<CandidateRegistry> =
+                    fs::read(shard_dir.join("analysis").join("candidate_registry.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok());
+                if packets_claim_planet(&packets, reg.as_ref()) {
+                    full_replay_required = true;
+                }
+                verified_planet_candidates = packets
+                    .iter()
+                    .filter(|p| {
+                        p.vetting_status == "PASS"
+                            && (p.classification == "transit_candidate"
+                                || p.classification == "microlensing_planet_candidate")
+                    })
+                    .count();
+                if let Some(r) = reg {
+                    verified_known_variables = r.known_variables;
+                }
             }
-            verified_planet_candidates = packets
-                .iter()
-                .filter(|p| {
-                    p.vetting_status == "PASS"
-                        && (p.classification == "transit_candidate"
-                            || p.classification == "microlensing_planet_candidate")
-                })
-                .count();
-            if let Some(r) = reg {
-                verified_known_variables = r.known_variables;
+            Err(e) => {
+                errors.push(format!("Offline reanalysis failed: {e}"));
             }
         }
     }
@@ -634,6 +827,7 @@ pub fn verify_contribution_shard(
         replay_sample
     };
     let (epochs_replayed, replay_passed, all_exact) = if target_replay > 0
+        && errors.is_empty()
         && structural_valid
         && origin_allowlist_ok
         && profile_match_ok
@@ -805,9 +999,14 @@ pub fn write_verification_receipt_from_report(
     Ok(receipt)
 }
 
-/// Verifies a full community PR contribution batch: enforces minimum sector count (or minimum
-/// fraction of open survey sectors), minimum exposures per sector, rejects contributor-forged
-/// `verification.json` receipts, and runs zero-trust STScI S3 replay on every shard.
+/// Verifies a full community PR contribution batch in two phases:
+/// - **Phase 1 (Zero-network fail-fast preflight):** enforces untrusted receipt rejection,
+///   duplicate sector checks, minimum distinct sectors / open-sector fraction, minimum aligned
+///   exposures per sector, size bounds, STScI origin allowlist, cryptographic validation, and
+///   offline reanalysis. If ANY policy or structural check fails, returns immediately with zero
+///   STScI S3 network downloads.
+/// - **Phase 2 (Deterministic STScI S3 replay):** runs live S3 replay (100% full-epoch on planet
+///   claims) only after the batch passes all cheap policy checks.
 pub fn verify_contribution_batch(
     shard_dirs: &[PathBuf],
     replay_sample: usize,
@@ -819,6 +1018,7 @@ pub fn verify_contribution_batch(
     let mut seen_sectors = BTreeSet::<String>::new();
     let mut total_bytes = 0u64;
 
+    // Phase 1: cheap zero-network preflight & batch policy checks (0 S3 downloads!)
     for dir in shard_dirs {
         if policy.forbid_untrusted_receipts && dir.join("verification.json").exists() {
             batch_errors.push(format!(
@@ -827,7 +1027,7 @@ pub fn verify_contribution_batch(
             ));
         }
 
-        let mut rep = verify_contribution_shard(dir, replay_sample)?;
+        let mut rep = verify_contribution_shard(dir, 0)?;
         total_bytes += rep.total_bytes;
 
         if !seen_sectors.insert(rep.sector_id.clone()) {
@@ -856,7 +1056,6 @@ pub fn verify_contribution_batch(
                 }
             }
         }
-        let _ = cleanup_archive_scratch(dir);
         shard_reports.push(rep);
     }
 
@@ -869,6 +1068,76 @@ pub fn verify_contribution_batch(
             policy.min_open_fraction * 100.0,
             policy.open_sectors
         ));
+    }
+
+    let preflight_ok = batch_errors.is_empty()
+        && !shard_reports.is_empty()
+        && shard_reports.iter().all(|r| r.passed);
+
+    // Phase 2: run STScI S3 replay ONLY when all batch policy & structural checks pass!
+    if preflight_ok && (replay_sample > 0 || shard_reports.iter().any(|r| r.full_replay_required)) {
+        for (idx, dir) in shard_dirs.iter().enumerate() {
+            let target_replay = if shard_reports[idx].full_replay_required {
+                RomanArchive::open_existing(dir)
+                    .and_then(|a| a.load_manifest())
+                    .map(|m| m.epochs.len())
+                    .unwrap_or(replay_sample.max(1))
+            } else {
+                replay_sample
+            };
+            if target_replay == 0 {
+                continue;
+            }
+            let arc = RomanArchive::open_existing(dir)?;
+            match verify_archive_with_replay(&arc, target_replay) {
+                Ok(rep) => {
+                    let exact_all = !rep.replays.is_empty()
+                        && rep.replays.iter().all(|r| r.exact_payload_match);
+                    let full_req = shard_reports[idx].full_replay_required;
+                    let ok_replay = rep.replay_passed && (!full_req || exact_all);
+                    shard_reports[idx].epochs_replayed = rep.epochs_replayed;
+                    shard_reports[idx].replay_passed = ok_replay;
+                    if !rep.replay_passed {
+                        shard_reports[idx].errors.push(format!(
+                            "STScI S3 deterministic replay failed ({} epochs replayed)",
+                            rep.epochs_replayed
+                        ));
+                    } else if full_req && !exact_all {
+                        shard_reports[idx].errors.push(
+                            "Planet-claim full-epoch replay requires bit-exact payload parity on every epoch"
+                                .to_string(),
+                        );
+                    }
+                    shard_reports[idx].passed = shard_reports[idx].errors.is_empty() && ok_replay;
+                    let manifest_epochs = arc.load_manifest().map(|m| m.epochs.len()).unwrap_or(0);
+                    shard_reports[idx].trust_tier = if shard_reports[idx].passed
+                        && full_req
+                        && exact_all
+                        && rep.epochs_replayed == manifest_epochs
+                    {
+                        "full_replay_verified"
+                    } else if shard_reports[idx].passed && rep.epochs_replayed > 0 {
+                        "ci_replay_verified"
+                    } else {
+                        "rejected"
+                    }
+                    .to_string();
+                }
+                Err(e) => {
+                    shard_reports[idx].replay_passed = false;
+                    shard_reports[idx].passed = false;
+                    shard_reports[idx].trust_tier = "rejected".to_string();
+                    shard_reports[idx]
+                        .errors
+                        .push(format!("STScI S3 replay error: {e}"));
+                }
+            }
+            let _ = cleanup_archive_scratch(dir);
+        }
+    } else {
+        for dir in shard_dirs {
+            let _ = cleanup_archive_scratch(dir);
+        }
     }
 
     let all_shards_ok = !shard_reports.is_empty() && shard_reports.iter().all(|r| r.passed);
@@ -886,7 +1155,7 @@ pub fn verify_contribution_batch(
     })
 }
 
-/// Re-runs offline planet/variability detection (`reanalyze_archive`) across every verified
+/// Re-runs offline planet/variability detection (`reanalyze_archive`) ONCE across every verified
 /// `RCE3` archive with ZERO NASA downloads, sweeps scratch temp files, and rebuilds
 /// `inventory/community_inventory.json` stamped with the latest `DETECTION_ALGORITHM_VERSION`.
 pub fn reanalyze_inventory_shards(
@@ -895,69 +1164,8 @@ pub fn reanalyze_inventory_shards(
 ) -> io::Result<ReanalyzeInventoryReport> {
     let t0 = std::time::Instant::now();
     let canonical_profile = ExtractionProfile::default();
-    let canonical_digest = canonical_profile.digest();
-    let mut shards_reanalyzed = 0usize;
-    let mut scratch_bytes_freed = 0u64;
-
-    let mut archive_dirs: Vec<PathBuf> = Vec::new();
-    for root in scan_dirs {
-        if !root.exists() {
-            continue;
-        }
-        let mut stack = vec![root.clone()];
-        while let Some(d) = stack.pop() {
-            if d.join("manifest.json").exists() {
-                archive_dirs.push(d);
-                continue;
-            }
-            if let Ok(rd) = fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    }
-                }
-            }
-        }
-    }
-    archive_dirs.sort();
-
-    let re_cfg = ReanalyzeConfig {
-        aperture: ApertureChoice::R25,
-        ..Default::default()
-    };
-    for arc_dir in &archive_dirs {
-        scratch_bytes_freed += cleanup_archive_scratch(arc_dir).unwrap_or(0);
-        let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
-            continue;
-        };
-        let Ok(manifest) = arc.load_manifest() else {
-            continue;
-        };
-        if manifest.profile_digest != canonical_digest {
-            continue;
-        }
-        let has_valid_receipt = fs::read(arc_dir.join("verification.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
-            .is_some_and(|r| {
-                r.replay_passed
-                    && r.epochs_replayed > 0
-                    && r.profile_digest == canonical_digest
-                    && !r.catalog_digest.is_empty()
-                    && r.catalog_digest == manifest.catalog_digest
-                    && !r.snapshot_digest.is_empty()
-                    && r.snapshot_digest == manifest.snapshot_digest
-            });
-        if !has_valid_receipt {
-            continue;
-        }
-        if reanalyze_archive(&arc, &re_cfg).is_ok() {
-            shards_reanalyzed += 1;
-        }
-    }
-
-    let inventory = build_community_inventory(scan_dirs, out_path)?;
+    let (inventory, shards_reanalyzed, scratch_bytes_freed) =
+        build_community_inventory_inner(scan_dirs, out_path, true)?;
     Ok(ReanalyzeInventoryReport {
         detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
         profile_version: canonical_profile.algorithm_version,
@@ -989,12 +1197,24 @@ pub fn build_community_inventory(
     scan_dirs: &[PathBuf],
     out_path: &Path,
 ) -> io::Result<CommunityInventory> {
+    let (inv, _, _) = build_community_inventory_inner(scan_dirs, out_path, false)?;
+    Ok(inv)
+}
+
+fn build_community_inventory_inner(
+    scan_dirs: &[PathBuf],
+    out_path: &Path,
+    sweep_scratch: bool,
+) -> io::Result<(CommunityInventory, usize, u64)> {
     let canonical_profile = ExtractionProfile::default();
     let canonical_digest = canonical_profile.digest();
 
     let mut sectors_by_key: BTreeMap<String, InventorySector> = BTreeMap::new();
     let mut discoveries_by_id: BTreeMap<String, InventoryDiscovery> = BTreeMap::new();
     let mut all_contributors: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_shards: Vec<SkippedShard> = Vec::new();
+    let mut shards_reanalyzed = 0usize;
+    let mut scratch_bytes_freed = 0u64;
 
     // Recursively discover directories containing `manifest.json`
     let mut archive_dirs: Vec<PathBuf> = Vec::new();
@@ -1021,19 +1241,59 @@ pub fn build_community_inventory(
     archive_dirs.sort();
 
     for arc_dir in archive_dirs {
-        let Ok(arc) = RomanArchive::open_existing(&arc_dir) else {
-            continue;
+        let rel_display = arc_dir
+            .strip_prefix(std::env::current_dir().unwrap_or_default())
+            .unwrap_or(&arc_dir)
+            .display()
+            .to_string();
+        if sweep_scratch {
+            scratch_bytes_freed += cleanup_archive_scratch(&arc_dir).unwrap_or(0);
+        }
+        let arc = match RomanArchive::open_existing(&arc_dir) {
+            Ok(a) => a,
+            Err(e) => {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!("Failed to open archive: {e}"),
+                });
+                continue;
+            }
         };
-        let Ok(val) = arc.validate() else {
-            continue;
+        let val = match arc.validate() {
+            Ok(v) => v,
+            Err(e) => {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!("Validation error: {e}"),
+                });
+                continue;
+            }
         };
         if !val.valid {
+            skipped_shards.push(SkippedShard {
+                path: rel_display,
+                reason: format!("Invalid archive: {}", val.errors.join("; ")),
+            });
             continue;
         }
-        let Ok(manifest) = arc.load_manifest() else {
-            continue;
+        let manifest = match arc.load_manifest() {
+            Ok(m) => m,
+            Err(e) => {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!("Manifest error: {e}"),
+                });
+                continue;
+            }
         };
         if manifest.profile_digest != canonical_digest {
+            skipped_shards.push(SkippedShard {
+                path: rel_display,
+                reason: format!(
+                    "Non-canonical profile_digest {} (expected {})",
+                    manifest.profile_digest, canonical_digest
+                ),
+            });
             continue;
         }
         // ZERO-TRUST INVENTORY GATE: Only include archives carrying a valid snapshot-bound
@@ -1052,7 +1312,31 @@ pub fn build_community_inventory(
                     && r.snapshot_digest == manifest.snapshot_digest
             })
         else {
+            skipped_shards.push(SkippedShard {
+                path: rel_display,
+                reason: "Missing or stale snapshot-bound verification.json receipt".to_string(),
+            });
             continue;
+        };
+
+        // Independently regenerate Proof Packets ONCE via offline `reanalyze_archive` instead of
+        // blindly trusting contributor-submitted `proof_packets.json`!
+        let re_cfg = ReanalyzeConfig {
+            aperture: ApertureChoice::R25,
+            ..Default::default()
+        };
+        let packets = match reanalyze_archive(&arc, &re_cfg) {
+            Ok((_sum, pkts)) => {
+                shards_reanalyzed += 1;
+                pkts
+            }
+            Err(e) => {
+                skipped_shards.push(SkippedShard {
+                    path: rel_display,
+                    reason: format!("Offline reanalysis failed: {e}"),
+                });
+                continue;
+            }
         };
 
         let contrib_meta: Option<ContributionMetadata> =
@@ -1088,12 +1372,6 @@ pub fn build_community_inventory(
             .unwrap_or_else(|| receipt.contributor.clone());
         all_contributors.insert(contributor.clone());
 
-        let rel_path = arc_dir
-            .strip_prefix(std::env::current_dir().unwrap_or_default())
-            .unwrap_or(&arc_dir)
-            .display()
-            .to_string();
-
         let entry = sectors_by_key
             .entry(sector_id.clone())
             .or_insert_with(|| InventorySector {
@@ -1115,7 +1393,7 @@ pub fn build_community_inventory(
                 detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
                 trust_tier: receipt.trust_tier.clone(),
                 contributors: Vec::new(),
-                shard_path: rel_path.clone(),
+                shard_path: rel_display.clone(),
             });
         let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
         if !entry.contributors.contains(&contributor) {
@@ -1130,15 +1408,6 @@ pub fn build_community_inventory(
             entry.snapshot_digest = manifest.snapshot_digest.clone();
         }
 
-        // Independently regenerate Proof Packets via offline `reanalyze_archive` instead of
-        // blindly trusting contributor-submitted `proof_packets.json`!
-        let re_cfg = ReanalyzeConfig {
-            aperture: ApertureChoice::R25,
-            ..Default::default()
-        };
-        let Ok((_sum, packets)) = reanalyze_archive(&arc, &re_cfg) else {
-            continue;
-        };
         let reg: Option<CandidateRegistry> =
             fs::read(arc_dir.join("analysis").join("candidate_registry.json"))
                 .ok()
@@ -1238,6 +1507,7 @@ pub fn build_community_inventory(
         contributors: all_contributors.into_iter().collect(),
         sectors,
         discoveries,
+        skipped_shards,
     };
 
     if let Some(parent) = out_path.parent() {
@@ -1249,7 +1519,7 @@ pub fn build_community_inventory(
         out_path,
         serde_json::to_vec_pretty(&inv).map_err(io::Error::other)?,
     )?;
-    Ok(inv)
+    Ok((inv, shards_reanalyzed, scratch_bytes_freed))
 }
 
 /// Synchronizes the local cached `community_inventory.json` against GitHub using HTTP `ETag`

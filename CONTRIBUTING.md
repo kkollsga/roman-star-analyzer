@@ -1,34 +1,71 @@
 # Contributing to Roman Star Analyzer
 
-Contributions are welcome — from new exoplanet/microlensing detrending algorithms to multi-band color vetting, SIMD optimizations, and interactive proof viewers.
+Contributions are welcome in **two ways**:
+1. **Citizen-Science Data Contributions:** Scan open NASA Roman Space Telescope sectors and submit verified `RCE3` shards via Pull Request.
+2. **Code & Science Contributions:** Improve exoplanet transit/microlensing detrending, multi-band vetting, SIMD optimizations, and the WebGL2 Milky Way Explorer.
 
 ## Prerequisites
 
 - **Rust** (stable toolchain, edition 2021+)
-- **libturbojpeg** (for DeepZoom JPEG mosaic decoding):
-  - **macOS:** `brew install jpeg-turbo`
-  - **Ubuntu / Debian:** `sudo apt-get install libturbojpeg0-dev`
+- **Node.js 18+** (for the WebGL2 Explorer and `node --test` suite — zero `npm install` needed)
+- **`curl`** (used for STScI S3 streaming, VizieR/Gaia cross-matching, and ETag inventory sync)
+- **`libturbojpeg`** (for DeepZoom JPEG mosaic decoding):
+  - **macOS:** `brew install jpeg-turbo node`
+  - **Ubuntu / Debian:** `sudo apt-get install -y libturbojpeg0-dev nodejs curl`
   - **Custom location:** set `TURBOJPEG_LIB_DIR=/path/to/lib`
 
-## Development Workflow
+---
+
+## Path A: Contributing Verified Roman Sectors (Data PR)
+
+Data PRs must ONLY add sanitized shard folders under `contributions/<sector_id>/<handle>/`. Never edit `inventory/community_inventory.json` or include `verification.json` — trusted post-merge CI mints receipts and updates the inventory automatically after zero-trust STScI S3 replay passes.
+
+```bash
+# 1. Sync inventory and list open sectors
+./target/release/roman-star-analyzer sync-inventory
+./target/release/roman-star-analyzer sectors --open --table
+
+# 2. Plan & run a batch (min 5 distinct sectors or >=10% of open sectors, >=6 epochs/sector)
+./target/release/roman-star-analyzer batch plan --count 5 --epochs 7 --out out/batch_plan.json
+./target/release/roman-star-analyzer batch run --plan out/batch_plan.json --resume
+
+# 3. Export sanitized shards & run local offline batch policy verification
+./target/release/roman-star-analyzer batch export \
+  --plan out/batch_plan.json \
+  --contributor your_handle
+
+# 4. Commit and open ONE batched Pull Request
+git checkout -b share/your_handle-batch
+git add contributions/
+git commit -m "Contribute verified Roman sectors (your_handle)"
+```
+
+---
+
+## Path B: Code & Algorithm Contributions
 
 ```bash
 # Format check
 cargo fmt --all -- --check
 
 # Lint (CI denies all Clippy warnings)
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
-# Run all unit & integration tests (offline, zero network required)
-cargo test
+# Run all Rust unit & integration tests (offline, zero network required)
+cargo test --locked
+
+# Syntax-check and test the Web Explorer (built-in Node test runner)
+node --check web/server.mjs web/public/app.js web/public/theater.js
+node --test web/server.test.mjs
 
 # Build optimized native binary
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --locked --release
 ```
 
 ## Design Guidelines
 
-1. **Preserve offline re-analyzability:** New raw observables extracted from L2 `.asdf` frames should be stored cleanly in `src/archive.rs` (`RCE1` / `manifest.json`) so detection changes never require re-downloading gigabytes from STScI S3.
-2. **Maintain parity on DeepZoom kernels:** Any optimization to `src/detect/` must preserve exact star counts, color counts, and checksums verified by `tests/parity.rs`.
-3. **Keep tests self-contained:** Unit and integration tests must run offline on synthetic frames/archives without requiring network access or large external `.asdf` files.
-4. **Scientific honesty:** Distinguish direct observables (e.g., transit depth $R_p/R_\star$, microlensing mass ratio $q$) from model-dependent estimates (e.g., assumed host star mass/radius).
+1. **Preserve offline re-analyzability:** Store calibrated raw observables cleanly in `src/archive.rs` (`RCE3` / `manifest.json`) so detection improvements (`DETECTION_ALGORITHM_VERSION`) can be replayed offline across the entire community fleet with `reanalyze-inventory` (0 NASA bytes re-downloaded).
+2. **Respect canonical profile versioning:** Any change to per-epoch extraction physics or `CANONICAL_MAX_STARS` must bump `ExtractionProfile::algorithm_version` so incompatible shards are never silently mixed.
+3. **Maintain parity on DeepZoom kernels:** Any optimization to `src/detect/` must preserve exact star counts, color counts, and checksums verified by `tests/parity.rs`.
+4. **Keep tests self-contained:** Unit and integration tests (both Rust and Node.js) must run offline on synthetic or bundled data without requiring live network access or external `.asdf` downloads.
+5. **Scientific honesty:** Never fabricate fallback counts or swallow reanalysis failures. Distinguish direct observables (e.g., transit depth $R_p/R_\star$, microlensing mass ratio $q$) from model-dependent estimates, and never promote unvetted signals, eclipsing binaries, or known Gaia/VSX variables to planet candidates.

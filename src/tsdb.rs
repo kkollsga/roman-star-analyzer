@@ -1,9 +1,9 @@
 use crate::archive::{
-    f16_bits_to_f32, f32_to_f16_bits, ApertureChoice, ArchiveEpochEntry, ArchiveStar, RawStarEpoch,
-    RomanArchive,
+    f16_bits_to_f32, f32_to_f16_bits, ApertureChoice, ArchiveEpochEntry, ArchiveManifest,
+    ArchiveStar, RawStarEpoch, RomanArchive,
 };
 use lz4_flex::{compress_prepend_size, decompress_size_prepended};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -88,7 +88,54 @@ pub struct StarEpochPoint {
     pub dq_clean_r35: bool,
 }
 
-/// Summary returned when compacting epoch-major `RCE2` shards into star-major `RCTS1`.
+/// Snapshot-bound sidecar metadata stored alongside `timeseries.rcts1` so lookups automatically
+/// detect stale `RCTS1` files after incremental epoch ingestion or catalog regeneration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RctsSidecarMeta {
+    pub catalog_digest: String,
+    pub snapshot_digest: String,
+    pub star_count: usize,
+    pub epoch_count: usize,
+    pub payload_sha256: String,
+}
+
+/// Returns true ONLY if `timeseries.rcts1` and its snapshot-bound sidecar match the archive's
+/// current `manifest.json` catalog digest, snapshot digest, star count, and accepted epoch count.
+pub fn rcts1_matches_manifest(archive: &RomanArchive, manifest: &ArchiveManifest) -> bool {
+    let rcts_path = archive.root().join("timeseries.rcts1");
+    let meta_path = archive.root().join("timeseries.rcts1.meta.json");
+    if !rcts_path.exists() || !meta_path.exists() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<RctsSidecarMeta>(&bytes) else {
+        return false;
+    };
+    let accepted_count = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .count();
+    let cat_ok = !meta.catalog_digest.is_empty() && meta.catalog_digest == manifest.catalog_digest;
+    let snap_ok =
+        !meta.snapshot_digest.is_empty() && meta.snapshot_digest == manifest.snapshot_digest;
+    cat_ok
+        && snap_ok
+        && meta.epoch_count == accepted_count
+        && meta.star_count == manifest.master_stars_count
+}
+
+/// Removes any packed `timeseries.rcts1` and its sidecar metadata (called on incremental ingest
+/// so lookups never read stale pre-append time series).
+pub fn invalidate_rcts1(archive: &RomanArchive) {
+    let _ = fs::remove_file(archive.root().join("timeseries.rcts1"));
+    let _ = fs::remove_file(archive.root().join("timeseries.rcts1.meta.json"));
+}
+
+/// Summary returned when compacting epoch-major `RCE3` shards into star-major `RCTS1`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TsdbPackReport {
@@ -155,6 +202,23 @@ pub fn pack_archive_to_rcts1(archive: &RomanArchive) -> io::Result<TsdbPackRepor
     let tmp = out_path.with_extension(format!("tmp.{pid}"));
     fs::write(&tmp, &bytes)?;
     fs::rename(&tmp, &out_path)?;
+
+    let sidecar = RctsSidecarMeta {
+        catalog_digest: manifest.catalog_digest.clone(),
+        snapshot_digest: manifest.snapshot_digest.clone(),
+        star_count: catalog.len(),
+        epoch_count: accepted.len(),
+        payload_sha256: payload_sha256.clone(),
+    };
+    let meta_path = archive.root().join("timeseries.rcts1.meta.json");
+    let meta_tmp = archive
+        .root()
+        .join(format!("timeseries.rcts1.meta.tmp.{pid}"));
+    fs::write(
+        &meta_tmp,
+        serde_json::to_vec_pretty(&sidecar).map_err(io::Error::other)?,
+    )?;
+    fs::rename(&meta_tmp, &meta_path)?;
 
     let rcts1_bytes = bytes.len() as u64;
     let total_pts = (catalog.len() * accepted.len()).max(1);

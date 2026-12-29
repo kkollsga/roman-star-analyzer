@@ -156,20 +156,41 @@ pub struct ObjectDossier {
     pub sky_cutouts: Vec<SkyCutout>,
 }
 
-/// Discovers all valid `RomanArchive` directories under `paths` (supports either a direct
-/// archive directory containing `manifest.json` or a parent folder containing multiple sector archives).
+/// Recursively discovers all valid `RomanArchive` directories under `paths` (supports direct
+/// archive directories, flat parent folders, and nested `contributions/<sector>/<handle>/` trees).
 pub fn discover_archives(paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    for p in paths {
-        if p.join("manifest.json").exists() {
-            found.push(p.clone());
-        } else if p.is_dir() {
-            let mut sub: Vec<PathBuf> = fs::read_dir(p)?
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|d| d.is_dir() && d.join("manifest.json").exists())
-                .collect();
-            sub.sort();
-            found.extend(sub);
+    for root in paths {
+        if !root.exists() {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if dir.join("manifest.json").exists() {
+                found.push(dir);
+                continue;
+            }
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name.starts_with('.')
+                        || name.starts_with("_stream_tmp_")
+                        || name.starts_with("tmp_")
+                        || name == "raw"
+                        || name == "target"
+                    {
+                        continue;
+                    }
+                    stack.push(p);
+                }
+            }
         }
     }
     found.sort();
@@ -331,7 +352,9 @@ pub fn lookup_object(
                 .first()
                 .is_some_and(|e| arc.root().join(&e.epoch_file).exists());
     let rcts_path = arc.root().join("timeseries.rcts1");
-    if rcts_path.exists() && !prefer_epochs_for_psf_dia {
+    let use_rcts =
+        !prefer_epochs_for_psf_dia && crate::tsdb::rcts1_matches_manifest(&arc, &manifest);
+    if use_rcts {
         let mut rdr = crate::tsdb::RctsReader::open(&rcts_path)?;
         let ts = rdr.load_star(star_idx)?;
         med_r25 = ts.base_flux_r25.max(1e-6);
@@ -685,17 +708,23 @@ pub fn lookup_object(
     };
     let mut sky_cutouts = Vec::new();
     let raw_cache = arc.root().join("raw");
+    let is_remote_uri = |s: &str| s.starts_with("http://") || s.starts_with("https://");
     if let Some(ref rgb_srcs) = cfg.roman_rgb_sources {
-        match crate::cutout::build_native_roman_rgb_cutouts(
-            &rgb_srcs[0],
-            &rgb_srcs[1],
-            &rgb_srcs[2],
-            &raw_cache,
-            ra_deg,
-            dec_deg,
-        ) {
-            Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
-            Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
+        let any_remote = rgb_srcs.iter().any(|s| is_remote_uri(s));
+        if any_remote && !cfg.allow_online_resolve {
+            eprintln!("Offline mode: skipping remote --roman-rgb fetch");
+        } else {
+            match crate::cutout::build_native_roman_rgb_cutouts(
+                &rgb_srcs[0],
+                &rgb_srcs[1],
+                &rgb_srcs[2],
+                &raw_cache,
+                ra_deg,
+                dec_deg,
+            ) {
+                Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
+                Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
+            }
         }
     } else if let Some(rci_path) =
         find_rci1_for_archive(&arc, &manifest.master_obs_id, cfg.image_db_dir.as_deref())
@@ -713,14 +742,22 @@ pub fn lookup_object(
         }
     } else if cfg.roman_native_cutout {
         if let Some(ref_ep) = accepted_epochs.first() {
-            match crate::cutout::build_native_roman_mono_cutouts(
-                &ref_ep.source_uri,
-                &raw_cache,
-                ra_deg,
-                dec_deg,
-            ) {
-                Ok(mut rom_mono) => sky_cutouts.append(&mut rom_mono),
-                Err(e) => eprintln!("Warning: native Roman L2 cutout failed: {e}"),
+            let local_cached = raw_cache.join(format!("{}.asdf", ref_ep.obs_id));
+            if is_remote_uri(&ref_ep.source_uri)
+                && !local_cached.exists()
+                && !cfg.allow_online_resolve
+            {
+                eprintln!("Offline mode: skipping remote --roman-cutout download");
+            } else {
+                match crate::cutout::build_native_roman_mono_cutouts(
+                    &ref_ep.source_uri,
+                    &raw_cache,
+                    ra_deg,
+                    dec_deg,
+                ) {
+                    Ok(mut rom_mono) => sky_cutouts.append(&mut rom_mono),
+                    Err(e) => eprintln!("Warning: native Roman L2 cutout failed: {e}"),
+                }
             }
         }
     }

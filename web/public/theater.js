@@ -295,9 +295,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     jump.className = 'jump-box';
     jump.innerHTML = `
       <strong>Scan our real multi-epoch Roman archives</strong>
-      <p>Multi-epoch Roman Space Telescope F146 exposures &amp; RCI1 image databases are ready on disk for two sky regions:</p>
-      <button type="button" class="btn btn-primary full-width" id="honest-bulge-btn">Scan Heart of the Milky Way (16 epochs · 20,000 stars) →</button>
-      <button type="button" class="btn btn-subtle full-width" id="honest-lmc-btn">Scan Large Magellanic Cloud (20 epochs · 10,000 stars) →</button>
+      <p>Multi-epoch Roman Space Telescope F146 archives on disk are ready to inspect for two surveyed sky regions:</p>
+      <button type="button" class="btn btn-primary full-width" id="honest-bulge-btn">Scan Heart of the Milky Way (Roman F146) →</button>
+      <button type="button" class="btn btn-subtle full-width" id="honest-lmc-btn">Scan Large Magellanic Cloud (Roman F146) →</button>
     `;
     panelBodyEl.appendChild(jump);
 
@@ -364,32 +364,47 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.statsKnownRedetected = 0;
     t.statsConfirmedWins = 0;
     t.statsQuiet = 0;
-    t.statsTotalArchive = Number(t.streamData?.totalStarsChecked || 20000);
+    t.statsTotalArchive = Number(t.streamData?.totalStarsChecked || 0);
     t.timeSteps = (t.streamData?.timeSteps || []).slice(0, 20);
     t.previouslyDiscovered = t.streamData?.previouslyDiscoveredPlanets || { count: 0, names: [], checked: false };
     t.dataCompleteness = t.streamData?.dataCompleteness || {
-      baselineHours: 5.4,
+      baselineHours: 0,
       targetSeasonHours: 1728,
-      baselinePct: 0.31,
-      missingDays: 71.8,
-      detectorsAnalyzed: 2,
+      baselinePct: 0,
+      missingDays: 72,
+      detectorsAnalyzed: 0,
       detectorsTotal: 18,
-      missingDetectors: 16,
+      missingDetectors: 18,
       starsTracked: t.statsTotalArchive,
       estimatedFieldStars: 3600000,
-      missingSummary: 'Missing 71.8d of 72d season cadence & 16 of 18 WFI detectors',
+      missingSummary: 'No multi-epoch Roman exposures loaded for this region yet',
     };
 
     const patchTitle = t.contextLabel || t.streamData?.regionName || 'The heart of the Milky Way';
-    const maxHours = t.timeSteps.length ? t.timeSteps[t.timeSteps.length - 1].hours : 5.4;
+    const maxHours = t.timeSteps.length ? t.timeSteps[t.timeSteps.length - 1].hours : 0;
+
+    if (t.statsTotalArchive === 0 || t.timeSteps.length === 0) {
+      t.mode = 'singleEpoch';
+      kickerEl.textContent = `${patchTitle.toUpperCase()} · ARCHIVE UNAVAILABLE`;
+      headlineEl.textContent = 'No multi-epoch Roman archive on disk';
+      subcopyEl.textContent = 'No verified Roman multi-epoch exposures were found locally for this sky region.';
+      stageBadgeEl.hidden = false;
+      stageBadgeEl.textContent = '0 exposures loaded';
+      singleBarEl.hidden = true;
+      scanLivePill.hidden = true;
+      skyScanHudEl.hidden = true;
+      panelTitleEl.textContent = patchTitle;
+      panelBodyEl.innerHTML = '<p class="sheet-intro">No multi-epoch Roman archive is available on disk for this region yet. Run <code>roman-star-analyzer batch run</code> or sync community contributions to populate it.</p>';
+      return;
+    }
 
     kickerEl.textContent = `${patchTitle.toUpperCase()} · ROMAN F146 MULTI-EPOCH ARCHIVE`;
     headlineEl.textContent = 'Scanning Roman starlight';
-    subcopyEl.textContent = `${t.statsTotalArchive.toLocaleString()} stars across ${t.timeSteps.length || 16} aligned Roman F146 exposures (${maxHours.toFixed(1)}h). Variations highlight directly in the sky; planet candidates open the full looping timeline & analytical plots.`;
+    subcopyEl.textContent = `${t.statsTotalArchive.toLocaleString()} stars across ${t.timeSteps.length} aligned Roman F146 exposures (${maxHours.toFixed(1)}h). Variations highlight directly in the sky; planet candidates open the full looping timeline & analytical plots.`;
 
     stageEl.classList.add('photo-focus');
     stageBadgeEl.hidden = false;
-    stageBadgeEl.textContent = `Roman F146 · ${t.timeSteps.length || 16} aligned exposures · RCI1 image DB`;
+    stageBadgeEl.textContent = `Roman F146 · ${t.timeSteps.length} aligned exposures`;
     modeTabsEl.hidden = true;
     romanBoxEl.hidden = true;
     algoFilmBarEl.hidden = true;
@@ -422,7 +437,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       );
       const stepHr = t.timeSteps[stepIdx - 1]?.hours ?? 0;
 
-      skyHudTextEl.textContent = `Loading Roman exposure ${String(stepIdx).padStart(2, '0')} / ${t.timeSteps.length || 16} · T + ${stepHr.toFixed(2)}h`;
+      skyHudTextEl.textContent = `Loading Roman exposure ${String(stepIdx).padStart(2, '0')} / ${t.timeSteps.length} · T + ${stepHr.toFixed(2)}h`;
       scanLiveLabel.textContent = `Loading T + ${stepHr.toFixed(2)}h`;
       updateSingleProgressBar();
 
@@ -439,12 +454,12 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function updateSingleProgressBar() {
     const dc = t.dataCompleteness || {};
-    const baseHr = Number(dc.baselineHours || 5.4);
+    const baseHr = Number(dc.baselineHours || 0);
     const targetHr = Number(dc.targetSeasonHours || 1728);
-    const basePct = Number(dc.baselinePct ?? 0.31);
-    const detHave = Number(dc.detectorsAnalyzed || 2);
+    const basePct = Number(dc.baselinePct ?? 0);
+    const detHave = Number(dc.detectorsAnalyzed || 0);
     const detTot = Number(dc.detectorsTotal || 18);
-    const starsHave = Number(dc.starsTracked || t.statsTotalArchive || 20000);
+    const starsHave = Number(dc.starsTracked || t.statsTotalArchive || 0);
     const starsEst = Number(dc.estimatedFieldStars || 3600000);
 
     // Keep the available-on-disk zone visibly proportional (clamped 16%..75% so missing data ALWAYS dominates clearly!)
@@ -465,7 +480,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         Math.max(1, Math.ceil((t.dlProgress / 100) * Math.max(1, t.timeSteps.length)))
       );
       const stepHr = t.timeSteps[stepIdx - 1]?.hours ?? 0;
-      singleBarStatusEl.textContent = `Loading Roman F146 time step ${stepIdx} / ${t.timeSteps.length || 16} (T + ${stepHr.toFixed(2)}h)`;
+      singleBarStatusEl.textContent = `Loading Roman F146 time step ${stepIdx} / ${t.timeSteps.length} (T + ${stepHr.toFixed(2)}h)`;
     } else if (t.scanComplete) {
       pct = 100;
       singleBarStatusEl.textContent = `Available archive scanned (${starsHave.toLocaleString()} stars · ${baseHr.toFixed(1)}h) — awaiting more Roman data`;
@@ -485,7 +500,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       <div class="intuition-cell">
         <span class="intuition-label">Roman Archive</span>
         <span class="intuition-val">${t.statsTotalArchive.toLocaleString()} stars</span>
-        <span class="intuition-sub">${t.timeSteps.length || 16} F146 epochs · RCI1 image DB</span>
+        <span class="intuition-sub">${t.timeSteps.length} F146 epochs</span>
       </div>
       <div class="intuition-cell">
         <span class="intuition-label">Variations Highlighted</span>
@@ -1248,7 +1263,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     skyScanHudEl.hidden = false;
     singleBarEl.hidden = false;
     headlineEl.textContent = 'Scanning Roman starlight';
-    stageBadgeEl.textContent = `Roman F146 · ${t.timeSteps.length || 16} aligned exposures · RCI1 image DB`;
+    stageBadgeEl.textContent = `Roman F146 · ${t.timeSteps.length} aligned exposures`;
     updateSingleProgressBar();
     syncScanControls();
     renderPanel();
@@ -1270,6 +1285,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     panelBodyEl.appendChild(pill);
 
     // Previously Discovered Planets Countdown Card (real NASA Exoplanet Archive count!)
+    const nasaChecked = Boolean(t.previouslyDiscovered?.checked);
     const prevCount = Number(t.previouslyDiscovered?.count || 0);
     const remainingToRedetect = Math.max(0, prevCount - t.statsConfirmedWins);
     const countdownCard = document.createElement('div');
@@ -1277,12 +1293,12 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     countdownCard.innerHTML = `
       <div class="countdown-head">
         <span>Exoplanet Discovery Countdown</span>
-        <span>${t.previouslyDiscovered?.checked ? 'NASA Archive' : 'Offline'}</span>
+        <span>${nasaChecked ? 'NASA Archive' : 'Offline'}</span>
       </div>
       <div class="countdown-row">
         <div class="countdown-cell">
-          <span class="countdown-num">${remainingToRedetect} / ${prevCount}</span>
-          <span class="countdown-lbl">Known left to re-detect</span>
+          <span class="countdown-num">${nasaChecked ? `${remainingToRedetect} / ${prevCount}` : '—'}</span>
+          <span class="countdown-lbl">${nasaChecked ? 'Known left to re-detect' : 'NASA lookup offline'}</span>
         </div>
         <div class="countdown-cell highlight">
           <span class="countdown-num">${t.statsPlanetCandidates}</span>
@@ -1290,9 +1306,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         </div>
       </div>
       <div class="countdown-note">${
-        prevCount > 0
-          ? `${prevCount} confirmed exoplanet${prevCount === 1 ? '' : 's'} previously cataloged in this sky patch (${escapeHtml((t.previouslyDiscovered.names || []).slice(0, 2).join(', '))}).`
-          : `0 previously confirmed exoplanets inside this Roman WFI footprint — any confirmed detection here would be a new discovery.`
+        !nasaChecked
+          ? 'NASA Exoplanet Archive could not be reached (offline) — previously known exoplanet count in this footprint is unverified.'
+          : prevCount > 0
+            ? `${prevCount} confirmed exoplanet${prevCount === 1 ? '' : 's'} previously cataloged in this sky patch (${escapeHtml((t.previouslyDiscovered.names || []).slice(0, 2).join(', '))}).`
+            : '0 previously confirmed exoplanets inside this Roman WFI footprint — any confirmed detection here would be a new discovery.'
       }</div>
     `;
     panelBodyEl.appendChild(countdownCard);

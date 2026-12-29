@@ -56,3 +56,10 @@ jobs:
 
       - name: Release build check
         run: cargo build --locked --release
+
+      - name: Web Explorer syntax & unit tests (Node.js)
+        run: |
+          node --check web/server.mjs
+          node --check web/public/app.js
+          node --check web/public/theater.js
+          node --test web/server.test.mjs

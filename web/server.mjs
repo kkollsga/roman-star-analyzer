@@ -42,7 +42,6 @@ const DEFAULT_TILES_CANDIDATES = [
   getFlag('--tiles-dir'),
   process.env.ROMAN_TILES_DIR,
   path.join(REPO_ROOT, 'tiles', 'milky-way-core', '17'),
-  '/Volumes/EksternalHome/Koding/Projects/Roman-Telescope/star-bench/tiles/milky-way-core/17',
 ].filter(Boolean);
 
 const TILES_DIR = DEFAULT_TILES_CANDIDATES.find((p) => {
@@ -62,7 +61,7 @@ const RUST_BIN = RUST_BIN_CANDIDATES.find((p) => fs.existsSync(p)) || null;
 const PRESAVED_PATH = path.join(DATA_DIR, 'presaved_milkyway_scan.json');
 const FAMOUS_STARS_PATH = path.join(DATA_DIR, 'famous_stars_100.json');
 const KNOWN_EXOPLANETS_PATH = path.join(DATA_DIR, 'known_exoplanets.json');
-const DISCOVERIES_DB_PATH = path.join(DATA_DIR, 'discoveries_db.json');
+const DISCOVERIES_DB_PATH = path.join(REPO_ROOT, 'out', 'discoveries_db.json');
 const ROMAN_IMAGE_DB_DIR = path.join(REPO_ROOT, 'out', 'v3_sectors', 'roman_images');
 const STSCI_L17_BASE = 'https://stsci-opo.org/STScI-01M8S7KHFSSGZG3Y26GBBRKDS8/manifest_files/17';
 const NASA_EXO_TAP_URL = 'https://exoplanetarchive.ipac.caltech.edu/TAP/sync';
@@ -208,28 +207,137 @@ async function queryNasaExoplanetsInField(cacheKey, raCenter, decCenter, halfDeg
   }
 }
 
-// Friendly Planet Hunter region catalog backed by real Roman L2 archives
-const PLANET_REGIONS = [
-  {
-    id: 'milky-way-heart',
-    name: 'The heart of the Milky Way',
-    description: 'A crowded region rich in stars near the Galactic Bulge.',
-    skyFocus: { u: 0.505, v: 0.785 },
-    archives: [
-      path.join(REPO_ROOT, 'out', 'v3_sectors', 'gbtds_f1_wfi01'),
-      path.join(REPO_ROOT, 'out', 'v3_sectors', 'gbtds_f1_wfi02'),
-    ],
-  },
-  {
-    id: 'lmc',
-    name: 'Large Magellanic Cloud',
-    description: 'A nearby galaxy beyond our own, watched for 21 hours.',
-    skyFocus: { u: 0.76, v: 0.74 },
-    archives: [
-      path.join(REPO_ROOT, 'out', 'v3_sectors', 'lmc_1018_wfi01_21h'),
-    ],
-  },
-];
+function getArchiveSectorName(archiveDir) {
+  const contrib = safeReadJson(path.join(archiveDir, 'contribution.json'));
+  if (contrib && typeof contrib.sectorId === 'string' && contrib.sectorId.trim()) {
+    return contrib.sectorId.trim();
+  }
+  return path.basename(archiveDir || '');
+}
+
+function walkArchiveDirs(rootDir) {
+  const found = [];
+  if (!rootDir || !fs.existsSync(rootDir)) return found;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (fs.existsSync(path.join(dir, 'manifest.json'))) {
+      found.push(dir);
+      continue;
+    }
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (
+        ent.name.startsWith('.') ||
+        ent.name.startsWith('_stream_tmp_') ||
+        ent.name.startsWith('tmp_') ||
+        ent.name === 'raw' ||
+        ent.name === 'target' ||
+        ent.name === 'node_modules'
+      ) {
+        continue;
+      }
+      stack.push(path.join(dir, ent.name));
+    }
+  }
+  found.sort();
+  return found;
+}
+
+/**
+ * Dynamically discovers real Roman L2 archives from both committed `contributions/`
+ * and local `out/v3_sectors/` (plus optional `ROMAN_ARCHIVES_DIR`), deduplicating by
+ * sector ID so a fresh git clone immediately exposes every verified community sector.
+ */
+export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
+  const regionTemplates = [
+    {
+      id: 'milky-way-heart',
+      name: 'The heart of the Milky Way',
+      description: 'A crowded region rich in stars near the Galactic Bulge.',
+      skyFocus: { u: 0.505, v: 0.785 },
+      archives: [],
+      archiveMeta: [],
+    },
+    {
+      id: 'lmc',
+      name: 'Large Magellanic Cloud',
+      description: 'A nearby galaxy beyond our own, watched across multi-epoch Roman frames.',
+      skyFocus: { u: 0.76, v: 0.74 },
+      archives: [],
+      archiveMeta: [],
+    },
+  ];
+  const byRegion = new Map(regionTemplates.map((r) => [r.id, r]));
+
+  const searchRoots = [
+    path.join(repoRoot, 'contributions'),
+    path.join(repoRoot, 'out', 'v3_sectors'),
+    process.env.ROMAN_ARCHIVES_DIR || null,
+  ].filter(Boolean);
+
+  // Deduplicate by sectorId, preferring verified shards or archives with more epochs
+  const chosenBySector = new Map();
+  for (const root of searchRoots) {
+    const isContribRoot = path.resolve(root) === path.resolve(path.join(repoRoot, 'contributions'));
+    for (const dir of walkArchiveDirs(root)) {
+      const manifest = safeReadJson(path.join(dir, 'manifest.json'));
+      if (!manifest || !Array.isArray(manifest.epochs) || manifest.epochs.length === 0) continue;
+      const contrib = safeReadJson(path.join(dir, 'contribution.json'));
+      const sectorId = (contrib?.sectorId && String(contrib.sectorId).trim()) || path.basename(dir);
+      const regionId =
+        (contrib?.regionId && byRegion.has(contrib.regionId) ? contrib.regionId : null) ||
+        (sectorId.toLowerCase().startsWith('lmc') ? 'lmc' : 'milky-way-heart');
+      const verified = fs.existsSync(path.join(dir, 'verification.json'));
+      const epochsCount = manifest.epochs.length;
+      const score = epochsCount * 10 + (verified ? 5 : 0) + (isContribRoot ? 1 : 0);
+      const prev = chosenBySector.get(sectorId);
+      if (!prev || score > prev.score) {
+        chosenBySector.set(sectorId, {
+          sectorId,
+          regionId,
+          dir,
+          epochsCount,
+          starsCount: Number(manifest.masterStarsCount || manifest.catalogStarCount || 0),
+          verified,
+          isContribution: isContribRoot,
+          score,
+        });
+      }
+    }
+  }
+
+  const sortedEntries = [...chosenBySector.values()].sort((a, b) =>
+    a.sectorId.localeCompare(b.sectorId)
+  );
+  for (const entry of sortedEntries) {
+    const reg = byRegion.get(entry.regionId) || regionTemplates[0];
+    reg.archives.push(entry.dir);
+    reg.archiveMeta.push(entry);
+  }
+  return regionTemplates;
+}
+
+function getPlanetRegions() {
+  return discoverPlanetRegions(REPO_ROOT);
+}
+
+function findArchiveDirByName(archiveName, repoRoot = REPO_ROOT) {
+  const regions = discoverPlanetRegions(repoRoot);
+  for (const r of regions) {
+    const hit = r.archiveMeta.find((m) => m.sectorId === archiveName || path.basename(m.dir) === archiveName);
+    if (hit) return hit.dir;
+  }
+  const direct = path.join(repoRoot, 'out', 'v3_sectors', archiveName);
+  if (fs.existsSync(path.join(direct, 'manifest.json'))) return direct;
+  return null;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -271,7 +379,7 @@ function readJsonBody(req) {
 
 function saveDiscoveriesDb(db) {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(path.dirname(DISCOVERIES_DB_PATH), { recursive: true });
     const tmp = `${DISCOVERIES_DB_PATH}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
     fs.renameSync(tmp, DISCOVERIES_DB_PATH);
@@ -323,7 +431,7 @@ function loadOrInitDiscoveriesDb() {
   const existingById = new Map(db.discoveries.map((d) => [d.id, d]));
   const activeRegionIds = new Set();
   const currentActiveIds = new Set();
-  for (const region of PLANET_REGIONS) {
+  for (const region of getPlanetRegions()) {
     activeRegionIds.add(region.id);
     const analyzed = loadRegionCandidates(region);
     for (const c of analyzed.candidates) {
@@ -336,9 +444,9 @@ function loadOrInitDiscoveriesDb() {
       const prev = existingById.get(ledgerId);
       // Preserve original discovery timestamp when updating an existing entry!
       let discoveredAt = prev?.discoveredAt || new Date().toISOString();
-      if (!prev) {
+      if (!prev && c.archiveDir) {
         try {
-          const pktPath = path.join(REPO_ROOT, 'out', 'v3_sectors', c.archiveName, 'analysis', 'proof_packets.json');
+          const pktPath = path.join(c.archiveDir, 'analysis', 'proof_packets.json');
           discoveredAt = fs.statSync(pktPath).mtime.toISOString();
         } catch {}
       }
@@ -489,7 +597,7 @@ function getRegionInfo(region) {
   };
 }
 
-function classifyForHobbyist(pkt, regEntry, archiveDir) {
+export function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const cls = String(pkt.classification || '');
   const novelty = String(regEntry?.noveltyStatus || '');
   // Match Rust's strict 1.5" VSX match threshold (never blindly promote distant VSX neighbors!)
@@ -734,7 +842,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const stampDiff = hasValidStamp(pkt.stampDiff) ? pkt.stampDiff : null;
   const stamp = stampMax || stampRef || null;
 
-  const archiveName = path.basename(archiveDir || '');
+  const archiveName = getArchiveSectorName(archiveDir || '');
   const hasNativeCutout = archiveName === 'gbtds_f1_wfi01' && fs.existsSync(ROMAN_IMAGE_DB_DIR);
 
   const candidateId = regEntry?.candidateId || `Star #${pkt.starId}`;
@@ -793,6 +901,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
     id: `${pkt.starId}-${candidateId}`,
     starId: pkt.starId,
     archiveName,
+    archiveDir: archiveDir || null,
     hasNativeCutout,
     candidateId,
     friendlyName,
@@ -834,7 +943,7 @@ function classifyForHobbyist(pkt, regEntry, archiveDir) {
   };
 }
 
-function loadRegionCandidates(region) {
+export function loadRegionCandidates(region) {
   const items = [];
   let totalStarsChecked = 0;
   for (const dir of region.archives) {
@@ -1035,7 +1144,8 @@ function handleLiveScanSse(req, res) {
 }
 
 async function handlePlanetScanSse(req, res, regionId) {
-  const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+  const regions = getPlanetRegions();
+  const region = regions.find((r) => r.id === regionId) || regions[0];
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -1140,13 +1250,25 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/config') {
     const l3Summary = safeReadJson(path.join(REPO_ROOT, 'out', 'gbtds_l3_mosaic', 'l3_mosaic_census.json'));
     const db = loadOrInitDiscoveriesDb();
+    const regions = getPlanetRegions();
+    const availableArchives = regions.flatMap((r) =>
+      (r.archiveMeta || []).map((m) => ({
+        sectorId: m.sectorId,
+        regionId: m.regionId,
+        epochsCount: m.epochsCount,
+        starsCount: m.starsCount,
+        verified: m.verified,
+        isContribution: m.isContribution,
+      }))
+    );
     // Exact Milky Way 20x22 grid footprint covered by our multi-epoch Galactic Bulge Roman archive
     const planetSurveyedBox = { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
     sendJson(res, 200, {
       startPresaved: START_PRESAVED && fs.existsSync(PRESAVED_PATH),
       hasPresaved: fs.existsSync(PRESAVED_PATH),
       hasLiveScan: Boolean(RUST_BIN && TILES_DIR),
-      regions: PLANET_REGIONS.map(getRegionInfo),
+      regions: regions.map(getRegionInfo),
+      availableArchives,
       planetSurveyedBox,
       timings: db.timings,
       localSystem: db.localSystem,
@@ -1183,9 +1305,9 @@ const server = http.createServer((req, res) => {
         sendJson(res, 400, { error: 'Invalid archive name.' });
         return;
       }
-      const archiveDir = path.join(REPO_ROOT, 'out', 'v3_sectors', archiveName);
-      if (!fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
-        sendJson(res, 404, { error: `Local archive '${archiveName}' not found.` });
+      const archiveDir = findArchiveDirByName(archiveName);
+      if (!archiveDir || !fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
+        sendJson(res, 404, { error: `Archive '${archiveName}' not found on disk.` });
         return;
       }
       if (!RUST_BIN) {
@@ -1263,22 +1385,47 @@ const server = http.createServer((req, res) => {
       const starsInCell = Number(body.stars || 0);
 
       let result;
+      const regionsNow = getPlanetRegions();
+      const bulgeRegion = regionsNow.find((r) => r.id === 'milky-way-heart') || regionsNow[0];
       if (isSurveyed) {
-        // Real offline Rust r25 reanalysis (conservative validated default!) on our Galactic Bulge Roman archive!
-        const bulgeRegion = PLANET_REGIONS[0];
+        if (!bulgeRegion || bulgeRegion.archives.length === 0) {
+          sendJson(res, 503, {
+            error: 'No multi-epoch Roman archives found on disk for the Galactic Bulge region.',
+            status: 'unavailable',
+          });
+          return;
+        }
+        // Real offline Rust r25 reanalysis (conservative validated default!) on a real Roman archive!
         const archiveDir = bulgeRegion.archives[0];
         if (RUST_BIN && fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
-          await new Promise((resolve) => {
+          const runRes = await new Promise((resolve) => {
+            let errText = '';
             const ch = spawn(
               RUST_BIN,
               ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'],
-              { cwd: REPO_ROOT, stdio: ['ignore', 'ignore', 'ignore'] }
+              { cwd: REPO_ROOT, stdio: ['ignore', 'ignore', 'pipe'] }
             );
-            ch.on('close', resolve);
-            ch.on('error', resolve);
+            ch.stderr.on('data', (d) => { errText += d.toString(); });
+            ch.on('close', (code) => resolve({ code: code ?? 1, err: errText }));
+            ch.on('error', (e) => resolve({ code: 1, err: String(e) }));
           });
+          if (runRes.code !== 0) {
+            sendJson(res, 500, {
+              error: `Rust reanalysis failed (exit ${runRes.code}): ${runRes.err.trim() || 'unknown error'}`,
+              status: 'failed',
+            });
+            return;
+          }
         }
         const analyzed = loadRegionCandidates(bulgeRegion);
+        const bulgeInfo = getRegionInfo(bulgeRegion);
+        if (analyzed.totalStarsChecked === 0 || bulgeInfo.totalEpochs === 0) {
+          sendJson(res, 503, {
+            error: 'Roman archive contains zero analyzed stars or epochs.',
+            status: 'unavailable',
+          });
+          return;
+        }
         const elapsedSec = Math.max(0.05, Math.round((performance.now() - t0)) / 1000);
 
         // Update rolling real measured timing for Roman multi-epoch tile analysis!
@@ -1292,7 +1439,7 @@ const server = http.createServer((req, res) => {
           gy,
           status: 'roman_multi_epoch',
           regionId: 'milky-way-heart',
-          epochsCount: 16,
+          epochsCount: bulgeInfo.totalEpochs,
           starsChecked: analyzed.totalStarsChecked,
           candidatesFound: analyzed.planetCandidateCount,
           knownRedetected: analyzed.knownRedetectedCount,
@@ -1304,7 +1451,7 @@ const server = http.createServer((req, res) => {
             platform: `${db.localSystem.platform}/${db.localSystem.arch}`,
             isLocalSystem: true,
           },
-          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (16 epochs, r25 photometry) · ${analyzed.planetCandidateCount} candidate · 0 confirmed`,
+          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (${bulgeInfo.totalEpochs} exposures across ${bulgeInfo.archiveCount} sectors, r25) · ${analyzed.planetCandidateCount} candidates · ${analyzed.confirmedPlanetCount} confirmed`,
         };
       } else {
         // Honest coverage check on single-epoch Milky Way tile (no fake detections!)
@@ -1406,8 +1553,8 @@ const server = http.createServer((req, res) => {
       sendJson(res, 200, cutoutCache.get(cacheKey));
       return;
     }
-    const archiveDir = path.join(REPO_ROOT, 'out', 'v3_sectors', archiveName);
-    if (!RUST_BIN || !fs.existsSync(archiveDir) || !fs.existsSync(ROMAN_IMAGE_DB_DIR)) {
+    const archiveDir = findArchiveDirByName(archiveName);
+    if (!RUST_BIN || !archiveDir || !fs.existsSync(ROMAN_IMAGE_DB_DIR)) {
       sendJson(res, 200, { cutouts: [] });
       return;
     }
@@ -1462,7 +1609,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/planets/sectors') {
-    sendJson(res, 200, { regions: PLANET_REGIONS.map(getRegionInfo) });
+    sendJson(res, 200, { regions: getPlanetRegions().map(getRegionInfo) });
     return;
   }
 
@@ -1473,8 +1620,9 @@ const server = http.createServer((req, res) => {
     const inBulgeRegion = Number.isFinite(gx) && Number.isFinite(gy)
       ? (gx >= 8 && gx <= 12 && gy >= 15 && gy <= 18)
       : true;
-    const bulgeInfo = getRegionInfo(PLANET_REGIONS[0]);
-    const lmcInfo = getRegionInfo(PLANET_REGIONS[1]);
+    const regions = getPlanetRegions();
+    const bulgeInfo = getRegionInfo(regions[0]);
+    const lmcInfo = getRegionInfo(regions[1]);
 
     sendJson(res, 200, {
       coverage: inBulgeRegion && bulgeInfo.available ? 'surveyed' : 'single_epoch_only',
@@ -1487,7 +1635,8 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/planets/check-new') {
     const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
-    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+    const regions = getPlanetRegions();
+    const region = regions.find((r) => r.id === regionId) || regions[0];
     checkNewStsciExposures(region)
       .then((info) => {
         sendJson(res, 200, {
@@ -1519,7 +1668,8 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/planets/sync-new') {
     const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
     const maxNew = Math.max(1, Math.min(12, Number(parsed.searchParams.get('maxNew') || 4)));
-    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+    const regions = getPlanetRegions();
+    const region = regions.find((r) => r.id === regionId) || regions[0];
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1562,6 +1712,7 @@ const server = http.createServer((req, res) => {
         }
 
         let ingestedTotal = 0;
+        let failedBatches = 0;
         let remainingBudget = maxNew;
         for (const arcInfo of check.perArchive) {
           if (closed || remainingBudget <= 0 || arcInfo.newUrls.length === 0) continue;
@@ -1571,26 +1722,37 @@ const server = http.createServer((req, res) => {
             message: `Fetching ${batch.length} new unseen ${arcInfo.detector} exposure(s) from STScI S3 (skipping ${arcInfo.alreadyProcessed} already archived)…`,
           });
 
-          await new Promise((resolve) => {
+          const ingestRes = await new Promise((resolve) => {
+            let stderrBuf = '';
             activeChild = spawn(
               RUST_BIN,
               ['ingest-l2', '--archive', arcInfo.archiveDir, '--aperture', 'r25', ...batch],
               { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
             );
             activeChild.stderr.on('data', (chunk) => {
-              const line = chunk.toString('utf8').trim();
+              const text = chunk.toString('utf8');
+              stderrBuf += text;
+              const line = text.trim();
               if (line) sendEvt('status', { message: line.split('\n').pop() });
             });
-            activeChild.on('close', () => {
+            activeChild.on('close', (code) => {
               activeChild = null;
-              ingestedTotal += batch.length;
-              resolve();
+              resolve({ code: code ?? 1, stderr: stderrBuf });
             });
-            activeChild.on('error', () => {
+            activeChild.on('error', (err) => {
               activeChild = null;
-              resolve();
+              resolve({ code: 1, stderr: String(err) });
             });
           });
+
+          if (ingestRes.code === 0) {
+            ingestedTotal += batch.length;
+          } else {
+            failedBatches += 1;
+            sendEvt('error', {
+              message: `Ingest failed for ${arcInfo.archiveName} (exit ${ingestRes.code}): ${ingestRes.stderr.trim().split('\n').pop() || 'unknown error'}`,
+            });
+          }
 
           // Immediately sweep any staging/temp raw download remnants after processing each archive
           try {
@@ -1611,10 +1773,17 @@ const server = http.createServer((req, res) => {
         }
 
         if (!closed) {
+          if (failedBatches > 0 && ingestedTotal === 0) {
+            res.end();
+            return;
+          }
           sendEvt('complete', {
             ingestedNew: ingestedTotal,
+            failedBatches,
             remainingNewOnStsci: Math.max(0, check.newAvailableCount - ingestedTotal),
-            message: `Ingested ${ingestedTotal} new exposure(s) incrementally (0 duplicate downloads)`,
+            message: failedBatches > 0
+              ? `Ingested ${ingestedTotal} exposure(s) with ${failedBatches} failed batch(es)`
+              : `Ingested ${ingestedTotal} new exposure(s) incrementally (0 duplicate downloads)`,
           });
           res.end();
         }
@@ -1628,7 +1797,8 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/planets/candidates') {
     const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
-    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+    const regions = getPlanetRegions();
+    const region = regions.find((r) => r.id === regionId) || regions[0];
     sendJson(res, 200, loadRegionCandidates(region));
     return;
   }
@@ -1638,7 +1808,8 @@ const server = http.createServer((req, res) => {
     // Roman comparison stars, real vetted signals, real data-completeness metrics,
     // and live NASA Exoplanet Archive count of previously discovered planets in this field!
     const regionId = parsed.searchParams.get('sector') || 'milky-way-heart';
-    const region = PLANET_REGIONS.find((r) => r.id === regionId) || PLANET_REGIONS[0];
+    const regions = getPlanetRegions();
+    const region = regions.find((r) => r.id === regionId) || regions[0];
     const analyzed = loadRegionCandidates(region);
 
     const quietStars = [];
@@ -1878,10 +2049,11 @@ function mergeCommunityInventoryIntoDb(inv) {
     }
   }
 
-  const existingIds = new Set((db.discoveries || []).map((d) => d.id));
+  const existingById = new Map((db.discoveries || []).map((d) => [d.id, d]));
   for (const d of inv.discoveries || []) {
-    if (!d?.id || existingIds.has(d.id)) continue;
-    db.discoveries.push({
+    if (!d?.id) continue;
+    const prev = existingById.get(d.id);
+    const updated = {
       id: d.id,
       starId: d.starId,
       name: d.name,
@@ -1897,16 +2069,25 @@ function mergeCommunityInventoryIntoDb(inv) {
       medianAbMag: d.medianAbMag,
       epochCount: d.epochCount,
       trustTier: d.trustTier || 'verified_community',
-      discoveredBy: {
+      discoveredBy: prev?.discoveredBy || {
         host: d.contributor || 'community',
         platform: 'github-verified',
         isLocalSystem: false,
       },
-      discoveredAt: inv.updatedAt || new Date().toISOString(),
-    });
-    existingIds.add(d.id);
-    mergedDiscoveries += 1;
-    dirty = true;
+      discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
+    };
+    if (prev) {
+      if (JSON.stringify(prev) !== JSON.stringify(updated)) {
+        Object.assign(prev, updated);
+        mergedDiscoveries += 1;
+        dirty = true;
+      }
+    } else {
+      db.discoveries.push(updated);
+      existingById.set(d.id, updated);
+      mergedDiscoveries += 1;
+      dirty = true;
+    }
   }
 
   if (dirty) {
@@ -1982,17 +2163,26 @@ async function syncCommunityInventoryFromRepo() {
   }
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(`\n  ✦ Milky Way Explorer running at http://${HOST}:${PORT}`);
-  console.log(`    Startup mode : ${START_PRESAVED ? 'Pre-saved scan loaded' : 'Fresh scan'}`);
-  console.log(`    Live Rust    : ${RUST_BIN && TILES_DIR ? 'Ready (160,782 Milky Way tiles)' : 'Pre-saved replay mode'}`);
-  console.log(`    Planet DB    : ${PLANET_REGIONS.filter((r) => getRegionInfo(r).available).length} Roman regions ready`);
-  console.log(`    Auto Sync    : Community inventory sync enabled (15 min interval)\n`);
-  // Non-blocking startup & periodic automatic community inventory sync!
-  setTimeout(() => {
-    syncCommunityInventoryFromRepo().catch(() => {});
-  }, 2500);
-  setInterval(() => {
-    syncCommunityInventoryFromRepo().catch(() => {});
-  }, 15 * 60 * 1000).unref();
-});
+export { server, getRegionInfo, mergeCommunityInventoryIntoDb, getPlanetRegions };
+
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  server.listen(PORT, HOST, () => {
+    const activeRegions = getPlanetRegions().map(getRegionInfo).filter((r) => r.available);
+    const totalArchives = activeRegions.reduce((acc, r) => acc + r.archiveCount, 0);
+    console.log(`\n  ✦ Milky Way Explorer running at http://${HOST}:${PORT}`);
+    console.log(`    Startup mode : ${START_PRESAVED ? 'Pre-saved scan loaded' : 'Fresh scan'}`);
+    console.log(`    Live Rust    : ${RUST_BIN && TILES_DIR ? 'Ready (local Milky Way tiles)' : 'Pre-saved replay mode'}`);
+    console.log(`    Planet DB    : ${activeRegions.length} Roman regions ready (${totalArchives} sectors discovered)`);
+    console.log(`    Auto Sync    : Community inventory sync enabled (15 min interval)\n`);
+    // Non-blocking startup & periodic automatic community inventory sync!
+    setTimeout(() => {
+      syncCommunityInventoryFromRepo().catch(() => {});
+    }, 2500);
+    setInterval(() => {
+      syncCommunityInventoryFromRepo().catch(() => {});
+    }, 15 * 60 * 1000).unref();
+  });
+}

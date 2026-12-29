@@ -373,3 +373,250 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
+    use roman_star_analyzer::batch::{
+        list_survey_sectors, plan_contributor_batch, select_spaced_urls,
+    };
+    use roman_star_analyzer::share::{
+        export_contribution_shard, export_contribution_shard_with_options,
+        verify_contribution_batch, BatchPolicy,
+    };
+    use std::collections::BTreeMap;
+
+    let root = PathBuf::from(format!("/tmp/roman_share_guards_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let src_dir = root.join("src_sector");
+    let arc = RomanArchive::open_or_create(&src_dir).unwrap();
+    let stars: Vec<ArchiveStar> = (0..8)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 100.0 + id as f64 * 25.0,
+            y_ref: 100.0 + id as f64 * 15.0,
+            ra_deg: Some(268.5 + id as f64 * 0.001),
+            dec_deg: Some(-28.7 - id as f64 * 0.001),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 90.0,
+            fwhm_px: 1.9,
+            sharpness: 0.7,
+            roundness: 0.0,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&stars).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut m = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
+        stamps_archived: true,
+        raw_bytes_ingested_total: 6_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..6usize {
+        let recs: Vec<RawStarEpoch> = (0..stars.len())
+            .map(|_| RawStarEpoch {
+                flux_r15: 800.0,
+                flux_r25: 1000.0,
+                flux_r35: 1100.0,
+                err_r15: 2.0,
+                err_r25: 2.5,
+                err_r35: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 0.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35
+                    | RawStarEpoch::FLAG_HAS_PSF_DIA
+                    | RawStarEpoch::FLAG_HAS_DIA,
+                flux_psf: 950.0,
+                err_psf: 2.0,
+                flux_dia: 950.0,
+                err_dia: 2.0,
+            })
+            .collect();
+        let obs_id = format!("ep_{ei:03}");
+        let (epoch_file, payload_sha256, artifact_sha256) =
+            arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let stamps = vec![vec![1.0f32; 15 * 15]; stars.len()];
+        let (stamp_file, stamp_sha256) = arc.save_epoch_stamps(&obs_id, 15, &stamps).unwrap();
+        m.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"
+            ),
+            start_time: format!("2026-09-29T{:02}:00:00Z", 10 + ei),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1_000,
+            input_sha256: format!("{:02x}", ei).repeat(32),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file,
+            payload_sha256,
+            artifact_sha256,
+            stamp_file: Some(stamp_file),
+            stamp_sha256: Some(stamp_sha256),
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.0,
+            matched_align_stars: stars.len(),
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut m).unwrap();
+
+    // 1. Overlapping / same / parent directories MUST be rejected without harming source!
+    assert!(export_contribution_shard(
+        &src_dir,
+        &src_dir,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        None,
+        None
+    )
+    .is_err());
+    assert!(export_contribution_shard(
+        &src_dir,
+        &root,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        None,
+        None
+    )
+    .is_err());
+    assert!(src_dir.join("manifest.json").exists());
+
+    // 2. Populated non-shard directory MUST be protected even with force=true!
+    let unrelated = root.join("unrelated_work");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("important.txt"), b"keep me").unwrap();
+    assert!(export_contribution_shard_with_options(
+        &src_dir,
+        &unrelated,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        None,
+        None,
+        true
+    )
+    .is_err());
+    assert!(unrelated.join("important.txt").exists());
+
+    // 3. Valid export copies stamps too so exported shard passes `validate()`; second export requires --force!
+    let shard_out = root.join("contributions").join("sec_0").join("alice");
+    export_contribution_shard(
+        &src_dir,
+        &shard_out,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .unwrap();
+    assert!(
+        RomanArchive::open_existing(&shard_out)
+            .unwrap()
+            .validate()
+            .unwrap()
+            .valid
+    );
+    assert!(export_contribution_shard(
+        &src_dir,
+        &shard_out,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .is_err());
+    export_contribution_shard_with_options(
+        &src_dir,
+        &shard_out,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+        true,
+    )
+    .unwrap();
+
+    // 4. Fail-fast batch policy check: even with replay_sample=1, a 1-shard batch when min_sectors=5
+    //    must reject BEFORE attempting any STScI S3 network replay (`epochs_replayed == 0`)!
+    let policy_5 = BatchPolicy {
+        min_sectors: 5,
+        ..Default::default()
+    };
+    let fast_rep =
+        verify_contribution_batch(std::slice::from_ref(&shard_out), 1, &policy_5).unwrap();
+    assert!(!fast_rep.passed);
+    assert_eq!(fast_rep.shard_reports[0].epochs_replayed, 0);
+
+    // 5. Offline batch sector discovery & planning with preloaded S3 keys (0 network!)
+    let list_rep = list_survey_sectors(&root.join("missing_inv.json"), true, Some("1054")).unwrap();
+    assert_eq!(list_rep.open_sectors, 18);
+    assert_eq!(list_rep.recommended_min_batch, 2);
+
+    let keys: Vec<String> = (1..=14)
+        .map(|i| format!("roman/public/1054/L2/r0105402002001002001_{i:04}_wfi01_f146_cal.asdf"))
+        .collect();
+    let spaced = select_spaced_urls(&keys, 7);
+    assert_eq!(spaced.len(), 7);
+    assert!(spaced[0].ends_with("_0001_wfi01_f146_cal.asdf"));
+    assert!(spaced[6].ends_with("_0014_wfi01_f146_cal.asdf"));
+
+    let mut preloaded = BTreeMap::new();
+    preloaded.insert("roman/public/1054/L2/".to_string(), keys);
+    let plan = plan_contributor_batch(
+        &root.join("missing_inv.json"),
+        &root.join("plan.json"),
+        &root.join("work"),
+        1,
+        7,
+        Some("1054"),
+        Some(&preloaded),
+    )
+    .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].sector_id, "gbtds_f1_wfi01");
+    assert_eq!(plan.tasks[0].urls.len(), 7);
+
+    let _ = fs::remove_dir_all(&root);
+}

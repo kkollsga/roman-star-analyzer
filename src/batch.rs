@@ -1,0 +1,565 @@
+//! Citizen-science survey sector discovery and resumable multi-sector batch workflow.
+//!
+//! Eliminates manual STScI S3 URL hunting and shell glue by providing:
+//! - `list_survey_sectors`: lists canonical Roman public survey sectors and compares against
+//!   `inventory/community_inventory.json` to identify open/unscanned targets.
+//! - `plan_contributor_batch`: selects open sectors, resolves real STScI S3 L2 `.asdf` exposure
+//!   URLs, and writes a resumable `batch_plan.json`.
+//! - `run_contributor_batch`: executes canonical `RCE3` ingestion with per-sector checkpoints
+//!   (`--resume`) and automatic scratch cleanup.
+//! - `export_contributor_batch`: sanitizes and exports completed sectors into
+//!   `contributions/<sector>/<handle>/` and runs offline zero-trust batch policy verification.
+
+use crate::archive::{ApertureChoice, CANONICAL_MAX_STARS};
+use crate::share::{
+    export_contribution_shard_with_options, is_valid_handle, verify_contribution_batch,
+    BatchPolicy, CommunityInventory, ContributionBatchReport, DEFAULT_MIN_EPOCHS_PER_SECTOR,
+    OFFICIAL_STSCI_PREFIX,
+};
+use crate::timeseries::{cleanup_archive_scratch, ingest_l2_series, IngestConfig, ReanalyzeConfig};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Definition of one canonical Roman public survey sector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurveySectorSpec {
+    pub sector_id: String,
+    pub program_id: String,
+    pub region_id: String,
+    pub region_name: String,
+    pub detector: String,
+    pub filter: String,
+    pub tile_gx: u32,
+    pub tile_gy: u32,
+    pub s3_prefix: String,
+}
+
+/// Status of a survey sector cross-referenced against `inventory/community_inventory.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurveySectorStatus {
+    pub sector_id: String,
+    pub program_id: String,
+    pub region_id: String,
+    pub region_name: String,
+    pub detector: String,
+    pub filter: String,
+    pub tile_gx: u32,
+    pub tile_gy: u32,
+    pub status: String,
+    pub verified_epochs: usize,
+    pub contributors: Vec<String>,
+    pub trust_tier: Option<String>,
+}
+
+/// Summary report returned by `sectors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectorsListReport {
+    pub inventory_path: String,
+    pub total_sectors: usize,
+    pub verified_sectors: usize,
+    pub open_sectors: usize,
+    pub recommended_min_batch: usize,
+    pub sectors: Vec<SurveySectorStatus>,
+}
+
+/// One sector task inside a resumable `BatchPlan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSectorTask {
+    pub sector_id: String,
+    pub program_id: String,
+    pub region_id: String,
+    pub detector: String,
+    pub filter: String,
+    pub tile_gx: u32,
+    pub tile_gy: u32,
+    pub urls: Vec<String>,
+    pub status: String,
+    #[serde(default)]
+    pub epochs_ingested: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Resumable contributor batch plan JSON (`batch_plan.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPlan {
+    pub schema_version: u32,
+    pub work_dir: String,
+    pub epochs_per_sector: usize,
+    pub open_sectors_at_plan_time: usize,
+    pub tasks: Vec<BatchSectorTask>,
+}
+
+/// Summary returned by `batch run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRunReport {
+    pub plan_path: String,
+    pub completed: usize,
+    pub skipped_already_done: usize,
+    pub failed: usize,
+    pub scratch_bytes_freed: u64,
+}
+
+/// Summary returned by `batch export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExportReport {
+    pub contributor: String,
+    pub out_root: String,
+    pub exported_shards: Vec<String>,
+    pub offline_policy_report: ContributionBatchReport,
+}
+
+/// Returns the deterministic catalog of canonical Roman Open Universe public survey sectors:
+/// - Program 1054: Galactic Bulge Time Domain Survey (`gbtds_f1_wfi01`..`wfi18`)
+/// - Program 1018: Large Magellanic Cloud (`lmc_f1_wfi01`..`wfi18`)
+pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySectorSpec> {
+    let mut specs = Vec::with_capacity(36);
+    for det_num in 1..=18u32 {
+        let det = format!("wfi{det_num:02}");
+        if program_filter.is_none() || program_filter == Some("1054") {
+            specs.push(SurveySectorSpec {
+                sector_id: format!("gbtds_f1_{det}"),
+                program_id: "1054".to_string(),
+                region_id: "milky-way-heart".to_string(),
+                region_name: "The heart of the Milky Way".to_string(),
+                detector: det.to_ascii_uppercase(),
+                filter: "F146".to_string(),
+                tile_gx: 10,
+                tile_gy: 17,
+                s3_prefix: "roman/public/1054/L2/".to_string(),
+            });
+        }
+        if program_filter.is_none() || program_filter == Some("1018") {
+            specs.push(SurveySectorSpec {
+                sector_id: format!("lmc_1018_{det}"),
+                program_id: "1018".to_string(),
+                region_id: "lmc".to_string(),
+                region_name: "Large Magellanic Cloud".to_string(),
+                detector: det.to_ascii_uppercase(),
+                filter: "F146".to_string(),
+                tile_gx: 15,
+                tile_gy: 16,
+                s3_prefix: "roman/public/1018/L2/".to_string(),
+            });
+        }
+    }
+    specs
+}
+
+/// Lists canonical survey sectors and cross-references against `inventory_path` to identify
+/// which sectors are already verified vs. still open for community scanning.
+pub fn list_survey_sectors(
+    inventory_path: &Path,
+    only_open: bool,
+    program_filter: Option<&str>,
+) -> io::Result<SectorsListReport> {
+    let inv: Option<CommunityInventory> = fs::read(inventory_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+
+    let mut verified_by_id = BTreeMap::new();
+    let mut verified_by_region_det = BTreeMap::new();
+    if let Some(i) = inv {
+        for s in i.sectors {
+            if let Some(ref det) = s.detector {
+                verified_by_region_det
+                    .insert((s.region_id.clone(), det.to_ascii_uppercase()), s.clone());
+            }
+            verified_by_id.insert(s.sector_id.clone(), s);
+        }
+    }
+
+    let all_specs = canonical_survey_sectors(program_filter);
+    let mut rows = Vec::with_capacity(all_specs.len());
+    let mut verified_count = 0usize;
+    let mut open_count = 0usize;
+
+    for spec in all_specs {
+        let matched = verified_by_id.get(&spec.sector_id).or_else(|| {
+            verified_by_region_det.get(&(spec.region_id.clone(), spec.detector.clone()))
+        });
+        if let Some(sec) = matched {
+            verified_count += 1;
+            if !only_open {
+                rows.push(SurveySectorStatus {
+                    sector_id: spec.sector_id,
+                    program_id: spec.program_id,
+                    region_id: spec.region_id,
+                    region_name: spec.region_name,
+                    detector: spec.detector,
+                    filter: spec.filter,
+                    tile_gx: spec.tile_gx,
+                    tile_gy: spec.tile_gy,
+                    status: "verified".to_string(),
+                    verified_epochs: sec.epochs_count,
+                    contributors: sec.contributors.clone(),
+                    trust_tier: Some(sec.trust_tier.clone()),
+                });
+            }
+        } else {
+            open_count += 1;
+            rows.push(SurveySectorStatus {
+                sector_id: spec.sector_id,
+                program_id: spec.program_id,
+                region_id: spec.region_id,
+                region_name: spec.region_name,
+                detector: spec.detector,
+                filter: spec.filter,
+                tile_gx: spec.tile_gx,
+                tile_gy: spec.tile_gy,
+                status: "open".to_string(),
+                verified_epochs: 0,
+                contributors: Vec::new(),
+                trust_tier: None,
+            });
+        }
+    }
+
+    let policy = BatchPolicy {
+        open_sectors: Some(open_count),
+        ..Default::default()
+    };
+
+    Ok(SectorsListReport {
+        inventory_path: inventory_path.display().to_string(),
+        total_sectors: verified_count + open_count,
+        verified_sectors: verified_count,
+        open_sectors: open_count,
+        recommended_min_batch: policy.required_min_sectors(),
+        sectors: rows,
+    })
+}
+
+/// Lists `.asdf` object keys for a given Roman S3 prefix (`roman/public/<prog>/L2/`) via S3 XML API.
+pub fn fetch_stsci_s3_keys(s3_prefix: &str, max_pages: usize) -> io::Result<Vec<String>> {
+    let mut keys = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..max_pages.max(1) {
+        let mut url = format!(
+            "https://stpubdata.s3.amazonaws.com/?list-type=2&prefix={s3_prefix}&max-keys=1000"
+        );
+        if let Some(ref t) = token {
+            let enc = t
+                .replace('%', "%25")
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D");
+            url.push_str("&continuation-token=");
+            url.push_str(&enc);
+        }
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "20", &url])
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "Failed to list STScI S3 prefix '{s3_prefix}': {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let xml = String::from_utf8_lossy(&out.stdout);
+        let mut rest = xml.as_ref();
+        while let Some(s) = rest.find("<Key>") {
+            let after = &rest[s + 5..];
+            if let Some(e) = after.find("</Key>") {
+                let k = &after[..e];
+                if k.ends_with(".asdf") {
+                    keys.push(k.to_string());
+                }
+                rest = &after[e + 6..];
+            } else {
+                break;
+            }
+        }
+        token = xml
+            .find("<NextContinuationToken>")
+            .and_then(|s| {
+                let after = &xml[s + 23..];
+                after.find("</NextContinuationToken>").map(|e| {
+                    after[..e]
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                })
+            })
+            .filter(|t| !t.is_empty());
+        if token.is_none() {
+            break;
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// Selects up to `limit` evenly spaced URLs from a sorted slice to maximize temporal baseline.
+pub fn select_spaced_urls(keys: &[String], limit: usize) -> Vec<String> {
+    if keys.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    if keys.len() <= limit {
+        return keys
+            .iter()
+            .map(|k| format!("https://stpubdata.s3.amazonaws.com/{k}"))
+            .collect();
+    }
+    let mut selected = Vec::with_capacity(limit);
+    let mut used = BTreeSet::new();
+    for i in 0..limit {
+        let idx = if limit == 1 {
+            0
+        } else {
+            (i * (keys.len() - 1)) / (limit - 1)
+        };
+        if used.insert(idx) {
+            selected.push(format!("https://stpubdata.s3.amazonaws.com/{}", keys[idx]));
+        }
+    }
+    selected
+}
+
+/// Plans a resumable multi-sector contributor batch from open survey sectors.
+pub fn plan_contributor_batch(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
+    let report = list_survey_sectors(inventory_path, true, program_filter)?;
+    let target_epochs = epochs_per_sector.max(DEFAULT_MIN_EPOCHS_PER_SECTOR);
+    let target_count = count.max(1);
+
+    let specs_by_id: BTreeMap<String, SurveySectorSpec> = canonical_survey_sectors(program_filter)
+        .into_iter()
+        .map(|s| (s.sector_id.clone(), s))
+        .collect();
+
+    let mut keys_cache: BTreeMap<String, Vec<String>> = preloaded_keys.cloned().unwrap_or_default();
+    let mut tasks = Vec::new();
+
+    for open in report.sectors {
+        if tasks.len() >= target_count {
+            break;
+        }
+        let Some(spec) = specs_by_id.get(&open.sector_id) else {
+            continue;
+        };
+        if !keys_cache.contains_key(&spec.s3_prefix) {
+            let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 4)?;
+            keys_cache.insert(spec.s3_prefix.clone(), fetched);
+        }
+        let det_pat = format!("_{}_", spec.detector.to_ascii_lowercase());
+        let filt_pat = format!("_{}_", spec.filter.to_ascii_lowercase());
+        let matching: Vec<String> = keys_cache
+            .get(&spec.s3_prefix)
+            .into_iter()
+            .flatten()
+            .filter(|k| {
+                let low = k.to_ascii_lowercase();
+                low.contains(&det_pat) && low.contains(&filt_pat) && low.ends_with("_cal.asdf")
+            })
+            .cloned()
+            .collect();
+        if matching.len() < DEFAULT_MIN_EPOCHS_PER_SECTOR {
+            continue;
+        }
+        let urls = select_spaced_urls(&matching, target_epochs);
+        if urls.iter().all(|u| u.starts_with(OFFICIAL_STSCI_PREFIX)) {
+            tasks.push(BatchSectorTask {
+                sector_id: spec.sector_id.clone(),
+                program_id: spec.program_id.clone(),
+                region_id: spec.region_id.clone(),
+                detector: spec.detector.clone(),
+                filter: spec.filter.clone(),
+                tile_gx: spec.tile_gx,
+                tile_gy: spec.tile_gy,
+                urls,
+                status: "pending".to_string(),
+                epochs_ingested: 0,
+                last_error: None,
+            });
+        }
+    }
+
+    if tasks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No open survey sectors with >= 6 public STScI L2 exposures were found",
+        ));
+    }
+
+    let plan = BatchPlan {
+        schema_version: 1,
+        work_dir: work_dir.display().to_string(),
+        epochs_per_sector: target_epochs,
+        open_sectors_at_plan_time: report.open_sectors,
+        tasks,
+    };
+
+    if let Some(parent) = out_plan_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(
+        out_plan_path,
+        serde_json::to_vec_pretty(&plan).map_err(io::Error::other)?,
+    )?;
+    Ok(plan)
+}
+
+/// Executes a planned contributor batch with per-sector checkpointing (`--resume`) and automatic
+/// scratch cleanup after every sector.
+pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<BatchRunReport> {
+    let mut plan: BatchPlan = serde_json::from_slice(&fs::read(plan_path)?).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid batch plan: {e}"),
+        )
+    })?;
+
+    let work_root = PathBuf::from(&plan.work_dir);
+    fs::create_dir_all(&work_root)?;
+
+    let mut completed = 0usize;
+    let mut skipped_already_done = 0usize;
+    let mut failed = 0usize;
+    let mut scratch_bytes_freed = 0u64;
+
+    let total_tasks = plan.tasks.len();
+    for idx in 0..total_tasks {
+        if resume && plan.tasks[idx].status == "completed" {
+            skipped_already_done += 1;
+            continue;
+        }
+        let sector_id = plan.tasks[idx].sector_id.clone();
+        let urls = plan.tasks[idx].urls.clone();
+        let arc_dir = work_root.join(&sector_id);
+        eprintln!(
+            "[batch {}/{}] Scanning sector {} ({} exposures) -> {}",
+            idx + 1,
+            total_tasks,
+            sector_id,
+            urls.len(),
+            arc_dir.display()
+        );
+        let cfg = IngestConfig {
+            canonical_catalog: None,
+            max_stars: CANONICAL_MAX_STARS,
+            store_stamps: false,
+            keep_raw: false,
+            run_analysis: true,
+            reanalyze: ReanalyzeConfig {
+                aperture: ApertureChoice::R25,
+                ..Default::default()
+            },
+        };
+        match ingest_l2_series(&urls, &arc_dir, &cfg) {
+            Ok((_sum, _pkts, newly, skipped)) => {
+                plan.tasks[idx].status = "completed".to_string();
+                plan.tasks[idx].epochs_ingested = newly + skipped;
+                plan.tasks[idx].last_error = None;
+                completed += 1;
+            }
+            Err(e) => {
+                plan.tasks[idx].status = "failed".to_string();
+                plan.tasks[idx].last_error = Some(e.to_string());
+                failed += 1;
+            }
+        }
+        scratch_bytes_freed += cleanup_archive_scratch(&arc_dir).unwrap_or(0);
+        // Save checkpoint immediately so interruption never loses completed sectors!
+        fs::write(
+            plan_path,
+            serde_json::to_vec_pretty(&plan).map_err(io::Error::other)?,
+        )?;
+    }
+
+    Ok(BatchRunReport {
+        plan_path: plan_path.display().to_string(),
+        completed,
+        skipped_already_done,
+        failed,
+        scratch_bytes_freed,
+    })
+}
+
+/// Exports all completed sectors from a `BatchPlan` into `<out_root>/<sector>/<contributor>/`
+/// and runs offline zero-trust batch policy verification.
+pub fn export_contributor_batch(
+    plan_path: &Path,
+    contributor: &str,
+    out_root: &Path,
+    force: bool,
+) -> io::Result<BatchExportReport> {
+    if !is_valid_handle(contributor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid contributor handle '{contributor}'"),
+        ));
+    }
+    let plan: BatchPlan = serde_json::from_slice(&fs::read(plan_path)?).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid batch plan: {e}"),
+        )
+    })?;
+
+    let work_root = PathBuf::from(&plan.work_dir);
+    let mut exported_paths = Vec::new();
+
+    for task in &plan.tasks {
+        if task.status != "completed" {
+            continue;
+        }
+        let src_dir = work_root.join(&task.sector_id);
+        let dst_dir = out_root.join(&task.sector_id).join(contributor);
+        export_contribution_shard_with_options(
+            &src_dir,
+            &dst_dir,
+            contributor,
+            &task.sector_id,
+            &task.region_id,
+            Some(task.tile_gx),
+            Some(task.tile_gy),
+            force,
+        )?;
+        exported_paths.push(dst_dir);
+    }
+
+    if exported_paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No completed sectors in batch plan to export (run `batch run --plan ...` first)",
+        ));
+    }
+
+    let policy = BatchPolicy {
+        open_sectors: Some(plan.open_sectors_at_plan_time),
+        ..Default::default()
+    };
+    let offline_policy_report = verify_contribution_batch(&exported_paths, 0, &policy)?;
+
+    Ok(BatchExportReport {
+        contributor: contributor.to_string(),
+        out_root: out_root.display().to_string(),
+        exported_shards: exported_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        offline_policy_report,
+    })
+}

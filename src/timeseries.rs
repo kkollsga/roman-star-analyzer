@@ -797,6 +797,7 @@ pub fn ingest_l2_series(
         });
         normalize_epoch_chronology(&mut manifest);
         archive.save_manifest(&mut manifest)?;
+        crate::tsdb::invalidate_rcts1(&archive);
         seen_obs.insert(obs_id.clone());
         newly_ingested += 1;
 

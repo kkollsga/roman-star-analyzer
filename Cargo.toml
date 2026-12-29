@@ -8,7 +8,7 @@ repository = "https://github.com/kkollsga/roman-star-analyzer"
 readme = "README.md"
 keywords = ["astronomy", "roman", "exoplanets", "photometry", "asdf"]
 categories = ["science", "command-line-utilities"]
-exclude = ["data/", "out/", ".DS_Store"]
+exclude = ["data/", "out/", "contributions/", ".DS_Store"]
 
 [lib]
 name = "roman_star_analyzer"
