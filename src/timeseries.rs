@@ -2295,24 +2295,34 @@ impl Drop for TempDirGuard {
 
 /// Sweeps any orphaned `_stream_tmp_*`, `tmp_ingest_*`, or `tmp_verify_*` staging directories
 /// and stray `.hdr`/`.asdf.part` files left inside an archive directory, returning bytes freed.
+/// Strictly refuses to follow or delete through symlinks.
 pub fn cleanup_archive_scratch(archive_dir: &Path) -> io::Result<u64> {
-    if !archive_dir.exists() {
+    let Ok(root_md) = fs::symlink_metadata(archive_dir) else {
+        return Ok(0);
+    };
+    if root_md.file_type().is_symlink() || !root_md.is_dir() {
         return Ok(0);
     }
     let mut freed = 0u64;
     for entry in fs::read_dir(archive_dir)?.flatten() {
         let p = entry.path();
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if p.is_dir()
+        if md.is_dir()
             && (s.starts_with("_stream_tmp_")
                 || s.starts_with("tmp_ingest_")
                 || s.starts_with("tmp_verify_"))
         {
             freed += dir_bytes_recursive(&p);
             let _ = fs::remove_dir_all(&p);
-        } else if p.is_file() && (s.ends_with(".hdr") || s.ends_with(".asdf.part")) {
-            freed += p.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if md.is_file() && (s.ends_with(".hdr") || s.ends_with(".asdf.part")) {
+            freed += md.len();
             let _ = fs::remove_file(&p);
         }
     }
@@ -2326,10 +2336,16 @@ fn dir_bytes_recursive(dir: &Path) -> u64 {
     };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        if md.is_dir() {
             total += dir_bytes_recursive(&p);
-        } else if let Ok(m) = p.metadata() {
-            total += m.len();
+        } else if md.is_file() {
+            total += md.len();
         }
     }
     total

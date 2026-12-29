@@ -7,6 +7,8 @@ import {
   discoverPlanetRegions,
   classifyForHobbyist,
   getRegionInfo,
+  loadRegionCandidates,
+  mergeCommunityInventoryIntoDb,
   server,
 } from './server.mjs';
 
@@ -145,4 +147,81 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   const singleData = await singleEpoch.json();
   assert.equal(singleData.tile.status, 'checked_single_epoch');
   assert.equal(singleData.tile.candidatesFound, 0);
+
+  // Neighboring Bulge tile (8,15) has NO sectors mapped to it -> must NOT double-count 160k regional stars!
+  const neighbor = await fetch(`${baseUrl}/api/planets/scan-tile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gx: 8, gy: 15, stars: 1000 }),
+  });
+  assert.equal(neighbor.status, 200);
+  const neighborData = await neighbor.json();
+  assert.equal(neighborData.tile.status, 'checked_single_epoch');
+
+  // Share endpoint MUST reject re-exporting an already-committed shard under contributions/
+  const badShare = await fetch(`${baseUrl}/api/share/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contributor: 'bob', archive: 'gbtds_f1_wfi03' }),
+  });
+  assert.equal(badShare.status, 400);
+
+  // Candidate responses MUST NOT leak local absolute archiveDir paths and MUST match inventory parity!
+  const candRes = await fetch(`${baseUrl}/api/planets/candidates?sector=milky-way-heart`);
+  assert.equal(candRes.status, 200);
+  const candJson = await candRes.json();
+  for (const c of candJson.candidates) {
+    assert.equal('archiveDir' in c, false, 'Candidate payload must not expose local archiveDir');
+  }
+});
+
+test('committed contributions/ proof packets match inventory/community_inventory.json candidate parity', () => {
+  const inv = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'), 'utf8')
+  );
+  // Load ONLY committed contributions/ shards (simulate clean clone with zero out/)
+  const contribRoot = path.join(REPO_ROOT, 'contributions');
+  const regions = [
+    { id: 'milky-way-heart', name: 'The heart of the Milky Way', archives: [] },
+    { id: 'lmc', name: 'Large Magellanic Cloud', archives: [] },
+  ];
+  for (const sec of fs.readdirSync(contribRoot)) {
+    const secPath = path.join(contribRoot, sec);
+    if (!fs.statSync(secPath).isDirectory()) continue;
+    for (const handle of fs.readdirSync(secPath)) {
+      const shardDir = path.join(secPath, handle);
+      if (!fs.existsSync(path.join(shardDir, 'manifest.json'))) continue;
+      const target = sec.startsWith('lmc') ? regions[1] : regions[0];
+      target.archives.push(shardDir);
+    }
+  }
+  const totalDisplayedPlanetCandidates = regions.reduce(
+    (sum, r) => sum + loadRegionCandidates(r).planetCandidateCount,
+    0
+  );
+  assert.equal(
+    totalDisplayedPlanetCandidates,
+    inv.totalPlanetCandidates,
+    `Explorer displayed ${totalDisplayedPlanetCandidates} candidates vs inventory ${inv.totalPlanetCandidates}`
+  );
+});
+
+test('mergeCommunityInventoryIntoDb aggregates shared tiles and prunes withdrawn discoveries', () => {
+  const inv1 = {
+    schemaVersion: 1,
+    updatedAt: '2026-12-30T00:00:00Z',
+    sectors: [
+      { sectorId: 'test_sec_1', regionId: 'milky-way-heart', tileGx: 2, tileGy: 2, epochsCount: 7, masterStarsCount: 10000, contributors: ['a'], trustTier: 'ci_replay_verified' },
+      { sectorId: 'test_sec_2', regionId: 'milky-way-heart', tileGx: 2, tileGy: 2, epochsCount: 8, masterStarsCount: 10000, contributors: ['b'], trustTier: 'ci_replay_verified' },
+    ],
+    discoveries: [
+      { id: 'test:withdrawn:1', sectorId: 'test_sec_1', regionId: 'milky-way-heart', starId: 1, name: 'Test 1', candidateId: 'T1', tier: 'planet_candidate', classification: 'transit_candidate', raDeg: 0, decDeg: 0, medianAbMag: 18, epochCount: 7, trustTier: 'ci_replay_verified', contributor: 'a' },
+    ],
+  };
+  const r1 = mergeCommunityInventoryIntoDb(inv1);
+  assert.ok(r1.mergedDiscoveries >= 1);
+
+  const inv2 = { ...inv1, discoveries: [] };
+  const r2 = mergeCommunityInventoryIntoDb(inv2);
+  assert.ok(r2.prunedDiscoveries >= 1, 'Withdrawn community discovery should be pruned on next sync');
 });

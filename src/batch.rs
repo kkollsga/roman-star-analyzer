@@ -10,7 +10,7 @@
 //! - `export_contributor_batch`: sanitizes and exports completed sectors into
 //!   `contributions/<sector>/<handle>/` and runs offline zero-trust batch policy verification.
 
-use crate::archive::{ApertureChoice, CANONICAL_MAX_STARS};
+use crate::archive::{ApertureChoice, RomanArchive, CANONICAL_MAX_STARS};
 use crate::share::{
     export_contribution_shard_with_options, is_valid_handle, verify_contribution_batch,
     BatchPolicy, CommunityInventory, ContributionBatchReport, DEFAULT_MIN_EPOCHS_PER_SECTOR,
@@ -164,9 +164,21 @@ pub fn list_survey_sectors(
     only_open: bool,
     program_filter: Option<&str>,
 ) -> io::Result<SectorsListReport> {
-    let inv: Option<CommunityInventory> = fs::read(inventory_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let inv: Option<CommunityInventory> = if inventory_path.exists() {
+        let bytes = fs::read(inventory_path)?;
+        let parsed: CommunityInventory = serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Malformed community inventory '{}': {e}",
+                    inventory_path.display()
+                ),
+            )
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
 
     let mut verified_by_id = BTreeMap::new();
     let mut verified_by_region_det = BTreeMap::new();
@@ -441,13 +453,27 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
 
     let total_tasks = plan.tasks.len();
     for idx in 0..total_tasks {
-        if resume && plan.tasks[idx].status == "completed" {
-            skipped_already_done += 1;
-            continue;
-        }
         let sector_id = plan.tasks[idx].sector_id.clone();
         let urls = plan.tasks[idx].urls.clone();
         let arc_dir = work_root.join(&sector_id);
+        if resume && plan.tasks[idx].status == "completed" {
+            let valid_on_disk = RomanArchive::open_existing(&arc_dir)
+                .and_then(|a| a.validate())
+                .map(|v| v.valid)
+                .unwrap_or(false);
+            if valid_on_disk {
+                skipped_already_done += 1;
+                continue;
+            }
+            eprintln!(
+                "[batch {}/{}] Sector {} was marked completed but archive '{}' is missing/invalid; re-running",
+                idx + 1,
+                total_tasks,
+                sector_id,
+                arc_dir.display()
+            );
+            plan.tasks[idx].status = "pending".to_string();
+        }
         eprintln!(
             "[batch {}/{}] Scanning sector {} ({} exposures) -> {}",
             idx + 1,

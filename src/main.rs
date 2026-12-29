@@ -2090,7 +2090,14 @@ fn main() {
         Commands::Cleanup { roots } => {
             let mut freed_total = 0u64;
             let mut dirs_checked = 0usize;
-            let mut stack: Vec<PathBuf> = roots.into_iter().filter(|r| r.exists()).collect();
+            let mut stack: Vec<PathBuf> = roots
+                .into_iter()
+                .filter(|r| {
+                    std::fs::symlink_metadata(r)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+                })
+                .collect();
             while let Some(dir) = stack.pop() {
                 freed_total +=
                     roman_star_analyzer::timeseries::cleanup_archive_scratch(&dir).unwrap_or(0);
@@ -2098,7 +2105,10 @@ fn main() {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     for e in rd.flatten() {
                         let p = e.path();
-                        if !p.is_dir() {
+                        let Ok(md) = std::fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if md.file_type().is_symlink() || !md.is_dir() {
                             continue;
                         }
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");

@@ -98,10 +98,13 @@ pub struct RctsSidecarMeta {
     pub star_count: usize,
     pub epoch_count: usize,
     pub payload_sha256: String,
+    #[serde(default)]
+    pub file_bytes: u64,
 }
 
 /// Returns true ONLY if `timeseries.rcts1` and its snapshot-bound sidecar match the archive's
-/// current `manifest.json` catalog digest, snapshot digest, star count, and accepted epoch count.
+/// current `manifest.json` catalog digest, snapshot digest, star count, accepted epoch count,
+/// AND the opened `RCTS1` file header's `payload_sha256`, dimensions, and byte size.
 pub fn rcts1_matches_manifest(archive: &RomanArchive, manifest: &ArchiveManifest) -> bool {
     let rcts_path = archive.root().join("timeseries.rcts1");
     let meta_path = archive.root().join("timeseries.rcts1.meta.json");
@@ -122,10 +125,27 @@ pub fn rcts1_matches_manifest(archive: &RomanArchive, manifest: &ArchiveManifest
     let cat_ok = !meta.catalog_digest.is_empty() && meta.catalog_digest == manifest.catalog_digest;
     let snap_ok =
         !meta.snapshot_digest.is_empty() && meta.snapshot_digest == manifest.snapshot_digest;
-    cat_ok
+    if !(cat_ok
         && snap_ok
+        && !meta.payload_sha256.is_empty()
         && meta.epoch_count == accepted_count
-        && meta.star_count == manifest.master_stars_count
+        && meta.star_count == manifest.master_stars_count)
+    {
+        return false;
+    }
+    if meta.file_bytes > 0 {
+        let actual_len = fs::metadata(&rcts_path).map(|m| m.len()).unwrap_or(0);
+        if actual_len != meta.file_bytes {
+            return false;
+        }
+    }
+    // Verify the actual RCTS1 header payload digest & dimensions so a swapped file is rejected!
+    let Ok(rdr) = RctsReader::open(&rcts_path) else {
+        return false;
+    };
+    rdr.payload_sha256 == meta.payload_sha256
+        && rdr.star_count == manifest.master_stars_count
+        && rdr.epoch_count == accepted_count
 }
 
 /// Removes any packed `timeseries.rcts1` and its sidecar metadata (called on incremental ingest
@@ -209,6 +229,7 @@ pub fn pack_archive_to_rcts1(archive: &RomanArchive) -> io::Result<TsdbPackRepor
         star_count: catalog.len(),
         epoch_count: accepted.len(),
         payload_sha256: payload_sha256.clone(),
+        file_bytes: bytes.len() as u64,
     };
     let meta_path = archive.root().join("timeseries.rcts1.meta.json");
     let meta_tmp = archive
@@ -281,32 +302,60 @@ pub fn encode_rcts1(
         let s1 = (s0 + blk_stars).min(n_stars);
         let ns = s1 - s0;
 
-        // 1. Compute per-star calibrated baseline medians across clean epochs.
+        // 1. Compute per-star calibrated baseline medians strictly across DQ-clean epochs
+        //    (matching `lookup_object` & `reanalyze_archive`; falling back to all positive
+        //    finite fluxes only if a star has zero DQ-clean epochs).
         let mut bases = vec![[1.0f32; 3]; ns];
         for (local_i, sid) in (s0..s1).enumerate() {
             let star = &catalog[sid];
-            let mut f15 = Vec::with_capacity(n_epochs);
-            let mut f25 = Vec::with_capacity(n_epochs);
-            let mut f35 = Vec::with_capacity(n_epochs);
+            let mut f15_clean = Vec::with_capacity(n_epochs);
+            let mut f25_clean = Vec::with_capacity(n_epochs);
+            let mut f35_clean = Vec::with_capacity(n_epochs);
+            let mut f15_any = Vec::with_capacity(n_epochs);
+            let mut f25_any = Vec::with_capacity(n_epochs);
+            let mut f35_any = Vec::with_capacity(n_epochs);
             for ei in 0..n_epochs {
                 let zp = epochs[ei].zeropoint_r25 as f32;
                 if let Some(r) = epoch_records[ei].get(sid) {
                     if r.flux_r15.is_finite() && r.flux_r15 > 0.0 {
-                        f15.push(r.flux_r15 * zp);
+                        let v = r.flux_r15 * zp;
+                        f15_any.push(v);
+                        if r.dq_clean(ApertureChoice::R15) {
+                            f15_clean.push(v);
+                        }
                     }
                     if r.flux_r25.is_finite() && r.flux_r25 > 0.0 {
-                        f25.push(r.flux_r25 * zp);
+                        let v = r.flux_r25 * zp;
+                        f25_any.push(v);
+                        if r.dq_clean(ApertureChoice::R25) {
+                            f25_clean.push(v);
+                        }
                     }
                     if r.flux_r35.is_finite() && r.flux_r35 > 0.0 {
-                        f35.push(r.flux_r35 * zp);
+                        let v = r.flux_r35 * zp;
+                        f35_any.push(v);
+                        if r.dq_clean(ApertureChoice::R35) {
+                            f35_clean.push(v);
+                        }
                     }
                 }
             }
-            bases[local_i] = [
-                median_or(&mut f15, star.ref_flux_r15.max(1e-6)),
-                median_or(&mut f25, star.ref_flux_r25.max(1e-6)),
-                median_or(&mut f35, star.ref_flux_r35.max(1e-6)),
-            ];
+            let b15 = if !f15_clean.is_empty() {
+                median_or(&mut f15_clean, star.ref_flux_r15.max(1e-6))
+            } else {
+                median_or(&mut f15_any, star.ref_flux_r15.max(1e-6))
+            };
+            let b25 = if !f25_clean.is_empty() {
+                median_or(&mut f25_clean, star.ref_flux_r25.max(1e-6))
+            } else {
+                median_or(&mut f25_any, star.ref_flux_r25.max(1e-6))
+            };
+            let b35 = if !f35_clean.is_empty() {
+                median_or(&mut f35_clean, star.ref_flux_r35.max(1e-6))
+            } else {
+                median_or(&mut f35_any, star.ref_flux_r35.max(1e-6))
+            };
+            bases[local_i] = [b15, b25, b35];
         }
 
         // 2. Pack star-major block: [ns * 12 B bases] + [11 byte-transposed SoA planes of ns * n_epochs].

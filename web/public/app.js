@@ -2631,13 +2631,14 @@ document.getElementById('menu-sync-inventory-btn')?.addEventListener('click', as
 document.getElementById('menu-share-sector-btn')?.addEventListener('click', async () => {
   closeSkyMenu();
   const avail = Array.isArray(state.config.availableArchives) ? state.config.availableArchives : [];
-  if (avail.length === 0) {
-    showCaption('No local Roman sector archives found to export yet. Run `batch run` first.', 4200);
+  const localOnly = avail.filter((a) => !a.isContribution);
+  if (localOnly.length === 0) {
+    showCaption('No newly scanned local sectors found to share. Run `roman-star-analyzer batch plan && batch run --resume && batch export` to submit a verified multi-sector batch PR.', 5500);
     return;
   }
-  const preferred = avail.find((a) => !a.isContribution) || avail[0];
+  const preferred = localOnly[0];
   const handle = window.prompt(
-    `Opt-in Progress Sharing (zero data sent automatically).\nExporting sector: ${preferred.sectorId}\nEnter a public contributor handle (1-24 letters/digits/_/-):`,
+    `Opt-in Progress Sharing (zero data sent automatically).\nExporting local sector: ${preferred.sectorId}\nNote: GitHub PRs require a multi-sector batch (check 'roman-star-analyzer sectors --open --table').\nEnter a public contributor handle (1-24 letters/digits/_/-):`,
     'citizen-scientist'
   );
   if (!handle) return;

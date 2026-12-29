@@ -219,13 +219,13 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
             catalog_digest: cat_digest,
             snapshot_digest: String::new(),
             filter: Some("F146".into()),
-            detector: Some("WFI01".into()),
-            ra_v1: Some(268.5),
+            detector: Some(format!("WFI{:02}", s_idx + 1)),
+            ra_v1: Some(268.5 + s_idx as f64 * 0.1),
             dec_v1: Some(-28.7),
             pixel_scale_arcsec: 0.11,
             pixel_area_sr: 2.84e-13,
             stamp_size: 15,
-            master_obs_id: "ep_000".into(),
+            master_obs_id: format!("ep_{s_idx}_000"),
             master_stars_count: stars.len(),
             total_detected_ref_stars: stars.len(),
             stamps_archived: false,
@@ -258,21 +258,23 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
                     ..Default::default()
                 })
                 .collect();
-            let obs_id = format!("ep_{ei:03}");
+            let obs_id = format!("ep_{s_idx}_{ei:03}");
             let (epoch_file, payload_sha256, artifact_sha256) =
                 arc.save_epoch_records(&obs_id, &recs).unwrap();
+            let det_lower = format!("wfi{:02}", s_idx + 1);
+            let det_upper = format!("WFI{:02}", s_idx + 1);
             m.epochs.push(ArchiveEpochEntry {
                 obs_id,
                 source_uri: format!(
-                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r010540200200100200{ei}_0001_wfi01_f146_cal.asdf"
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r010540200200100200{ei}_0001_{det_lower}_f146_cal.asdf"
                 ),
                 start_time: format!("2026-09-29T{:02}:00:00Z", ei),
                 hours_since_start: ei as f64,
                 filter: Some("F146".into()),
-                detector: Some("WFI01".into()),
+                detector: Some(det_upper),
                 conversion_megajanskys: Some(0.215),
                 raw_bytes: 1000,
-                input_sha256: format!("{ei:064x}"),
+                input_sha256: format!("{:064x}", s_idx * 100 + ei),
                 input_etag: None,
                 input_version_id: None,
                 epoch_file,
@@ -617,6 +619,124 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].sector_id, "gbtds_f1_wfi01");
     assert_eq!(plan.tasks[0].urls.len(), 7);
+
+    // 6. Forced export MUST refuse a directory containing only manifest.json + unrelated file,
+    //    AND refuse an existing shard containing a foreign file!
+    let fake_manifest_dir = root.join("not_a_shard");
+    fs::create_dir_all(&fake_manifest_dir).unwrap();
+    fs::write(fake_manifest_dir.join("manifest.json"), b"{}").unwrap();
+    fs::write(fake_manifest_dir.join("sentinel.txt"), b"must survive").unwrap();
+    assert!(export_contribution_shard_with_options(
+        &src_dir,
+        &fake_manifest_dir,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        None,
+        None,
+        true
+    )
+    .is_err());
+    assert!(fake_manifest_dir.join("sentinel.txt").exists());
+
+    fs::write(shard_out.join("foreign.txt"), b"keep").unwrap();
+    assert!(export_contribution_shard_with_options(
+        &src_dir,
+        &shard_out,
+        "alice",
+        "sec_0",
+        "milky-way-heart",
+        None,
+        None,
+        true
+    )
+    .is_err());
+    assert!(shard_out.join("foreign.txt").exists());
+    fs::remove_file(shard_out.join("foreign.txt")).unwrap();
+
+    // 7. Duplicate snapshot_digest relabeled under a different sector_id MUST be rejected!
+    let dup_shard = root.join("contributions").join("sec_dup").join("alice");
+    export_contribution_shard(
+        &src_dir,
+        &dup_shard,
+        "alice",
+        "sec_dup",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .unwrap();
+    let policy_2 = BatchPolicy {
+        min_sectors: 2,
+        ..Default::default()
+    };
+    let dup_rep =
+        verify_contribution_batch(&[shard_out.clone(), dup_shard.clone()], 0, &policy_2).unwrap();
+    assert!(!dup_rep.passed);
+    assert!(dup_rep
+        .batch_errors
+        .iter()
+        .any(|e| e.contains("Duplicate science snapshot")));
+
+    // 8. Sector ID detector mismatch (wfi03 vs manifest WFI01) MUST be rejected!
+    let mismatch_shard = root
+        .join("contributions")
+        .join("gbtds_f1_wfi03")
+        .join("alice");
+    export_contribution_shard(
+        &src_dir,
+        &mismatch_shard,
+        "alice",
+        "gbtds_f1_wfi03",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .unwrap();
+    let mis_rep =
+        roman_star_analyzer::share::verify_contribution_shard(&mismatch_shard, 0).unwrap();
+    assert!(!mis_rep.passed);
+    assert!(mis_rep
+        .errors
+        .iter()
+        .any(|e| e.contains("names detector WFI03 but manifest detector is WFI01")));
+
+    // 9. Planet-claiming shard on undersized batch MUST NOT trigger S3 replay during Phase 1!
+    let mut cmeta: roman_star_analyzer::share::ContributionMetadata =
+        serde_json::from_slice(&fs::read(shard_out.join("contribution.json")).unwrap()).unwrap();
+    cmeta.claims_planet_candidate = true;
+    fs::write(
+        shard_out.join("contribution.json"),
+        serde_json::to_vec_pretty(&cmeta).unwrap(),
+    )
+    .unwrap();
+    let planet_fast =
+        verify_contribution_batch(std::slice::from_ref(&shard_out), 1, &policy_5).unwrap();
+    assert!(!planet_fast.passed);
+    assert_eq!(planet_fast.shard_reports[0].epochs_replayed, 0);
+
+    // 10. Malformed inventory JSON MUST error instead of silently treating all sectors as open!
+    let bad_inv = root.join("bad_inventory.json");
+    fs::write(&bad_inv, b"{ not valid json").unwrap();
+    assert!(list_survey_sectors(&bad_inv, true, None).is_err());
+
+    // 11. Cleanup MUST NOT follow directory symlinks outside the requested root!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = root.join("outside_victim");
+        fs::create_dir_all(&outside).unwrap();
+        let victim_hdr = outside.join("precious.hdr");
+        fs::write(&victim_hdr, b"do not delete").unwrap();
+        let sweep_root = root.join("sweep_root");
+        fs::create_dir_all(&sweep_root).unwrap();
+        symlink(&outside, sweep_root.join("_stream_tmp_link")).unwrap();
+        let _ = roman_star_analyzer::timeseries::cleanup_archive_scratch(&sweep_root).unwrap();
+        assert!(
+            victim_hdr.exists(),
+            "cleanup_archive_scratch must NEVER delete files through symlinks!"
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

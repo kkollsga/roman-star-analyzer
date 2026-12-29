@@ -207,6 +207,13 @@ async function queryNasaExoplanetsInField(cacheKey, raCenter, decCenter, halfDeg
   }
 }
 
+function isTrackedContributionDir(dir, repoRoot = REPO_ROOT) {
+  if (!dir) return false;
+  const contribRoot = path.resolve(repoRoot, 'contributions');
+  const resolved = path.resolve(dir);
+  return resolved === contribRoot || resolved.startsWith(`${contribRoot}${path.sep}`);
+}
+
 function getArchiveSectorName(archiveDir) {
   const contrib = safeReadJson(path.join(archiveDir, 'contribution.json'));
   if (contrib && typeof contrib.sectorId === 'string' && contrib.sectorId.trim()) {
@@ -294,6 +301,16 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
       const regionId =
         (contrib?.regionId && byRegion.has(contrib.regionId) ? contrib.regionId : null) ||
         (sectorId.toLowerCase().startsWith('lmc') ? 'lmc' : 'milky-way-heart');
+      const tileGx = Number.isInteger(contrib?.tileGx)
+        ? contrib.tileGx
+        : regionId === 'lmc'
+          ? 15
+          : 10;
+      const tileGy = Number.isInteger(contrib?.tileGy)
+        ? contrib.tileGy
+        : regionId === 'lmc'
+          ? 16
+          : 17;
       const verified = fs.existsSync(path.join(dir, 'verification.json'));
       const epochsCount = manifest.epochs.length;
       const score = epochsCount * 10 + (verified ? 5 : 0) + (isContribRoot ? 1 : 0);
@@ -302,6 +319,8 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
         chosenBySector.set(sectorId, {
           sectorId,
           regionId,
+          tileGx,
+          tileGy,
           dir,
           epochsCount,
           starsCount: Number(manifest.masterStarsCount || manifest.catalogStarCount || 0),
@@ -444,11 +463,14 @@ function loadOrInitDiscoveriesDb() {
       const prev = existingById.get(ledgerId);
       // Preserve original discovery timestamp when updating an existing entry!
       let discoveredAt = prev?.discoveredAt || new Date().toISOString();
-      if (!prev && c.archiveDir) {
-        try {
-          const pktPath = path.join(c.archiveDir, 'analysis', 'proof_packets.json');
-          discoveredAt = fs.statSync(pktPath).mtime.toISOString();
-        } catch {}
+      if (!prev) {
+        const dirForArchive = findArchiveDirByName(c.archiveName);
+        if (dirForArchive) {
+          try {
+            const pktPath = path.join(dirForArchive, 'analysis', 'proof_packets.json');
+            discoveredAt = fs.statSync(pktPath).mtime.toISOString();
+          } catch {}
+        }
       }
 
       const tier = c.detectionTier === 'confirmed_planet'
@@ -901,7 +923,6 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     id: `${pkt.starId}-${candidateId}`,
     starId: pkt.starId,
     archiveName,
-    archiveDir: archiveDir || null,
     hasNativeCutout,
     candidateId,
     friendlyName,
@@ -1202,23 +1223,32 @@ async function handlePlanetScanSse(req, res, regionId) {
       status: `Comparing pictures across ${archiveStars.toLocaleString()} stars...`,
     });
 
-    // Run real native Rust `reanalyze --aperture r25` (conservative validated default) offline on the Roman archive!
+    // Run native Rust verification/reanalysis without mutating tracked `contributions/` shards!
     if (RUST_BIN) {
-      await new Promise((resolve) => {
-        activeChild = spawn(
-          RUST_BIN,
-          ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'],
-          { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        activeChild.on('close', () => {
+      const rustArgs = isTrackedContributionDir(archiveDir)
+        ? ['validate', '--archive', archiveDir]
+        : ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'];
+      const runRes = await new Promise((resolve) => {
+        let stderrBuf = '';
+        activeChild = spawn(RUST_BIN, rustArgs, { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+        activeChild.stderr.on('data', (d) => { stderrBuf += d.toString('utf8'); });
+        activeChild.on('close', (code) => {
           activeChild = null;
-          resolve();
+          resolve({ code: code ?? 1, stderr: stderrBuf });
         });
-        activeChild.on('error', () => {
+        activeChild.on('error', (err) => {
           activeChild = null;
-          resolve();
+          resolve({ code: 1, stderr: String(err) });
         });
       });
+      if (closed) return;
+      if (runRes.code !== 0) {
+        sendEvent('error', {
+          message: `Rust analyzer failed on ${getArchiveSectorName(archiveDir)} (exit ${runRes.code}): ${runRes.stderr.trim().split('\n').pop() || 'unknown error'}`,
+        });
+        res.end();
+        return;
+      }
     }
 
     if (closed) return;
@@ -1310,6 +1340,12 @@ const server = http.createServer((req, res) => {
         sendJson(res, 404, { error: `Archive '${archiveName}' not found on disk.` });
         return;
       }
+      if (isTrackedContributionDir(archiveDir)) {
+        sendJson(res, 400, {
+          error: `Sector '${archiveName}' is already a committed community shard under contributions/. Export only your own newly scanned local archives (use 'roman-star-analyzer batch plan/run/export').`,
+        });
+        return;
+      }
       if (!RUST_BIN) {
         sendJson(res, 503, { error: 'Rust binary not built; run cargo build --release first.' });
         return;
@@ -1345,10 +1381,10 @@ const server = http.createServer((req, res) => {
         shardPath: `contributions/${archiveName}/${handle}`,
         metadata: meta,
         nextSteps: [
-          `git checkout -b share/${archiveName}-${handle}`,
-          `git add contributions/${archiveName}/${handle}`,
-          `git commit -m "Share verified sector ${archiveName} (${handle})"`,
-          'Open a Pull Request on GitHub — CI automatically replays & verifies against NASA STScI S3!',
+          'Check minimum batch size for PRs: ./target/release/roman-star-analyzer sectors --open --table',
+          'For multi-sector PRs, prefer: roman-star-analyzer batch plan && batch run --resume && batch export --contributor ' + handle,
+          'Verify your full batch locally before pushing: roman-star-analyzer verify-batch --shards contributions/<sector1>/' + handle + ' --shards ... --replay 1',
+          'Open ONE batched Pull Request on GitHub — CI automatically replays & verifies against NASA STScI S3!',
         ],
       });
     });
@@ -1380,29 +1416,30 @@ const server = http.createServer((req, res) => {
       const t0 = performance.now();
       const db = loadOrInitDiscoveriesDb();
       const key = `${gx},${gy}`;
-      const isSurveyed = isBulgeSurveyedTile(gx, gy);
       const nowIso = new Date().toISOString();
       const starsInCell = Number(body.stars || 0);
 
       let result;
       const regionsNow = getPlanetRegions();
-      const bulgeRegion = regionsNow.find((r) => r.id === 'milky-way-heart') || regionsNow[0];
-      if (isSurveyed) {
-        if (!bulgeRegion || bulgeRegion.archives.length === 0) {
-          sendJson(res, 503, {
-            error: 'No multi-epoch Roman archives found on disk for the Galactic Bulge region.',
-            status: 'unavailable',
-          });
-          return;
-        }
-        // Real offline Rust r25 reanalysis (conservative validated default!) on a real Roman archive!
-        const archiveDir = bulgeRegion.archives[0];
+      // Match strictly to Roman archives whose footprint belongs to THIS tile (gx, gy) —
+      // never double-count regional stars across neighboring tiles!
+      const matchingEntries = regionsNow.flatMap((r) =>
+        (r.archiveMeta || [])
+          .filter((m) => m.tileGx === gx && m.tileGy === gy)
+          .map((m) => ({ ...m, regionName: r.name }))
+      );
+
+      if (matchingEntries.length > 0) {
+        const archiveDir = matchingEntries[0].dir;
         if (RUST_BIN && fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
+          const rustArgs = isTrackedContributionDir(archiveDir)
+            ? ['validate', '--archive', archiveDir]
+            : ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'];
           const runRes = await new Promise((resolve) => {
             let errText = '';
             const ch = spawn(
               RUST_BIN,
-              ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'],
+              rustArgs,
               { cwd: REPO_ROOT, stdio: ['ignore', 'ignore', 'pipe'] }
             );
             ch.stderr.on('data', (d) => { errText += d.toString(); });
@@ -1411,15 +1448,20 @@ const server = http.createServer((req, res) => {
           });
           if (runRes.code !== 0) {
             sendJson(res, 500, {
-              error: `Rust reanalysis failed (exit ${runRes.code}): ${runRes.err.trim() || 'unknown error'}`,
+              error: `Rust analyzer failed (exit ${runRes.code}): ${runRes.err.trim() || 'unknown error'}`,
               status: 'failed',
             });
             return;
           }
         }
-        const analyzed = loadRegionCandidates(bulgeRegion);
-        const bulgeInfo = getRegionInfo(bulgeRegion);
-        if (analyzed.totalStarsChecked === 0 || bulgeInfo.totalEpochs === 0) {
+        const tileRegion = {
+          id: matchingEntries[0].regionId,
+          name: matchingEntries[0].regionName,
+          archives: matchingEntries.map((m) => m.dir),
+        };
+        const analyzed = loadRegionCandidates(tileRegion);
+        const tileInfo = getRegionInfo(tileRegion);
+        if (analyzed.totalStarsChecked === 0 || tileInfo.totalEpochs === 0) {
           sendJson(res, 503, {
             error: 'Roman archive contains zero analyzed stars or epochs.',
             status: 'unavailable',
@@ -1438,8 +1480,9 @@ const server = http.createServer((req, res) => {
           gx,
           gy,
           status: 'roman_multi_epoch',
-          regionId: 'milky-way-heart',
-          epochsCount: bulgeInfo.totalEpochs,
+          regionId: tileRegion.id,
+          sectorsCount: tileInfo.archiveCount,
+          epochsCount: tileInfo.totalEpochs,
           starsChecked: analyzed.totalStarsChecked,
           candidatesFound: analyzed.planetCandidateCount,
           knownRedetected: analyzed.knownRedetectedCount,
@@ -1451,7 +1494,7 @@ const server = http.createServer((req, res) => {
             platform: `${db.localSystem.platform}/${db.localSystem.arch}`,
             isLocalSystem: true,
           },
-          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (${bulgeInfo.totalEpochs} exposures across ${bulgeInfo.archiveCount} sectors, r25) · ${analyzed.planetCandidateCount} candidates · ${analyzed.confirmedPlanetCount} confirmed`,
+          note: `Analyzed ${analyzed.totalStarsChecked.toLocaleString()} Roman F146 stars (${tileInfo.totalEpochs} exposures across ${tileInfo.archiveCount} sectors on tile (${gx},${gy}), r25) · ${analyzed.planetCandidateCount} candidates · ${analyzed.confirmedPlanetCount} confirmed`,
         };
       } else {
         // Honest coverage check on single-epoch Milky Way tile (no fake detections!)
@@ -1989,8 +2032,9 @@ const server = http.createServer((req, res) => {
   serveStatic(req, res, pathname);
 });
 
-const COMMUNITY_INVENTORY_PATH = path.join(REPO_ROOT, 'inventory', 'community_inventory.json');
-const COMMUNITY_INVENTORY_ETAG_PATH = path.join(REPO_ROOT, 'inventory', 'community_inventory.etag');
+const COMMUNITY_INVENTORY_COMMITTED_PATH = path.join(REPO_ROOT, 'inventory', 'community_inventory.json');
+const COMMUNITY_INVENTORY_CACHE_PATH = path.join(REPO_ROOT, 'out', 'community_inventory_cache.json');
+const COMMUNITY_INVENTORY_ETAG_PATH = path.join(REPO_ROOT, 'out', 'community_inventory.etag');
 const COMMUNITY_INVENTORY_URL =
   process.env.ROMAN_INVENTORY_URL ||
   'https://raw.githubusercontent.com/kkollsga/roman-star-analyzer/main/inventory/community_inventory.json';
@@ -2001,8 +2045,17 @@ let lastInventorySyncState = {
   error: null,
 };
 
+function readCurrentCommunityInventory() {
+  const cached = safeReadJson(COMMUNITY_INVENTORY_CACHE_PATH);
+  const committed = safeReadJson(COMMUNITY_INVENTORY_COMMITTED_PATH);
+  if (cached && committed) {
+    return String(cached.updatedAt || '') >= String(committed.updatedAt || '') ? cached : committed;
+  }
+  return cached || committed;
+}
+
 function getCommunityInventoryStatus() {
-  const inv = safeReadJson(COMMUNITY_INVENTORY_PATH);
+  const inv = readCurrentCommunityInventory();
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,
@@ -2020,38 +2073,68 @@ function getCommunityInventoryStatus() {
 }
 
 function mergeCommunityInventoryIntoDb(inv) {
-  if (!inv || !Array.isArray(inv.sectors)) return { newSectors: [], mergedDiscoveries: 0 };
+  if (!inv || !Array.isArray(inv.sectors)) return { newSectors: [], mergedDiscoveries: 0, prunedDiscoveries: 0 };
   const db = loadOrInitDiscoveriesDb();
   let dirty = false;
   const newSectors = [];
   let mergedDiscoveries = 0;
 
+  // Aggregate ALL verified community sectors sharing the same tile (tileGx, tileGy)
   if (!db.scannedTiles) db.scannedTiles = {};
+  const byTile = new Map();
   for (const s of inv.sectors) {
-    if (Number.isInteger(s.tileGx) && Number.isInteger(s.tileGy)) {
-      const key = `${s.tileGx},${s.tileGy}`;
-      if (!db.scannedTiles[key]) {
-        db.scannedTiles[key] = {
-          gx: s.tileGx,
-          gy: s.tileGy,
-          status: 'roman_multi_epoch',
-          regionId: s.regionId || 'milky-way-heart',
-          epochsCount: Number(s.epochsCount || 0),
-          starsChecked: Number(s.masterStarsCount || 0),
-          trustTier: s.trustTier || 'verified_community',
-          contributors: s.contributors || [],
-          scannedAt: inv.updatedAt || new Date().toISOString(),
-          note: `Community-verified ${s.sectorId} (${s.epochsCount} epochs, ${(s.masterStarsCount || 0).toLocaleString()} stars)`,
-        };
-        newSectors.push(s.sectorId);
-        dirty = true;
-      }
+    if (!Number.isInteger(s.tileGx) || !Number.isInteger(s.tileGy)) continue;
+    const key = `${s.tileGx},${s.tileGy}`;
+    let agg = byTile.get(key);
+    if (!agg) {
+      agg = {
+        gx: s.tileGx,
+        gy: s.tileGy,
+        regionId: s.regionId || 'milky-way-heart',
+        sectors: [],
+        epochsCount: 0,
+        starsChecked: 0,
+        contributors: new Set(),
+        trustTier: s.trustTier || 'verified_community',
+      };
+      byTile.set(key, agg);
+    }
+    agg.sectors.push(s.sectorId);
+    agg.epochsCount += Number(s.epochsCount || 0);
+    agg.starsChecked += Number(s.masterStarsCount || 0);
+    for (const c of s.contributors || []) agg.contributors.add(c);
+  }
+  for (const [key, agg] of byTile.entries()) {
+    const prev = db.scannedTiles[key];
+    const prevSet = new Set(Array.isArray(prev?.sectors) ? prev.sectors : []);
+    for (const sid of agg.sectors) {
+      if (!prevSet.has(sid)) newSectors.push(sid);
+    }
+    const nextTile = {
+      gx: agg.gx,
+      gy: agg.gy,
+      status: 'roman_multi_epoch',
+      regionId: agg.regionId,
+      sectorsCount: agg.sectors.length,
+      sectors: agg.sectors,
+      epochsCount: agg.epochsCount,
+      starsChecked: agg.starsChecked,
+      trustTier: agg.trustTier,
+      contributors: [...agg.contributors],
+      scannedAt: inv.updatedAt || new Date().toISOString(),
+      note: `Community-verified ${agg.sectors.length} sector(s) (${agg.epochsCount} epochs, ${agg.starsChecked.toLocaleString()} stars)`,
+    };
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(nextTile)) {
+      db.scannedTiles[key] = nextTile;
+      dirty = true;
     }
   }
 
   const existingById = new Map((db.discoveries || []).map((d) => [d.id, d]));
+  const activeCommunityIds = new Set();
   for (const d of inv.discoveries || []) {
     if (!d?.id) continue;
+    activeCommunityIds.add(d.id);
     const prev = existingById.get(d.id);
     const updated = {
       id: d.id,
@@ -2090,15 +2173,23 @@ function mergeCommunityInventoryIntoDb(inv) {
     }
   }
 
+  // Prune withdrawn/superseded community discoveries (`isLocalSystem === false`) no longer in inventory!
+  const beforeLen = db.discoveries.length;
+  db.discoveries = db.discoveries.filter(
+    (d) => d.discoveredBy?.isLocalSystem !== false || activeCommunityIds.has(d.id)
+  );
+  const prunedDiscoveries = beforeLen - db.discoveries.length;
+  if (prunedDiscoveries > 0) dirty = true;
+
   if (dirty) {
     db.updatedAt = new Date().toISOString();
     saveDiscoveriesDb(db);
   }
-  return { newSectors, mergedDiscoveries };
+  return { newSectors, mergedDiscoveries, prunedDiscoveries };
 }
 
 async function syncCommunityInventoryFromRepo() {
-  const prevInv = safeReadJson(COMMUNITY_INVENTORY_PATH);
+  const prevInv = readCurrentCommunityInventory();
   const prevSectorIds = new Set((prevInv?.sectors || []).map((s) => s.sectorId));
   let prevEtag = null;
   try {
@@ -2135,8 +2226,9 @@ async function syncCommunityInventoryFromRepo() {
     if (!inv || inv.schemaVersion !== 1 || !Array.isArray(inv.sectors)) {
       throw new Error('Invalid community inventory schema');
     }
-    fs.mkdirSync(path.dirname(COMMUNITY_INVENTORY_PATH), { recursive: true });
-    fs.writeFileSync(COMMUNITY_INVENTORY_PATH, JSON.stringify(inv, null, 2));
+    // Write synced inventory ONLY to gitignored runtime cache under `out/` (never dirty tracked `inventory/`)!
+    fs.mkdirSync(path.dirname(COMMUNITY_INVENTORY_CACHE_PATH), { recursive: true });
+    fs.writeFileSync(COMMUNITY_INVENTORY_CACHE_PATH, JSON.stringify(inv, null, 2));
     const etag = resp.headers.get('etag');
     if (etag) fs.writeFileSync(COMMUNITY_INVENTORY_ETAG_PATH, etag);
 

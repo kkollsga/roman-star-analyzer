@@ -530,17 +530,49 @@ pub fn export_contribution_shard_with_options(
                 ),
             ));
         }
-        if is_non_empty
-            && !out_dir.join("contribution.json").exists()
-            && !out_dir.join("manifest.json").exists()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to overwrite populated non-shard directory '{}' even with --force",
-                    out_dir.display()
-                ),
-            ));
+        if is_non_empty {
+            // Strictly require a valid existing contribution shard (MUST have parseable
+            // `contribution.json` AND zero unrelated/foreign files) before allowing --force!
+            let contrib_path = out_dir.join("contribution.json");
+            let valid_existing_shard = contrib_path.is_file()
+                && fs::read(&contrib_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ContributionMetadata>(&b).ok())
+                    .is_some_and(|m| m.schema_version == 1);
+            const ALLOWED_SHARD_ENTRIES: &[&str] = &[
+                "contribution.json",
+                "manifest.json",
+                "catalog.rcc1",
+                "catalog.json",
+                "epochs",
+                "stamps",
+                "analysis",
+                "verification.json",
+            ];
+            let mut foreign_entry: Option<String> = None;
+            for entry in fs::read_dir(out_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if !ALLOWED_SHARD_ENTRIES.contains(&s.as_ref()) {
+                    foreign_entry = Some(s.into_owned());
+                    break;
+                }
+            }
+            if !valid_existing_shard || foreign_entry.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to overwrite populated directory '{}' even with --force ({})",
+                        out_dir.display(),
+                        if let Some(f) = foreign_entry {
+                            format!("contains non-shard entry '{f}'")
+                        } else {
+                            "missing valid contribution.json".to_string()
+                        }
+                    ),
+                ));
+            }
         }
     }
 
@@ -701,23 +733,61 @@ pub fn export_contribution_shard_with_options(
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
 
-    // Commit staged shard into `out_dir` atomically after all checks succeeded.
+    // Commit staged shard into `out_dir` with recoverable backup swap (never delete `out_dir`
+    // before the replacement succeeds!).
     if out_dir.exists() {
-        fs::remove_dir_all(out_dir)?;
+        let backup_dir = out_parent.join(format!(
+            ".export_backup_{}_{}_{}",
+            sector_id,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::rename(out_dir, &backup_dir)?;
+        if let Err(e) = fs::rename(&stage_dir, out_dir) {
+            let _ = fs::rename(&backup_dir, out_dir);
+            return Err(e);
+        }
+        stage_guard.disarm();
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        fs::rename(&stage_dir, out_dir)?;
+        stage_guard.disarm();
     }
-    fs::rename(&stage_dir, out_dir)?;
-    stage_guard.disarm();
 
     Ok(meta)
 }
 
+fn extract_detector_token(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if &bytes[i..i + 3] == b"wfi"
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4].is_ascii_digit()
+        {
+            return Some(lower[i..i + 5].to_ascii_uppercase());
+        }
+    }
+    None
+}
+
 /// Zero-trust verifier run by GitHub Actions CI (and locally) on any untrusted Contribution Shard.
 /// Enforces STScI S3 origin allowlist, size bounds, canonical profile digest, SHA-256 integrity,
-/// offline reanalysis consistency, and deterministic NASA S3 replay (100% full-epoch replay whenever
-/// any planet candidate is claimed!).
+/// offline reanalysis consistency, and deterministic NASA S3 replay (when `replay_sample > 0`,
+/// automatically forcing 100% full-epoch replay whenever any planet candidate is claimed!).
+/// Passing `replay_sample == 0` performs strictly offline preflight verification with zero network I/O.
 pub fn verify_contribution_shard(
     shard_dir: &Path,
     replay_sample: usize,
+) -> io::Result<ContributionVerifyReport> {
+    verify_contribution_shard_inner(shard_dir, replay_sample, replay_sample > 0)
+}
+
+fn verify_contribution_shard_inner(
+    shard_dir: &Path,
+    replay_sample: usize,
+    allow_network_replay: bool,
 ) -> io::Result<ContributionVerifyReport> {
     let mut errors = Vec::new();
     let meta_path = shard_dir.join("contribution.json");
@@ -770,6 +840,26 @@ pub fn verify_contribution_shard(
         ));
     }
 
+    // Verify detector metadata consistency (contribution.json, manifest.json, and sector_id token)
+    if let (Some(ref md), Some(ref cd)) = (manifest.detector.as_ref(), meta.detector.as_ref()) {
+        if !md.eq_ignore_ascii_case(cd) {
+            errors.push(format!(
+                "Detector mismatch between manifest ('{md}') and contribution.json ('{cd}')"
+            ));
+        }
+    }
+    if let (Some(sec_det), Some(ref man_det)) = (
+        extract_detector_token(&meta.sector_id),
+        manifest.detector.as_ref(),
+    ) {
+        if !sec_det.eq_ignore_ascii_case(man_det) {
+            errors.push(format!(
+                "Sector ID '{}' names detector {} but manifest detector is {}",
+                meta.sector_id, sec_det, man_det
+            ));
+        }
+    }
+
     let mut origin_allowlist_ok = !manifest.epochs.is_empty();
     for ep in &manifest.epochs {
         if !is_official_stsci_uri(&ep.source_uri) {
@@ -818,10 +908,12 @@ pub fn verify_contribution_shard(
         }
     }
 
-    // Perform deterministic NASA STScI S3 replay (`replay_sample` epochs, or 100% if planet claimed!).
-    // When full-epoch replay is required (planet claims), ALSO require exact payload parity on every
-    // replayed epoch so no individual candidate can hide behind an aggregate 99.9% tolerance!
-    let target_replay = if full_replay_required {
+    // Perform deterministic NASA STScI S3 replay ONLY when network replay is enabled
+    // (`allow_network_replay && replay_sample > 0`). When enabled and a planet is claimed,
+    // automatically escalate to 100% full-epoch replay with bit-exact payload parity!
+    let target_replay = if !allow_network_replay || replay_sample == 0 {
+        0
+    } else if full_replay_required {
         manifest.epochs.len()
     } else {
         replay_sample
@@ -1016,6 +1108,8 @@ pub fn verify_contribution_batch(
     let mut batch_errors = Vec::new();
     let mut shard_reports = Vec::with_capacity(shard_dirs.len());
     let mut seen_sectors = BTreeSet::<String>::new();
+    let mut seen_snapshots = BTreeMap::<String, String>::new();
+    let mut seen_physical = BTreeMap::<(String, String, String), String>::new();
     let mut total_bytes = 0u64;
 
     // Phase 1: cheap zero-network preflight & batch policy checks (0 S3 downloads!)
@@ -1027,7 +1121,7 @@ pub fn verify_contribution_batch(
             ));
         }
 
-        let mut rep = verify_contribution_shard(dir, 0)?;
+        let mut rep = verify_contribution_shard_inner(dir, 0, false)?;
         total_bytes += rep.total_bytes;
 
         if !seen_sectors.insert(rep.sector_id.clone()) {
@@ -1039,6 +1133,44 @@ pub fn verify_contribution_batch(
 
         if let Ok(arc) = RomanArchive::open_existing(dir) {
             if let Ok(manifest) = arc.load_manifest() {
+                if !manifest.snapshot_digest.is_empty() {
+                    if let Some(prev_sec) = seen_snapshots
+                        .insert(manifest.snapshot_digest.clone(), rep.sector_id.clone())
+                    {
+                        let msg = format!(
+                            "Duplicate science snapshot '{}' submitted under both '{}' and '{}'",
+                            manifest.snapshot_digest, prev_sec, rep.sector_id
+                        );
+                        rep.errors.push(msg.clone());
+                        rep.passed = false;
+                        rep.trust_tier = "rejected".to_string();
+                        batch_errors.push(msg);
+                    }
+                }
+                let det_key = manifest
+                    .detector
+                    .clone()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                let filt_key = manifest
+                    .filter
+                    .clone()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                if !manifest.master_obs_id.is_empty() {
+                    let phys_key = (det_key, filt_key, manifest.master_obs_id.clone());
+                    if let Some(prev_sec) = seen_physical.insert(phys_key, rep.sector_id.clone()) {
+                        let msg = format!(
+                            "Duplicate physical pointing (master '{}') submitted under both '{}' and '{}'",
+                            manifest.master_obs_id, prev_sec, rep.sector_id
+                        );
+                        rep.errors.push(msg.clone());
+                        rep.passed = false;
+                        rep.trust_tier = "rejected".to_string();
+                        batch_errors.push(msg);
+                    }
+                }
+
                 let accepted_epochs = manifest
                     .epochs
                     .iter()
@@ -1074,8 +1206,8 @@ pub fn verify_contribution_batch(
         && !shard_reports.is_empty()
         && shard_reports.iter().all(|r| r.passed);
 
-    // Phase 2: run STScI S3 replay ONLY when all batch policy & structural checks pass!
-    if preflight_ok && (replay_sample > 0 || shard_reports.iter().any(|r| r.full_replay_required)) {
+    // Phase 2: run STScI S3 replay ONLY when replay_sample > 0 AND all batch policy & structural checks pass!
+    if preflight_ok && replay_sample > 0 {
         for (idx, dir) in shard_dirs.iter().enumerate() {
             let target_replay = if shard_reports[idx].full_replay_required {
                 RomanArchive::open_existing(dir)

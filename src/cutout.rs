@@ -12,6 +12,17 @@ pub const ROMAN_NATIVE_PIXSCALE_ARCSEC: f64 = 0.11;
 
 /// Resolves a local `.asdf` path or downloads + caches an STScI S3 `.asdf` URL into `cache_dir`.
 pub fn materialize_asdf_cached(source: &str, cache_dir: &Path) -> io::Result<PathBuf> {
+    materialize_asdf_cached_with_policy(source, cache_dir, true)
+}
+
+/// Resolves a local `.asdf` path or returns an already-complete cached copy; when `allow_network`
+/// is `false`, strictly refuses to invoke `curl` for `http://`, `https://`, or `s3://` URIs
+/// (even if a truncated/incomplete cache file exists).
+pub fn materialize_asdf_cached_with_policy(
+    source: &str,
+    cache_dir: &Path,
+    allow_network: bool,
+) -> io::Result<PathBuf> {
     if !source.starts_with("http://")
         && !source.starts_with("https://")
         && !source.starts_with("s3://")
@@ -44,7 +55,6 @@ pub fn materialize_asdf_cached(source: &str, cache_dir: &Path) -> io::Result<Pat
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("frame.asdf");
-    fs::create_dir_all(cache_dir)?;
     let local = cache_dir.join(fname);
     if local.exists()
         && fs::metadata(&local)
@@ -54,6 +64,14 @@ pub fn materialize_asdf_cached(source: &str, cache_dir: &Path) -> io::Result<Pat
         return Ok(local);
     }
 
+    if !allow_network {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Offline mode: refusing to download remote ASDF source '{source}'"),
+        ));
+    }
+
+    fs::create_dir_all(cache_dir)?;
     let tmp = cache_dir.join(format!(".{fname}.tmp.{}", std::process::id()));
     let status = Command::new("curl")
         .args(["-fsSL", "--max-time", "120", "-o"])
@@ -361,7 +379,17 @@ pub fn build_native_roman_mono_cutouts(
     ra_deg: f64,
     dec_deg: f64,
 ) -> io::Result<Vec<SkyCutout>> {
-    let local = materialize_asdf_cached(asdf_source, cache_dir)?;
+    build_native_roman_mono_cutouts_with_policy(asdf_source, cache_dir, ra_deg, dec_deg, true)
+}
+
+pub fn build_native_roman_mono_cutouts_with_policy(
+    asdf_source: &str,
+    cache_dir: &Path,
+    ra_deg: f64,
+    dec_deg: f64,
+    allow_network: bool,
+) -> io::Result<Vec<SkyCutout>> {
+    let local = materialize_asdf_cached_with_policy(asdf_source, cache_dir, allow_network)?;
     let img = load_science_image(&local)?;
     let filt = img.filter.as_deref().unwrap_or("F146");
     let mut out = Vec::new();
@@ -404,9 +432,29 @@ pub fn build_native_roman_rgb_cutouts(
     ra_deg: f64,
     dec_deg: f64,
 ) -> io::Result<Vec<SkyCutout>> {
-    let p_b = materialize_asdf_cached(blue_source, cache_dir)?;
-    let p_g = materialize_asdf_cached(green_source, cache_dir)?;
-    let p_r = materialize_asdf_cached(red_source, cache_dir)?;
+    build_native_roman_rgb_cutouts_with_policy(
+        blue_source,
+        green_source,
+        red_source,
+        cache_dir,
+        ra_deg,
+        dec_deg,
+        true,
+    )
+}
+
+pub fn build_native_roman_rgb_cutouts_with_policy(
+    blue_source: &str,
+    green_source: &str,
+    red_source: &str,
+    cache_dir: &Path,
+    ra_deg: f64,
+    dec_deg: f64,
+    allow_network: bool,
+) -> io::Result<Vec<SkyCutout>> {
+    let p_b = materialize_asdf_cached_with_policy(blue_source, cache_dir, allow_network)?;
+    let p_g = materialize_asdf_cached_with_policy(green_source, cache_dir, allow_network)?;
+    let p_r = materialize_asdf_cached_with_policy(red_source, cache_dir, allow_network)?;
 
     let img_b = load_science_image(&p_b)?;
     let img_g = load_science_image(&p_g)?;

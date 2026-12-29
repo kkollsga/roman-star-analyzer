@@ -80,6 +80,7 @@ jobs:
           git add inventory/community_inventory.json || true
           if [ -d contributions ]; then
             find contributions -name verification.json -exec git add {} + || true
+            find contributions -path '*/analysis/proof_packets.json' -exec git add {} + || true
           fi
           if git diff --cached --quiet; then
             echo "No receipt or inventory updates needed."

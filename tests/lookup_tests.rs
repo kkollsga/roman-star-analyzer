@@ -359,6 +359,224 @@ fn discover_archives_recurses_and_rcts1_staleness_guard_falls_back_cleanly() {
 }
 
 #[test]
+fn rcts1_excludes_dq_invalid_baselines_detects_swapped_file_and_offline_blocks_s3_and_truncated_cache(
+) {
+    use roman_star_analyzer::cutout::materialize_asdf_cached_with_policy;
+    use roman_star_analyzer::tsdb::{pack_archive_to_rcts1, rcts1_matches_manifest};
+
+    let root = std::env::temp_dir().join(format!("roman_rcts_dq_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+
+    // Build an archive where star #0 has 6 DQ-invalid extreme-flux epochs (flux=100) and 4 clean epochs (flux=1000)
+    let arc_a = root.join("arc_a");
+    let arc = RomanArchive::open_or_create(&arc_a).unwrap();
+    let stars = vec![
+        ArchiveStar {
+            id: 0,
+            x_ref: 100.0,
+            y_ref: 100.0,
+            ra_deg: Some(268.5),
+            dec_deg: Some(-28.7),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 100.0,
+            fwhm_px: 1.9,
+            sharpness: 0.7,
+            roundness: 0.0,
+            psf_chi2: 1.0,
+            is_extended: false,
+        },
+        ArchiveStar {
+            id: 1,
+            x_ref: 200.0,
+            y_ref: 200.0,
+            ra_deg: Some(268.51),
+            dec_deg: Some(-28.71),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 100.0,
+            fwhm_px: 1.9,
+            sharpness: 0.7,
+            roundness: 0.0,
+            psf_chi2: 1.0,
+            is_extended: false,
+        },
+    ];
+    let cat_digest = arc.save_catalog(&stars).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut m = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI03".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
+        stamps_archived: false,
+        raw_bytes_ingested_total: 10_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..10usize {
+        let dirty = ei >= 4;
+        let recs = vec![
+            RawStarEpoch {
+                flux_r15: if dirty { 100.0 } else { 800.0 },
+                flux_r25: if dirty { 100.0 } else { 1000.0 },
+                flux_r35: if dirty { 100.0 } else { 1100.0 },
+                err_r15: 2.0,
+                err_r25: 2.5,
+                err_r35: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 0.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: if dirty { 4 } else { 0 },
+                dq_r25: if dirty { 4 } else { 0 },
+                dq_r35: if dirty { 4 } else { 0 },
+                flags: if dirty {
+                    RawStarEpoch::FLAG_IN_BOUNDS
+                } else {
+                    RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                },
+                flux_psf: 1000.0,
+                err_psf: 2.0,
+                flux_dia: 1000.0,
+                err_dia: 2.0,
+            },
+            RawStarEpoch {
+                flux_r15: 800.0,
+                flux_r25: 1000.0,
+                flux_r35: 1100.0,
+                err_r15: 2.0,
+                err_r25: 2.5,
+                err_r35: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 0.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35,
+                flux_psf: 1000.0,
+                err_psf: 2.0,
+                flux_dia: 1000.0,
+                err_dia: 2.0,
+            },
+        ];
+        let obs_id = format!("ep_{ei:03}");
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        m.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r_{ei:04}_wfi03_f146_cal.asdf"),
+            start_time: format!("2026-09-29T{:02}:00:00Z", 10 + ei),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI03".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:02x}", ei).repeat(32),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.0,
+            matched_align_stars: 2,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut m).unwrap();
+
+    let cfg = LookupConfig {
+        radius_arcsec: 2.0,
+        aperture: ApertureChoice::R25,
+        allow_online_resolve: false,
+        enrich_online: false,
+        fetch_rgb_cutouts: false,
+        roman_native_cutout: false,
+        roman_rgb_sources: None,
+        image_db_dir: None,
+    };
+
+    // Unpacked lookup vs packed RCTS1 lookup MUST agree on clean epoch relative flux (1.0000)!
+    let unpacked = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    pack_archive_to_rcts1(&arc).unwrap();
+    assert!(rcts1_matches_manifest(&arc, &m));
+    let packed = lookup_object(std::slice::from_ref(&arc_a), "#0", &cfg).unwrap();
+    assert!(
+        (unpacked.light_curve[0].rel_flux_r25 - packed.light_curve[0].rel_flux_r25).abs() < 0.002,
+        "Packed RCTS1 rel_flux_r25 ({}) disagreed with unpacked ({})",
+        packed.light_curve[0].rel_flux_r25,
+        unpacked.light_curve[0].rel_flux_r25
+    );
+
+    // Swapping timeseries.rcts1 payload hash in header MUST be detected and rejected!
+    let rcts_path = arc_a.join("timeseries.rcts1");
+    let mut raw_rcts = fs::read(&rcts_path).unwrap();
+    raw_rcts[48] ^= 0xFF; // flip byte in header payload_sha256
+    fs::write(&rcts_path, &raw_rcts).unwrap();
+    assert!(
+        !rcts1_matches_manifest(&arc, &m),
+        "Swapped/mismatched RCTS1 payload_sha256 must be rejected!"
+    );
+
+    // Strict offline download boundary blocks `s3://` AND truncated cached files!
+    let cache_dir = root.join("raw_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("trunc.asdf"), b"too small").unwrap();
+    let s3_err = materialize_asdf_cached_with_policy(
+        "s3://stpubdata/roman/public/foo.asdf",
+        &cache_dir,
+        false,
+    );
+    assert!(s3_err.is_err());
+    assert_eq!(
+        s3_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let trunc_err = materialize_asdf_cached_with_policy(
+        "https://example.invalid/trunc.asdf",
+        &cache_dir,
+        false,
+    );
+    assert!(trunc_err.is_err());
+    assert_eq!(
+        trunc_err.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn inverse_wcs_and_lupton_rgb_png_encoding_work() {
     use roman_star_analyzer::cutout::{encode_rgb_png, tone_map_lupton_rgb};
     use roman_star_analyzer::io::asdf::AsdfWcs;

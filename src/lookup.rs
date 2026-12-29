@@ -708,23 +708,18 @@ pub fn lookup_object(
     };
     let mut sky_cutouts = Vec::new();
     let raw_cache = arc.root().join("raw");
-    let is_remote_uri = |s: &str| s.starts_with("http://") || s.starts_with("https://");
     if let Some(ref rgb_srcs) = cfg.roman_rgb_sources {
-        let any_remote = rgb_srcs.iter().any(|s| is_remote_uri(s));
-        if any_remote && !cfg.allow_online_resolve {
-            eprintln!("Offline mode: skipping remote --roman-rgb fetch");
-        } else {
-            match crate::cutout::build_native_roman_rgb_cutouts(
-                &rgb_srcs[0],
-                &rgb_srcs[1],
-                &rgb_srcs[2],
-                &raw_cache,
-                ra_deg,
-                dec_deg,
-            ) {
-                Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
-                Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
-            }
+        match crate::cutout::build_native_roman_rgb_cutouts_with_policy(
+            &rgb_srcs[0],
+            &rgb_srcs[1],
+            &rgb_srcs[2],
+            &raw_cache,
+            ra_deg,
+            dec_deg,
+            cfg.allow_online_resolve,
+        ) {
+            Ok(mut rom_rgb) => sky_cutouts.append(&mut rom_rgb),
+            Err(e) => eprintln!("Warning: native Roman 3-filter RGB cutout failed: {e}"),
         }
     } else if let Some(rci_path) =
         find_rci1_for_archive(&arc, &manifest.master_obs_id, cfg.image_db_dir.as_deref())
@@ -742,22 +737,15 @@ pub fn lookup_object(
         }
     } else if cfg.roman_native_cutout {
         if let Some(ref_ep) = accepted_epochs.first() {
-            let local_cached = raw_cache.join(format!("{}.asdf", ref_ep.obs_id));
-            if is_remote_uri(&ref_ep.source_uri)
-                && !local_cached.exists()
-                && !cfg.allow_online_resolve
-            {
-                eprintln!("Offline mode: skipping remote --roman-cutout download");
-            } else {
-                match crate::cutout::build_native_roman_mono_cutouts(
-                    &ref_ep.source_uri,
-                    &raw_cache,
-                    ra_deg,
-                    dec_deg,
-                ) {
-                    Ok(mut rom_mono) => sky_cutouts.append(&mut rom_mono),
-                    Err(e) => eprintln!("Warning: native Roman L2 cutout failed: {e}"),
-                }
+            match crate::cutout::build_native_roman_mono_cutouts_with_policy(
+                &ref_ep.source_uri,
+                &raw_cache,
+                ra_deg,
+                dec_deg,
+                cfg.allow_online_resolve,
+            ) {
+                Ok(mut rom_mono) => sky_cutouts.append(&mut rom_mono),
+                Err(e) => eprintln!("Warning: native Roman L2 cutout failed: {e}"),
             }
         }
     }

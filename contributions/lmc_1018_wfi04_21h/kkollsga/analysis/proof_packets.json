@@ -3341,7 +3341,7 @@
   {
     "starId": 4495,
     "classification": "transit_candidate",
-    "vettingStatus": "PASS",
+    "vettingStatus": "BLENDED_BINARY",
     "apertureUsed": "r25",
     "catalogDigest": "cc0538f4d25da5149ebe1a4e6c93f3767a96b06d77cbb524e43afc93bcbd35ae",
     "snapshotDigest": "f9dd2cf628f9f66a3001ef5dd66207aafc0a8edd958bc55c429c617b84828ad1",

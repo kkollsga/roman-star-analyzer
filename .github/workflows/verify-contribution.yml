@@ -43,7 +43,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
-          TOTAL_SURVEY_SECTORS: ${{ vars.TOTAL_SURVEY_SECTORS || '440' }}
+          TOTAL_SURVEY_SECTORS: ${{ vars.TOTAL_SURVEY_SECTORS || '' }}
           MIN_BATCH_SECTORS: ${{ vars.MIN_BATCH_SECTORS || '5' }}
           MIN_OPEN_FRACTION: ${{ vars.MIN_OPEN_FRACTION || '0.10' }}
           MIN_EPOCHS_PER_SECTOR: ${{ vars.MIN_EPOCHS_PER_SECTOR || '6' }}
@@ -98,12 +98,17 @@ jobs:
             exit 1
           fi
 
-          # 3. Compute currently open (unscanned) sectors from main's canonical inventory
-          SCANNED=0
-          if [ -f "$MAIN_INV" ]; then
-            SCANNED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("totalSectors", 0))' "$MAIN_INV" 2>/dev/null || echo 0)
+          # 3. Compute currently open (unscanned) sectors using the SAME canonical sector catalog
+          #    as `roman-star-analyzer sectors --open` and `batch export`!
+          if [ -n "$TOTAL_SURVEY_SECTORS" ]; then
+            SCANNED=0
+            if [ -f "$MAIN_INV" ]; then
+              SCANNED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("totalSectors", 0))' "$MAIN_INV" 2>/dev/null || echo 0)
+            fi
+            OPEN_SECTORS=$(( TOTAL_SURVEY_SECTORS - SCANNED ))
+          else
+            OPEN_SECTORS=$("$BIN" sectors --inventory "$MAIN_INV" --open | python3 -c 'import json,sys; print(json.load(sys.stdin).get("openSectors", 1))')
           fi
-          OPEN_SECTORS=$(( TOTAL_SURVEY_SECTORS - SCANNED ))
           if [ "$OPEN_SECTORS" -lt 1 ]; then OPEN_SECTORS=1; fi
 
           SHARD_ARGS=()
