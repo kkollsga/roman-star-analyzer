@@ -4,12 +4,12 @@
   "profileVersion": "roman-l2-v4-mjy-rce3",
   "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
   "detectionVersion": "det-v4-ofir128-veto",
-  "updatedAt": "2026-12-30T09:42:19Z",
+  "updatedAt": "2026-12-30T10:09:18Z",
   "totalSectors": 56,
-  "totalEpochs": 420,
+  "totalEpochs": 483,
   "totalStarsTracked": 560000,
-  "totalPlanetCandidates": 23,
-  "totalKnownSystems": 173,
+  "totalPlanetCandidates": 15,
+  "totalKnownSystems": 168,
   "contributors": [
     "kkollsga",
     "thaumoscientific"
@@ -36,7 +36,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi01/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi01/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 10
     },
     {
       "sectorId": "gbtds_f1_wfi02",
@@ -59,7 +62,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi02/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi02/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "gbtds_f1_wfi03",
@@ -71,18 +77,21 @@
       "detector": "WFI03",
       "raV1": 268.130509302308,
       "decV1": -29.119330440207047,
-      "epochsCount": 21,
+      "epochsCount": 28,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.3665,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "fc86224ccdaedfb7b289a01ff236c553de0a7dfba3fa4da7c02a5e108d90b30f",
-      "snapshotDigest": "62dec0cfbae1863ce33dcbcd1981079d2e0d59e943e5a377fe30952112824a8a",
+      "snapshotDigest": "2cc8074d1a357ec4e8aa453633f3d24bcb0eeb3b5385d50e0b4763c8f2902934",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi03/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi03/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f1_wfi04",
@@ -105,7 +114,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi04/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi04/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f1_wfi05",
@@ -128,7 +140,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi05/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi05/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f1_wfi06",
@@ -151,7 +166,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi06/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi06/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f1_wfi07",
@@ -174,7 +192,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi07/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi07/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f1_wfi08",
@@ -197,7 +218,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi08/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi08/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f1_wfi09",
@@ -220,7 +244,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi09/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi09/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f1_wfi10",
@@ -243,7 +270,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi10/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi10/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f1_wfi11",
@@ -266,7 +296,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi11/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi11/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f1_wfi12",
@@ -289,7 +322,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi12/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi12/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f1_wfi13",
@@ -312,7 +348,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi13/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi13/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f1_wfi14",
@@ -335,7 +374,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi14/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi14/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f1_wfi15",
@@ -358,7 +400,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi15/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi15/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f1_wfi16",
@@ -381,7 +426,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi16/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi16/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f1_wfi17",
@@ -404,7 +452,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi17/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi17/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 4,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f1_wfi18",
@@ -427,7 +478,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f1_wfi18/kkollsga"
+      "shardPath": "contributions/gbtds_f1_wfi18/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f2_wfi01",
@@ -439,18 +493,21 @@
       "detector": "WFI01",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "cf73aacd8d708741d2c20e56c758f59ef0caf2e25907abbb92e3c2451da779fb",
-      "snapshotDigest": "f7deebff2e611a8abad499cccead1bd1a90cc57eec7bf1c598575c6e4e5aacdb",
+      "snapshotDigest": "da178c6b196e71b90386c3708c728a0a94245d463cb06b1316b7f0a696315f65",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi01/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi01/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 0,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f2_wfi02",
@@ -473,7 +530,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi02/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi02/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 4,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f2_wfi03",
@@ -496,7 +556,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi03/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi03/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f2_wfi04",
@@ -519,7 +582,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi04/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi04/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 0,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi05",
@@ -531,18 +597,21 @@
       "detector": "WFI05",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "bd97f547250d6bf84f19ba838fa43a2c34744f703919bdc335ec427c180b0cf8",
-      "snapshotDigest": "996b5a1040adb63fe1014b71f1ba55f249981e3ab29ffd7a2767b969340e820a",
+      "snapshotDigest": "e1d0f83a53a6c0c0653a945123c957b89bfe286cf715d8cde21d4ca7b90c513d",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi05/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi05/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi06",
@@ -565,7 +634,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi06/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi06/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f2_wfi07",
@@ -588,7 +660,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi07/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi07/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi08",
@@ -611,7 +686,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi08/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi08/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "gbtds_f2_wfi09",
@@ -623,18 +701,21 @@
       "detector": "WFI09",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "62321e2fbecfa36b4af89c00c034c269f3dd9b8e0a7a6b31bc5a880c244ece65",
-      "snapshotDigest": "26ca7179ab70ee4b4899c5e631c9d3ee83d993c00d7440b2de1e0d0347c2d341",
+      "snapshotDigest": "5d008d475d4bee5229754ff187acbc84e0917c16cf54c298844482fff4e3da4a",
       "detectionVersion": "det-v4-ofir128-veto",
       "trustTier": "full_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi09/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi09/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi10",
@@ -646,18 +727,21 @@
       "detector": "WFI10",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "fdc715a7a05965d3352761d3e68b75aacbcc6bd0ed6fdad1c30c959df1ae0134",
-      "snapshotDigest": "db85e6aeea73e1b4e0ce493ce617ffb44d25ea838b8d3f5827191fcc8d2a6dbc",
+      "snapshotDigest": "8d58b2fdcb816726b985887cdc7d489a582b1b0e4ecc82a5b69ca4f27762073e",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi10/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi10/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi11",
@@ -680,7 +764,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi11/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi11/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f2_wfi12",
@@ -703,7 +790,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi12/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi12/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f2_wfi13",
@@ -726,7 +816,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi13/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi13/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "gbtds_f2_wfi14",
@@ -749,7 +842,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi14/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi14/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f2_wfi15",
@@ -772,7 +868,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi15/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi15/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f2_wfi16",
@@ -784,18 +883,21 @@
       "detector": "WFI16",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "fa4d922fe85d8ed2d5ab2c558aac1364985c7efdbff17041da38683687eee568",
-      "snapshotDigest": "66b56ae832943b0ed7ab60508650c975b6cbf24dd23d72eb8ef66aa045de4216",
+      "snapshotDigest": "e1b4c2fcd296c6bae7b085a6c62f7eaef29df8c51250c331440585ac73327524",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi16/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi16/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "gbtds_f2_wfi17",
@@ -818,7 +920,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi17/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi17/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f2_wfi18",
@@ -830,18 +935,21 @@
       "detector": "WFI18",
       "raV1": 267.8932447530931,
       "decV1": -29.471299246021143,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2945,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "d00eb121d94f025b92278c015c7c83798cdc9e403174ac7ae56f34747bfbf9dd",
-      "snapshotDigest": "0add16ae97b2e599606ef19e30953b8bdee1c9bc30c4f1890cc6a5415233ab38",
+      "snapshotDigest": "348430fecd53fcef1592d0e7c480b5c14db7ad8121e4184b80c9fae1fd79406f",
       "detectionVersion": "det-v4-ofir128-veto",
       "trustTier": "full_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f2_wfi18/kkollsga"
+      "shardPath": "contributions/gbtds_f2_wfi18/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f3_wfi01",
@@ -864,7 +972,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi01/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi01/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "gbtds_f3_wfi02",
@@ -887,7 +998,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi02/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi02/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 8
     },
     {
       "sectorId": "gbtds_f3_wfi03",
@@ -899,18 +1013,21 @@
       "detector": "WFI03",
       "raV1": 267.6543131601684,
       "decV1": -29.822883604351937,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2215,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "a091f9377486168ea6564f26511d6f0698460ae86371d864d8c5781bb6be2f67",
-      "snapshotDigest": "42a8e9753429bf2da02f204de9a3071c4312f566d17c0b73ffb5cb699476e56f",
+      "snapshotDigest": "8a9eee7d9178b4d73639c34866ade8871df9e26616ef500c43300f6ac0012b87",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi03/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi03/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 6
     },
     {
       "sectorId": "gbtds_f3_wfi04",
@@ -922,18 +1039,21 @@
       "detector": "WFI04",
       "raV1": 267.6543131601684,
       "decV1": -29.822883604351937,
-      "epochsCount": 7,
+      "epochsCount": 14,
       "masterStarsCount": 10000,
       "timeSpanHours": 5.2215,
       "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
       "catalogDigest": "38e2545b6183d4743ecfae81bfb11225611261d01da7ab5209c248df6702ad76",
-      "snapshotDigest": "8b9eb9e17238717ba8c1ed5187034dbd7948bed3a60a76bad30b2831f9ffd607",
+      "snapshotDigest": "90de5f49077be0772505dbc657264a4746b5ee640cd613ce892e0a81af351150",
       "detectionVersion": "det-v4-ofir128-veto",
-      "trustTier": "full_replay_verified",
+      "trustTier": "ci_replay_verified",
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi04/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi04/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 0,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f3_wfi05",
@@ -956,7 +1076,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi05/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi05/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "gbtds_f3_wfi06",
@@ -979,7 +1102,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/gbtds_f3_wfi06/kkollsga"
+      "shardPath": "contributions/gbtds_f3_wfi06/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "lmc_1018_wfi01",
@@ -1002,7 +1128,10 @@
       "contributors": [
         "thaumoscientific"
       ],
-      "shardPath": "contributions/lmc_1018_wfi01/thaumoscientific"
+      "shardPath": "contributions/lmc_1018_wfi01/thaumoscientific",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "lmc_1018_wfi02_21h",
@@ -1025,7 +1154,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi02_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi02_21h/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "lmc_1018_wfi03_21h",
@@ -1048,7 +1180,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi03_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi03_21h/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "lmc_1018_wfi04_21h",
@@ -1071,7 +1206,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi04_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi04_21h/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     },
     {
       "sectorId": "lmc_1018_wfi05_21h",
@@ -1094,7 +1232,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi05_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi05_21h/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 1,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "lmc_1018_wfi06_21h",
@@ -1117,7 +1258,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi06_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi06_21h/kkollsga",
+      "p1ActiveCandidates": 2,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "lmc_1018_wfi07_21h",
@@ -1140,7 +1284,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi07_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi07_21h/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "lmc_1018_wfi08_21h",
@@ -1163,7 +1310,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi08_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi08_21h/kkollsga",
+      "p1ActiveCandidates": 4,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 4
     },
     {
       "sectorId": "lmc_1018_wfi09_21h",
@@ -1186,7 +1336,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi09_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi09_21h/kkollsga",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 5
     },
     {
       "sectorId": "lmc_1018_wfi10_21h",
@@ -1209,7 +1362,10 @@
       "contributors": [
         "kkollsga"
       ],
-      "shardPath": "contributions/lmc_1018_wfi10_21h/kkollsga"
+      "shardPath": "contributions/lmc_1018_wfi10_21h/kkollsga",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "lmc_1018_wfi11",
@@ -1232,7 +1388,10 @@
       "contributors": [
         "thaumoscientific"
       ],
-      "shardPath": "contributions/lmc_1018_wfi11/thaumoscientific"
+      "shardPath": "contributions/lmc_1018_wfi11/thaumoscientific",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 10
     },
     {
       "sectorId": "lmc_1018_wfi12",
@@ -1255,7 +1414,10 @@
       "contributors": [
         "thaumoscientific"
       ],
-      "shardPath": "contributions/lmc_1018_wfi12/thaumoscientific"
+      "shardPath": "contributions/lmc_1018_wfi12/thaumoscientific",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 2,
+      "p3RuledOutSignals": 10
     },
     {
       "sectorId": "lmc_1018_wfi13",
@@ -1278,7 +1440,10 @@
       "contributors": [
         "thaumoscientific"
       ],
-      "shardPath": "contributions/lmc_1018_wfi13/thaumoscientific"
+      "shardPath": "contributions/lmc_1018_wfi13/thaumoscientific",
+      "p1ActiveCandidates": 1,
+      "p2UnexplainedSignals": 4,
+      "p3RuledOutSignals": 7
     },
     {
       "sectorId": "lmc_1018_wfi14",
@@ -1301,7 +1466,10 @@
       "contributors": [
         "thaumoscientific"
       ],
-      "shardPath": "contributions/lmc_1018_wfi14/thaumoscientific"
+      "shardPath": "contributions/lmc_1018_wfi14/thaumoscientific",
+      "p1ActiveCandidates": 0,
+      "p2UnexplainedSignals": 3,
+      "p3RuledOutSignals": 9
     }
   ],
   "discoveries": [
@@ -1754,22 +1922,6 @@
       "contributor": "thaumoscientific"
     },
     {
-      "id": "milky-way-heart:gbtds_f1_wfi03:2378",
-      "sectorId": "gbtds_f1_wfi03",
-      "regionId": "milky-way-heart",
-      "starId": 2378,
-      "name": "Gaia DR3 4063374864036108928",
-      "candidateId": "RSA J175425.87-282838.0",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.6077943,
-      "decDeg": -28.4772256,
-      "medianAbMag": 18.57,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
       "id": "milky-way-heart:gbtds_f1_wfi03:4353",
       "sectorId": "gbtds_f1_wfi03",
       "regionId": "milky-way-heart",
@@ -1780,9 +1932,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.6487821,
       "decDeg": -28.5054708,
-      "medianAbMag": 18.55,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.54,
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1792,13 +1944,13 @@
       "starId": 4364,
       "name": "OGLE-BLG-ECL-178949",
       "candidateId": "RSA J175455.09-282846.2",
-      "classification": "brightening_or_lens",
+      "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
       "raDeg": 268.7295222,
       "decDeg": -28.4794897,
       "medianAbMag": 18.42,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1813,8 +1965,8 @@
       "raDeg": 268.7018351,
       "decDeg": -28.4707578,
       "medianAbMag": 18.81,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1829,8 +1981,8 @@
       "raDeg": 268.6426826,
       "decDeg": -28.5182513,
       "medianAbMag": 18.51,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1845,8 +1997,8 @@
       "raDeg": 268.7182632,
       "decDeg": -28.4559046,
       "medianAbMag": 19.08,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1860,9 +2012,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.7190314,
       "decDeg": -28.4603998,
-      "medianAbMag": 18.64,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.62,
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -1877,8 +2029,8 @@
       "raDeg": 268.6778816,
       "decDeg": -28.4401235,
       "medianAbMag": 19.0,
-      "epochCount": 21,
-      "trustTier": "full_replay_verified",
+      "epochCount": 28,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -2746,67 +2898,19 @@
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi01:1181",
-      "sectorId": "gbtds_f2_wfi01",
-      "regionId": "milky-way-heart",
-      "starId": 1181,
-      "name": "OGLE-BLG-ECL-159149",
-      "candidateId": "RSA J175316.28-290617.4",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.3178193,
-      "decDeg": -29.1048388,
-      "medianAbMag": 18.02,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
       "id": "milky-way-heart:gbtds_f2_wfi01:1231",
       "sectorId": "gbtds_f2_wfi01",
       "regionId": "milky-way-heart",
       "starId": 1231,
       "name": "OGLE-BLG-ECL-159062",
       "candidateId": "RSA J175315.86-290243.7",
-      "classification": "eclipsing_binary",
+      "classification": "brightening_or_lens",
       "tier": "known_system_redetected",
       "raDeg": 268.3160682,
       "decDeg": -29.0454654,
-      "medianAbMag": 18.01,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi01:1513",
-      "sectorId": "gbtds_f2_wfi01",
-      "regionId": "milky-way-heart",
-      "starId": 1513,
-      "name": "OGLE-BLG-ECL-157534",
-      "candidateId": "RSA J175308.33-290237.5",
-      "classification": "brightening_or_lens",
-      "tier": "known_system_redetected",
-      "raDeg": 268.2847018,
-      "decDeg": -29.0437517,
-      "medianAbMag": 18.2,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi01:2574",
-      "sectorId": "gbtds_f2_wfi01",
-      "regionId": "milky-way-heart",
-      "starId": 2574,
-      "name": "Gaia DR3 4056580290346045312",
-      "candidateId": "RSA J175257.37-290559.1",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.2390462,
-      "decDeg": -29.0997534,
-      "medianAbMag": 18.48,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.09,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -2821,8 +2925,8 @@
       "raDeg": 268.2584279,
       "decDeg": -29.0131324,
       "medianAbMag": 18.28,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -2832,13 +2936,13 @@
       "starId": 3452,
       "name": "OGLE-BLG-ECL-155307",
       "candidateId": "RSA J175256.82-290528.3",
-      "classification": "eclipsing_binary",
+      "classification": "microlensing_candidate",
       "tier": "known_system_redetected",
       "raDeg": 268.2367402,
       "decDeg": -29.0912,
       "medianAbMag": 18.36,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -2852,9 +2956,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.2948958,
       "decDeg": -29.0626975,
-      "medianAbMag": 18.4,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.39,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -2869,8 +2973,24 @@
       "raDeg": 268.2136204,
       "decDeg": -29.0642622,
       "medianAbMag": 18.87,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
+      "contributor": "kkollsga"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f2_wfi01:9012",
+      "sectorId": "gbtds_f2_wfi01",
+      "regionId": "milky-way-heart",
+      "starId": 9012,
+      "name": "OGLE-BLG-ECL-159184",
+      "candidateId": "RSA J175316.43-290204.9",
+      "classification": "eclipsing_binary",
+      "tier": "known_system_redetected",
+      "raDeg": 268.3184504,
+      "decDeg": -29.0346954,
+      "medianAbMag": 18.34,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3124,9 +3244,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.4330892,
       "decDeg": -28.9801247,
-      "medianAbMag": 17.99,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 17.98,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3140,25 +3260,41 @@
       "tier": "known_system_redetected",
       "raDeg": 268.49947,
       "decDeg": -29.0844509,
-      "medianAbMag": 18.92,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.89,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi05:3398",
+      "id": "milky-way-heart:gbtds_f2_wfi05:4982",
       "sectorId": "gbtds_f2_wfi05",
       "regionId": "milky-way-heart",
-      "starId": 3398,
-      "name": "RSA J175343.92-290018.0",
-      "candidateId": "RSA J175343.92-290018.0",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.4329898,
-      "decDeg": -29.0049891,
-      "medianAbMag": 18.52,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "starId": 4982,
+      "name": "OGLE-BLG-ECL-166552",
+      "candidateId": "RSA J175353.15-290120.7",
+      "classification": "eclipsing_binary",
+      "tier": "known_system_redetected",
+      "raDeg": 268.4714648,
+      "decDeg": -29.0224201,
+      "medianAbMag": 18.85,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
+      "contributor": "kkollsga"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f2_wfi05:6542",
+      "sectorId": "gbtds_f2_wfi05",
+      "regionId": "milky-way-heart",
+      "starId": 6542,
+      "name": "OGLE-BLG-ECL-165829",
+      "candidateId": "RSA J175349.72-290520.7",
+      "classification": "eclipsing_binary",
+      "tier": "known_system_redetected",
+      "raDeg": 268.457163,
+      "decDeg": -29.0890921,
+      "medianAbMag": 18.37,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3173,40 +3309,8 @@
       "raDeg": 268.4491956,
       "decDeg": -29.0440334,
       "medianAbMag": 18.83,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi05:8735",
-      "sectorId": "gbtds_f2_wfi05",
-      "regionId": "milky-way-heart",
-      "starId": 8735,
-      "name": "OGLE-BLG-ECL-163925",
-      "candidateId": "RSA J175340.13-290101.2",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.4172167,
-      "decDeg": -29.0169918,
-      "medianAbMag": 18.75,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi05:9108",
-      "sectorId": "gbtds_f2_wfi05",
-      "regionId": "milky-way-heart",
-      "starId": 9108,
-      "name": "OGLE-BLG-ECL-164436",
-      "candidateId": "RSA J175342.68-290242.9",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.4278443,
-      "decDeg": -29.0452433,
-      "medianAbMag": 18.51,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3418,34 +3522,18 @@
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi09:3643",
+      "id": "milky-way-heart:gbtds_f2_wfi09:2657",
       "sectorId": "gbtds_f2_wfi09",
       "regionId": "milky-way-heart",
-      "starId": 3643,
-      "name": "OGLE-BLG-ECL-178164",
-      "candidateId": "RSA J175450.83-290324.7",
-      "classification": "brightening_or_lens",
-      "tier": "known_system_redetected",
-      "raDeg": 268.711785,
-      "decDeg": -29.0568711,
-      "medianAbMag": 18.35,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi09:5006",
-      "sectorId": "gbtds_f2_wfi09",
-      "regionId": "milky-way-heart",
-      "starId": 5006,
-      "name": "Gaia DR3 4056589464416968576",
-      "candidateId": "RSA J175440.44-290413.1",
+      "starId": 2657,
+      "name": "Gaia DR3 4056590877397427328",
+      "candidateId": "RSA J175426.11-285950.4",
       "classification": "transit_candidate",
       "tier": "planet_candidate",
-      "raDeg": 268.6685051,
-      "decDeg": -29.070313,
-      "medianAbMag": 18.46,
-      "epochCount": 7,
+      "raDeg": 268.6087894,
+      "decDeg": -28.9973247,
+      "medianAbMag": 18.16,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3461,7 +3549,7 @@
       "raDeg": 268.6125388,
       "decDeg": -28.9852216,
       "medianAbMag": 18.3,
-      "epochCount": 7,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3477,7 +3565,7 @@
       "raDeg": 268.6801519,
       "decDeg": -29.0899956,
       "medianAbMag": 18.99,
-      "epochCount": 7,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3492,8 +3580,8 @@
       "tier": "known_system_redetected",
       "raDeg": 268.6510496,
       "decDeg": -29.0071001,
-      "medianAbMag": 18.75,
-      "epochCount": 7,
+      "medianAbMag": 18.74,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3509,7 +3597,7 @@
       "raDeg": 268.5990236,
       "decDeg": -29.0470602,
       "medianAbMag": 18.54,
-      "epochCount": 7,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3520,13 +3608,13 @@
       "starId": 1068,
       "name": "OGLE-BLG-ECL-151254",
       "candidateId": "RSA J175236.29-290312.0",
-      "classification": "brightening_or_lens",
+      "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
       "raDeg": 268.1512166,
       "decDeg": -29.053341,
-      "medianAbMag": 18.52,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.49,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3541,40 +3629,24 @@
       "raDeg": 268.082238,
       "decDeg": -28.98742,
       "medianAbMag": 18.48,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi10:3544",
+      "id": "milky-way-heart:gbtds_f2_wfi10:5562",
       "sectorId": "gbtds_f2_wfi10",
       "regionId": "milky-way-heart",
-      "starId": 3544,
-      "name": "RSA J175236.63-290306.1",
-      "candidateId": "RSA J175236.63-290306.1",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.1526358,
-      "decDeg": -29.0516908,
-      "medianAbMag": 18.22,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi10:7563",
-      "sectorId": "gbtds_f2_wfi10",
-      "regionId": "milky-way-heart",
-      "starId": 7563,
-      "name": "OGLE-BLG-ECL-150960",
-      "candidateId": "RSA J175234.85-285851.0",
+      "starId": 5562,
+      "name": "OGLE-BLG-ECL-147103",
+      "candidateId": "RSA J175214.47-290038.7",
       "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
-      "raDeg": 268.1451962,
-      "decDeg": -28.9808254,
-      "medianAbMag": 18.65,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "raDeg": 268.0603046,
+      "decDeg": -29.0107493,
+      "medianAbMag": 18.77,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3588,9 +3660,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1823336,
       "decDeg": -29.0347245,
-      "medianAbMag": 18.57,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.56,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3604,9 +3676,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1295806,
       "decDeg": -29.0409572,
-      "medianAbMag": 18.68,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.67,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -3834,38 +3906,6 @@
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi16:6249",
-      "sectorId": "gbtds_f2_wfi16",
-      "regionId": "milky-way-heart",
-      "starId": 6249,
-      "name": "RSA J175129.48-285836.7",
-      "candidateId": "RSA J175129.48-285836.7",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 267.8728197,
-      "decDeg": -28.9768662,
-      "medianAbMag": 18.53,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi16:760",
-      "sectorId": "gbtds_f2_wfi16",
-      "regionId": "milky-way-heart",
-      "starId": 760,
-      "name": "Gaia DR3 4057341053478511104",
-      "candidateId": "RSA J175116.58-290053.7",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 267.8190958,
-      "decDeg": -29.0149092,
-      "medianAbMag": 18.61,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
       "id": "milky-way-heart:gbtds_f2_wfi17:7882",
       "sectorId": "gbtds_f2_wfi17",
       "regionId": "milky-way-heart",
@@ -3882,34 +3922,18 @@
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi18:2176",
+      "id": "milky-way-heart:gbtds_f2_wfi18:2734",
       "sectorId": "gbtds_f2_wfi18",
       "regionId": "milky-way-heart",
-      "starId": 2176,
-      "name": "RSA J175210.28-284101.0",
-      "candidateId": "RSA J175210.28-284101.0",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.0428282,
-      "decDeg": -28.6836097,
-      "medianAbMag": 18.42,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f2_wfi18:293",
-      "sectorId": "gbtds_f2_wfi18",
-      "regionId": "milky-way-heart",
-      "starId": 293,
-      "name": "OGLE-BLG-ECL-143688",
-      "candidateId": "RSA J175155.90-283858.5",
-      "classification": "brightening_or_lens",
+      "starId": 2734,
+      "name": "OGLE-BLG-ECL-146148",
+      "candidateId": "RSA J175209.43-284128.2",
+      "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
-      "raDeg": 267.9829364,
-      "decDeg": -28.6495765,
-      "medianAbMag": 18.35,
-      "epochCount": 7,
+      "raDeg": 268.0393086,
+      "decDeg": -28.6911744,
+      "medianAbMag": 18.45,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -3924,24 +3948,24 @@
       "tier": "known_system_redetected",
       "raDeg": 267.9777201,
       "decDeg": -28.6611496,
-      "medianAbMag": 18.43,
-      "epochCount": 7,
+      "medianAbMag": 18.44,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f2_wfi18:7817",
+      "id": "milky-way-heart:gbtds_f2_wfi18:9671",
       "sectorId": "gbtds_f2_wfi18",
       "regionId": "milky-way-heart",
-      "starId": 7817,
-      "name": "OGLE-BLG-ECL-144452",
-      "candidateId": "RSA J175200.31-284648.0",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.00129,
-      "decDeg": -28.780003,
-      "medianAbMag": 18.67,
-      "epochCount": 7,
+      "starId": 9671,
+      "name": "RSA J175135.14-284253.2",
+      "candidateId": "RSA J175135.14-284253.2",
+      "classification": "microlensing_planet_candidate",
+      "tier": "planet_candidate",
+      "raDeg": 267.8964089,
+      "decDeg": -28.7147871,
+      "medianAbMag": 18.73,
+      "epochCount": 14,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
     },
@@ -4010,22 +4034,6 @@
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f3_wfi03:1546",
-      "sectorId": "gbtds_f3_wfi03",
-      "regionId": "milky-way-heart",
-      "starId": 1546,
-      "name": "OGLE-BLG-ECL-156009",
-      "candidateId": "RSA J175300.43-291107.7",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.2517747,
-      "decDeg": -29.1854821,
-      "medianAbMag": 18.3,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
       "id": "milky-way-heart:gbtds_f3_wfi03:3281",
       "sectorId": "gbtds_f3_wfi03",
       "regionId": "milky-way-heart",
@@ -4036,9 +4044,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1813849,
       "decDeg": -29.12795,
-      "medianAbMag": 18.61,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.59,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4052,25 +4060,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.2287113,
       "decDeg": -29.1405271,
-      "medianAbMag": 18.61,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f3_wfi03:4560",
-      "sectorId": "gbtds_f3_wfi03",
-      "regionId": "milky-way-heart",
-      "starId": 4560,
-      "name": "RSA J175248.97-290738.1",
-      "candidateId": "RSA J175248.97-290738.1",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.20404,
-      "decDeg": -29.1272526,
-      "medianAbMag": 18.4,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.6,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4085,24 +4077,8 @@
       "raDeg": 268.1317291,
       "decDeg": -29.1565187,
       "medianAbMag": 18.1,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f3_wfi03:5422",
-      "sectorId": "gbtds_f3_wfi03",
-      "regionId": "milky-way-heart",
-      "starId": 5422,
-      "name": "OGLE-BLG-ECL-154746",
-      "candidateId": "RSA J175254.07-291503.2",
-      "classification": "eclipsing_binary",
-      "tier": "known_system_redetected",
-      "raDeg": 268.2252766,
-      "decDeg": -29.2508804,
-      "medianAbMag": 18.74,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4116,25 +4092,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.2358811,
       "decDeg": -29.2289261,
-      "medianAbMag": 18.46,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
-      "contributor": "kkollsga"
-    },
-    {
-      "id": "milky-way-heart:gbtds_f3_wfi04:1052",
-      "sectorId": "gbtds_f3_wfi04",
-      "regionId": "milky-way-heart",
-      "starId": 1052,
-      "name": "Gaia DR3 4056551604137838464",
-      "candidateId": "RSA J175239.66-293155.4",
-      "classification": "transit_candidate",
-      "tier": "planet_candidate",
-      "raDeg": 268.1652516,
-      "decDeg": -29.5320674,
-      "medianAbMag": 18.17,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.41,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4149,8 +4109,8 @@
       "raDeg": 268.1727208,
       "decDeg": -29.5770843,
       "medianAbMag": 18.44,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4164,9 +4124,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1055411,
       "decDeg": -29.5430737,
-      "medianAbMag": 18.26,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.28,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4176,13 +4136,13 @@
       "starId": 4417,
       "name": "OGLE-BLG-ECL-149467",
       "candidateId": "RSA J175227.32-292914.8",
-      "classification": "eclipsing_binary",
+      "classification": "brightening_or_lens",
       "tier": "known_system_redetected",
       "raDeg": 268.1138206,
       "decDeg": -29.4874506,
-      "medianAbMag": 18.16,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.22,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4196,9 +4156,9 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1259394,
       "decDeg": -29.4687686,
-      "medianAbMag": 18.38,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.31,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4212,25 +4172,25 @@
       "tier": "known_system_redetected",
       "raDeg": 268.1579143,
       "decDeg": -29.5735783,
-      "medianAbMag": 18.22,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "medianAbMag": 18.23,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
-      "id": "milky-way-heart:gbtds_f3_wfi04:7604",
+      "id": "milky-way-heart:gbtds_f3_wfi04:7780",
       "sectorId": "gbtds_f3_wfi04",
       "regionId": "milky-way-heart",
-      "starId": 7604,
-      "name": "OGLE-BLG-ECL-148348",
-      "candidateId": "RSA J175221.39-292904.9",
+      "starId": 7780,
+      "name": "OGLE-BLG-ECL-149108",
+      "candidateId": "RSA J175225.44-293005.2",
       "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
-      "raDeg": 268.0891211,
-      "decDeg": -29.4846863,
-      "medianAbMag": 18.74,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "raDeg": 268.1059985,
+      "decDeg": -29.5014442,
+      "medianAbMag": 19.19,
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
@@ -4240,13 +4200,13 @@
       "starId": 8281,
       "name": "OGLE-BLG-ECL-148253",
       "candidateId": "RSA J175220.76-292930.8",
-      "classification": "brightening_or_lens",
+      "classification": "eclipsing_binary",
       "tier": "known_system_redetected",
       "raDeg": 268.0864864,
       "decDeg": -29.4919018,
       "medianAbMag": 18.59,
-      "epochCount": 7,
-      "trustTier": "full_replay_verified",
+      "epochCount": 14,
+      "trustTier": "ci_replay_verified",
       "contributor": "kkollsga"
     },
     {
