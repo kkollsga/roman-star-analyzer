@@ -11,6 +11,7 @@ pub mod planet;
 pub mod registry;
 pub mod share;
 pub mod stats;
+pub mod submit;
 pub mod timeseries;
 pub mod tsdb;
 

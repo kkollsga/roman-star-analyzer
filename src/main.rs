@@ -642,6 +642,42 @@ enum Commands {
         #[command(subcommand)]
         action: BatchAction,
     },
+
+    /// Guardrailed scientific submission exporter for NASA ExoFOP / RNAAS / AAVSO VSX.
+    /// Evaluates strict baseline, repeating-transit / caustic-anomaly, centroid, variable-star,
+    /// and STScI replay provenance guardrails, refusing export if any check fails.
+    ExportSubmission {
+        /// Archive directory or parent folder (recursively discovers `contributions/<sector>/<handle>/`)
+        #[arg(long, required = true)]
+        archives: Vec<PathBuf>,
+
+        /// Target query: Gaia DR3 ID, candidate ID (`RSA J...`), `RA Dec`, or `#star_id`
+        query: String,
+
+        /// Submission track: `exoplanet` (NASA ExoFOP/RNAAS, default) or `variable` (AAVSO VSX)
+        #[arg(long, default_value = "exoplanet")]
+        track: String,
+
+        /// Photometry mode (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
+        #[arg(long, default_value = "r25")]
+        aperture: String,
+
+        /// Output directory for the submission bundle (`submission_packet.json`, `light_curve.csv`, `REPORT.md`, `dossier.html`). Omit to run a dry-run guardrail audit only.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Enrich with live Gaia DR3 / 2MASS / VSX cross-matches before evaluating guardrails (default: strict offline)
+        #[arg(long, default_value_t = false)]
+        enrich: bool,
+
+        /// Allow exporting from archives without a snapshot-bound `verification.json` receipt (for local dry-runs only)
+        #[arg(long, default_value_t = false)]
+        allow_unverified: bool,
+
+        /// Allow overwriting an existing submission bundle directory (refuses directories with unrelated files)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2253,5 +2289,52 @@ fn main() {
                 }
             }
         },
+
+        Commands::ExportSubmission {
+            archives,
+            query,
+            track,
+            aperture,
+            out,
+            enrich,
+            allow_unverified,
+            force,
+        } => {
+            let sub_track = roman_star_analyzer::submit::SubmissionTrack::from_name(&track)
+                .unwrap_or_else(|| {
+                    eprintln!("Unknown submission track '{track}' (use 'exoplanet' or 'variable')");
+                    std::process::exit(1);
+                });
+            let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
+                eprintln!("Unknown aperture '{aperture}' (use r15, r25, r35, psf, or dia)");
+                std::process::exit(1);
+            });
+            let cfg = roman_star_analyzer::submit::SubmissionConfig {
+                track: sub_track,
+                lookup: LookupConfig {
+                    aperture: ap,
+                    allow_online_resolve: enrich,
+                    enrich_online: enrich,
+                    fetch_rgb_cutouts: false,
+                    ..Default::default()
+                },
+                require_verified_receipt: !allow_unverified,
+                force,
+            };
+            let rep = roman_star_analyzer::submit::export_submission_bundle(
+                &archives,
+                &query,
+                out.as_deref(),
+                &cfg,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Export submission failed: {e}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.eligible {
+                std::process::exit(2);
+            }
+        }
     }
 }

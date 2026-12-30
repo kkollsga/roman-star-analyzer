@@ -132,6 +132,7 @@ We hold our pipeline to strict research honesty:
 | `reanalyze` | Offline differential zeropointing, Ofir 128-bin BLS transit search, Paczyński microlensing, & Proof Packets (`--aperture r25\|r15\|r35\|psf\|dia`) |
 | `crossmatch` | Batch cross-match candidates against ESA Gaia DR3 (with proper motion), 2MASS, AAVSO VSX, & NASA Exoplanet Archive |
 | `lookup` | Instant recursive lookup by Gaia DR3 ID, OGLE/VSX name, `RSA J...`, `2MASS J...`, `(RA, Dec)`, or `#star_id` with optional `--html` interactive dossier (includes looping isolated star pixel timeline when stamps are archived) |
+| `export-submission` | Guardrailed scientific report exporter for NASA ExoFOP / RNAAS (`--track exoplanet`) and AAVSO VSX (`--track variable`); enforces `>= 72h` baseline, `>= 3` distinct transits (or `>= 5σ` planetary microlensing anomaly), centroid stability, non-variable check, and STScI replay receipt before writing a submission bundle |
 | `catalog-build` / `catalog-pack` | Build canonical `.rcc1`/`.json` star catalogs or migrate existing `catalog.json` archives to spatial `catalog.rcc1` |
 | `db-pack` | Compact into `< 1 ms` seekable `catalog.rcc1` + snapshot-bound `timeseries.rcts1` + separate `RCI1` tiled native image DB |
 | `validate` / `verify` | Structural SHA-256 verification and live STScI S3 deterministic replay (`--replay <k>`) |
