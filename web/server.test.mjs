@@ -356,6 +356,17 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
         trackId: 2,
         orbitalRegime: 'Main-Belt Asteroid (rate est.)',
         threatClass: 'Non-NEO · Safe',
+        earthMoidAu: null,
+      },
+      {
+        ...invV2.movers[0],
+        id: 'test:mover:verified_orbit',
+        trackId: 3,
+        orbitalRegime: 'Outer Main-Belt',
+        threatClass: 'Non-NEO · Safe',
+        orbitVerified: true,
+        knownObject: '(28949) 2000 WV100',
+        earthMoidAu: 1.99,
       },
     ],
   });
@@ -365,8 +376,12 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   const legMover = dbAfterLegacy.discoveries.find((d) => d.id === 'test:mover:legacy_safe');
   assert.ok(
     legMover?.threatClass?.includes('Unassessed'),
-    `Legacy rate-only Safe label without orbit proof must downgrade to Unassessed, got ${legMover?.threatClass}`
+    `Legacy rate-only Safe label with earthMoidAu:null must downgrade to Unassessed, got ${legMover?.threatClass}`
   );
+  const verMover = dbAfterLegacy.discoveries.find((d) => d.id === 'test:mover:verified_orbit');
+  assert.equal(verMover?.orbitVerified, true, 'Genuine orbitVerified provenance must persist');
+  assert.equal(verMover?.threatClass, 'Non-NEO · Safe', 'Verified non-NEO orbit must retain Safe label');
+  assert.equal(verMover?.earthMoidAu, 1.99, 'Genuine earthMoidAu must persist');
   // Clean up test entries so discoveries_db.json stays clean
   const rClean = mergeCommunityInventoryIntoDb({
     schemaVersion: 2,

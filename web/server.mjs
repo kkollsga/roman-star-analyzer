@@ -531,6 +531,17 @@ function deriveSevenGroupMeta({
 
 const DISCOVERY_CONFIDENCE_MIN_EPOCHS = 16;
 
+function hasOrbitProvenance(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.orbitVerified === true) return true;
+  if (typeof obj.knownObject === 'string' && obj.knownObject.trim().length > 0) return true;
+  if (obj.earthMoidAu !== null && obj.earthMoidAu !== undefined && obj.earthMoidAu !== '') {
+    const moid = Number(obj.earthMoidAu);
+    if (Number.isFinite(moid) && moid >= 0) return true;
+  }
+  return false;
+}
+
 function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThreat, hasOrbitProof = false) {
   // Only honor an asserted Safe/Non-NEO/PHA classification when explicit orbital provenance exists;
   // legacy rate-only records (e.g. `Non-NEO · Safe` without orbital elements) are always recomputed
@@ -810,11 +821,12 @@ function loadOrInitDiscoveriesDb() {
     }
     for (const m of invLocal.movers || []) {
       if (!m?.id || existingById.has(m.id)) continue;
+      const mHasOrbit = hasOrbitProvenance(m);
       const moverClass = classifyMoverRegimeAndThreat(
         m.speedArcsecHr,
         m.orbitalRegime,
         m.threatClass,
-        Boolean(m.orbitVerified || m.knownObject || Number.isFinite(Number(m.earthMoidAu)))
+        mHasOrbit
       );
       const seededMover = {
         id: m.id,
@@ -830,6 +842,9 @@ function loadOrInitDiscoveriesDb() {
         speedArcsecHr: Number(m.speedArcsecHr || 0),
         orbitalRegime: moverClass.orbitalRegime,
         threatClass: moverClass.threatClass,
+        ...(m.orbitVerified === true ? { orbitVerified: true } : {}),
+        ...(typeof m.knownObject === 'string' && m.knownObject.trim() ? { knownObject: m.knownObject.trim() } : {}),
+        ...(m.earthMoidAu !== null && m.earthMoidAu !== undefined && m.earthMoidAu !== '' && Number.isFinite(Number(m.earthMoidAu)) && Number(m.earthMoidAu) >= 0 ? { earthMoidAu: Number(m.earthMoidAu) } : {}),
         signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
         regionId: m.regionId,
         regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -936,7 +951,7 @@ function loadOrInitDiscoveriesDb() {
         parsedSpd,
         d.orbitalRegime,
         d.threatClass,
-        Boolean(d.orbitVerified || d.knownObject || Number.isFinite(Number(d.earthMoidAu)))
+        hasOrbitProvenance(d)
       );
       d.orbitalRegime = mc.orbitalRegime;
       d.threatClass = mc.threatClass;
@@ -3042,11 +3057,12 @@ function mergeCommunityInventoryIntoDb(inv) {
     if (!m?.id) continue;
     activeCommunityIds.add(m.id);
     const prev = existingById.get(m.id);
+    const mHasOrbit = hasOrbitProvenance(m);
     const moverClass = classifyMoverRegimeAndThreat(
       m.speedArcsecHr,
       m.orbitalRegime,
       m.threatClass,
-      Boolean(m.orbitVerified || m.knownObject || Number.isFinite(Number(m.earthMoidAu)))
+      mHasOrbit
     );
     const updated = {
       id: m.id,
@@ -3062,6 +3078,9 @@ function mergeCommunityInventoryIntoDb(inv) {
       speedArcsecHr: Number(m.speedArcsecHr || 0),
       orbitalRegime: moverClass.orbitalRegime,
       threatClass: moverClass.threatClass,
+      ...(m.orbitVerified === true ? { orbitVerified: true } : {}),
+      ...(typeof m.knownObject === 'string' && m.knownObject.trim() ? { knownObject: m.knownObject.trim() } : {}),
+      ...(m.earthMoidAu !== null && m.earthMoidAu !== undefined && m.earthMoidAu !== '' && Number.isFinite(Number(m.earthMoidAu)) && Number(m.earthMoidAu) >= 0 ? { earthMoidAu: Number(m.earthMoidAu) } : {}),
       signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
       regionId: m.regionId,
       regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
