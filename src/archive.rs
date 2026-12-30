@@ -497,36 +497,101 @@ impl ArchiveManifest {
         }
     }
 
-    /// Deterministic SHA-256 snapshot digest binding catalog, profile, and every accepted epoch's
-    /// `(obs_id, input_sha256, payload_sha256)`.
+    /// Deterministic SHA-256 snapshot digest binding catalog, profile, and every epoch's
+    /// `(obs_id, input_sha256, payload_sha256, alignment_accepted)`.
+    ///
+    /// Legacy shards without archived transients or midpoint timing keep the exact
+    /// `ROMAN-SNAPSHOT-V2` commitment (100% backward-compatible with all 56 existing shards).
+    /// Archives carrying `RCTD1` transient artifacts or midpoint/exposure timing upgrade to
+    /// `ROMAN-SNAPSHOT-V3`, cryptographically binding every epoch's timing and transient hash/count!
     pub fn compute_snapshot_digest(&self) -> String {
-        let mut h = Sha256::new();
-        h.update(b"ROMAN-SNAPSHOT-V2\n");
-        h.update(self.catalog_digest.as_bytes());
-        h.update(b"\n");
-        h.update(self.profile_digest.as_bytes());
-        h.update(b"\n");
+        let uses_v3 = self.transients_archived
+            || self.epochs.iter().any(|e| {
+                e.transient_file.is_some()
+                    || e.transient_sha256.is_some()
+                    || e.transient_count.is_some()
+                    || e.mid_time.is_some()
+                    || e.exp_time_s.is_some()
+            });
 
-        let mut sorted: Vec<(&str, &str, &str, bool)> = self
-            .epochs
-            .iter()
-            .map(|e| {
-                (
-                    e.obs_id.as_str(),
-                    e.input_sha256.as_str(),
-                    e.payload_sha256.as_str(),
-                    e.alignment_accepted,
-                )
-            })
-            .collect();
-        sorted.sort_unstable();
-        for (obs, inp, pay, ok) in sorted {
-            h.update(obs.as_bytes());
-            h.update(b"|");
-            h.update(inp.as_bytes());
-            h.update(b"|");
-            h.update(pay.as_bytes());
-            h.update(if ok { b"|1\n" } else { b"|0\n" });
+        let mut h = Sha256::new();
+        if !uses_v3 {
+            h.update(b"ROMAN-SNAPSHOT-V2\n");
+            h.update(self.catalog_digest.as_bytes());
+            h.update(b"\n");
+            h.update(self.profile_digest.as_bytes());
+            h.update(b"\n");
+
+            let mut sorted: Vec<(&str, &str, &str, bool)> = self
+                .epochs
+                .iter()
+                .map(|e| {
+                    (
+                        e.obs_id.as_str(),
+                        e.input_sha256.as_str(),
+                        e.payload_sha256.as_str(),
+                        e.alignment_accepted,
+                    )
+                })
+                .collect();
+            sorted.sort_unstable();
+            for (obs, inp, pay, ok) in sorted {
+                h.update(obs.as_bytes());
+                h.update(b"|");
+                h.update(inp.as_bytes());
+                h.update(b"|");
+                h.update(pay.as_bytes());
+                h.update(if ok { b"|1\n" } else { b"|0\n" });
+            }
+        } else {
+            h.update(b"ROMAN-SNAPSHOT-V3\n");
+            h.update(self.catalog_digest.as_bytes());
+            h.update(b"\n");
+            h.update(self.profile_digest.as_bytes());
+            h.update(b"\n");
+            h.update(if self.transients_archived {
+                b"transients:1\n"
+            } else {
+                b"transients:0\n"
+            });
+
+            let mut sorted: Vec<&ArchiveEpochEntry> = self.epochs.iter().collect();
+            sorted.sort_unstable_by(|a, b| {
+                a.obs_id
+                    .cmp(&b.obs_id)
+                    .then(a.input_sha256.cmp(&b.input_sha256))
+                    .then(a.payload_sha256.cmp(&b.payload_sha256))
+            });
+            for e in sorted {
+                h.update(e.obs_id.as_bytes());
+                h.update(b"|");
+                h.update(e.input_sha256.as_bytes());
+                h.update(b"|");
+                h.update(e.payload_sha256.as_bytes());
+                h.update(if e.alignment_accepted { b"|1|" } else { b"|0|" });
+                h.update(e.start_time.as_bytes());
+                h.update(b"|");
+                if let Some(ref mt) = e.mid_time {
+                    h.update(mt.as_bytes());
+                }
+                h.update(b"|");
+                if let Some(ex) = e.exp_time_s {
+                    h.update(format!("{ex:.3}").as_bytes());
+                }
+                h.update(b"|");
+                if let Some(ref tf) = e.transient_file {
+                    h.update(tf.as_bytes());
+                }
+                h.update(b"|");
+                if let Some(ref tsha) = e.transient_sha256 {
+                    h.update(tsha.as_bytes());
+                }
+                h.update(b"|");
+                if let Some(cnt) = e.transient_count {
+                    h.update(cnt.to_string().as_bytes());
+                }
+                h.update(b"\n");
+            }
         }
 
         let out = h.finalize();
@@ -671,7 +736,8 @@ impl RomanArchive {
         self.root.join("manifest.json").exists()
     }
 
-    /// Resolves a manifest-relative path safely, rejecting absolute paths, `..`, and symlink escapes.
+    /// Resolves a manifest-relative path safely, rejecting absolute paths, `..`, and ANY symlink
+    /// component along the root, existing parent directories, or final destination path.
     pub fn resolve_safe_rel(&self, rel: &str) -> io::Result<PathBuf> {
         let p = Path::new(rel);
         if p.is_absolute() {
@@ -680,9 +746,10 @@ impl RomanArchive {
                 format!("Absolute archive path rejected: {rel}"),
             ));
         }
+        let mut comps = Vec::new();
         for comp in p.components() {
             match comp {
-                Component::Normal(_) => {}
+                Component::Normal(seg) => comps.push(seg),
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -691,18 +758,40 @@ impl RomanArchive {
                 }
             }
         }
-        let joined = self.root.join(p);
-        if joined.exists() {
-            let canon_root = fs::canonicalize(&self.root)?;
-            let canon_path = fs::canonicalize(&joined)?;
-            if !canon_path.starts_with(&canon_root) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Symlink escape outside archive rejected: {rel}"),
-                ));
+        if comps.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Empty archive path rejected",
+            ));
+        }
+        let root_md = fs::symlink_metadata(&self.root)?;
+        if root_md.file_type().is_symlink() || !root_md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Archive root must be a non-symlink directory",
+            ));
+        }
+        let canon_root = fs::canonicalize(&self.root)?;
+        let mut cur = self.root.clone();
+        for seg in &comps {
+            cur.push(seg);
+            if let Ok(md) = fs::symlink_metadata(&cur) {
+                if md.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Symlink component rejected inside archive: {rel}"),
+                    ));
+                }
+                let canon_cur = fs::canonicalize(&cur)?;
+                if !canon_cur.starts_with(&canon_root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("Path escaped archive root: {rel}"),
+                    ));
+                }
             }
         }
-        Ok(joined)
+        Ok(cur)
     }
 
     pub fn load_manifest(&self) -> io::Result<ArchiveManifest> {
@@ -1174,7 +1263,26 @@ impl RomanArchive {
                 }
             }
 
+            if ep.transient_file.is_some() != ep.transient_sha256.is_some() {
+                errors.push(format!(
+                    "Transients {} inconsistent transientFile/transientSha256 pair",
+                    ep.obs_id
+                ));
+            }
+            if ep.transient_file.is_none() && ep.transient_count.is_some() {
+                errors.push(format!(
+                    "Transients {} has transientCount without transientFile",
+                    ep.obs_id
+                ));
+            }
             if let Some(ref tf) = ep.transient_file {
+                let expected_rel = format!("transients/{}.rctd1.lz4", ep.obs_id);
+                if tf != &expected_rel {
+                    errors.push(format!(
+                        "Transients {} path '{tf}' does not match epoch obsId ('{expected_rel}')",
+                        ep.obs_id
+                    ));
+                }
                 match self.resolve_safe_rel(tf) {
                     Err(e) => errors.push(format!("Transients {} path invalid: {e}", ep.obs_id)),
                     Ok(full) => match fs::read(&full) {
@@ -1189,8 +1297,42 @@ impl RomanArchive {
                                     ));
                                 }
                             }
-                            if let Err(e) = crate::transients::decode_rctd1(&bytes) {
-                                errors.push(format!("Transients {} decode failed: {e}", ep.obs_id));
+                            match crate::transients::decode_rctd1(&bytes) {
+                                Err(e) => errors
+                                    .push(format!("Transients {} decode failed: {e}", ep.obs_id)),
+                                Ok(rctd) => {
+                                    if ep.transient_count != Some(rctd.detections.len()) {
+                                        errors.push(format!(
+                                            "Transients {} count mismatch: manifest {:?} != decoded {}",
+                                            ep.obs_id,
+                                            ep.transient_count,
+                                            rctd.detections.len()
+                                        ));
+                                    }
+                                    let mut cat_pref = [0u8; 16];
+                                    let cb = manifest.catalog_digest.as_bytes();
+                                    let clen = cb.len().min(16);
+                                    cat_pref[..clen].copy_from_slice(&cb[..clen]);
+                                    if !manifest.catalog_digest.is_empty()
+                                        && rctd.catalog_digest_prefix != cat_pref
+                                    {
+                                        errors.push(format!(
+                                            "Transients {} catalog digest prefix mismatch",
+                                            ep.obs_id
+                                        ));
+                                    }
+                                    if let Some(ref mt) = ep.mid_time {
+                                        if let Some(secs) = crate::cutout::parse_iso_seconds(mt) {
+                                            let exp_mjd = secs / 86400.0 + 40587.0;
+                                            if (rctd.mjd_mid - exp_mjd).abs() * 86400.0 > 10.0 {
+                                                errors.push(format!(
+                                                    "Transients {} mjd_mid {:.6} disagrees with epoch mid_time {}",
+                                                    ep.obs_id, rctd.mjd_mid, mt
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     },
@@ -1417,6 +1559,29 @@ pub fn merge_archives(target_dir: &Path, source_dirs: &[PathBuf]) -> io::Result<
                 let src_st = src.resolve_safe_rel(sf)?;
                 let dst_st = target.resolve_safe_rel(sf)?;
                 write_atomic(&dst_st, &fs::read(&src_st)?)?;
+            }
+
+            if let Some(ref tf) = ep.transient_file {
+                let src_tf = src.resolve_safe_rel(tf)?;
+                let tf_bytes = fs::read(&src_tf)?;
+                if let Some(ref exp_sha) = ep.transient_sha256 {
+                    let got_sha = sha256_hex(&tf_bytes);
+                    if &got_sha != exp_sha {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Transient file {tf} SHA-256 mismatch during merge (expected {exp_sha}, got {got_sha})"
+                            ),
+                        ));
+                    }
+                }
+                let dst_tf = target.resolve_safe_rel(tf)?;
+                if let Some(par) = dst_tf.parent() {
+                    fs::create_dir_all(par)?;
+                }
+                let dst_tf = target.resolve_safe_rel(tf)?;
+                write_atomic(&dst_tf, &tf_bytes)?;
+                tm.transients_archived = true;
             }
 
             tm.raw_bytes_ingested_total += ep.raw_bytes;

@@ -24,13 +24,102 @@ pub const RCTD1_RECORD_BYTES: usize = 48;
 pub const RCTD1_STAMP_SIZE: usize = 9;
 pub const RCTD1_MAX_STAMPS: usize = 256;
 pub const RCTD1_MAX_DETECTIONS: usize = 2_000;
+pub const RCTD1_MAX_RAW_BYTES: usize = RCTD1_HEADER_BYTES
+    + RCTD1_MAX_DETECTIONS * RCTD1_RECORD_BYTES
+    + RCTD1_MAX_STAMPS * (4 + RCTD1_STAMP_SIZE * RCTD1_STAMP_SIZE * 2);
+pub const RCTD1_MAX_COMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
 pub const RCR1_MAGIC: &[u8; 4] = b"RCR1";
 pub const RCR1_VERSION: u32 = 1;
+pub const RCM1_MAGIC: &[u8; 4] = b"RCM1";
+pub const RCM1_VERSION: u32 = 1;
+pub const RCR1_MAX_COMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+pub const RCR1_MAX_RAW_BYTES: usize = 512 * 1024 * 1024;
+pub const RCR1_MAX_DIM: usize = 8_192;
 
 pub const TRANSIENT_FLAG_NEAR_EXTENDED: u16 = 1 << 0;
 pub const TRANSIENT_FLAG_BLANK_SKY: u16 = 1 << 1;
 pub const TRANSIENT_FLAG_HAS_STAMP: u16 = 1 << 2;
+pub const TRANSIENT_FLAG_HAS_WCS: u16 = 1 << 3;
+
+fn check_lz4_prepended_len(bytes: &[u8], max_raw: usize, label: &str) -> io::Result<usize> {
+    if bytes.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label}: compressed payload shorter than 4-byte size prefix"),
+        ));
+    }
+    let declared = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if declared > max_raw {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label}: declared uncompressed size {declared} exceeds limit {max_raw}"),
+        ));
+    }
+    Ok(declared)
+}
+
+fn safe_atomic_write_in_dir(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let dir_md = fs::symlink_metadata(dir)?;
+    if dir_md.file_type().is_symlink() || !dir_md.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to write inside symlinked or non-directory path: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let canon_dir = fs::canonicalize(dir)?;
+    let target = dir.join(filename);
+    if let Ok(tmd) = fs::symlink_metadata(&target) {
+        if tmd.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing to overwrite symlinked file: {}", target.display()),
+            ));
+        }
+    }
+    let pid = std::process::id();
+    let mut tmp = None;
+    for attempt in 0..32u32 {
+        let cand = dir.join(format!(".{filename}.tmp.{pid}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                f.sync_all().ok();
+                tmp = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(tmp_path) = tmp else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Could not allocate exclusive temporary file for {filename}"),
+        ));
+    };
+    let canon_tmp = fs::canonicalize(&tmp_path)?;
+    if !canon_tmp.starts_with(&canon_dir) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Temporary file escaped target directory",
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
 
 /// One PSF-shaped `> 6σ` difference-image transient detection captured during streaming L2 ingest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,8 +215,19 @@ pub fn encode_rctd1(ep: &Rctd1Epoch) -> Vec<u8> {
     compress_prepend_size(&raw)
 }
 
-/// Decodes an LZ4-compressed `RCTD1` transient catalog with strict bounds checks.
+/// Decodes an LZ4-compressed `RCTD1` transient catalog with strict pre-allocation bounds,
+/// finite-value checks, and stamp-index integrity validation.
 pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
+    if bytes.len() > RCTD1_MAX_COMPRESSED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "RCTD1 compressed payload {} exceeds safety limit {RCTD1_MAX_COMPRESSED_BYTES}",
+                bytes.len()
+            ),
+        ));
+    }
+    check_lz4_prepended_len(bytes, RCTD1_MAX_RAW_BYTES, "RCTD1")?;
     let raw = decompress_size_prepended(bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCTD1 lz4: {e}")))?;
     if raw.len() < RCTD1_HEADER_BYTES {
@@ -152,20 +252,34 @@ pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
     let mjd_mid = f64::from_le_bytes(raw[8..16].try_into().unwrap());
     let sky_sigma = f32::from_le_bytes(raw[16..20].try_into().unwrap());
     let p_t = f32::from_le_bytes(raw[20..24].try_into().unwrap());
+    if !mjd_mid.is_finite() || !sky_sigma.is_finite() || !p_t.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RCTD1 header contains non-finite values",
+        ));
+    }
     let n_dets = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
     let n_stamps = u32::from_le_bytes(raw[28..32].try_into().unwrap()) as usize;
     let mut catalog_digest_prefix = [0u8; 16];
     catalog_digest_prefix.copy_from_slice(&raw[32..48]);
 
-    if n_dets > RCTD1_MAX_DETECTIONS || n_stamps > RCTD1_MAX_STAMPS {
+    if n_dets > RCTD1_MAX_DETECTIONS || n_stamps > RCTD1_MAX_STAMPS || n_stamps > n_dets {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "RCTD1 detection/stamp counts exceed safety limits",
         ));
     }
     let stamp_len = RCTD1_STAMP_SIZE * RCTD1_STAMP_SIZE;
-    let expected_len =
-        RCTD1_HEADER_BYTES + n_dets * RCTD1_RECORD_BYTES + n_stamps * (4 + stamp_len * 2);
+    let dets_bytes = n_dets
+        .checked_mul(RCTD1_RECORD_BYTES)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCTD1 size overflow"))?;
+    let stamps_bytes = n_stamps
+        .checked_mul(4 + stamp_len * 2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCTD1 stamp size overflow"))?;
+    let expected_len = RCTD1_HEADER_BYTES
+        .checked_add(dets_bytes)
+        .and_then(|v| v.checked_add(stamps_bytes))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCTD1 total overflow"))?;
     if raw.len() != expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -177,7 +291,7 @@ pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
     let mut off = RCTD1_HEADER_BYTES;
     for _ in 0..n_dets {
         let r = &raw[off..off + RCTD1_RECORD_BYTES];
-        detections.push(Rctd1Detection {
+        let det = Rctd1Detection {
             x_ref: f32::from_le_bytes(r[0..4].try_into().unwrap()),
             y_ref: f32::from_le_bytes(r[4..8].try_into().unwrap()),
             ra_deg: f64::from_le_bytes(r[8..16].try_into().unwrap()),
@@ -191,23 +305,69 @@ pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
             nearest_star_sep_px: f16_bits_to_f32(u16::from_le_bytes([r[44], r[45]])),
             flags: u16::from_le_bytes([r[46], r[47]]),
             stamp_9x9: Vec::new(),
-        });
+        };
+        if !det.x_ref.is_finite()
+            || !det.y_ref.is_finite()
+            || !det.ra_deg.is_finite()
+            || !det.dec_deg.is_finite()
+            || !det.flux.is_finite()
+            || !det.snr.is_finite()
+            || !det.ref_flux.is_finite()
+            || !det.peak_conc.is_finite()
+            || !det.roundness.is_finite()
+            || !det.neg_dipole_ratio.is_finite()
+            || !det.nearest_star_sep_px.is_finite()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCTD1 record contains non-finite scientific fields",
+            ));
+        }
+        detections.push(det);
         off += RCTD1_RECORD_BYTES;
     }
 
+    let mut seen_stamps = HashSet::<usize>::with_capacity(n_stamps);
     for _ in 0..n_stamps {
         let idx = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
         off += 4;
+        if idx >= n_dets {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RCTD1 stamp index {idx} out of range (n_dets={n_dets})"),
+            ));
+        }
+        if !seen_stamps.insert(idx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RCTD1 duplicate stamp index {idx}"),
+            ));
+        }
         let mut st = Vec::with_capacity(stamp_len);
         for _ in 0..stamp_len {
-            st.push(f16_bits_to_f32(u16::from_le_bytes([
-                raw[off],
-                raw[off + 1],
-            ])));
+            let v = f16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCTD1 stamp contains non-finite pixel value",
+                ));
+            }
+            st.push(v);
             off += 2;
         }
-        if let Some(det) = detections.get_mut(idx) {
-            det.stamp_9x9 = st;
+        detections[idx].stamp_9x9 = st;
+    }
+
+    for (i, det) in detections.iter().enumerate() {
+        let flag_set = (det.flags & TRANSIENT_FLAG_HAS_STAMP) != 0;
+        let has_data = !det.stamp_9x9.is_empty();
+        if flag_set != has_data {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "RCTD1 detection {i} HAS_STAMP flag ({flag_set}) disagrees with attached stamp ({has_data})"
+                ),
+            ));
         }
     }
 
@@ -218,6 +378,284 @@ pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
         catalog_digest_prefix,
         detections,
     })
+}
+
+/// Persistent local **original master** DIA reference (`_master_dia.rcm1.lz4`, gitignored &
+/// excluded from shared shards). Keeps the exact un-sky-subtracted master exposure pixels,
+/// validity mask, and master per-star local sky & PSF fluxes SEPARATE from the sky-subtracted
+/// median transient reference (`_ref_diff.rcr1.lz4`) so split-session infill produces bit-identical
+/// stellar DIA photometry and 100% exact STScI replay!
+#[derive(Debug, Clone)]
+pub struct MasterDiaRef {
+    pub width: usize,
+    pub height: usize,
+    pub master_obs_id: String,
+    pub catalog_digest: String,
+    pub clean: Vec<f32>,
+    pub valid: Vec<u8>,
+    pub ref_local_bgs: Vec<f32>,
+    pub ref_flux_psf: Vec<f32>,
+}
+
+impl MasterDiaRef {
+    pub const FILENAME: &'static str = "_master_dia.rcm1.lz4";
+
+    pub fn save(&self, archive_root: &Path) -> io::Result<String> {
+        let n_px = self
+            .width
+            .checked_mul(self.height)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MasterDiaRef overflow"))?;
+        let n_stars = self.ref_local_bgs.len();
+        if self.clean.len() != n_px
+            || self.valid.len() != n_px
+            || self.ref_flux_psf.len() != n_stars
+            || self.width > RCR1_MAX_DIM
+            || self.height > RCR1_MAX_DIM
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MasterDiaRef dimension mismatch",
+            ));
+        }
+        let obs_b = self.master_obs_id.as_bytes();
+        let cat_b = self.catalog_digest.as_bytes();
+        let raw_cap = 28 + obs_b.len() + cat_b.len() + n_px * 5 + n_stars * 8;
+        let mut raw = Vec::with_capacity(raw_cap);
+        raw.extend_from_slice(RCM1_MAGIC);
+        raw.extend_from_slice(&RCM1_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(self.width as u32).to_le_bytes());
+        raw.extend_from_slice(&(self.height as u32).to_le_bytes());
+        raw.extend_from_slice(&(n_stars as u32).to_le_bytes());
+        raw.extend_from_slice(&(obs_b.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(cat_b.len() as u32).to_le_bytes());
+        raw.extend_from_slice(obs_b);
+        raw.extend_from_slice(cat_b);
+        for &v in &self.clean {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&self.valid);
+        for &v in &self.ref_local_bgs {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.ref_flux_psf {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let comp = compress_prepend_size(&raw);
+        let digest = sha256_hex(&comp);
+        safe_atomic_write_in_dir(archive_root, Self::FILENAME, &comp)?;
+        Ok(digest)
+    }
+
+    pub fn load(archive_root: &Path) -> io::Result<Self> {
+        let path = archive_root.join(Self::FILENAME);
+        let md = fs::symlink_metadata(&path)?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to read symlinked MasterDiaRef",
+            ));
+        }
+        if md.len() > RCR1_MAX_COMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MasterDiaRef compressed file exceeds safety limit",
+            ));
+        }
+        let comp = fs::read(&path)?;
+        check_lz4_prepended_len(&comp, RCR1_MAX_RAW_BYTES, "RCM1")?;
+        let raw = decompress_size_prepended(&comp)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCM1 lz4: {e}")))?;
+        if raw.len() < 28 || &raw[0..4] != RCM1_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid RCM1 master DIA reference file",
+            ));
+        }
+        let ver = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if ver != RCM1_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported RCM1 version {ver}"),
+            ));
+        }
+        let width = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let height = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let n_stars = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        let obs_len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
+        let cat_len = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+        if width == 0
+            || height == 0
+            || width > RCR1_MAX_DIM
+            || height > RCR1_MAX_DIM
+            || obs_len > 1024
+            || cat_len > 256
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCM1 header dimensions out of bounds",
+            ));
+        }
+        let n_px = width
+            .checked_mul(height)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCM1 n_px overflow"))?;
+        let expected = 28usize
+            .checked_add(obs_len)
+            .and_then(|v| v.checked_add(cat_len))
+            .and_then(|v| v.checked_add(n_px.checked_mul(5)?))
+            .and_then(|v| v.checked_add(n_stars.checked_mul(8)?))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCM1 size overflow"))?;
+        if raw.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("RCM1 length {} != expected {expected}", raw.len()),
+            ));
+        }
+        let mut off = 28;
+        let master_obs_id = String::from_utf8(raw[off..off + obs_len].to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        off += obs_len;
+        let catalog_digest = String::from_utf8(raw[off..off + cat_len].to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        off += cat_len;
+        let mut clean = Vec::with_capacity(n_px);
+        for _ in 0..n_px {
+            clean.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            off += 4;
+        }
+        let valid = raw[off..off + n_px].to_vec();
+        off += n_px;
+        let mut ref_local_bgs = Vec::with_capacity(n_stars);
+        for _ in 0..n_stars {
+            ref_local_bgs.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            off += 4;
+        }
+        let mut ref_flux_psf = Vec::with_capacity(n_stars);
+        for _ in 0..n_stars {
+            ref_flux_psf.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            off += 4;
+        }
+        Ok(Self {
+            width,
+            height,
+            master_obs_id,
+            catalog_digest,
+            clean,
+            valid,
+            ref_local_bgs,
+            ref_flux_psf,
+        })
+    }
+}
+
+/// Persists aligned bootstrap frames in `archive_root/.ref_bootstrap/` across short multi-session
+/// ingests until 5 eligible frames accumulate to build a 5-frame median `RefDiffFrame`.
+pub fn save_bootstrap_frame(
+    archive_root: &Path,
+    slot_idx: usize,
+    width: usize,
+    height: usize,
+    aligned: &[f32],
+    valid: &[u8],
+) -> io::Result<()> {
+    let n_px = width
+        .checked_mul(height)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bootstrap overflow"))?;
+    if aligned.len() != n_px || valid.len() != n_px || width > RCR1_MAX_DIM || height > RCR1_MAX_DIM
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bootstrap frame dimension mismatch",
+        ));
+    }
+    let boot_dir = archive_root.join(".ref_bootstrap");
+    if let Ok(md) = fs::symlink_metadata(&boot_dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to follow symlinked .ref_bootstrap directory",
+            ));
+        }
+    } else {
+        fs::create_dir(&boot_dir)?;
+    }
+    let mut raw = Vec::with_capacity(12 + n_px * 5);
+    raw.extend_from_slice(b"RCB1");
+    raw.extend_from_slice(&(width as u32).to_le_bytes());
+    raw.extend_from_slice(&(height as u32).to_le_bytes());
+    for &v in aligned {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    raw.extend_from_slice(valid);
+    let comp = compress_prepend_size(&raw);
+    safe_atomic_write_in_dir(&boot_dir, &format!("frame_{slot_idx:02}.rcb1.lz4"), &comp)
+}
+
+pub fn load_bootstrap_frames(
+    archive_root: &Path,
+    expected_w: usize,
+    expected_h: usize,
+) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
+    let mut frames = Vec::new();
+    let mut valids = Vec::new();
+    let boot_dir = archive_root.join(".ref_bootstrap");
+    let Ok(md) = fs::symlink_metadata(&boot_dir) else {
+        return (frames, valids);
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return (frames, valids);
+    }
+    for slot in 0..5usize {
+        let p = boot_dir.join(format!("frame_{slot:02}.rcb1.lz4"));
+        let Ok(fmd) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if fmd.file_type().is_symlink() || !fmd.is_file() || fmd.len() > RCR1_MAX_COMPRESSED_BYTES {
+            continue;
+        }
+        let Ok(comp) = fs::read(&p) else { continue };
+        if check_lz4_prepended_len(&comp, RCR1_MAX_RAW_BYTES, "RCB1").is_err() {
+            continue;
+        }
+        let Ok(raw) = decompress_size_prepended(&comp) else {
+            continue;
+        };
+        if raw.len() < 12 || &raw[0..4] != b"RCB1" {
+            continue;
+        }
+        let w = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        let h = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        if w != expected_w || h != expected_h {
+            continue;
+        }
+        let Some(n_px) = w.checked_mul(h) else {
+            continue;
+        };
+        let Some(exp) = n_px.checked_mul(5).and_then(|v| v.checked_add(12)) else {
+            continue;
+        };
+        if raw.len() != exp {
+            continue;
+        }
+        let mut al = Vec::with_capacity(n_px);
+        let mut off = 12;
+        for _ in 0..n_px {
+            al.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            off += 4;
+        }
+        let vl = raw[off..off + n_px].to_vec();
+        frames.push(al);
+        valids.push(vl);
+    }
+    (frames, valids)
+}
+
+pub fn clear_bootstrap_frames(archive_root: &Path) {
+    let boot_dir = archive_root.join(".ref_bootstrap");
+    if let Ok(md) = fs::symlink_metadata(&boot_dir) {
+        if !md.file_type().is_symlink() && md.is_dir() {
+            let _ = fs::remove_dir_all(&boot_dir);
+        }
+    }
 }
 
 /// Persistent local difference-image reference (`_ref_diff.rcr1.lz4`, ~35 MB, gitignored &
@@ -275,16 +713,40 @@ impl RefDiffFrame {
         }
         let comp = compress_prepend_size(&raw);
         let digest = sha256_hex(&comp);
-        let path = archive_root.join(Self::FILENAME);
-        let tmp = archive_root.join(format!("{}.tmp.{}", Self::FILENAME, std::process::id()));
-        fs::write(&tmp, &comp)?;
-        fs::rename(&tmp, &path)?;
+        safe_atomic_write_in_dir(archive_root, Self::FILENAME, &comp)?;
         Ok(digest)
     }
 
     pub fn load(archive_root: &Path) -> io::Result<Self> {
+        Self::load_checked(archive_root, None)
+    }
+
+    pub fn load_checked(archive_root: &Path, expected_digest: Option<&str>) -> io::Result<Self> {
         let path = archive_root.join(Self::FILENAME);
+        let md = fs::symlink_metadata(&path)?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to read symlinked RCR1 reference file",
+            ));
+        }
+        if md.len() > RCR1_MAX_COMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCR1 compressed file exceeds safety limit",
+            ));
+        }
         let comp = fs::read(&path)?;
+        if let Some(exp) = expected_digest {
+            let got = sha256_hex(&comp);
+            if got != exp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("RCR1 digest mismatch: expected {exp}, got {got}"),
+                ));
+            }
+        }
+        check_lz4_prepended_len(&comp, RCR1_MAX_RAW_BYTES, "RCR1")?;
         let raw = decompress_size_prepended(&comp)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCR1 lz4: {e}")))?;
         if raw.len() < 28 || &raw[0..4] != RCR1_MAGIC {
@@ -302,11 +764,25 @@ impl RefDiffFrame {
         }
         let width = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
         let height = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        if width == 0 || height == 0 || width > RCR1_MAX_DIM || height > RCR1_MAX_DIM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCR1 dimensions out of bounds",
+            ));
+        }
         let frames_combined = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let sky_sigma = f32::from_le_bytes(raw[20..24].try_into().unwrap());
         let n_stars = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
-        let n_px = width.saturating_mul(height);
-        let expected = 28 + n_px * 9 + n_stars * 8;
+        let n_px = width
+            .checked_mul(height)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCR1 n_px overflow"))?;
+        let expected =
+            28usize
+                .checked_add(n_px.checked_mul(9).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "RCR1 px overflow")
+                })?)
+                .and_then(|v| v.checked_add(n_stars.checked_mul(8)?))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RCR1 size overflow"))?;
         if raw.len() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -640,16 +1116,25 @@ pub fn extract_diff_transients(
                 let cx = sx_sum / w_sum;
                 let cy = sy_sum / w_sum;
                 // Sub-10 mas astrometry via exact current-frame GWCS (`affine.apply` maps ref -> det!)
-                let (ra_deg, dec_deg) = if let Some(w_k) = wcs {
+                // Explicitly flag `TRANSIENT_FLAG_HAS_WCS` ONLY when valid GWCS exists!
+                let (ra_deg, dec_deg, has_wcs) = if let Some(w_k) = wcs {
                     let (dx_det, dy_det) = affine.apply(cx, cy);
-                    w_k.pixel_to_sky(dx_det, dy_det)
+                    let (ra, dec) = w_k.pixel_to_sky(dx_det, dy_det);
+                    if ra.is_finite() && dec.is_finite() {
+                        (ra, dec, true)
+                    } else {
+                        (0.0, 0.0, false)
+                    }
                 } else {
-                    (0.0, 0.0)
+                    (0.0, 0.0, false)
                 };
 
                 // Scene context via StarSpatialIndex
                 let mut nearest_sep = 99.0f32;
                 let mut flags = 0u16;
+                if has_wcs {
+                    flags |= TRANSIENT_FLAG_HAS_WCS;
+                }
                 if ref_at_pos < 3.0 * base_sig {
                     flags |= TRANSIENT_FLAG_BLANK_SKY;
                 }
@@ -830,27 +1315,41 @@ pub fn link_movers_from_archive(
     }
 
     let mut epochs_data = Vec::with_capacity(accepted.len());
-    let mut hrs = Vec::with_capacity(accepted.len());
+    let mut raw_mid_secs: Vec<Option<f64>> = Vec::with_capacity(accepted.len());
     let mut mid_isos = Vec::with_capacity(accepted.len());
     let mut transients_per_frame = Vec::with_capacity(accepted.len());
 
-    let t0_hr = accepted[0].hours_since_start;
     for ep in &accepted {
         let tf = ep.transient_file.as_deref().unwrap();
         let rctd = archive.load_epoch_transients(tf)?;
         transients_per_frame.push(rctd.detections.len());
-        hrs.push(ep.hours_since_start - t0_hr);
-        let iso = ep.mid_time.clone().unwrap_or_else(|| {
-            if rctd.mjd_mid > 40_000.0 {
-                // Convert MJD to Unix seconds: (MJD - 40587.0) * 86400
-                format_iso_utc_from_seconds((rctd.mjd_mid - 40587.0) * 86400.0)
-            } else {
-                ep.start_time.clone()
-            }
-        });
+        let (mid_sec, iso) = if let Some(ref mt) = ep.mid_time {
+            (crate::cutout::parse_iso_seconds(mt), mt.clone())
+        } else if rctd.mjd_mid > 40_000.0 {
+            let s = (rctd.mjd_mid - 40587.0) * 86400.0;
+            (Some(s), format_iso_utc_from_seconds(s))
+        } else {
+            (
+                crate::cutout::parse_iso_seconds(&ep.start_time),
+                ep.start_time.clone(),
+            )
+        };
+        raw_mid_secs.push(mid_sec);
         mid_isos.push(iso);
         epochs_data.push(rctd);
     }
+
+    // Use consistent midpoint-UTC timebase for velocity fitting AND ADES export!
+    let t0_mid = raw_mid_secs.first().copied().flatten();
+    let t0_start = accepted[0].hours_since_start;
+    let hrs: Vec<f64> = accepted
+        .iter()
+        .enumerate()
+        .map(|(i, ep)| match (t0_mid, raw_mid_secs[i]) {
+            (Some(s0), Some(s)) => (s - s0) / 3600.0,
+            _ => ep.hours_since_start - t0_start,
+        })
+        .collect();
 
     let n_fr = epochs_data.len();
     let baseline_hours = hrs.last().copied().unwrap_or(0.0);
@@ -974,6 +1473,7 @@ pub fn link_movers_from_archive(
     });
     let mut used = HashSet::<(usize, usize)>::new();
     let mut tracks = Vec::new();
+    let mut track_has_wcs: Vec<bool> = Vec::new();
     for RawTrack {
         matched,
         mx,
@@ -989,8 +1489,14 @@ pub fn link_movers_from_archive(
         }
         let mut pts = Vec::with_capacity(matched.len());
         let mut snrs = Vec::with_capacity(matched.len());
+        let mut all_wcs = true;
         for &(fc, jc) in &matched {
             let d = &epochs_data[fc].detections[jc];
+            let pt_has_wcs = (d.flags & TRANSIENT_FLAG_HAS_WCS) != 0
+                || (d.ra_deg.abs() > 1e-6 || d.dec_deg.abs() > 1e-6);
+            if !pt_has_wcs {
+                all_wcs = false;
+            }
             snrs.push(d.snr as f64);
             pts.push(MovingTrackPoint {
                 frame_index: fc,
@@ -999,8 +1505,16 @@ pub fn link_movers_from_archive(
                 hours: (hrs[fc] * 10000.0).round() / 10000.0,
                 x: (d.x_ref as f64 * 100.0).round() / 100.0,
                 y: (d.y_ref as f64 * 100.0).round() / 100.0,
-                ra_deg: (d.ra_deg * 1e6).round() / 1e6,
-                dec_deg: (d.dec_deg * 1e6).round() / 1e6,
+                ra_deg: if pt_has_wcs {
+                    (d.ra_deg * 1e6).round() / 1e6
+                } else {
+                    0.0
+                },
+                dec_deg: if pt_has_wcs {
+                    (d.dec_deg * 1e6).round() / 1e6
+                } else {
+                    0.0
+                },
                 peak_snr: (d.snr as f64 * 10.0).round() / 10.0,
                 flux: (d.flux as f64 * 10.0).round() / 10.0,
             });
@@ -1017,6 +1531,7 @@ pub fn link_movers_from_archive(
         let med_snr = snrs[snrs.len() / 2];
         let mid_pt = &pts[pts.len() / 2];
         let spd = fvx.hypot(fvy);
+        track_has_wcs.push(all_wcs);
         tracks.push(MovingObjectTrack {
             track_id: tracks.len() + 1,
             matched_frames: pts.len(),
@@ -1032,8 +1547,8 @@ pub fn link_movers_from_archive(
             median_snr: (med_snr * 10.0).round() / 10.0,
             mid_x: (mx * 100.0).round() / 100.0,
             mid_y: (my * 100.0).round() / 100.0,
-            mid_ra_deg: mid_pt.ra_deg,
-            mid_dec_deg: mid_pt.dec_deg,
+            mid_ra_deg: if all_wcs { mid_pt.ra_deg } else { 0.0 },
+            mid_dec_deg: if all_wcs { mid_pt.dec_deg } else { 0.0 },
             points: pts,
         });
     }
@@ -1055,7 +1570,26 @@ pub fn link_movers_from_archive(
             adir.join("movers.json"),
             serde_json::to_string_pretty(&report).map_err(io::Error::other)?,
         )?;
-        let ades = export_tracks_ades_psv(&report);
+        // Suppress any track lacking valid GWCS sky coordinates from ADES astrometric export
+        // so fictitious `(0°, 0°)` coordinates are NEVER written to MPC ADES PSV!
+        let wcs_tracks: Vec<MovingObjectTrack> = report
+            .tracks
+            .iter()
+            .zip(track_has_wcs.iter())
+            .filter(|&(_, &ok)| ok)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let suppressed = report.tracks.len().saturating_sub(wcs_tracks.len());
+        let ades_report = MovingObjectSearchReport {
+            tracks: wcs_tracks,
+            ..report.clone()
+        };
+        let mut ades = export_tracks_ades_psv(&ades_report);
+        if suppressed > 0 {
+            ades.push_str(&format!(
+                "# remarks: {suppressed} track(s) suppressed from ADES export due to missing WCS\n"
+            ));
+        }
         fs::write(adir.join("movers.ades.psv"), ades)?;
     }
 
@@ -1355,23 +1889,119 @@ pub fn link_visits_cross_match(
     let cat_a = arc_a.load_catalog()?;
     let cat_b = arc_b.load_catalog()?;
 
-    // Bounding sky box of Visit A (shrunk slightly to stay >= 20 px inside chip edges!)
+    // Fit exact rotated sky-to-pixel affine transform for Visit A from its catalog stars
+    // so rotated footprints (e.g. 12.76° roll between Nov 17 & Nov 29-30 LMC visits) NEVER produce
+    // false "new sources" in rectangular RA/Dec bounding-box corners outside Visit A's actual chip!
     let mut ra_min = f64::INFINITY;
     let mut ra_max = f64::NEG_INFINITY;
     let mut dec_min = f64::INFINITY;
     let mut dec_max = f64::NEG_INFINITY;
+    let mut x_min_a = f64::INFINITY;
+    let mut x_max_a = f64::NEG_INFINITY;
+    let mut y_min_a = f64::INFINITY;
+    let mut y_max_a = f64::NEG_INFINITY;
     let mut a_sky: Vec<(f64, f64, usize)> = Vec::with_capacity(cat_a.len());
     for (i, s) in cat_a.iter().enumerate() {
         if let (Some(ra), Some(dec)) = (s.ra_deg, s.dec_deg) {
-            ra_min = ra_min.min(ra);
-            ra_max = ra_max.max(ra);
-            dec_min = dec_min.min(dec);
-            dec_max = dec_max.max(dec);
-            a_sky.push((ra, dec, i));
+            if ra.is_finite() && dec.is_finite() {
+                ra_min = ra_min.min(ra);
+                ra_max = ra_max.max(ra);
+                dec_min = dec_min.min(dec);
+                dec_max = dec_max.max(dec);
+                x_min_a = x_min_a.min(s.x_ref);
+                x_max_a = x_max_a.max(s.x_ref);
+                y_min_a = y_min_a.min(s.y_ref);
+                y_max_a = y_max_a.max(s.y_ref);
+                a_sky.push((ra, dec, i));
+            }
         }
     }
-    let edge_pad_deg = 20.0 * ROMAN_NATIVE_PIXSCALE_ARCSEC / 3600.0;
-    let cos_dec = (0.5 * (dec_min + dec_max)).to_radians().cos().max(0.05);
+    let ra0 = 0.5 * (ra_min + ra_max);
+    let dec0 = 0.5 * (dec_min + dec_max);
+    let cos_dec = dec0.to_radians().cos().max(0.05);
+
+    // Solve 3x3 normal equations mapping tangent-plane `(u, v) = ((ra - ra0)*cos_dec, dec - dec0)`
+    // -> Visit A detector pixel coordinates `(x_ref, y_ref)`.
+    let sky_to_a_px: Option<Affine2D> = if a_sky.len() >= 3 {
+        let mut ata = [[0.0f64; 3]; 3];
+        let mut bx = [0.0f64; 3];
+        let mut by = [0.0f64; 3];
+        for &(ra, dec, orig_i) in &a_sky {
+            let u = (ra - ra0) * cos_dec;
+            let v = dec - dec0;
+            let row = [1.0, u, v];
+            let sx = cat_a[orig_i].x_ref;
+            let sy = cat_a[orig_i].y_ref;
+            for r in 0..3 {
+                bx[r] += row[r] * sx;
+                by[r] += row[r] * sy;
+                for c in 0..3 {
+                    ata[r][c] += row[r] * row[c];
+                }
+            }
+        }
+        let solve3 = |mut m: [[f64; 3]; 3], mut rhs: [f64; 3]| -> Option<[f64; 3]> {
+            for col in 0..3 {
+                let mut piv = col;
+                for r in (col + 1)..3 {
+                    if m[r][col].abs() > m[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                if m[piv][col].abs() < 1e-18 {
+                    return None;
+                }
+                m.swap(col, piv);
+                rhs.swap(col, piv);
+                let diag = m[col][col];
+                for r in (col + 1)..3 {
+                    let f = m[r][col] / diag;
+                    for c in col..3 {
+                        m[r][c] -= f * m[col][c];
+                    }
+                    rhs[r] -= f * rhs[col];
+                }
+            }
+            let mut sol = [0.0f64; 3];
+            for r in (0..3).rev() {
+                let mut sum = rhs[r];
+                for c in (r + 1)..3 {
+                    sum -= m[r][c] * sol[c];
+                }
+                sol[r] = sum / m[r][r];
+            }
+            Some(sol)
+        };
+        match (solve3(ata, bx), solve3(ata, by)) {
+            (Some(px), Some(py)) => Some(Affine2D {
+                a0: px[0],
+                a1: px[1],
+                a2: px[2],
+                b0: py[0],
+                b1: py[1],
+                b2: py[2],
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let inside_visit_a_footprint = |ra: f64, dec: f64| -> bool {
+        if let Some(aff) = sky_to_a_px {
+            let u = (ra - ra0) * cos_dec;
+            let v = dec - dec0;
+            let (ax, ay) = aff.apply(u, v);
+            let pad_px = 20.0;
+            let lo_x = (x_min_a + pad_px).max(pad_px);
+            let hi_x = (x_max_a - pad_px).min(4088.0 - pad_px);
+            let lo_y = (y_min_a + pad_px).max(pad_px);
+            let hi_y = (y_max_a - pad_px).min(4088.0 - pad_px);
+            ax >= lo_x && ax <= hi_x && ay >= lo_y && ay <= hi_y
+        } else {
+            false
+        }
+    };
 
     // Spatial hash on Visit A sky coordinates with 2" cells
     let cell_deg = 2.0 / 3600.0;
@@ -1441,10 +2071,7 @@ pub fn link_visits_cross_match(
         } else if best_sep_arcsec > 0.50
             && !sb.is_extended
             && sb.ref_snr >= 8.0
-            && ra >= ra_min + edge_pad_deg
-            && ra <= ra_max - edge_pad_deg
-            && dec >= dec_min + edge_pad_deg
-            && dec <= dec_max - edge_pad_deg
+            && inside_visit_a_footprint(ra, dec)
         {
             new_sources.push(CrossVisitNewSource {
                 discovery_group: "explosion_transient".to_string(),

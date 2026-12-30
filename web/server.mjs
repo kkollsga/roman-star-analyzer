@@ -1313,7 +1313,6 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     isDip,
     peakPctChange,
     algoMetrics,
-    noveltyStatus: novelty || 'UNCHECKED',
     isKnownVariable,
     amplitudePct: Math.round((Math.pow(10, amp / 2.5) - 1) * 1000) / 10,
     epochCount: lightCurve.length,
@@ -3034,7 +3033,13 @@ async function syncCommunityInventoryFromRepo() {
       return { status: 'offline_cached', error: `HTTP ${resp.status}`, inventory: getCommunityInventoryStatus() };
     }
     const inv = await resp.json();
-    if (!inv || inv.schemaVersion !== 1 || !Array.isArray(inv.sectors)) {
+    if (
+      !inv ||
+      (inv.schemaVersion !== 1 && inv.schemaVersion !== 2) ||
+      !Array.isArray(inv.sectors) ||
+      (inv.movers !== undefined && !Array.isArray(inv.movers)) ||
+      (inv.transients !== undefined && !Array.isArray(inv.transients))
+    ) {
       throw new Error('Invalid community inventory schema');
     }
     // Write synced inventory ONLY to gitignored runtime cache under `out/` (never dirty tracked `inventory/`)!

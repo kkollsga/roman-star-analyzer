@@ -78,11 +78,14 @@ fn rctd1_and_ref_diff_roundtrip_and_tamper_detection() {
         .save_epoch_records("ep_000", &[make_quiet_rec(1000.0)])
         .unwrap();
 
+    let mut cat_pref = [0u8; 16];
+    let cb = cat_digest.as_bytes();
+    cat_pref[..cb.len().min(16)].copy_from_slice(&cb[..cb.len().min(16)]);
     let ep_rctd = Rctd1Epoch {
-        mjd_mid: 61373.5,
+        mjd_mid: 61373.41724537,
         sky_sigma: 1.25,
         p_t: 7.5,
-        catalog_digest_prefix: *b"0123456789abcdef",
+        catalog_digest_prefix: cat_pref,
         detections: vec![Rctd1Detection {
             x_ref: 512.25,
             y_ref: 740.75,
@@ -95,14 +98,15 @@ fn rctd1_and_ref_diff_roundtrip_and_tamper_detection() {
             roundness: 0.04,
             neg_dipole_ratio: 0.05,
             nearest_star_sep_px: 18.0,
-            flags: TRANSIENT_FLAG_BLANK_SKY,
+            flags: TRANSIENT_FLAG_BLANK_SKY
+                | roman_star_analyzer::transients::TRANSIENT_FLAG_HAS_WCS,
             stamp_9x9: vec![12.5f32; 81],
         }],
     };
     let encoded = encode_rctd1(&ep_rctd);
     let decoded = decode_rctd1(&encoded).unwrap();
     assert_eq!(decoded.detections.len(), 1);
-    assert!((decoded.mjd_mid - 61373.5).abs() < 1e-6);
+    assert!((decoded.mjd_mid - 61373.41724537).abs() < 1e-6);
     assert!((decoded.detections[0].ra_deg - 80.612345).abs() < 1e-7);
     assert_eq!(decoded.detections[0].stamp_9x9.len(), 81);
 
@@ -325,20 +329,30 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
                 stamp_9x9: vec![30.0f32; 81],
             });
         }
+        let mut cat_pref = [0u8; 16];
+        let cb = manifest.catalog_digest.as_bytes();
+        cat_pref[..cb.len().min(16)].copy_from_slice(&cb[..cb.len().min(16)]);
+        let min_tot = (hrs * 60.0).round() as u32;
+        let mid_iso = format!(
+            "2026-09-29T{:02}:{:02}:28Z",
+            20 + min_tot / 60,
+            min_tot % 60
+        );
+        let mjd_mid =
+            roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap() / 86400.0 + 40587.0;
         let rctd = Rctd1Epoch {
-            mjd_mid: 61312.0 + hrs / 24.0,
+            mjd_mid,
             sky_sigma: 1.0,
             p_t: 6.0,
-            catalog_digest_prefix: *b"0123456789abcdef",
+            catalog_digest_prefix: cat_pref,
             detections: dets,
         };
         let (tf, tsha) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
-        let min_tot = (hrs * 60.0).round() as u32;
         manifest.epochs.push(ArchiveEpochEntry {
             obs_id,
             source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi14_f146_cal.asdf"),
             start_time: format!("2026-09-29T{:02}:{:02}:00Z", 20 + min_tot / 60, min_tot % 60),
-            mid_time: Some(format!("2026-09-29T{:02}:{:02}:28Z", 20 + min_tot / 60, min_tot % 60)),
+            mid_time: Some(mid_iso),
             exp_time_s: Some(56.0),
             hours_since_start: hrs,
             filter: Some("F146".into()),
@@ -611,5 +625,384 @@ fn link_visits_flare_periodic_and_tns_cache_work() {
         .expect("Should match sexagesimal TNS Nova");
     assert_eq!(m2.name, "AT 2026xyz");
     let _ = sha256_hex(b"ok");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_stale_invalidation() {
+    use roman_star_analyzer::archive::merge_archives;
+    use roman_star_analyzer::share::export_contribution_shard_with_options;
+    use roman_star_analyzer::transients::{
+        clear_bootstrap_frames, load_bootstrap_frames, save_bootstrap_frame, MasterDiaRef,
+        RCTD1_MAX_RAW_BYTES, TRANSIENT_FLAG_HAS_WCS,
+    };
+
+    let root = make_temp_dir("astra_regs");
+
+    // 1. P1.1: Pre-allocation LZ4 size guard rejects absurd declared uncompressed size without OOM!
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(&((RCTD1_MAX_RAW_BYTES as u32) + 1024).to_le_bytes());
+    bomb.extend_from_slice(&[0u8; 32]);
+    assert!(
+        decode_rctd1(&bomb).is_err(),
+        "RCTD1 decoder MUST reject oversized LZ4 uncompressed size before allocating"
+    );
+
+    // 2. P0.1 + P1.3: MasterDiaRef roundtrip & persistent multi-session bootstrap accumulator
+    let boot_dir = root.join("boot_arc");
+    fs::create_dir_all(&boot_dir).unwrap();
+    let mdia = MasterDiaRef {
+        width: 8,
+        height: 8,
+        master_obs_id: "ep_000".into(),
+        catalog_digest: "c".repeat(64),
+        clean: vec![42.0f32; 64],
+        valid: vec![1u8; 64],
+        ref_local_bgs: vec![10.0f32; 2],
+        ref_flux_psf: vec![500.0f32; 2],
+    };
+    mdia.save(&boot_dir).unwrap();
+    let mdia_back = MasterDiaRef::load(&boot_dir).unwrap();
+    assert_eq!(mdia_back.master_obs_id, "ep_000");
+    assert!((mdia_back.clean[0] - 42.0).abs() < 1e-5);
+    for slot in 0..5usize {
+        save_bootstrap_frame(&boot_dir, slot, 8, 8, &[slot as f32; 64], &[1u8; 64]).unwrap();
+    }
+    let (bf, bv) = load_bootstrap_frames(&boot_dir, 8, 8);
+    assert_eq!(bf.len(), 5);
+    assert_eq!(bv.len(), 5);
+    clear_bootstrap_frames(&boot_dir);
+    assert!(load_bootstrap_frames(&boot_dir, 8, 8).0.is_empty());
+
+    // 3. P1.2 + P0.2 + P1.4 + P1.5 + P1.8:
+    //    - High-duty-cycle 5-of-8 5-mag nova outburst (star #5) -> ExplosionTransient / ERUPTIVE_OUTBURST
+    //    - Missing-WCS mover -> suppressed from ADES PSV (no fictitious 0.0000000 coords!)
+    //    - merge_archives preserves transients/*.rctd1.lz4 and passes validate()
+    //    - export_contribution_shard_with_options(force=true) cleanly replaces shard containing transients/
+    //    - Removing transient references from manifest invalidates stale movers/new_sources on reanalysis!
+    let dir_a = root.join("arc_part1");
+    let dir_b = root.join("arc_part2");
+    let dir_m = root.join("arc_merged");
+    let stars: Vec<ArchiveStar> = (0..30)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 100.0 + (id % 6) as f64 * 50.0,
+            y_ref: 100.0 + (id / 6) as f64 * 50.0,
+            ra_deg: Some(268.5 + (id % 6) as f64 * 0.002),
+            dec_deg: Some(-28.7 + (id / 6) as f64 * 0.002),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 80.0,
+            fwhm_px: 1.9,
+            sharpness: 0.45,
+            roundness: 0.05,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let prof = ExtractionProfile::default();
+    for (pdir, range) in [(&dir_a, 0..4usize), (&dir_b, 4..8usize)] {
+        let arc = RomanArchive::open_or_create(pdir).unwrap();
+        let cat_d = arc.save_catalog(&stars).unwrap();
+        let mut cat_pref = [0u8; 16];
+        cat_pref.copy_from_slice(&cat_d.as_bytes()[..16]);
+        let mut man = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "roman-l2-v4-mjy-rce3".into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof.clone(),
+            catalog_digest: cat_d,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(268.5),
+            dec_v1: Some(-28.7),
+            pixel_area_sr: 2.84e-13,
+            pixel_scale_arcsec: 0.11,
+            stamp_size: 15,
+            master_obs_id: "ep_000".into(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: true,
+            ref_frame_digest: None,
+            raw_bytes_ingested_total: 4000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in range {
+            let hrs = ei as f64 * 0.25;
+            // Star #5 erupts on 5 out of 8 epochs (ei >= 3 -> 62.5% duty cycle!)
+            let recs: Vec<RawStarEpoch> = (0..stars.len())
+                .map(|id| {
+                    if id == 5 && ei >= 3 {
+                        make_quiet_rec(100_000.0)
+                    } else {
+                        make_quiet_rec(1000.0)
+                    }
+                })
+                .collect();
+            let obs_id = format!("ep_{ei:03}");
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+            let min_tot = (hrs * 60.0).round() as u32;
+            let mid_iso = format!(
+                "2026-09-29T{:02}:{:02}:28Z",
+                20 + min_tot / 60,
+                min_tot % 60
+            );
+            let mjd_mid = roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap()
+                / 86400.0
+                + 40587.0;
+            // WCS-less moving object (no TRANSIENT_FLAG_HAS_WCS, ra/dec = 0.0)
+            let rctd = Rctd1Epoch {
+                mjd_mid,
+                sky_sigma: 1.0,
+                p_t: 6.0,
+                catalog_digest_prefix: cat_pref,
+                detections: vec![Rctd1Detection {
+                    x_ref: 400.0 + (hrs * 180.0) as f32,
+                    y_ref: 450.0 + (hrs * 30.0) as f32,
+                    ra_deg: 0.0,
+                    dec_deg: 0.0,
+                    flux: 220.0,
+                    snr: 19.0,
+                    ref_flux: 0.0,
+                    peak_conc: 0.30,
+                    roundness: 0.02,
+                    neg_dipole_ratio: 0.04,
+                    nearest_star_sep_px: 25.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY,
+                    stamp_9x9: vec![15.0f32; 81],
+                }],
+            };
+            let (tf, tsha) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+            man.epochs.push(ArchiveEpochEntry {
+                obs_id,
+                source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"),
+                start_time: format!("2026-09-29T{:02}:{:02}:00Z", 20 + min_tot / 60, min_tot % 60),
+                mid_time: Some(mid_iso),
+                exp_time_s: Some(56.0),
+                hours_since_start: hrs,
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{ei:064x}"),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: Some(tf),
+                transient_sha256: Some(tsha),
+                transient_count: Some(1),
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.05,
+                matched_align_stars: 30,
+                global_sky_bg: 10.0,
+                zeropoint_r25_est: 1.0,
+                alignment_accepted: true,
+            });
+        }
+        arc.save_manifest(&mut man).unwrap();
+    }
+
+    // P1.4: merge_archives copies transients and produces a valid merged archive!
+    merge_archives(&dir_m, &[dir_a, dir_b]).unwrap();
+    let merged = RomanArchive::open_existing(&dir_m).unwrap();
+    let val_m = merged.validate().unwrap();
+    assert!(
+        val_m.valid,
+        "Merged archive with RCTD1 transients MUST pass validation: {:?}",
+        val_m.errors
+    );
+
+    // P1.2 + P1.8: High-duty-cycle 5-of-8 nova -> ExplosionTransient, AND WCS-less mover suppressed from ADES!
+    let (_sum, pkts) = reanalyze_archive(&merged, &ReanalyzeConfig::default()).unwrap();
+    let p5 = pkts
+        .iter()
+        .find(|p| p.star_id == 5)
+        .expect("High-duty-cycle 5-of-8 nova must appear in proof packets");
+    assert_eq!(
+        p5.discovery_group,
+        Some(DiscoveryGroup::ExplosionTransient),
+        "5-of-8 5-mag nova MUST classify as ExplosionTransient, not EclipsingBinary!"
+    );
+    assert_eq!(p5.evidence_badge, Some(EvidenceBadge::EruptiveOutburst));
+    let ades_txt = fs::read_to_string(dir_m.join("analysis/movers.ades.psv")).unwrap();
+    assert!(
+        !ades_txt.contains("0.0000000"),
+        "WCS-less track MUST NOT write fictitious (0,0) coordinates to ADES PSV"
+    );
+    assert!(ades_txt.contains("suppressed from ADES export due to missing WCS"));
+
+    // P1.5: Forced shard export replaces its own previous output containing transients/ + movers.json!
+    let shard_out = root.join("exported_shard");
+    export_contribution_shard_with_options(
+        &dir_m,
+        &shard_out,
+        "gbtds_f1_wfi01",
+        "milky-way-heart",
+        "tester",
+        Some(10),
+        Some(17),
+        false,
+    )
+    .unwrap();
+    export_contribution_shard_with_options(
+        &dir_m,
+        &shard_out,
+        "gbtds_f1_wfi01",
+        "milky-way-heart",
+        "tester",
+        Some(10),
+        Some(17),
+        true,
+    )
+    .expect("Forced re-export MUST cleanly replace its own shard with transients/ and movers.json");
+
+    // P0.2: Stripping transient refs from manifest changes snapshot_digest AND deletes stale reports!
+    let mut man_stripped = merged.load_manifest().unwrap();
+    let old_snap = man_stripped.snapshot_digest.clone();
+    man_stripped.transients_archived = false;
+    for ep in &mut man_stripped.epochs {
+        ep.transient_file = None;
+        ep.transient_sha256 = None;
+        ep.transient_count = None;
+    }
+    merged.save_manifest(&mut man_stripped).unwrap();
+    assert_ne!(
+        man_stripped.snapshot_digest, old_snap,
+        "Removing transient commitments MUST change ROMAN-SNAPSHOT-V3 digest"
+    );
+    reanalyze_archive(&merged, &ReanalyzeConfig::default()).unwrap();
+    assert!(
+        !dir_m.join("analysis/movers.json").exists(),
+        "Stale movers.json MUST be removed when transient channel is absent"
+    );
+
+    // 4. P1.7: Rotated 12.76° Visit A footprint rejects corner overhang outside rotated chip!
+    let rot_a = root.join("rot_a");
+    let rot_b = root.join("rot_b");
+    let arc_ra = RomanArchive::open_or_create(&rot_a).unwrap();
+    let arc_rb = RomanArchive::open_or_create(&rot_b).unwrap();
+    let theta = 12.76f64.to_radians();
+    let scale = 0.11 / 3600.0; // deg/px
+    let ra_c: f64 = 80.6;
+    let dec_c: f64 = -69.3;
+    let cos_d = dec_c.to_radians().cos();
+    let px_to_sky = |x: f64, y: f64| -> (f64, f64) {
+        let dx = (x - 2044.0) * scale;
+        let dy = (y - 2044.0) * scale;
+        let u = dx * theta.cos() - dy * theta.sin();
+        let v = dx * theta.sin() + dy * theta.cos();
+        (ra_c + u / cos_d, dec_c + v)
+    };
+    let mut sa = Vec::new();
+    for iy in 0..5 {
+        for ix in 0..5 {
+            let x = 200.0 + ix as f64 * 900.0;
+            let y = 200.0 + iy as f64 * 900.0;
+            let (ra, dec) = px_to_sky(x, y);
+            sa.push(ArchiveStar {
+                id: sa.len(),
+                x_ref: x,
+                y_ref: y,
+                ra_deg: Some(ra),
+                dec_deg: Some(dec),
+                ref_flux_r15: 800.0,
+                ref_flux_r25: 1000.0,
+                ref_flux_r35: 1100.0,
+                ref_snr: 60.0,
+                fwhm_px: 1.9,
+                sharpness: 0.45,
+                roundness: 0.05,
+                psf_chi2: 1.0,
+                is_extended: false,
+            });
+        }
+    }
+    let mut sb = sa.clone();
+    // Point OUTSIDE Visit A's rotated detector (`x = 4300, y = 200`) yet INSIDE Visit A's axis-aligned RA/Dec bbox!
+    let (ra_out, dec_out) = px_to_sky(4300.0, 200.0);
+    sb.push(ArchiveStar {
+        id: sb.len(),
+        x_ref: 3900.0,
+        y_ref: 500.0,
+        ra_deg: Some(ra_out),
+        dec_deg: Some(dec_out),
+        ref_flux_r15: 1500.0,
+        ref_flux_r25: 1800.0,
+        ref_flux_r35: 2000.0,
+        ref_snr: 40.0,
+        fwhm_px: 1.9,
+        sharpness: 0.45,
+        roundness: 0.05,
+        psf_chi2: 1.0,
+        is_extended: false,
+    });
+    // Genuine new source strictly INSIDE Visit A's rotated detector (`x = 2044, y = 2044`)
+    let (ra_in, dec_in) = px_to_sky(2044.0, 2044.0);
+    sb.push(ArchiveStar {
+        id: sb.len(),
+        x_ref: 2044.0,
+        y_ref: 2044.0,
+        ra_deg: Some(ra_in),
+        dec_deg: Some(dec_in),
+        ref_flux_r15: 1500.0,
+        ref_flux_r25: 1800.0,
+        ref_flux_r35: 2000.0,
+        ref_snr: 40.0,
+        fwhm_px: 1.9,
+        sharpness: 0.45,
+        roundness: 0.05,
+        psf_chi2: 1.0,
+        is_extended: false,
+    });
+    for (av, cat, obs) in [(&arc_ra, &sa, "ra0"), (&arc_rb, &sb, "rb0")] {
+        let cd = av.save_catalog(cat).unwrap();
+        let mut mv = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "roman-l2-v4-mjy-rce3".into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof.clone(),
+            catalog_digest: cd,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            ra_v1: Some(ra_c),
+            dec_v1: Some(dec_c),
+            pixel_area_sr: 2.84e-13,
+            pixel_scale_arcsec: 0.11,
+            stamp_size: 15,
+            master_obs_id: obs.into(),
+            master_stars_count: cat.len(),
+            total_detected_ref_stars: cat.len(),
+            stamps_archived: false,
+            transients_archived: false,
+            ref_frame_digest: None,
+            raw_bytes_ingested_total: 1000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        av.save_manifest(&mut mv).unwrap();
+    }
+    let cv_rot = link_visits_cross_match(&[rot_a, rot_b], None).unwrap();
+    assert_eq!(
+        cv_rot.cross_visit_new_sources.len(),
+        1,
+        "Rotated 12.76° footprint must reject the outside-chip corner source and keep ONLY the interior new source!"
+    );
+    assert!((cv_rot.cross_visit_new_sources[0].ra_deg - ra_in).abs() < 1e-5);
+    let _ = TRANSIENT_FLAG_HAS_WCS;
+
     let _ = fs::remove_dir_all(&root);
 }

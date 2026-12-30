@@ -332,4 +332,14 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
     transients: [],
   });
   assert.ok(rClean.prunedDiscoveries >= 2, 'Withdrawn movers and transients must prune cleanly');
+  const srvSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'server.mjs'), 'utf8');
+  assert.ok(
+    srvSrc.includes('inv.schemaVersion !== 1 && inv.schemaVersion !== 2'),
+    'syncCommunityInventoryFromRepo must accept both schemaVersion 1 and 2'
+  );
+  assert.equal(
+    srvSrc.includes("noveltyStatus: novelty || 'UNCHECKED'"),
+    false,
+    'classifyForHobbyist must not overwrite derived seven-group noveltyStatus'
+  );
 });

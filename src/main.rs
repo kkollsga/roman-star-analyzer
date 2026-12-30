@@ -840,6 +840,10 @@ enum Commands {
         /// Write `analysis/movers.json` and `analysis/movers.ades.psv` inside the archive
         #[arg(long, default_value_t = true)]
         write_outputs: bool,
+
+        /// Query NASA JPL Small-Body Identification (`sb_ident.api`, Roman L2 code `289`) for each track
+        #[arg(long, default_value_t = false)]
+        enrich_jpl: bool,
     },
 
     /// Detect stationary new-source explosions, novae, and extragalactic transients offline from `RCTD1`
@@ -2803,6 +2807,7 @@ fn main() {
             min_speed_px_hr,
             max_speed_px_hr,
             write_outputs,
+            enrich_jpl,
         } => {
             let arc = roman_star_analyzer::archive::RomanArchive::open_existing(&archive)
                 .unwrap_or_else(|e| {
@@ -2820,10 +2825,37 @@ fn main() {
                 eprintln!("link-movers failed: {e}");
                 std::process::exit(1);
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
+            if enrich_jpl {
+                let mut matches = Vec::new();
+                for tr in &report.tracks {
+                    if let Some(mid_pt) = tr.points.get(tr.points.len() / 2) {
+                        if mid_pt.ra_deg.abs() > 1e-6 || mid_pt.dec_deg.abs() > 1e-6 {
+                            let hit = roman_star_analyzer::registry::query_jpl_sbident_l2(
+                                mid_pt.ra_deg,
+                                mid_pt.dec_deg,
+                                &mid_pt.start_time,
+                                2.0,
+                            )
+                            .ok()
+                            .flatten();
+                            matches.push(serde_json::json!({
+                                "trackId": tr.track_id,
+                                "jplMatch": hit,
+                            }));
+                        }
+                    }
+                }
+                let out = serde_json::json!({
+                    "report": report,
+                    "jplMatches": matches,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
         }
 
         Commands::FindTransients {

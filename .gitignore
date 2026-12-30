@@ -15,3 +15,6 @@ data/
 !web/data/*.json
 !web/public/assets/milkyway_core.jpg
 inventory/*.etag
+_ref_diff.rcr1.lz4
+_master_dia.rcm1.lz4
+.ref_bootstrap/

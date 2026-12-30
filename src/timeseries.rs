@@ -668,20 +668,42 @@ pub fn ingest_l2_series(
     let mut bootstrap_aligned_frames: Vec<Vec<f32>> = Vec::new();
     let mut bootstrap_aligned_valids: Vec<Vec<u8>> = Vec::new();
 
-    // First try fast local `_ref_diff.rcr1.lz4` (~35 MB, ~80 ms load) so 100% genuine DIA and
-    // piggyback RCTD1 transient detection stay active across incremental infill runs without
-    // keeping 207 MB raw `.asdf` files! Fall back to `raw/<master>.asdf` if absent.
+    // Separate local caches:
+    // 1. `_master_dia.rcm1.lz4`: ORIGINAL un-sky-subtracted master frame for bit-identical stellar DIA
+    //    across split infill sessions AND STScI replay (NEVER contaminated by median transient ref!).
+    // 2. `_ref_diff.rcr1.lz4`: Sky-subtracted median+MAD reference EXCLUSIVELY for `RCTD1` transients,
+    //    verified against `manifest.ref_frame_digest`, with persistent `.ref_bootstrap/` across short runs!
     if !manifest.master_obs_id.is_empty() && !catalog.is_empty() {
-        if let Ok(rdf) = crate::transients::RefDiffFrame::load(archive_dir) {
-            if rdf.ref_local_bgs.len() == catalog.len() && rdf.ref_flux_psf.len() == catalog.len() {
+        if let Ok(mdia) = crate::transients::MasterDiaRef::load(archive_dir) {
+            if mdia.master_obs_id == manifest.master_obs_id
+                && mdia.catalog_digest == manifest.catalog_digest
+                && mdia.ref_local_bgs.len() == catalog.len()
+                && mdia.ref_flux_psf.len() == catalog.len()
+            {
                 ref_frame_cache = Some((
-                    rdf.ref_med.clone(),
-                    rdf.valid.clone(),
-                    rdf.ref_local_bgs.clone(),
-                    rdf.ref_flux_psf.clone(),
-                    rdf.width,
-                    rdf.height,
+                    mdia.clean,
+                    mdia.valid,
+                    mdia.ref_local_bgs,
+                    mdia.ref_flux_psf,
+                    mdia.width,
+                    mdia.height,
                 ));
+            }
+        }
+        if let Ok(rdf) = crate::transients::RefDiffFrame::load_checked(
+            archive_dir,
+            manifest.ref_frame_digest.as_deref(),
+        ) {
+            if rdf.ref_local_bgs.len() == catalog.len() && rdf.ref_flux_psf.len() == catalog.len() {
+                if rdf.frames_combined < 5 {
+                    let (bf, bv) = crate::transients::load_bootstrap_frames(
+                        archive_dir,
+                        rdf.width,
+                        rdf.height,
+                    );
+                    bootstrap_aligned_frames = bf;
+                    bootstrap_aligned_valids = bv;
+                }
                 ref_diff_cache = Some(rdf);
             }
         }
@@ -708,24 +730,50 @@ pub fn ingest_l2_series(
                     );
                     let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
                     let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
-                    let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
-                    let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
-                        &dumo_clean,
-                        &dumo_valid,
-                        m_img.width,
-                        m_img.height,
-                        dumo_bg,
-                        Affine2D::identity(),
-                    );
-                    let rdf = crate::transients::build_median_ref_diff(
-                        m_img.width,
-                        m_img.height,
-                        &[aligned0],
-                        &[aligned_v0],
-                        ref_local_bgs.clone(),
-                        ref_flux_psf.clone(),
-                    );
-                    ref_diff_cache = Some(rdf);
+                    let mdia = crate::transients::MasterDiaRef {
+                        width: m_img.width,
+                        height: m_img.height,
+                        master_obs_id: manifest.master_obs_id.clone(),
+                        catalog_digest: manifest.catalog_digest.clone(),
+                        clean: m_clean.clone(),
+                        valid: m_valid.clone(),
+                        ref_local_bgs: ref_local_bgs.clone(),
+                        ref_flux_psf: ref_flux_psf.clone(),
+                    };
+                    let _ = mdia.save(archive_dir);
+                    if ref_diff_cache.is_none() {
+                        let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
+                        let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
+                            &dumo_clean,
+                            &dumo_valid,
+                            m_img.width,
+                            m_img.height,
+                            dumo_bg,
+                            Affine2D::identity(),
+                        );
+                        let _ = crate::transients::save_bootstrap_frame(
+                            archive_dir,
+                            0,
+                            m_img.width,
+                            m_img.height,
+                            &aligned0,
+                            &aligned_v0,
+                        );
+                        bootstrap_aligned_frames = vec![aligned0.clone()];
+                        bootstrap_aligned_valids = vec![aligned_v0.clone()];
+                        let rdf = crate::transients::build_median_ref_diff(
+                            m_img.width,
+                            m_img.height,
+                            &[aligned0],
+                            &[aligned_v0],
+                            ref_local_bgs.clone(),
+                            ref_flux_psf.clone(),
+                        );
+                        if let Ok(rdig) = rdf.save(archive_dir) {
+                            manifest.ref_frame_digest = Some(rdig);
+                        }
+                        ref_diff_cache = Some(rdf);
+                    }
                     ref_frame_cache = Some((
                         m_clean,
                         m_valid,
@@ -928,6 +976,25 @@ pub fn ingest_l2_series(
                 dumo_bg,
                 Affine2D::identity(),
             );
+            let mdia = crate::transients::MasterDiaRef {
+                width: img.width,
+                height: img.height,
+                master_obs_id: obs_id.clone(),
+                catalog_digest: manifest.catalog_digest.clone(),
+                clean: clean.clone(),
+                valid: valid.clone(),
+                ref_local_bgs: ref_local_bgs.clone(),
+                ref_flux_psf: ref_flux_psf.clone(),
+            };
+            let _ = mdia.save(archive_dir);
+            let _ = crate::transients::save_bootstrap_frame(
+                archive_dir,
+                0,
+                img.width,
+                img.height,
+                &aligned0,
+                &aligned_v0,
+            );
             bootstrap_aligned_frames.push(aligned0.clone());
             bootstrap_aligned_valids.push(aligned_v0.clone());
             let rdf = crate::transients::build_median_ref_diff(
@@ -952,9 +1019,8 @@ pub fn ingest_l2_series(
             ));
             master_obs_cache = Some(raw_obs.clone());
         } else if alignment_accepted {
-            // Upgrade the local `_ref_diff.rcr1.lz4` from 1-frame master to a 5-frame aligned
-            // median+MAD reference as soon as 5 frames are seen (eliminates cosmic rays & movers
-            // from the difference reference while keeping peak RAM bounded to 5 frames briefly!).
+            // Upgrade local `_ref_diff.rcr1.lz4` from 1-frame master to 5-frame aligned median+MAD
+            // across single OR split multi-session ingests via persistent `.ref_bootstrap/`!
             let needs_bootstrap = ref_diff_cache.as_ref().is_some_and(|r| {
                 r.frames_combined < 5 && r.width == img.width && r.height == img.height
             });
@@ -965,6 +1031,15 @@ pub fn ingest_l2_series(
                 };
                 let (al_f, al_v) = crate::transients::warp_frame_to_ref(
                     dumo_c, dumo_v, img.width, img.height, dumo_bg, affine,
+                );
+                let slot = bootstrap_aligned_frames.len();
+                let _ = crate::transients::save_bootstrap_frame(
+                    archive_dir,
+                    slot,
+                    img.width,
+                    img.height,
+                    &al_f,
+                    &al_v,
                 );
                 bootstrap_aligned_frames.push(al_f);
                 bootstrap_aligned_valids.push(al_v);
@@ -987,6 +1062,7 @@ pub fn ingest_l2_series(
                     bootstrap_aligned_frames.shrink_to_fit();
                     bootstrap_aligned_valids.clear();
                     bootstrap_aligned_valids.shrink_to_fit();
+                    crate::transients::clear_bootstrap_frames(archive_dir);
                 }
             }
         }
@@ -1297,16 +1373,22 @@ pub fn verify_archive_with_replay(
     let cand_stamp_store = load_candidate_stamp_store(archive);
 
     // Load master reference frame once if any chosen non-master epoch recorded genuine DIA (`FLAG_HAS_DIA`)
-    // so scientific replay authenticates `flux_psf` AND `flux_dia`, not just `flux_r25`!
+    // OR archived `RCTD1` transients, so scientific replay authenticates `flux_psf`, `flux_dia`, AND `RCTD1`!
     let mut replay_ref_cache: Option<RefFrameCache> = None;
-    let needs_master_ref = chosen.iter().any(|&ei| {
-        let ep = &manifest.epochs[ei];
-        ep.obs_id != manifest.master_obs_id
-            && archive
-                .load_epoch_records(&ep.epoch_file)
-                .map(|recs| recs.iter().any(|r| r.has_dia()))
-                .unwrap_or(false)
-    });
+    let mut replay_ref_diff_1: Option<crate::transients::RefDiffFrame> = None;
+    let mut replay_ref_diff_5: Option<crate::transients::RefDiffFrame> = None;
+    let needs_transient_replay = chosen
+        .iter()
+        .any(|&ei| manifest.epochs[ei].transient_file.is_some());
+    let needs_master_ref = needs_transient_replay
+        || chosen.iter().any(|&ei| {
+            let ep = &manifest.epochs[ei];
+            ep.obs_id != manifest.master_obs_id
+                && archive
+                    .load_epoch_records(&ep.epoch_file)
+                    .map(|recs| recs.iter().any(|r| r.has_dia()))
+                    .unwrap_or(false)
+        });
     if needs_master_ref {
         if let Some(m_ep) = manifest
             .epochs
@@ -1332,6 +1414,68 @@ pub fn verify_archive_with_replay(
                     );
                     let rbgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
                     let rpsf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+                    if needs_transient_replay {
+                        let (dmc, dmv, dmbg) = preprocess_l2_frame(&m_img, true);
+                        let (al0, av0) = crate::transients::warp_frame_to_ref(
+                            &dmc,
+                            &dmv,
+                            m_img.width,
+                            m_img.height,
+                            dmbg,
+                            Affine2D::identity(),
+                        );
+                        replay_ref_diff_1 = Some(crate::transients::build_median_ref_diff(
+                            m_img.width,
+                            m_img.height,
+                            std::slice::from_ref(&al0),
+                            std::slice::from_ref(&av0),
+                            rbgs.clone(),
+                            rpsf.clone(),
+                        ));
+                        let mut boot_f = vec![al0];
+                        let mut boot_v = vec![av0];
+                        let accepted_others: Vec<_> = manifest
+                            .epochs
+                            .iter()
+                            .filter(|e| e.alignment_accepted && e.obs_id != manifest.master_obs_id)
+                            .take(4)
+                            .collect();
+                        if accepted_others.len() == 4 {
+                            for (bi, bep) in accepted_others.iter().enumerate() {
+                                if let Ok(mut bdl) =
+                                    materialize_source(&bep.source_uri, &tmp_dir, 9000 + bi)
+                                {
+                                    if let Ok(bimg) = load_science_image(&bdl.local_path) {
+                                        if bimg.width == m_img.width && bimg.height == m_img.height
+                                        {
+                                            let (bc, bv, bbg) = preprocess_l2_frame(&bimg, true);
+                                            let (bal, bval) = crate::transients::warp_frame_to_ref(
+                                                &bc,
+                                                &bv,
+                                                bimg.width,
+                                                bimg.height,
+                                                bbg,
+                                                bep.affine,
+                                            );
+                                            boot_f.push(bal);
+                                            boot_v.push(bval);
+                                        }
+                                    }
+                                    bdl.cleanup_now();
+                                }
+                            }
+                            if boot_f.len() == 5 {
+                                replay_ref_diff_5 = Some(crate::transients::build_median_ref_diff(
+                                    m_img.width,
+                                    m_img.height,
+                                    &boot_f,
+                                    &boot_v,
+                                    rbgs.clone(),
+                                    rpsf.clone(),
+                                ));
+                            }
+                        }
+                    }
                     replay_ref_cache = Some((mc, mv, rbgs, rpsf, m_img.width, m_img.height));
                 }
                 if m_dl.is_temp {
@@ -1494,9 +1638,117 @@ pub fn verify_archive_with_replay(
             }
         }
 
+        // Independently authenticate archived `RCTD1` transient detections against replayed raw
+        // STScI pixels, exposure midpoint UTC, catalog digest prefix, and GWCS sky coordinates!
+        let mut transients_ok = true;
+        if let Some(ref tf) = ep.transient_file {
+            match archive.load_epoch_transients(tf) {
+                Err(_) => transients_ok = false,
+                Ok(sub_rctd) => {
+                    let mut exp_pref = [0u8; 16];
+                    let cb = manifest.catalog_digest.as_bytes();
+                    let clen = cb.len().min(16);
+                    exp_pref[..clen].copy_from_slice(&cb[..clen]);
+                    if sub_rctd.catalog_digest_prefix != exp_pref {
+                        transients_ok = false;
+                    }
+                    let replayed_start = img
+                        .start_time
+                        .clone()
+                        .unwrap_or_else(|| ep.start_time.clone());
+                    let exp_mjd_opt = if let Some(ref mt) = img.mid_time {
+                        crate::cutout::parse_iso_seconds(mt).map(|s| s / 86400.0 + 40587.0)
+                    } else if let (Some(a), Some(b)) = (
+                        crate::cutout::parse_iso_seconds(&replayed_start),
+                        img.end_time
+                            .as_deref()
+                            .and_then(crate::cutout::parse_iso_seconds),
+                    ) {
+                        Some(0.5 * (a + b) / 86400.0 + 40587.0)
+                    } else {
+                        crate::cutout::parse_iso_seconds(&replayed_start)
+                            .map(|s| (s + 0.5 * ep.exp_time_s.unwrap_or(0.0)) / 86400.0 + 40587.0)
+                    };
+                    if let Some(exp_mjd) = exp_mjd_opt {
+                        if (sub_rctd.mjd_mid - exp_mjd).abs() * 86400.0 > 10.0 {
+                            transients_ok = false;
+                        }
+                    }
+                    if transients_ok && !sub_rctd.detections.is_empty() {
+                        let (dumo_c, dumo_v, dumo_bg) = preprocess_l2_frame(&img, true);
+                        let (al_f, al_v) = crate::transients::warp_frame_to_ref(
+                            &dumo_c, &dumo_v, img.width, img.height, dumo_bg, affine,
+                        );
+                        let zp_scale = (1.0 / ep.zeropoint_r25_est.max(0.5)) as f32;
+                        let check_against_ref = |rdf: &crate::transients::RefDiffFrame| -> bool {
+                            if rdf.width != img.width || rdf.height != img.height {
+                                return false;
+                            }
+                            let w = rdf.width;
+                            let h = rdf.height;
+                            let (_cur_bg, cur_sig) =
+                                crate::transients::estimate_sky_sigma(&al_f, &al_v);
+                            let base_sig = (cur_sig * cur_sig + rdf.sky_sigma * rdf.sky_sigma)
+                                .sqrt()
+                                .max(1e-4);
+                            for det in &sub_rctd.detections {
+                                let cx = det.x_ref.round() as isize;
+                                let cy = det.y_ref.round() as isize;
+                                if cx < 1
+                                    || cy < 1
+                                    || cx >= (w as isize - 1)
+                                    || cy >= (h as isize - 1)
+                                {
+                                    return false;
+                                }
+                                let mut max_snr = 0.0f32;
+                                for dy in -1..=1isize {
+                                    for dx in -1..=1isize {
+                                        let idx = (cy + dy) as usize * w + (cx + dx) as usize;
+                                        if al_v[idx] == 0 || rdf.valid[idx] == 0 {
+                                            continue;
+                                        }
+                                        let dv = al_f[idx] * zp_scale - rdf.ref_med[idx];
+                                        let loc_sig = base_sig.max(rdf.ref_mad[idx]);
+                                        max_snr = max_snr.max(dv / loc_sig);
+                                    }
+                                }
+                                if max_snr < 4.0 {
+                                    return false;
+                                }
+                                if (det.flags & crate::transients::TRANSIENT_FLAG_HAS_WCS) != 0 {
+                                    if let Some(ref w_k) = img.wcs {
+                                        let (dx_det, dy_det) =
+                                            affine.apply(det.x_ref as f64, det.y_ref as f64);
+                                        let (era, edec) = w_k.pixel_to_sky(dx_det, dy_det);
+                                        let sep = crate::registry::angular_sep_arcsec(
+                                            det.ra_deg,
+                                            det.dec_deg,
+                                            era,
+                                            edec,
+                                        );
+                                        if sep > 0.25 {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            true
+                        };
+                        let ok5 = replay_ref_diff_5.as_ref().is_some_and(check_against_ref);
+                        let ok1 = replay_ref_diff_1.as_ref().is_some_and(check_against_ref);
+                        if !ok5 && !ok1 {
+                            transients_ok = false;
+                        }
+                    }
+                }
+            }
+        }
+
         let frac_ok = within as f64 / submitted.len().max(1) as f64;
         let scientific_tolerance_pass = input_sha256_match
             && candidate_stamps_ok
+            && transients_ok
             && (exact_payload_match
                 || (frac_ok >= 0.999 && flag_mismatches <= submitted.len() / 1000));
         if !scientific_tolerance_pass {
@@ -1850,7 +2102,39 @@ pub fn reanalyze_archive(
                 continue;
             }
             clean_fluxes.sort_by(|a, b| a.total_cmp(b));
-            let med_f = clean_fluxes[clean_fluxes.len() / 2];
+            let mut med_f = clean_fluxes[clean_fluxes.len() / 2];
+            // High-duty-cycle sustained outburst baseline protection (P1.2):
+            // If a classical nova / dwarf-nova outburst occupies >= 50% of exposures, the raw
+            // median jumps onto the bright outburst plateau, making the quiescent pre-outburst
+            // floor look like a deep eclipse! Compare the archive's reference flux (or first clean
+            // exposure) against the lower vs upper flux clusters; if the reference/quiescent state
+            // lies at the faint floor with >= 2 clean epochs and amplitude >= 0.8 mag, anchor
+            // `med_f` to the quiescent floor median so the outburst scores as a brightening!
+            let min_clean = clean_fluxes[0];
+            let max_clean = *clean_fluxes.last().unwrap();
+            let raw_amp_mag = (2.5 * (max_clean / min_clean).log10()).abs();
+            if raw_amp_mag >= 0.8 && med_f > min_clean * 1.8 {
+                let first_clean_f = (0..n_epochs)
+                    .find(|&ei| {
+                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                    })
+                    .map(|ei| blk_flux[bi][ei]);
+                let ref_anchor = if catalog[si].ref_flux_r25 > 0.0 {
+                    catalog[si].ref_flux_r25 * zp_scales[master_idx]
+                } else {
+                    first_clean_f.unwrap_or(med_f)
+                };
+                let d_lo = (ref_anchor / min_clean).ln().abs();
+                let d_hi = (ref_anchor / max_clean).ln().abs();
+                let floor_vals: Vec<f32> = clean_fluxes
+                    .iter()
+                    .copied()
+                    .filter(|&v| v <= min_clean * 2.0)
+                    .collect();
+                if floor_vals.len() >= 2 && d_lo < d_hi {
+                    med_f = floor_vals[floor_vals.len() / 2];
+                }
+            }
             median_fluxes[si] = med_f;
             let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
             median_mags[si] = med_mag;
@@ -2300,6 +2584,8 @@ pub fn reanalyze_archive(
 
     // Offline multi-channel transient analysis (Channel B: Solar System movers + Channel C: new-source
     // explosions/novae) directly from archived `transients/*.rctd1.lz4` with ZERO NASA re-downloads!
+    // When `cfg.write_outputs` is enabled and the transient channel is absent/insufficient, actively
+    // delete any stale transient reports so removed channels can NEVER leak into inventories!
     let transient_epochs_avail = accepted_entries
         .iter()
         .filter(|e| e.transient_file.is_some())
@@ -2316,6 +2602,11 @@ pub fn reanalyze_archive(
             Err(_) => None,
         }
     } else {
+        if cfg.write_outputs {
+            let adir = archive.analysis_dir();
+            let _ = fs::remove_file(adir.join("movers.json"));
+            let _ = fs::remove_file(adir.join("movers.ades.psv"));
+        }
         None
     };
     if transient_epochs_avail >= 3 {
@@ -2325,6 +2616,8 @@ pub fn reanalyze_archive(
             3,
             cfg.write_outputs,
         );
+    } else if cfg.write_outputs {
+        let _ = fs::remove_file(archive.analysis_dir().join("new_sources.json"));
     }
 
     let mut packets: Vec<ProofPacket> = Vec::with_capacity(top_scores.len());

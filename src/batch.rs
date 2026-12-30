@@ -445,7 +445,10 @@ pub fn list_survey_sectors_filtered(
         }
     }
 
-    let all_specs = canonical_survey_sectors(program_filter);
+    let all_specs = match program_filter {
+        Some(p @ ("1018_nov17" | "1055" | "1043")) => extended_program_sectors(p),
+        _ => canonical_survey_sectors(program_filter),
+    };
     let mut rows = Vec::with_capacity(all_specs.len());
     let mut verified_count = 0usize;
     let mut partial_count = 0usize;
