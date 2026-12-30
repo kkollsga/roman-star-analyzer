@@ -248,22 +248,26 @@ test('committed contributions/ proof packets match inventory/community_inventory
     (sum, r) => sum + loadRegionCandidates(r).planetCandidateCount,
     0
   );
+  const totalDisplayedLowConf = regions.reduce(
+    (sum, r) => sum + loadRegionCandidates(r).lowConfidencePlanetCount,
+    0
+  );
   // Support both post-confidence-boundary inventories (which emit `totalLowConfidence` and count
   // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
-  // prior to CI minting.
-  const expectedPlanetCandidates =
-    typeof inv.totalLowConfidence === 'number'
-      ? inv.totalPlanetCandidates
-      : (inv.discoveries || []).filter(
-          (d) =>
-            (d.tier === 'planet_candidate' || d.tier === 'confirmed_planet') &&
-            (d.tier === 'confirmed_planet' || Number(d.epochCount || 0) >= 16)
-        ).length;
-  assert.equal(
-    totalDisplayedPlanetCandidates,
-    expectedPlanetCandidates,
-    `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${expectedPlanetCandidates}`
-  );
+  // prior to CI minting (where `totalPlanetCandidates` combined HIGH + LOW sparse candidates).
+  if (typeof inv.totalLowConfidence === 'number') {
+    assert.equal(
+      totalDisplayedPlanetCandidates,
+      inv.totalPlanetCandidates,
+      `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${inv.totalPlanetCandidates}`
+    );
+  } else {
+    assert.equal(
+      totalDisplayedPlanetCandidates + totalDisplayedLowConf,
+      inv.totalPlanetCandidates,
+      `Explorer displayed ${totalDisplayedPlanetCandidates + totalDisplayedLowConf} total candidates vs legacy inventory ${inv.totalPlanetCandidates}`
+    );
+  }
 });
 
 test('mergeCommunityInventoryIntoDb aggregates shared tiles and prunes withdrawn discoveries', () => {
@@ -380,6 +384,22 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   const spoofedLow = classifyForHobbyist({ ...makeTransitPkt(7), confidence: 'HIGH' }, null, 'gbtds_f1_wfi01');
   assert.equal(spoofedLow.confidence, 'LOW', '7-epoch packet must NEVER spoof HIGH confidence');
   assert.equal(spoofedLow.isPlanetCandidate, false);
+  for (const spoofGrp of ['explosion_transient', 'solar_system_mover']) {
+    const grpSpoof = classifyForHobbyist(
+      { ...makeTransitPkt(7), discoveryGroup: spoofGrp },
+      null,
+      'gbtds_f1_wfi01'
+    );
+    assert.equal(grpSpoof.confidence, 'LOW', `7-epoch transit must NEVER spoof HIGH via discoveryGroup=${spoofGrp}`);
+    assert.equal(grpSpoof.isPlanetCandidate, false);
+  }
+  const mixedDirty = makeTransitPkt(18);
+  mixedDirty.planetAnalysis.validEpochsUsed = 7;
+  mixedDirty.lightCurve = mixedDirty.lightCurve.map((pt, i) => ({ ...pt, dqClean: i < 7 }));
+  const dirtyRes = classifyForHobbyist(mixedDirty, null, 'gbtds_f1_wfi01');
+  assert.equal(dirtyRes.epochCount, 7, 'Clean epochCount must be reported instead of raw 18');
+  assert.equal(dirtyRes.confidence, 'LOW', '7 clean out of 18 raw epochs must remain LOW confidence');
+  assert.equal(dirtyRes.isPlanetCandidate, false);
   const highC = classifyForHobbyist(makeTransitPkt(16), null, 'gbtds_f1_wfi01');
   assert.equal(highC.confidence, 'HIGH');
   assert.equal(highC.isPlanetCandidate, true, '16-epoch vetted candidate must cross HIGH discovery boundary');

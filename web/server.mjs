@@ -531,14 +531,12 @@ function deriveSevenGroupMeta({
 
 const DISCOVERY_CONFIDENCE_MIN_EPOCHS = 16;
 
-function deriveConfidenceTier({ confidence, epochCount, tier, discoveryGroup }) {
+function deriveConfidenceTier({ confidence, epochCount, tier }) {
   if (
     tier === 'confirmed_planet' ||
     tier === 'known_system_redetected' ||
     tier === 'solar_system_mover' ||
-    tier === 'explosion_transient' ||
-    discoveryGroup === 'explosion_transient' ||
-    discoveryGroup === 'solar_system_mover'
+    tier === 'explosion_transient'
   ) {
     return 'HIGH';
   }
@@ -751,7 +749,6 @@ function loadOrInitDiscoveriesDb() {
           confidence: d.confidence,
           epochCount: d.epochCount,
           tier: d.tier,
-          discoveryGroup: sevenMeta.discoveryGroup,
         }),
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
@@ -885,7 +882,6 @@ function loadOrInitDiscoveriesDb() {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      discoveryGroup: d.discoveryGroup,
     });
   }
 
@@ -917,7 +913,6 @@ function summarizeDiscoveriesDb(db) {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      discoveryGroup: d.discoveryGroup,
     }) === 'HIGH';
   const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
   const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
@@ -1219,12 +1214,6 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const validEp = Number(pkt.planetAnalysis?.validEpochsUsed || 0);
   const cleanEpochCount =
     dqCleanCount > 0 && validEp > 0 ? Math.min(dqCleanCount, validEp) : dqCleanCount || validEp;
-  const confidence = deriveConfidenceTier({
-    confidence: pkt.confidence,
-    epochCount: cleanEpochCount,
-    tier: detectionTier,
-    discoveryGroup: pkt.discoveryGroup,
-  });
   const passesPhysicalPlanetCheck =
     hasCleanData &&
     isVettedPass &&
@@ -1233,6 +1222,15 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
         !isKnownVariable &&
         !vsxIsEclipsing &&
         ((cls === 'transit_candidate' && hasPlanetTransitRegime) || hasPlanetaryMicrolensing)));
+  // Never allow untrusted `pkt.discoveryGroup` (e.g. "explosion_transient" on a 7-epoch transit)
+  // to bypass the >=16 clean-epoch confidence boundary for planet candidates!
+  const effectiveConfidenceTier =
+    !passesPhysicalPlanetCheck && cls === 'explosion_transient' ? 'explosion_transient' : detectionTier;
+  const confidence = deriveConfidenceTier({
+    confidence: pkt.confidence,
+    epochCount: cleanEpochCount,
+    tier: effectiveConfidenceTier,
+  });
   const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
   const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence !== 'HIGH';
 
@@ -1393,7 +1391,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     algoMetrics,
     isKnownVariable,
     amplitudePct: Math.round((Math.pow(10, amp / 2.5) - 1) * 1000) / 10,
-    epochCount: lightCurve.length,
+    epochCount: cleanEpochCount,
+    rawEpochCount: lightCurve.length,
     spanHours: lightCurve.length >= 2
       ? Math.round((lightCurve[lightCurve.length - 1].hours - lightCurve[0].hours) * 10) / 10
       : 0,
@@ -1445,6 +1444,7 @@ export function loadRegionCandidates(region) {
   items.sort((a, b) => b.priority - a.priority);
   const confirmedPlanetCount = items.filter((i) => i.detectionTier === 'confirmed_planet').length;
   const planetCandidateCount = items.filter((i) => i.isPlanetCandidate).length;
+  const lowConfidencePlanetCount = items.filter((i) => i.isLowConfidencePlanet).length;
   const knownRedetectedCount = items.filter((i) => i.detectionTier === 'known_system_redetected').length;
   const candidateCount = items.filter((i) => i.detectionTier === 'candidate').length;
   return {
@@ -1454,6 +1454,7 @@ export function loadRegionCandidates(region) {
     totalSignals: items.length,
     confirmedPlanetCount,
     planetCandidateCount,
+    lowConfidencePlanetCount,
     knownRedetectedCount,
     candidateCount,
     candidates: items.slice(0, 24),
@@ -2949,7 +2950,6 @@ function mergeCommunityInventoryIntoDb(inv) {
         confidence: d.confidence,
         epochCount: d.epochCount,
         tier: d.tier,
-        discoveryGroup: sevenMeta.discoveryGroup,
       }),
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,

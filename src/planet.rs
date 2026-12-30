@@ -1674,8 +1674,12 @@ pub fn fit_paczynski_microlensing(
             .iter()
             .filter(|&&t| (t - best_t0).abs() > 1.15 * fwhm_hr)
             .count();
-        let min_off = if m >= 16 { 6 } else { 2 };
-        if off_event_pts < min_off || off_event_pts * 4 < m {
+        let too_few_off = if m >= 16 {
+            off_event_pts < 6 || off_event_pts * 4 < m
+        } else {
+            off_event_pts < 2
+        };
+        if too_few_off {
             return None;
         }
     }
@@ -1869,7 +1873,7 @@ pub fn fit_fred_stellar_flare(
         }
     }
     let m = vt.len();
-    if m < 8 {
+    if m < 7 {
         return None;
     }
     let span = vt[m - 1] - vt[0];
@@ -2000,6 +2004,13 @@ pub fn fit_fred_stellar_flare(
             .unwrap_or(span / (m - 1).max(1) as f64);
         if let Some(chi2_sin) = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
             if chi2_sin <= best_c2 + 6.0 {
+                return None;
+            }
+        }
+        // Asymmetric periodic sawtooth variables (e.g., RR Lyrae repeating within `P <= 0.90*span`)
+        // have strong 2nd-harmonic power that beats an isolated FRED flare cleanly!
+        if let Some(chi2_f2) = fit_fourier2_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
+            if chi2_f2 <= best_c2 + 6.0 {
                 return None;
             }
         }
@@ -2385,7 +2396,7 @@ pub fn paczynski_amp_fs(t: f64, t0: f64, te: f64, u0: f64, rho: f64) -> f64 {
 /// Catches permanent baseline/calibration discontinuities that would otherwise mimic transits or lenses.
 fn fit_step_jump_chi2(vt: &[f64], vf: &[f64], vsig: &[f64], vw: &[f64]) -> Option<f64> {
     let m = vt.len();
-    if m < 8 {
+    if m < 7 {
         return None;
     }
     let mut pref_w = vec![0.0f64; m + 1];
@@ -2551,6 +2562,143 @@ fn fit_sinusoid_chi2(
     best_c2.is_finite().then_some(best_c2)
 }
 
+/// Two-harmonic periodic Fourier competitor (`c0 + a1 cos(wt) + b1 sin(wt) + a2 cos(2wt) + b2 sin(2wt)`)
+/// strictly over repeating periods (`P <= 0.90 * span`, >= 1.11 cycles in window) to defeat
+/// asymmetric sawtooth variables (RR Lyrae / Cepheids) without hurting isolated FRED flares.
+fn fit_fourier2_chi2(
+    vt: &[f64],
+    vf: &[f64],
+    vsig: &[f64],
+    vw: &[f64],
+    span: f64,
+    med_cadence: f64,
+) -> Option<f64> {
+    let m = vt.len();
+    if m < 10 || span <= 0.0 {
+        return None;
+    }
+    let p_min = (med_cadence * 4.0).max(0.25);
+    let p_max = span * 0.90;
+    if p_max <= p_min {
+        return None;
+    }
+    let f_min = 1.0 / p_max;
+    let f_max = (1.0 / p_min).min(18.0 / span.max(0.5));
+    if f_max <= f_min {
+        return None;
+    }
+    let df_target = 0.18 / span.max(0.5);
+    let n_freq = (((f_max - f_min) / df_target).ceil() as usize).clamp(48, 160);
+    let t_ref = vt[0];
+    let eval_freq = |freq: f64| -> Option<f64> {
+        let omega = 2.0 * std::f64::consts::PI * freq;
+        let mut a = [[0.0f64; 5]; 5];
+        let mut b = [0.0f64; 5];
+        for i in 0..m {
+            let ph = omega * (vt[i] - t_ref);
+            let ph2 = 2.0 * ph;
+            let basis = [1.0, ph.cos(), ph.sin(), ph2.cos(), ph2.sin()];
+            let w = vw[i];
+            let f = vf[i];
+            for r in 0..5 {
+                b[r] += w * basis[r] * f;
+                for col in 0..5 {
+                    a[r][col] += w * basis[r] * basis[col];
+                }
+            }
+        }
+        for (r, row) in a.iter_mut().enumerate() {
+            row[r] += 1e-8;
+        }
+        let coef = solve_5x5(a, b)?;
+        let mut c2 = 0.0f64;
+        for i in 0..m {
+            let ph = omega * (vt[i] - t_ref);
+            let ph2 = 2.0 * ph;
+            let pred = coef[0]
+                + coef[1] * ph.cos()
+                + coef[2] * ph.sin()
+                + coef[3] * ph2.cos()
+                + coef[4] * ph2.sin();
+            let r = (vf[i] - pred) / vsig[i];
+            c2 += r * r;
+        }
+        c2.is_finite().then_some(c2)
+    };
+    let mut best_c2 = f64::INFINITY;
+    let mut best_freq = f_min;
+    for fi in 0..=n_freq {
+        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+        if let Some(c2) = eval_freq(freq) {
+            if c2 < best_c2 {
+                best_c2 = c2;
+                best_freq = freq;
+            }
+        }
+    }
+    if best_c2.is_finite() {
+        let mut step = (f_max - f_min) / n_freq as f64;
+        for _ in 0..8 {
+            let mut improved = false;
+            for &dir in &[-1.0f64, 1.0] {
+                let cand = (best_freq + dir * step).clamp(f_min, f_max);
+                if let Some(c2) = eval_freq(cand) {
+                    if c2 + 1e-9 < best_c2 {
+                        best_c2 = c2;
+                        best_freq = cand;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                step *= 0.5;
+            }
+        }
+    }
+    best_c2.is_finite().then_some(best_c2)
+}
+
+fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
+    for col in 0..5 {
+        let mut piv = col;
+        for row in (col + 1)..5 {
+            if a[row][col].abs() > a[piv][col].abs() {
+                piv = row;
+            }
+        }
+        if a[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let inv = 1.0 / a[col][col];
+        for row in (col + 1)..5 {
+            let factor = a[row][col] * inv;
+            if factor == 0.0 {
+                continue;
+            }
+            for c in col..5 {
+                a[row][c] -= factor * a[col][c];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0f64; 5];
+    for i in (0..5).rev() {
+        let mut sum = b[i];
+        for c in (i + 1)..5 {
+            sum -= a[i][c] * x[c];
+        }
+        x[i] = sum / a[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
 fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let mut piv = col;
@@ -2673,7 +2821,7 @@ fn fit_fred_flare_chi2(
     span: f64,
 ) -> Option<f64> {
     let m = vt.len();
-    if m < 8 {
+    if m < 7 {
         return None;
     }
     let t_peak_obs = vt[peak_idx];

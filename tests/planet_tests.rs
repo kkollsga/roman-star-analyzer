@@ -1075,4 +1075,63 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_fred_stellar_flare(&h14, &per14, &e14, &v14).is_none(),
         "14-epoch periodic variable must NOT be misclassified as a stellar flare"
     );
+
+    // 8. Astra 058ddb5 regressions:
+    //    (a) Genuine sharp 7-epoch FRED flare (0.9h cadence, 20% amp, tr=0.072h, td=0.9h, sig=0.003)
+    //        must NOT be unconditionally rejected by m < 8!
+    let e7_sharp = vec![0.003f32; 7];
+    let flare7: Vec<f32> = h7
+        .iter()
+        .map(|&h| {
+            let dt = h - h7[2];
+            let g = if dt < 0.0 {
+                (dt / 0.072).exp()
+            } else {
+                (-dt / 0.9).exp()
+            };
+            (1.0 + 0.20 * g) as f32
+        })
+        .collect();
+    let fl7 = fit_fred_stellar_flare(&h7, &flare7, &e7_sharp, &v7);
+    assert!(
+        fl7.is_some(),
+        "Genuine sharp 7-epoch FRED flare must be recovered (for LOW-confidence follow-up!)"
+    );
+
+    //    (b) Sparse 10-epoch high-rho FSPL (span=5.4h, t0=2.7, rho=4.8, u0=2.4, te=2/(4.8*sqrt(3)))
+    //        must NOT be dropped by fractional off-event baseline guard!
+    let h10: Vec<f64> = (0..10).map(|i| i as f64 * (5.4 / 9.0)).collect();
+    let v10 = vec![true; 10];
+    let e10 = vec![0.003f32; 10];
+    let te10 = 2.0 / (4.8 * 3.0f64.sqrt());
+    let fspl10: Vec<f32> = h10
+        .iter()
+        .map(|&h| roman_star_analyzer::planet::paczynski_amp_fs(h, 2.7, te10, 2.4, 4.8) as f32)
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&h10, &fspl10, &e10, &v10, 0.5).is_some(),
+        "Genuine sparse 10-epoch high-rho FSPL with baseline on both sides must be recovered"
+    );
+
+    //    (c) Asymmetric 12h periodic sawtooth (15% rise, 10% amp, phase 0.5, 12 samples over 14.4h)
+    //        must be defeated by the 2-harmonic periodic Fourier competitor!
+    let h12: Vec<f64> = (0..12).map(|i| i as f64 * (14.4 / 11.0)).collect();
+    let v12 = vec![true; 12];
+    let e12 = vec![0.003f32; 12];
+    let saw12: Vec<f32> = h12
+        .iter()
+        .map(|&h| {
+            let ph = ((h / 12.0) + 0.5) % 1.0;
+            let wave = if ph < 0.15 {
+                ph / 0.15
+            } else {
+                1.0 - (ph - 0.15) / 0.85
+            };
+            (0.95 + 0.10 * wave) as f32
+        })
+        .collect();
+    assert!(
+        fit_fred_stellar_flare(&h12, &saw12, &e12, &v12).is_none(),
+        "Periodic asymmetric sawtooth RR Lyrae (P=12h on 14.4h span) must NOT pass as a flare"
+    );
 }

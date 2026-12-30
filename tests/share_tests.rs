@@ -1819,183 +1819,191 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
 
-    let write_verified_shard =
-        |contrib_root: &std::path::Path, contributor: &str, n_ep: usize, with_transit: bool| {
-            let dir = contrib_root.join("gbtds_f1_wfi01").join(contributor);
-            let arc = RomanArchive::open_or_create(&dir).unwrap();
-            let stars: Vec<ArchiveStar> = (0..12)
-                .map(|id| ArchiveStar {
-                    id,
-                    x_ref: 100.0 + id as f64 * 25.0,
-                    y_ref: 100.0,
-                    ra_deg: Some(268.45 + id as f64 * 0.001),
-                    dec_deg: Some(-29.02),
-                    ref_flux_r15: 900.0,
-                    ref_flux_r25: 1000.0,
-                    ref_flux_r35: 1050.0,
-                    ref_snr: 200.0,
-                    fwhm_px: 1.9,
-                    sharpness: 0.72,
-                    roundness: 0.01,
-                    psf_chi2: 1.0,
-                    is_extended: false,
-                })
-                .collect();
-            let cat_dig = arc.save_catalog(&stars).unwrap();
-            let prof = ExtractionProfile::default();
-            let mut m = ArchiveManifest {
-                schema_version: ARCHIVE_SCHEMA_VERSION,
-                extractor_version: env!("CARGO_PKG_VERSION").to_string(),
-                profile_digest: prof.digest(),
-                extraction_profile: prof,
-                catalog_digest: cat_dig,
-                snapshot_digest: String::new(),
-                filter: Some("F146".into()),
-                detector: Some("WFI01".into()),
-                ra_v1: Some(268.45),
-                dec_v1: Some(-29.02),
-                pixel_scale_arcsec: 0.11,
-                pixel_area_sr: 2.84e-13,
-                stamp_size: 15,
-                master_obs_id: "r0105402002001001001_0001_wfi01_f146_cal".into(),
-                master_stars_count: stars.len(),
-                total_detected_ref_stars: stars.len(),
-                stamps_archived: false,
-                transients_archived: false,
-                ref_frame_digest: None,
-                master_dia_digest: None,
-                raw_bytes_ingested_total: 1000 * n_ep as u64,
-                archive_bytes_total: 0,
-                compression_ratio: 0.0,
-                epochs: Vec::new(),
-            };
-            for ei in 0..n_ep {
-                let obs_id = format!("r0105402002001001{:03}_0001_wfi01_f146_cal", ei + 1);
-                let recs: Vec<RawStarEpoch> = (0..12)
-                    .map(|id| {
-                        let sc = if with_transit && id == 5 && (4..7).contains(&ei) {
-                            0.97
+    let write_verified_shard = |contrib_root: &std::path::Path,
+                                contributor: &str,
+                                n_ep: usize,
+                                with_transit: bool,
+                                dirty_tail: usize| {
+        let dir = contrib_root.join("gbtds_f1_wfi01").join(contributor);
+        let arc = RomanArchive::open_or_create(&dir).unwrap();
+        let stars: Vec<ArchiveStar> = (0..12)
+            .map(|id| ArchiveStar {
+                id,
+                x_ref: 100.0 + id as f64 * 25.0,
+                y_ref: 100.0,
+                ra_deg: Some(268.45 + id as f64 * 0.001),
+                dec_deg: Some(-29.02),
+                ref_flux_r15: 900.0,
+                ref_flux_r25: 1000.0,
+                ref_flux_r35: 1050.0,
+                ref_snr: 200.0,
+                fwhm_px: 1.9,
+                sharpness: 0.72,
+                roundness: 0.01,
+                psf_chi2: 1.0,
+                is_extended: false,
+            })
+            .collect();
+        let cat_dig = arc.save_catalog(&stars).unwrap();
+        let prof = ExtractionProfile::default();
+        let mut m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof,
+            catalog_digest: cat_dig,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(268.45),
+            dec_v1: Some(-29.02),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            stamp_size: 15,
+            master_obs_id: "r0105402002001001001_0001_wfi01_f146_cal".into(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: false,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            raw_bytes_ingested_total: 1000 * n_ep as u64,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in 0..n_ep {
+            let obs_id = format!("r0105402002001001{:03}_0001_wfi01_f146_cal", ei + 1);
+            let recs: Vec<RawStarEpoch> = (0..12)
+                .map(|id| {
+                    let sc = if with_transit && id == 5 && (4..7).contains(&ei) {
+                        0.97
+                    } else {
+                        1.0
+                    };
+                    let is_dirty = id == 5 && ei + dirty_tail >= n_ep;
+                    RawStarEpoch {
+                        flux_r15: 900.0 * sc,
+                        flux_r25: 1000.0 * sc,
+                        flux_r35: 1050.0 * sc,
+                        err_r15: 1.0,
+                        err_r25: 1.0,
+                        err_r35: 1.0,
+                        sky_bg: 1.0,
+                        sky_rms: 0.1,
+                        dx_px: 0.0,
+                        dy_px: 0.0,
+                        dq_r15: if is_dirty { 1 } else { 0 },
+                        dq_r25: if is_dirty { 1 } else { 0 },
+                        dq_r35: if is_dirty { 1 } else { 0 },
+                        flags: if is_dirty {
+                            RawStarEpoch::FLAG_IN_BOUNDS
                         } else {
-                            1.0
-                        };
-                        RawStarEpoch {
-                            flux_r15: 900.0 * sc,
-                            flux_r25: 1000.0 * sc,
-                            flux_r35: 1050.0 * sc,
-                            err_r15: 1.0,
-                            err_r25: 1.0,
-                            err_r35: 1.0,
-                            sky_bg: 1.0,
-                            sky_rms: 0.1,
-                            dx_px: 0.0,
-                            dy_px: 0.0,
-                            dq_r15: 0,
-                            dq_r25: 0,
-                            dq_r35: 0,
-                            flags: RawStarEpoch::FLAG_IN_BOUNDS
+                            RawStarEpoch::FLAG_IN_BOUNDS
                                 | RawStarEpoch::FLAG_CLEAN_R15
                                 | RawStarEpoch::FLAG_CLEAN_R25
-                                | RawStarEpoch::FLAG_CLEAN_R35,
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
-                m.epochs.push(ArchiveEpochEntry {
-                    obs_id: obs_id.clone(),
-                    source_uri: format!(
-                        "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
-                    ),
-                    start_time: format!("2026-10-01T{:02}:00:00Z", ei % 24),
+                                | RawStarEpoch::FLAG_CLEAN_R35
+                        },
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+            m.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                ),
+                start_time: format!("2026-10-01T{:02}:00:00Z", ei % 24),
 
-                    mid_time: None,
+                mid_time: None,
 
-                    exp_time_s: None,
-                    hours_since_start: ei as f64 * 0.5,
-                    filter: Some("F146".into()),
-                    detector: Some("WFI01".into()),
-                    conversion_megajanskys: Some(0.215),
-                    raw_bytes: 1000,
-                    input_sha256: format!("{:064x}", ei + 1),
-                    input_etag: None,
-                    input_version_id: None,
-                    epoch_file: ef,
-                    payload_sha256: psha,
-                    artifact_sha256: asha,
-                    stamp_file: None,
-                    stamp_sha256: None,
-                    transient_file: None,
-                    transient_sha256: None,
-                    transient_count: None,
-                    affine: Default::default(),
-                    shift_x: 0.0,
-                    shift_y: 0.0,
-                    rotation_arcsec: 0.0,
-                    align_rms_px: 0.01,
-                    matched_align_stars: 12,
-                    alignment_accepted: true,
-                    global_sky_bg: 1.0,
-                    zeropoint_r25_est: 1.0,
-                });
-            }
-            arc.save_manifest(&mut m).unwrap();
-            let meta = roman_star_analyzer::share::ContributionMetadata {
-                schema_version: 1,
-                contributor: contributor.into(),
-                sector_id: "gbtds_f1_wfi01".into(),
-                region_id: "milky-way-heart".into(),
-                tile_gx: Some(10),
-                tile_gy: Some(17),
-                detector: Some("WFI01".into()),
+                exp_time_s: None,
+                hours_since_start: ei as f64 * 0.5,
                 filter: Some("F146".into()),
-                epochs_count: n_ep,
-                master_stars_count: 12,
-                time_span_hours: m.time_span_hours(),
-                profile_version: m.extraction_profile.algorithm_version.clone(),
-                profile_digest: m.profile_digest.clone(),
-                catalog_digest: m.catalog_digest.clone(),
-                snapshot_digest: m.snapshot_digest.clone(),
-                exported_date_utc: "2026-12-30".into(),
-                claims_planet_candidate: with_transit,
-                total_bytes: 1000,
-            };
-            fs::write(
-                dir.join("contribution.json"),
-                serde_json::to_vec_pretty(&meta).unwrap(),
-            )
-            .unwrap();
-            let receipt = roman_star_analyzer::share::VerificationReceipt {
-                schema_version: 1,
-                sector_id: "gbtds_f1_wfi01".into(),
-                contributor: contributor.into(),
-                profile_digest: m.profile_digest.clone(),
-                catalog_digest: m.catalog_digest.clone(),
-                snapshot_digest: m.snapshot_digest.clone(),
-                trust_tier: "ci_replay_verified".into(),
-                epochs_replayed: 1,
-                all_exact_payload_match: true,
-                replay_passed: true,
-                verified_at: "2026-12-30T00:00:00Z".into(),
-            };
-            fs::write(
-                dir.join("verification.json"),
-                serde_json::to_vec_pretty(&receipt).unwrap(),
-            )
-            .unwrap();
-            let (_, _) = roman_star_analyzer::timeseries::reanalyze_archive(
-                &arc,
-                &roman_star_analyzer::timeseries::ReanalyzeConfig {
-                    sys_floor_frac: 0.002,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{:064x}", ei + 1),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: None,
+                transient_sha256: None,
+                transient_count: None,
+                affine: Default::default(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: 12,
+                alignment_accepted: true,
+                global_sky_bg: 1.0,
+                zeropoint_r25_est: 1.0,
+            });
+        }
+        arc.save_manifest(&mut m).unwrap();
+        let meta = roman_star_analyzer::share::ContributionMetadata {
+            schema_version: 1,
+            contributor: contributor.into(),
+            sector_id: "gbtds_f1_wfi01".into(),
+            region_id: "milky-way-heart".into(),
+            tile_gx: Some(10),
+            tile_gy: Some(17),
+            detector: Some("WFI01".into()),
+            filter: Some("F146".into()),
+            epochs_count: n_ep,
+            master_stars_count: 12,
+            time_span_hours: m.time_span_hours(),
+            profile_version: m.extraction_profile.algorithm_version.clone(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            exported_date_utc: "2026-12-30".into(),
+            claims_planet_candidate: with_transit,
+            total_bytes: 1000,
         };
+        fs::write(
+            dir.join("contribution.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let receipt = roman_star_analyzer::share::VerificationReceipt {
+            schema_version: 1,
+            sector_id: "gbtds_f1_wfi01".into(),
+            contributor: contributor.into(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            trust_tier: "ci_replay_verified".into(),
+            epochs_replayed: 1,
+            all_exact_payload_match: true,
+            replay_passed: true,
+            verified_at: "2026-12-30T00:00:00Z".into(),
+        };
+        fs::write(
+            dir.join("verification.json"),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        let (_, _) = roman_star_analyzer::timeseries::reanalyze_archive(
+            &arc,
+            &roman_star_analyzer::timeseries::ReanalyzeConfig {
+                sys_floor_frac: 0.002,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
 
     // Order A: deep quiet `alice` (20 ep) sorted before shallow transit `zoe` (12 ep)
     let order_a = root.join("order_a");
-    write_verified_shard(&order_a, "alice", 20, false);
-    write_verified_shard(&order_a, "zoe", 12, true);
+    write_verified_shard(&order_a, "alice", 20, false, 0);
+    write_verified_shard(&order_a, "zoe", 12, true, 0);
     let inv_a =
         roman_star_analyzer::share::build_community_inventory(&[order_a], &root.join("inv_a.json"))
             .unwrap();
@@ -2010,8 +2018,8 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
 
     // Order B: shallow transit `alice` (12 ep) sorted before deep quiet `zoe` (20 ep)
     let order_b = root.join("order_b");
-    write_verified_shard(&order_b, "alice", 12, true);
-    write_verified_shard(&order_b, "zoe", 20, false);
+    write_verified_shard(&order_b, "alice", 12, true, 0);
+    write_verified_shard(&order_b, "zoe", 20, false, 0);
     let inv_b =
         roman_star_analyzer::share::build_community_inventory(&[order_b], &root.join("inv_b.json"))
             .unwrap();
@@ -2028,7 +2036,7 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
     // - 12-epoch (<16) vetted transit is RETAINED at `LOW` confidence (not dropped!),
     //   excluded from `total_planet_candidates`, and counted in `total_low_confidence`.
     let solo_low = root.join("solo_low");
-    write_verified_shard(&solo_low, "alice", 12, true);
+    write_verified_shard(&solo_low, "alice", 12, true, 0);
     let inv_low = roman_star_analyzer::share::build_community_inventory(
         &[solo_low],
         &root.join("inv_low.json"),
@@ -2041,7 +2049,7 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
 
     // - 20-epoch (>=16) vetted transit crosses the discovery boundary to `HIGH` confidence!
     let solo_high = root.join("solo_high");
-    write_verified_shard(&solo_high, "alice", 20, true);
+    write_verified_shard(&solo_high, "alice", 20, true, 0);
     let inv_high = roman_star_analyzer::share::build_community_inventory(
         &[solo_high],
         &root.join("inv_high.json"),
@@ -2051,6 +2059,35 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
     assert_eq!(inv_high.discoveries[0].confidence.as_deref(), Some("HIGH"));
     assert_eq!(inv_high.total_planet_candidates, 1);
     assert_eq!(inv_high.total_low_confidence, 0);
+
+    // - 18-epoch archive where 4 epochs on the candidate star are DQ-flagged (`14/18 = 77.8%`
+    //   clean epochs < 16) MUST store `epoch_count == 14` (clean epochs, not raw 18!) and
+    //   `confidence == "LOW"`, even if `proof_packets.json` was tampered to `"confidence": "HIGH"`!
+    let solo_dirty = root.join("solo_dirty");
+    write_verified_shard(&solo_dirty, "alice", 18, true, 4);
+    let dirty_pkts_path = solo_dirty
+        .join("gbtds_f1_wfi01")
+        .join("alice")
+        .join("analysis")
+        .join("proof_packets.json");
+    let mut dirty_pkts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(&dirty_pkts_path).unwrap()).unwrap();
+    dirty_pkts[0]["confidence"] = serde_json::json!("HIGH");
+    fs::write(
+        &dirty_pkts_path,
+        serde_json::to_vec_pretty(&dirty_pkts).unwrap(),
+    )
+    .unwrap();
+    let inv_dirty = roman_star_analyzer::share::build_community_inventory(
+        &[solo_dirty],
+        &root.join("inv_dirty.json"),
+    )
+    .unwrap();
+    assert_eq!(inv_dirty.discoveries.len(), 1);
+    assert_eq!(inv_dirty.discoveries[0].epoch_count, 14);
+    assert_eq!(inv_dirty.discoveries[0].confidence.as_deref(), Some("LOW"));
+    assert_eq!(inv_dirty.total_planet_candidates, 0);
+    assert_eq!(inv_dirty.total_low_confidence, 1);
 
     let _ = fs::remove_dir_all(&root);
 }

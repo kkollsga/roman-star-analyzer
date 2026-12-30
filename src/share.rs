@@ -2279,7 +2279,7 @@ fn build_community_inventory_inner(
                     ra_deg: p.ra_deg.unwrap_or(0.0),
                     dec_deg: p.dec_deg.unwrap_or(0.0),
                     median_ab_mag: p.median_ab_mag,
-                    epoch_count: p.light_curve.len(),
+                    epoch_count: clean_epochs,
                     trust_tier: entry.trust_tier.clone(),
                     contributor: contributor.clone(),
                 },
