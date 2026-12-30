@@ -2644,7 +2644,6 @@ fn fit_fred_flare_chi2(
     if m < 8 {
         return None;
     }
-    let mut best_c2 = f64::INFINITY;
     let t_peak_obs = vt[peak_idx];
     let mut tp_candidates = vec![
         t_peak_obs,
@@ -2726,63 +2725,113 @@ fn fit_fred_flare_chi2(
         c2.is_finite().then_some(c2)
     };
 
-    let mut best_tp = t_peak_obs;
-    let mut best_tr = 0.02;
-    let mut best_td = 0.25;
-    for &tp in &tp_candidates {
+    // Track the best coarse seed globally AND inside each inter-exposure interval around `peak_idx`
+    // because `g(t; tp, tr, td)` has a cusp at every sample `vt[k]`, creating distinct local minima
+    // across adjacent intervals `(vt[k], vt[k+1])`!
+    let mut seeds: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut global_best = (f64::INFINITY, t_peak_obs, 0.02f64, 0.25f64);
+    let interval_start = peak_idx.saturating_sub(2);
+    let interval_end = (peak_idx + 1).min(m - 1);
+    let mut interval_bests: Vec<(f64, f64, f64, f64)> =
+        vec![(f64::INFINITY, t_peak_obs, 0.02, 0.25); interval_end - interval_start + 1];
+
+    // Ensure every adjacent inter-exposure interval has explicit sub-interval interior seeds
+    let mut all_tp = tp_candidates;
+    for k in interval_start..interval_end {
+        let a = vt[k];
+        let b = vt[k + 1];
+        all_tp.push(a + 0.15 * (b - a));
+        all_tp.push(a + 0.50 * (b - a));
+        all_tp.push(a + 0.85 * (b - a));
+    }
+
+    for &tp in &all_tp {
+        let slot = (interval_start..=interval_end)
+            .find(|&k| {
+                let lo = if k == interval_start {
+                    f64::NEG_INFINITY
+                } else {
+                    vt[k]
+                };
+                let hi = if k == interval_end {
+                    f64::INFINITY
+                } else {
+                    vt[k + 1]
+                };
+                tp >= lo && tp <= hi
+            })
+            .map(|k| k - interval_start);
         for &tau_d in &tau_grid {
             for &rf in &rise_fracs {
                 let tau_r = (tau_d * rf).max(0.005);
                 if let Some(c2) = eval_fred(tp, tau_r, tau_d) {
-                    if c2 < best_c2 {
-                        best_c2 = c2;
-                        best_tp = tp;
-                        best_tr = tau_r;
-                        best_td = tau_d;
+                    if c2 < global_best.0 {
+                        global_best = (c2, tp, tau_r, tau_d);
+                    }
+                    if let Some(s) = slot {
+                        if c2 < interval_bests[s].0 {
+                            interval_bests[s] = (c2, tp, tau_r, tau_d);
+                        }
                     }
                 }
             }
         }
     }
+    if global_best.0.is_finite() {
+        seeds.push(global_best);
+    }
+    for cand in interval_bests {
+        if cand.0.is_finite()
+            && !seeds
+                .iter()
+                .any(|s| (s.1 - cand.1).abs() < 1e-4 && (s.3 - cand.3).abs() < 1e-4)
+        {
+            seeds.push(cand);
+        }
+    }
 
-    // Continuous local coordinate refinement on `(t_peak, log(tau_rise), log(tau_decay))`
-    // so flares peaking between two discrete exposures reach their true continuous chi2 minimum!
-    if best_c2.is_finite() {
-        let mut step_tp = (te_hint * 0.25).clamp(0.04, 0.4);
+    // Multi-start continuous local coordinate refinement on `(t_peak, log(tau_rise), log(tau_decay))`
+    // across every inter-exposure cusp interval around the peak!
+    let max_td = (span * 1.5).max(1.0);
+    let mut best_c2 = global_best.0;
+    for (_, mut cur_tp, mut cur_tr, mut cur_td) in seeds {
+        let Some(mut cur_c2) = eval_fred(cur_tp, cur_tr, cur_td) else {
+            continue;
+        };
+        let mut step_tp = (te_hint * 0.20).clamp(0.03, 0.35);
         let mut step_log_tr = 0.45f64;
         let mut step_log_td = 0.45f64;
-        let max_td = (span * 1.5).max(1.0);
         for _ in 0..16 {
             let mut improved = false;
             for &dir in &[-1.0f64, 1.0] {
-                let cand_tp = (best_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
-                if let Some(c2) = eval_fred(cand_tp, best_tr, best_td) {
-                    if c2 + 1e-9 < best_c2 {
-                        best_c2 = c2;
-                        best_tp = cand_tp;
+                let cand_tp = (cur_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
+                if let Some(c2) = eval_fred(cand_tp, cur_tr, cur_td) {
+                    if c2 + 1e-9 < cur_c2 {
+                        cur_c2 = c2;
+                        cur_tp = cand_tp;
                         improved = true;
                     }
                 }
             }
             for &dir in &[-1.0f64, 1.0] {
-                let cand_td = (best_td * (dir * step_log_td).exp()).clamp(0.02, max_td);
-                let cand_tr = best_tr.min(0.35 * cand_td).max(0.002);
-                if let Some(c2) = eval_fred(best_tp, cand_tr, cand_td) {
-                    if c2 + 1e-9 < best_c2 {
-                        best_c2 = c2;
-                        best_td = cand_td;
-                        best_tr = cand_tr;
+                let cand_td = (cur_td * (dir * step_log_td).exp()).clamp(0.02, max_td);
+                let cand_tr = cur_tr.min(0.35 * cand_td).max(0.002);
+                if let Some(c2) = eval_fred(cur_tp, cand_tr, cand_td) {
+                    if c2 + 1e-9 < cur_c2 {
+                        cur_c2 = c2;
+                        cur_td = cand_td;
+                        cur_tr = cand_tr;
                         improved = true;
                     }
                 }
             }
             for &dir in &[-1.0f64, 1.0] {
                 let cand_tr =
-                    (best_tr * (dir * step_log_tr).exp()).clamp(0.002, (0.35 * best_td).max(0.002));
-                if let Some(c2) = eval_fred(best_tp, cand_tr, best_td) {
-                    if c2 + 1e-9 < best_c2 {
-                        best_c2 = c2;
-                        best_tr = cand_tr;
+                    (cur_tr * (dir * step_log_tr).exp()).clamp(0.002, (0.35 * cur_td).max(0.002));
+                if let Some(c2) = eval_fred(cur_tp, cand_tr, cur_td) {
+                    if c2 + 1e-9 < cur_c2 {
+                        cur_c2 = c2;
+                        cur_tr = cand_tr;
                         improved = true;
                     }
                 }
@@ -2795,6 +2844,9 @@ fn fit_fred_flare_chi2(
                     break;
                 }
             }
+        }
+        if cur_c2 < best_c2 {
+            best_c2 = cur_c2;
         }
     }
     best_c2.is_finite().then_some(best_c2)

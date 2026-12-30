@@ -1028,4 +1028,17 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_paczynski_microlensing(&hours_16, &sub_flare, &err_05, &valid, 0.5).is_none(),
         "Asymmetric sub-exposure-peaked FRED flare must be defeated by refined FRED competitor"
     );
+
+    // (c) Multi-interval cusp FRED flare from Astra c02b52e audit (peak 6.743h inside (vt[42], vt[43]))
+    let mut sub_flare_2 = vec![1.0f32; n];
+    let flare_seg_2 = [
+        1.0004f32, 0.9951, 0.9976, 1.0585, 1.0640, 1.0567, 1.0258, 1.0160, 1.0102,
+    ];
+    for (k, &v) in flare_seg_2.iter().enumerate() {
+        sub_flare_2[39 + k] = v;
+    }
+    assert!(
+        fit_paczynski_microlensing(&hours_16, &sub_flare_2, &err_05, &valid, 0.5).is_none(),
+        "Multi-interval cusp FRED flare must be defeated by multi-start refined FRED competitor"
+    );
 }
