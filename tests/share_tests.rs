@@ -1514,5 +1514,51 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         f2_ver.errors
     );
 
+    // 20. P0 warm-cache symlink escape protection: a symlinked `analysis` directory inside a warm
+    //     hydration cache MUST be rejected with PermissionDenied without writing outside cache_root!
+    #[cfg(unix)]
+    {
+        let warm_cache_root = root.join("warm_symlink_cache");
+        fs::create_dir_all(&warm_cache_root).unwrap();
+        let safe_stem: String = blob_ref
+            .asset_name
+            .trim_end_matches(".rcab.gz")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let key_hex = &blob_ref.sha256[..16];
+        let warm_dir = warm_cache_root.join(format!("{safe_stem}_{key_hex}"));
+        roman_star_analyzer::blob::unpack_blob_verified(&blob_path, &blob_ref.sha256, &warm_dir)
+            .unwrap();
+        fs::copy(
+            blob_shard.join("manifest.json"),
+            warm_dir.join("manifest.json"),
+        )
+        .unwrap();
+        let outside_dir = root.join("outside_symlink_target");
+        fs::create_dir_all(&outside_dir).unwrap();
+        if warm_dir.join("analysis").exists() {
+            fs::remove_dir_all(warm_dir.join("analysis")).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside_dir, warm_dir.join("analysis")).unwrap();
+        fs::create_dir_all(blob_shard.join("analysis")).unwrap();
+        fs::write(blob_shard.join("analysis").join("proof_packets.json"), "[]").unwrap();
+
+        let err =
+            roman_star_analyzer::blob::hydrate_shard_to_cache(&blob_shard, &warm_cache_root, false)
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            !outside_dir.join("proof_packets.json").exists(),
+            "Metadata write must NEVER follow symlink outside cache_root!"
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

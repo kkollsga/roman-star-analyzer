@@ -1089,10 +1089,18 @@ fn verify_contribution_shard_inner(
                     ));
                 }
                 let expected_len = crate::timeseries::STAMP_SIZE * crate::timeseries::STAMP_SIZE;
+                let catalog_star_ids: Option<BTreeSet<usize>> = archive
+                    .load_catalog()
+                    .ok()
+                    .map(|cat| cat.into_iter().map(|s| s.id).collect());
                 for (&sid, by_obs) in &store.stars {
-                    if sid == 0 || sid > manifest.master_stars_count {
+                    let valid_id = match catalog_star_ids.as_ref() {
+                        Some(ids) => ids.contains(&sid),
+                        None => sid < manifest.master_stars_count,
+                    };
+                    if !valid_id {
                         errors.push(format!(
-                            "candidate_stamps.json star_id {} out of range (1..={})",
+                            "candidate_stamps.json star_id {} not found in archive catalog (count={})",
                             sid, manifest.master_stars_count
                         ));
                     }

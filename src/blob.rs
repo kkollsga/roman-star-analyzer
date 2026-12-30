@@ -622,30 +622,84 @@ pub fn hydrate_shard_to_cache(
 }
 
 fn sync_thin_metadata_into_cache(shard_dir: &Path, cache_dir: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(cache_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to write metadata into symlinked or non-directory cache path",
+            ));
+        }
+    }
+    let cache_dir_canon = fs::canonicalize(cache_dir)?;
+
+    let safe_copy_file = |src: &Path, dst_dir: &Path, name: &str| -> io::Result<()> {
+        if !src.is_file() {
+            return Ok(());
+        }
+        let dst_dir_canon = fs::canonicalize(dst_dir)?;
+        if !dst_dir_canon.starts_with(&cache_dir_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to write metadata outside cache directory: {}",
+                    dst_dir.display()
+                ),
+            ));
+        }
+        let dst = dst_dir_canon.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to overwrite symlink or directory inside cache: {}",
+                        dst.display()
+                    ),
+                ));
+            }
+        }
+        fs::copy(src, &dst)?;
+        Ok(())
+    };
+
     for f in [
         "manifest.json",
         "contribution.json",
         "verification.json",
         "blob_ref.json",
     ] {
-        let src = shard_dir.join(f);
-        if src.is_file() {
-            fs::copy(&src, cache_dir.join(f))?;
-        }
+        safe_copy_file(&shard_dir.join(f), &cache_dir_canon, f)?;
     }
+
     let src_ana = shard_dir.join("analysis");
     if src_ana.is_dir() {
-        let dst_ana = cache_dir.join("analysis");
-        fs::create_dir_all(&dst_ana)?;
+        let dst_ana = cache_dir_canon.join("analysis");
+        if let Ok(meta) = fs::symlink_metadata(&dst_ana) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to follow symlinked analysis directory inside cache: {}",
+                        dst_ana.display()
+                    ),
+                ));
+            }
+        } else {
+            fs::create_dir(&dst_ana)?;
+        }
+        let dst_ana_canon = fs::canonicalize(&dst_ana)?;
+        if !dst_ana_canon.starts_with(&cache_dir_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Cache analysis directory escaped cache_dir",
+            ));
+        }
         for f in [
             "proof_packets.json",
             "candidate_registry.json",
             "candidate_stamps.json",
         ] {
-            let sp = src_ana.join(f);
-            if sp.is_file() {
-                fs::copy(&sp, dst_ana.join(f))?;
-            }
+            safe_copy_file(&src_ana.join(f), &dst_ana_canon, f)?;
         }
     }
     Ok(())

@@ -2074,9 +2074,13 @@ const server = http.createServer((req, res) => {
         }
         totalDetectedRef += Number(manifest.totalDetectedRefStars || 0);
       }
-      if (manifest && Array.isArray(manifest.epochs) && manifest.epochs.length > timeSteps.length) {
+      const acceptedEpochs =
+        manifest && Array.isArray(manifest.epochs)
+          ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false)
+          : [];
+      if (acceptedEpochs.length > timeSteps.length) {
         timeSteps.length = 0;
-        manifest.epochs.forEach((ep, idx) => {
+        acceptedEpochs.forEach((ep, idx) => {
           timeSteps.push({
             index: idx + 1,
             obsId: ep.obsId,

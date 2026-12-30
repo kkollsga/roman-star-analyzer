@@ -58,7 +58,7 @@ jobs:
               fi
               echo "=== Minting trusted STScI S3 receipt for $shard_dir ==="
               if [ -f "$shard_dir/blob_ref.json" ] && [ ! -f "$shard_dir/catalog.rcc1" ]; then
-                HYDRATED=$("$BIN" hydrate --shard "$shard_dir" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hydratedDir"])')
+                HYDRATED=$("$BIN" hydrate --shard "$shard_dir" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hydratedPath"])')
                 "$BIN" verify-contribution --shard "$HYDRATED" --replay 1 --write-receipt
                 cp "$HYDRATED/verification.json" "$shard_dir/verification.json"
               else

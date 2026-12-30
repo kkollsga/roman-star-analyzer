@@ -1168,9 +1168,11 @@ pub fn verify_archive_with_replay(
         let mut candidate_stamps_ok = true;
         if want_stamps {
             let expected_len = STAMP_SIZE * STAMP_SIZE;
+            let id_to_idx: HashMap<usize, usize> =
+                catalog.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
             for (sid, submitted_iso) in &expected_cand_stamps {
                 let Some(raw_replayed) =
-                    sid.checked_sub(1).and_then(|idx| replayed_stamps.get(idx))
+                    id_to_idx.get(sid).and_then(|&idx| replayed_stamps.get(idx))
                 else {
                     candidate_stamps_ok = false;
                     break;
