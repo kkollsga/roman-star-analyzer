@@ -1735,5 +1735,30 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         "--candidates-only must plan ONLY the candidate-hosting sector first!"
     );
 
+    // 22. Gap-first infill selector: MUST prefer unvisited visits (empty time gaps) over extra
+    //     dithers of already-visited visits!
+    let gap_keys: Vec<String> = vec![
+        "roman/public/1054/L2/r0105402002001002001_0001_wfi01_f146_cal.asdf".into(),
+        "roman/public/1054/L2/r0105402002001002001_0002_wfi01_f146_cal.asdf".into(),
+        "roman/public/1054/L2/r0105402002001002007_0001_wfi01_f146_cal.asdf".into(),
+        "roman/public/1054/L2/r0105402002001002007_0002_wfi01_f146_cal.asdf".into(),
+        "roman/public/1054/L2/r0105402002001002013_0001_wfi01_f146_cal.asdf".into(),
+        "roman/public/1054/L2/r0105402002001002019_0001_wfi01_f146_cal.asdf".into(),
+    ];
+    let mut already_seen = std::collections::BTreeSet::new();
+    already_seen.insert("r0105402002001002001_0001_wfi01_f146_cal".to_string());
+    already_seen.insert("r0105402002001002007_0001_wfi01_f146_cal".to_string());
+    let remaining_keys: Vec<String> = gap_keys
+        .into_iter()
+        .filter(|k| !already_seen.contains(k.rsplit('/').next().unwrap().trim_end_matches(".asdf")))
+        .collect();
+    let picked =
+        roman_star_analyzer::batch::select_gap_first_urls(&remaining_keys, &already_seen, 2);
+    assert_eq!(picked.len(), 2);
+    assert!(
+        picked.iter().any(|u| u.contains("002013_0001")) && picked.iter().any(|u| u.contains("002019_0001")),
+        "Gap-first infill must pick the 2 unvisited visits (002013 & 002019) before extra dithers, got: {picked:?}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

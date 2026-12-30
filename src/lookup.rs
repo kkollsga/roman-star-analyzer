@@ -2173,9 +2173,9 @@ function initPixelTimelineLoop() {{
 
   const sig = Math.max(0.75, Math.min(2.2, (D.fwhmPx || 1.9) / 2.35482));
   const half = (sz - 1) / 2;
-  const frames = pts.map((pt, ei) => {{
+  const rawFrames = pts.map((pt, ei) => {{
     if (hasRealEpochs && D.epochStamps[ei] && D.epochStamps[ei].length === sz * sz) {{
-      return D.epochStamps[ei];
+      return {{ arr: D.epochStamps[ei], real: true }};
     }}
     const f = Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1.0);
     const dx = Number(pt.dxPx || 0);
@@ -2189,13 +2189,47 @@ function initPixelTimelineLoop() {{
         arr[y * sz + x] = f * Math.exp(-(rx * rx + ry * ry) / (2 * sig * sig)) * mask;
       }}
     }}
-    return arr;
+    return {{ arr, real: false }};
   }});
 
-  let minFluxIdx = 0;
-  pts.forEach((pt, i) => {{
-    if (Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1) < Number(pts[minFluxIdx].relFluxPrimary ?? pts[minFluxIdx].relFluxR25 ?? 1)) minFluxIdx = i;
+  // Group dithered bursts (< 5 min apart) into Visits so co-added real stamps eliminate NO-STAMP flicker!
+  const visits = [];
+  pts.forEach((pt, ei) => {{
+    const h = Number(pt.hours || 0);
+    const prev = visits[visits.length - 1];
+    if (prev && Math.abs(h - prev.firstH) <= 0.085) {{
+      prev.indices.push(ei);
+      prev.pts.push(pt);
+      if (rawFrames[ei].real) prev.realArrs.push(rawFrames[ei].arr);
+      prev.allArrs.push(rawFrames[ei].arr);
+    }} else {{
+      visits.push({{
+        firstH: h,
+        indices: [ei],
+        pts: [pt],
+        realArrs: rawFrames[ei].real ? [rawFrames[ei].arr] : [],
+        allArrs: [rawFrames[ei].arr],
+      }});
+    }}
   }});
+  const visitList = visits.map(v => {{
+    const pool = v.realArrs.length ? v.realArrs : v.allArrs;
+    const frame = new Array(sz * sz).fill(0);
+    pool.forEach(a => {{ for (let k = 0; k < sz * sz; k++) frame[k] += a[k] / pool.length; }});
+    const fluxes = v.pts.map(p => Number(p.relFluxPrimary ?? p.relFluxR25 ?? 1.0)).sort((a,b) => a - b);
+    return {{
+      hours: v.pts.reduce((a, p) => a + Number(p.hours || 0), 0) / v.pts.length,
+      relFlux: fluxes[Math.floor(fluxes.length / 2)] || 1.0,
+      ditherCount: v.pts.length,
+      ditherGlitch: fluxes.length > 1 && (fluxes[fluxes.length - 1] - fluxes[0]) > 0.15,
+      repIdx: v.indices[v.indices.length - 1],
+      frame,
+    }};
+  }});
+  const frames = visitList.map(v => v.frame);
+
+  let minFluxIdx = 0;
+  visitList.forEach((v, i) => {{ if (v.relFlux < visitList[minFluxIdx].relFlux) minFluxIdx = i; }});
   const refFrame = new Array(sz * sz).fill(0);
   const nonDipFrames = frames.filter((_, i) => i !== minFluxIdx);
   const poolFrames = nonDipFrames.length ? nonDipFrames : frames;
@@ -2270,30 +2304,30 @@ function initPixelTimelineLoop() {{
   const modeBtn = document.getElementById('loopModeBtn');
   if (modeBtn) modeBtn.textContent = 'Strip: Diff';
 
-  scrub.max = Math.max(0, pts.length - 1);
+  scrub.max = Math.max(0, visitList.length - 1);
   let playing = true, speed = 1, stripDiff = true, clockHours = 0, lastRaf = performance.now();
-  const totalH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+  const totalH = Math.max(0.01, Number(visitList[visitList.length - 1]?.hours || 0));
 
   function fmtHM(h) {{
     const m = Math.max(0, Math.round(h * 60));
     return `${{Math.floor(m / 60)}}h ${{String(m % 60).padStart(2, '0')}}m`;
   }}
 
-  function renderCadence(ei, clkH) {{
+  function renderCadence(vi, clkH) {{
     if (!cadSvg) return;
     const W = 376, pad = 14, tw = W - pad * 2, y = 20;
     const gx = h => pad + Math.max(0, Math.min(1, h / totalH)) * tw;
     const cx = gx(clkH);
     let gaps = '', dots = '';
-    pts.forEach((p, i) => {{
-      const x = gx(Number(p.hours || 0));
-      const isAct = i === ei, isDip = i === minFluxIdx;
-      const col = isAct ? '#fff' : (isDip ? '#ff9b6a' : (i < ei ? '#7ce2b2' : '#586782'));
+    visitList.forEach((v, i) => {{
+      const x = gx(v.hours);
+      const isAct = i === vi, isDip = i === minFluxIdx;
+      const col = isAct ? '#fff' : (v.ditherGlitch ? '#ff5c47' : (isDip ? '#ff9b6a' : (i < vi ? '#7ce2b2' : '#586782')));
       if (isAct) dots += `<circle cx="${{x.toFixed(1)}}" cy="${{y}}" r="6" fill="none" stroke="${{isDip ? '#ff9b6a' : '#7ce2b2'}}" stroke-width="1.5"/>`;
       dots += `<circle cx="${{x.toFixed(1)}}" cy="${{y}}" r="${{isAct ? 3.5 : 2.6}}" fill="${{col}}"/>`;
-      if (i > 0 && pts.length <= 12) {{
-        const px = gx(Number(pts[i-1].hours || 0));
-        const dm = Math.round((Number(p.hours) - Number(pts[i-1].hours)) * 60);
+      if (i > 0 && visitList.length <= 12) {{
+        const px = gx(visitList[i-1].hours);
+        const dm = Math.round((v.hours - visitList[i-1].hours) * 60);
         if (x - px >= 22) gaps += `<text x="${{((px+x)/2).toFixed(1)}}" y="10" text-anchor="middle" fill="${{dm>=60?'#ffcf86':'#7888a3'}}" font-size="8.5" font-family="ui-monospace,monospace">${{dm}}m</text>`;
       }}
     }});
@@ -2302,40 +2336,42 @@ function initPixelTimelineLoop() {{
 
   const thumbs = [];
   strip.innerHTML = '';
-  pts.forEach((pt, ei) => {{
+  visitList.forEach((v, vi) => {{
     const el = document.createElement('div');
-    el.className = 'film-frame' + (ei === 0 ? ' active' : '');
+    el.className = 'film-frame' + (vi === 0 ? ' active' : '');
     const tc = document.createElement('canvas');
     tc.width = sz; tc.height = sz;
-    paintFrame(tc, frames[ei], stripDiff);
+    paintFrame(tc, v.frame, stripDiff);
     const cap = document.createElement('div');
-    cap.textContent = `+${{pt.hours.toFixed(1)}}h`;
+    cap.textContent = `+${{v.hours.toFixed(1)}}h`;
     el.appendChild(tc);
     el.appendChild(cap);
     el.addEventListener('click', () => {{
       playing = false; playBtn.textContent = '▶ Play'; playBtn.classList.remove('active');
-      clockHours = Number(pt.hours || 0);
-      showFrame(ei, clockHours);
+      clockHours = v.hours;
+      showFrame(vi, clockHours);
     }});
     strip.appendChild(el);
     thumbs.push({{ el, tc }});
   }});
 
-  function showFrame(ei, clkH = null) {{
-    activeLoopIdx = ei % pts.length;
-    const pt = pts[activeLoopIdx];
-    const ch = clkH !== null ? clkH : Number(pt.hours || 0);
-    paintFrame(mainCv, frames[activeLoopIdx], false);
-    paintFrame(diffCv, frames[activeLoopIdx], true);
-    renderCadence(activeLoopIdx, ch);
-    scrub.value = String(activeLoopIdx);
-    const f = Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1.0);
-    const dtMin = activeLoopIdx > 0 ? Math.round((Number(pt.hours) - Number(pts[activeLoopIdx - 1].hours)) * 60) : 0;
-    epLbl.textContent = activeLoopIdx > 0
-      ? `T+${{fmtHM(ch)}} • Ep ${{activeLoopIdx + 1}}/${{pts.length}} (Δt +${{dtMin}}m)`
-      : `T+${{fmtHM(ch)}} • Ep 1/${{pts.length}} (Master)`;
-    flLbl.textContent = `${{f.toFixed(4)}}× (${{(f - 1) * 100 >= 0 ? '+' : ''}}${{((f - 1) * 100).toFixed(1)}}%)`;
-    thumbs.forEach((th, i) => th.el.classList.toggle('active', i === activeLoopIdx));
+  let activeVisitIdx = 0;
+  function showFrame(vi, clkH = null) {{
+    activeVisitIdx = vi % visitList.length;
+    const v = visitList[activeVisitIdx];
+    activeLoopIdx = v.repIdx;
+    const ch = clkH !== null ? clkH : v.hours;
+    paintFrame(mainCv, v.frame, false);
+    paintFrame(diffCv, v.frame, true);
+    renderCadence(activeVisitIdx, ch);
+    scrub.value = String(activeVisitIdx);
+    const dtMin = activeVisitIdx > 0 ? Math.round((v.hours - visitList[activeVisitIdx - 1].hours) * 60) : 0;
+    const dTag = v.ditherCount > 1 ? ` · ${{v.ditherCount}}d${{v.ditherGlitch ? '⚠' : '✓'}}` : '';
+    epLbl.textContent = activeVisitIdx > 0
+      ? `T+${{fmtHM(ch)}} • V${{activeVisitIdx + 1}}/${{visitList.length}}${{dTag}} (+${{dtMin}}m)`
+      : `T+${{fmtHM(ch)}} • V1/${{visitList.length}}${{dTag}}`;
+    flLbl.textContent = `${{v.relFlux.toFixed(4)}}× (${{(v.relFlux - 1) * 100 >= 0 ? '+' : ''}}${{((v.relFlux - 1) * 100).toFixed(1)}}%)`;
+    thumbs.forEach((th, i) => th.el.classList.toggle('active', i === activeVisitIdx));
     drawLightCurve(activeApMode, activeLoopIdx);
     drawCentroids(activeLoopIdx);
   }}
@@ -2343,12 +2379,12 @@ function initPixelTimelineLoop() {{
   function stepRealTime(now) {{
     const dtSec = Math.min(0.1, (now - lastRaf) / 1000);
     lastRaf = now;
-    if (playing && pts.length > 1) {{
+    if (playing && visitList.length > 1) {{
       const loopSec = 10.5 / speed;
       clockHours = (clockHours + dtSec * (totalH / loopSec)) % (totalH * 1.08);
       const clampedH = Math.min(totalH, clockHours);
       let nextIdx = 0;
-      for (let i = 0; i < pts.length; i++) if (Number(pts[i].hours || 0) <= clampedH + 1e-6) nextIdx = i;
+      for (let i = 0; i < visitList.length; i++) if (visitList[i].hours <= clampedH + 1e-6) nextIdx = i;
       showFrame(nextIdx, clampedH);
     }}
     requestAnimationFrame(stepRealTime);
@@ -2367,14 +2403,14 @@ function initPixelTimelineLoop() {{
     stripDiff = !stripDiff;
     modeBtn.textContent = stripDiff ? 'Strip: Diff' : 'Strip: Star';
     modeBtn.classList.toggle('active', stripDiff);
-    thumbs.forEach((th, i) => paintFrame(th.tc, frames[i], stripDiff));
+    thumbs.forEach((th, i) => paintFrame(th.tc, visitList[i].frame, stripDiff));
   }});
   scrub.addEventListener('input', () => {{
     playing = false;
     playBtn.textContent = '▶ Play';
     playBtn.classList.remove('active');
     const idx = Number(scrub.value);
-    clockHours = Number(pts[idx]?.hours || 0);
+    clockHours = Number(visitList[idx]?.hours || 0);
     showFrame(idx, clockHours);
   }});
 

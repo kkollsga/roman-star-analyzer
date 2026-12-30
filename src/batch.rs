@@ -629,6 +629,68 @@ pub fn fetch_stsci_s3_keys(s3_prefix: &str, max_pages: usize) -> io::Result<Vec<
     Ok(keys)
 }
 
+/// Extracts the Roman visit stem (everything before `_<exp>_wfi...`) so back-to-back dithered
+/// exposures taken ~1.2 min apart inside the same visit can be grouped cleanly.
+fn visit_stem_of(key_or_obs: &str) -> &str {
+    let fname = key_or_obs.rsplit('/').next().unwrap_or(key_or_obs);
+    fname.split('_').next().unwrap_or(fname)
+}
+
+/// Gap-first exposure selector: prefers covering **unvisited visits (empty time gaps)** first
+/// (1 exposure per distinct visit, evenly spaced), then adds extra dithered confirmations across
+/// already-visited visits once all unique visits have been sampled.
+pub fn select_gap_first_urls(
+    keys: &[String],
+    existing_obs_ids: &BTreeSet<String>,
+    n: usize,
+) -> Vec<String> {
+    if keys.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    let existing_visits: BTreeSet<&str> = existing_obs_ids
+        .iter()
+        .map(|oid| visit_stem_of(oid))
+        .collect();
+
+    let mut unvisited_first: BTreeMap<&str, String> = BTreeMap::new();
+    let mut extra_dithers: Vec<String> = Vec::new();
+    let mut sorted = keys.to_vec();
+    sorted.sort();
+    sorted.dedup();
+
+    for k in &sorted {
+        let vst = visit_stem_of(k);
+        if !existing_visits.contains(vst) && !unvisited_first.contains_key(vst) {
+            unvisited_first.insert(vst, k.clone());
+        } else {
+            extra_dithers.push(k.clone());
+        }
+    }
+
+    let unvisited_reps: Vec<String> = unvisited_first.into_values().collect();
+    if unvisited_reps.len() >= n {
+        return select_spaced_urls(&unvisited_reps, n);
+    }
+
+    // Take ALL unvisited visit representatives first, then evenly fill remaining slots with extra dithers!
+    let mut chosen_keys = unvisited_reps;
+    let rem = n.saturating_sub(chosen_keys.len());
+    if rem > 0 && !extra_dithers.is_empty() {
+        let extra_urls = select_spaced_urls(&extra_dithers, rem);
+        for u in extra_urls {
+            if let Some(k) = u.strip_prefix("https://stpubdata.s3.amazonaws.com/") {
+                chosen_keys.push(k.to_string());
+            }
+        }
+    }
+    chosen_keys.sort();
+    chosen_keys.dedup();
+    chosen_keys
+        .into_iter()
+        .map(|k| format!("https://stpubdata.s3.amazonaws.com/{k}"))
+        .collect()
+}
+
 /// Selects up to `limit` evenly spaced URLs from a sorted slice to maximize temporal baseline.
 pub fn select_spaced_urls(keys: &[String], limit: usize) -> Vec<String> {
     if keys.is_empty() || limit == 0 {
@@ -1088,7 +1150,7 @@ pub fn plan_contributor_batch_with_priority(
         } else {
             target_epochs.min(matching.len())
         };
-        let urls = select_spaced_urls(&matching, pick_n);
+        let urls = select_gap_first_urls(&matching, &existing_obs_ids, pick_n);
         if urls.iter().all(|u| u.starts_with(OFFICIAL_STSCI_PREFIX)) {
             tasks.push(BatchSectorTask {
                 sector_id: spec.sector_id.clone(),

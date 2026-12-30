@@ -160,12 +160,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     statsQuiet: 0,
     statsTotalArchive: 20000,
 
-    // Detailed Candidate View (Real-Time Dual Pixel Timeline + Analytical Plots)
+    // Detailed Candidate View (Visit-Grouped Real-Time Dual Pixel Timeline + Analytical Plots)
     detailOpen: false,
     detailItem: null,
     detailPlaying: true,
     detailFrameIdx: 0,
     detailClockHours: 0,
+    detailVisits: [],
     detailBaselineCache: null,
     detailLastTickMs: 0,
     detailStripCanvases: [],
@@ -880,7 +881,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailPlaying = true;
     t.detailFrameIdx = 0;
     t.detailClockHours = 0;
-    t.detailBaselineCache = computeDetailBaseline(item);
+    t.detailVisits = buildDetailVisits(item);
+    t.detailBaselineCache = computeDetailBaseline(item, t.detailVisits);
     t.detailLastTickMs = performance.now();
     popoutBackdrop.hidden = false;
     detailLoopToggleBtn.textContent = 'Pause loop';
@@ -974,18 +976,73 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
-  function computeDetailBaseline(item) {
-    const sz = Number(item?.stampSize || 15);
-    const nPix = sz * sz;
+  // Group dithered bursts taken within ~5 min (0.085h) into clean Visits so dithered
+  // self-calibration frames boost SNR and check for glitches without cluttering visuals
+  // or flashing "NO STAMP" when Pass 2 captured real pixels for that visit!
+  function buildDetailVisits(item) {
     const pts = item?.lightCurve || [];
     const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
+    const sz = Number(item?.stampSize || 15);
+    const nPix = sz * sz;
+    const visits = [];
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const h = Number(pt.hours || 0);
+      const fr = Array.isArray(stamps[i]) && stamps[i].length === nPix ? stamps[i] : null;
+      const prev = visits[visits.length - 1];
+      if (prev && Math.abs(h - prev.firstHours) <= 0.085) {
+        prev.indices.push(i);
+        prev.points.push(pt);
+        if (fr) prev.realFrames.push(fr);
+      } else {
+        visits.push({
+          firstHours: h,
+          indices: [i],
+          points: [pt],
+          realFrames: fr ? [fr] : [],
+        });
+      }
+    }
+    return visits.map((v) => {
+      const fluxes = v.points.map((p) => Number(p.relFlux || 1)).sort((a, b) => a - b);
+      const medFlux = fluxes[Math.floor(fluxes.length / 2)] || 1;
+      const spread = fluxes.length > 1 ? fluxes[fluxes.length - 1] - fluxes[0] : 0;
+      const ditherGlitch = fluxes.length > 1 && spread > 0.15;
+      // Co-add (average) all real 15x15 Roman F146 stamps within this visit!
+      let frame = null;
+      if (v.realFrames.length > 0) {
+        frame = new Array(nPix).fill(0);
+        for (const fr of v.realFrames) {
+          for (let k = 0; k < nPix; k++) frame[k] += Number(fr[k] || 0) / v.realFrames.length;
+        }
+      }
+      const hours = v.points.reduce((a, p) => a + Number(p.hours || 0), 0) / v.points.length;
+      const dxPx = v.points.reduce((a, p) => a + Number(p.dxPx || 0), 0) / v.points.length;
+      const dyPx = v.points.reduce((a, p) => a + Number(p.dyPx || 0), 0) / v.points.length;
+      return {
+        hours,
+        relFlux: medFlux,
+        dxPx,
+        dyPx,
+        ditherCount: v.points.length,
+        ditherGlitch,
+        frame,
+        repIdx: v.indices[v.indices.length - 1],
+      };
+    });
+  }
+
+  function computeDetailBaseline(item, visitsArg = null) {
+    const sz = Number(item?.stampSize || 15);
+    const nPix = sz * sz;
+    const visits = visitsArg || buildDetailVisits(item);
     let minIdx = 0;
-    pts.forEach((p, i) => {
-      if (Number(p.relFlux || 1) < Number(pts[minIdx]?.relFlux || 1)) minIdx = i;
+    visits.forEach((v, i) => {
+      if (Number(v.relFlux || 1) < Number(visits[minIdx]?.relFlux || 1)) minIdx = i;
     });
     const realIndices = [];
-    for (let i = 0; i < pts.length; i++) {
-      if (Array.isArray(stamps[i]) && stamps[i].length === nPix) realIndices.push(i);
+    for (let i = 0; i < visits.length; i++) {
+      if (visits[i].frame && visits[i].frame.length === nPix) realIndices.push(i);
     }
     const baseFrame = new Array(nPix).fill(0);
     let peakRef = 1.0;
@@ -994,12 +1051,12 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const pool = realIndices.filter((i) => i !== minIdx);
       const usePool = pool.length > 0 ? pool : realIndices;
       for (let k = 0; k < nPix; k++) {
-        const vals = usePool.map((i) => Number(stamps[i][k] || 0)).sort((a, b) => a - b);
+        const vals = usePool.map((i) => Number(visits[i].frame[k] || 0)).sort((a, b) => a - b);
         baseFrame[k] = vals[Math.floor(vals.length / 2)] || 0;
       }
       for (const i of realIndices) {
         for (let k = 0; k < nPix; k++) {
-          const v = Number(stamps[i][k] || 0);
+          const v = Number(visits[i].frame[k] || 0);
           if (v > peakRef) peakRef = v;
           const d = Math.abs(v - baseFrame[k]);
           if (d > maxDiff) maxDiff = d;
@@ -1085,34 +1142,35 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
-  function renderCadenceRuler(item, activeIdx, clockHours) {
+  function renderCadenceRuler(item, activeVisitIdx, clockHours) {
     if (!detailCadenceSvg) return;
-    const pts = item.lightCurve || [];
-    if (pts.length === 0) { detailCadenceSvg.innerHTML = ''; return; }
+    const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
+    if (visits.length === 0) { detailCadenceSvg.innerHTML = ''; return; }
     const W = 380, pad = 16, trackW = W - pad * 2, y = 21;
-    const maxH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+    const maxH = Math.max(0.01, Number(visits[visits.length - 1]?.hours || 0));
     const gx = (h) => pad + Math.max(0, Math.min(1, h / maxH)) * trackW;
     const curX = gx(clockHours);
     const minIdx = t.detailBaselineCache?.minIdx ?? -1;
 
     let gaps = '';
     let dots = '';
-    for (let i = 0; i < pts.length; i++) {
-      const x = gx(Number(pts[i].hours || 0));
-      const isAct = i === activeIdx;
+    for (let i = 0; i < visits.length; i++) {
+      const v = visits[i];
+      const x = gx(Number(v.hours || 0));
+      const isAct = i === activeVisitIdx;
       const isDip = i === minIdx;
-      const col = isAct ? '#ffffff' : (isDip ? '#ff9b6a' : (i < activeIdx ? '#7ce2b2' : '#586782'));
+      const col = isAct ? '#ffffff' : (v.ditherGlitch ? '#ff5c47' : (isDip ? '#ff9b6a' : (i < activeVisitIdx ? '#7ce2b2' : '#586782')));
       if (isAct) {
         dots += `<circle cx="${x.toFixed(1)}" cy="${y}" r="6.5" fill="none" stroke="${isDip ? '#ff9b6a' : '#7ce2b2'}" stroke-width="1.6"/>`;
       }
       dots += `<circle cx="${x.toFixed(1)}" cy="${y}" r="${isAct ? 3.8 : 2.8}" fill="${col}"/>`;
-      if (pts.length <= 10 || i === 0 || i === pts.length - 1 || isAct) {
-        const anchor = i === 0 ? 'start' : (i === pts.length - 1 ? 'end' : 'middle');
-        dots += `<text x="${x.toFixed(1)}" y="37" text-anchor="${anchor}" fill="${isAct ? '#f3f6fc' : '#8595b0'}" font-size="8.5" font-family="ui-monospace,monospace">+${Number(pts[i].hours || 0).toFixed(1)}h</text>`;
+      if (visits.length <= 10 || i === 0 || i === visits.length - 1 || isAct) {
+        const anchor = i === 0 ? 'start' : (i === visits.length - 1 ? 'end' : 'middle');
+        dots += `<text x="${x.toFixed(1)}" y="37" text-anchor="${anchor}" fill="${isAct ? '#f3f6fc' : '#8595b0'}" font-size="8.5" font-family="ui-monospace,monospace">+${Number(v.hours || 0).toFixed(1)}h</text>`;
       }
-      if (i > 0 && pts.length <= 10) {
-        const px = gx(Number(pts[i - 1].hours || 0));
-        const gapMin = Math.round((Number(pts[i].hours) - Number(pts[i - 1].hours)) * 60);
+      if (i > 0 && visits.length <= 10) {
+        const px = gx(Number(visits[i - 1].hours || 0));
+        const gapMin = Math.round((Number(v.hours) - Number(visits[i - 1].hours)) * 60);
         if (x - px >= 22) {
           gaps += `<text x="${((px + x) / 2).toFixed(1)}" y="11" text-anchor="middle" fill="${gapMin >= 60 ? '#ffcf86' : '#7888a3'}" font-size="8.5" font-family="ui-monospace,monospace">${gapMin}m</text>`;
         }
@@ -1127,16 +1185,15 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   }
 
   function buildDetailFilmstrip(item) {
-    const pts = item.lightCurve || [];
-    const count = Math.min(8, pts.length);
-    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item);
-    const sz = baseInfo.sz;
+    const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
+    const count = Math.min(8, visits.length);
+    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, visits);
     detailFilmstripEl.innerHTML = '';
     t.detailStripCanvases = [];
 
     for (let k = 0; k < count; k++) {
-      const idx = count <= 1 ? 0 : Math.round((k / (count - 1)) * (pts.length - 1));
-      const pt = pts[idx];
+      const idx = count <= 1 ? 0 : Math.round((k / (count - 1)) * (visits.length - 1));
+      const v = visits[idx];
       const cell = document.createElement('div');
       cell.className = 'filmstrip-cell';
       cell.dataset.epochIdx = String(idx);
@@ -1144,63 +1201,60 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       c.width = 36;
       c.height = 36;
       const lbl = document.createElement('span');
-      lbl.textContent = `+${pt.hours.toFixed(1)}h`;
+      lbl.textContent = `+${v.hours.toFixed(1)}h`;
       cell.appendChild(c);
       cell.appendChild(lbl);
       cell.addEventListener('click', () => {
         t.detailPlaying = false;
         detailLoopToggleBtn.textContent = 'Play loop';
         t.detailFrameIdx = idx;
-        t.detailClockHours = Number(pt.hours || 0);
+        t.detailClockHours = Number(v.hours || 0);
         renderDetailFrame(item, idx, t.detailClockHours);
       });
       detailFilmstripEl.appendChild(cell);
-      const realFrame = Array.isArray(item?.epochStamps?.[idx]) && item.epochStamps[idx].length === sz * sz
-        ? item.epochStamps[idx]
-        : null;
-      if (realFrame && baseInfo.hasReal) {
-        paintDetailPixelGrid(c.getContext('2d'), 36, realFrame, baseInfo, 'diff', idx === baseInfo.minIdx);
+      if (v.frame && baseInfo.hasReal) {
+        paintDetailPixelGrid(c.getContext('2d'), 36, v.frame, baseInfo, 'diff', idx === baseInfo.minIdx);
       } else {
-        drawIsolatedSingleStar(c.getContext('2d'), 36, item, pt.relFlux, -1, false, idx);
+        drawIsolatedSingleStar(c.getContext('2d'), 36, item, v.relFlux, -1, false, v.repIdx);
       }
       t.detailStripCanvases.push({ cell, idx });
     }
   }
 
-  function renderDetailFrame(item, frameIdx, clockHoursOverride = null) {
-    const pts = item.lightCurve || [];
-    if (pts.length === 0) return;
-    const idx = Math.max(0, Math.min(pts.length - 1, frameIdx));
-    const pt = pts[idx];
-    const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(pt.hours || 0);
-    const dr = Math.hypot(Number(pt.dxPx || 0), Number(pt.dyPx || 0));
-    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item);
+  function renderDetailFrame(item, visitIdx, clockHoursOverride = null) {
+    const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
+    if (visits.length === 0) return;
+    const idx = Math.max(0, Math.min(visits.length - 1, visitIdx));
+    const v = visits[idx];
+    const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(v.hours || 0);
+    const dr = Math.hypot(Number(v.dxPx || 0), Number(v.dyPx || 0));
+    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, visits);
     const sz = baseInfo.sz;
-    const realFrame = Array.isArray(item?.epochStamps?.[idx]) && item.epochStamps[idx].length === sz * sz
-      ? item.epochStamps[idx]
-      : null;
-    const isDip = Number(pt.relFlux || 1) <= 0.985;
+    const isDip = Number(v.relFlux || 1) <= 0.985;
 
-    // 1. Unified dual pixel stage: Original linear-stretched Roman F146 + Difference (CUR - BASE)!
-    if (realFrame) {
-      paintDetailPixelGrid(detailStarCtx, 180, realFrame, baseInfo, 'raw', isDip);
+    // 1. Unified visit-grouped dual pixel stage (zero NO STAMP flicker across dithered pairs!)
+    if (v.frame) {
+      paintDetailPixelGrid(detailStarCtx, 180, v.frame, baseInfo, 'raw', isDip);
       if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${sz}×${sz} px`;
-      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, realFrame, baseInfo, 'diff', isDip);
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, v.frame, baseInfo, 'diff', isDip);
     } else {
-      drawIsolatedSingleStar(detailStarCtx, 180, item, pt.relFlux, (idx + 1) / pts.length, true, idx);
+      drawIsolatedSingleStar(detailStarCtx, 180, item, v.relFlux, (idx + 1) / visits.length, true, v.repIdx);
       if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'VISUALIZATION (NO FRAME)';
       if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
     }
 
     const dtPrevMin = idx > 0
-      ? Math.round((Number(pt.hours || 0) - Number(pts[idx - 1]?.hours || 0)) * 60)
+      ? Math.round((Number(v.hours || 0) - Number(visits[idx - 1]?.hours || 0)) * 60)
       : 0;
+    const ditherTag = v.ditherCount > 1
+      ? (v.ditherGlitch ? ` · ${v.ditherCount}d ⚠` : ` · ${v.ditherCount}d ✓`)
+      : '';
     if (detailClockEl) detailClockEl.textContent = `T + ${formatHoursHM(clockH)}`;
     detailLoopEpochEl.textContent = idx > 0
-      ? `Ep ${idx + 1}/${pts.length} · Δt +${dtPrevMin}m`
-      : `Ep 1/${pts.length} · Master (T=0)`;
-    const pct = ((Number(pt.relFlux || 1) - 1) * 100);
-    detailLoopFluxEl.textContent = `Flux: ${pt.relFlux.toFixed(3)}× (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`;
+      ? `Visit ${idx + 1}/${visits.length}${ditherTag} · +${dtPrevMin}m`
+      : `Visit 1/${visits.length}${ditherTag} · T=0`;
+    const pct = ((Number(v.relFlux || 1) - 1) * 100);
+    detailLoopFluxEl.textContent = `Flux: ${v.relFlux.toFixed(3)}× (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`;
     detailLoopShiftEl.textContent = `Δr: ${dr.toFixed(3)} px`;
 
     // Proportional real-time cadence ruler
@@ -1217,10 +1271,10 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     if (bestCell) bestCell.classList.add('active');
 
     // 2. Analytical Plot 1: Roman F146 Photometric Light Curve (±1σ Error Bars + Quiet Refs + Model + Playhead!)
-    renderAnalyticalLightCurve(item, idx);
+    renderAnalyticalLightCurve(item, v.repIdx);
 
     // 3. Analytical Plot 2: Astrometric Centroid Stability (Δx, Δy Scatter vs 0.5 px Blend Circle!)
-    renderAnalyticalCentroidPlot(item, idx);
+    renderAnalyticalCentroidPlot(item, v.repIdx);
   }
 
   function renderAnalyticalLightCurve(item, activeIdx) {
@@ -1934,17 +1988,17 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     drawSkyOverlay(now);
 
-    // Advance Detailed Candidate View using REAL-TIME PROPORTIONAL CADENCE (10s loop across actual elapsed hours!)
+    // Advance Detailed Candidate View using REAL-TIME PROPORTIONAL CADENCE across Visits (10.5s loop!)
     if (t.detailOpen && t.detailItem && t.detailPlaying) {
-      const pts = t.detailItem.lightCurve || [];
-      if (pts.length > 1) {
-        const totalH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+      const visits = t.detailVisits || [];
+      if (visits.length > 1) {
+        const totalH = Math.max(0.01, Number(visits[visits.length - 1]?.hours || 0));
         const loopSec = 10.5;
         t.detailClockHours = (t.detailClockHours + (dt / 1000) * (totalH / loopSec)) % (totalH * 1.08);
         const clampedH = Math.min(totalH, t.detailClockHours);
         let nextIdx = 0;
-        for (let i = 0; i < pts.length; i++) {
-          if (Number(pts[i].hours || 0) <= clampedH + 1e-6) nextIdx = i;
+        for (let i = 0; i < visits.length; i++) {
+          if (Number(visits[i].hours || 0) <= clampedH + 1e-6) nextIdx = i;
         }
         t.detailFrameIdx = nextIdx;
         if (now - t.detailLastTickMs >= 50) {
