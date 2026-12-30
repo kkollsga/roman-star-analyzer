@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "gbtds_f3_wfi01",
+  "contributor": "kkollsga",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "59847a31876edc3395162051f4bfa9e505c75ccce57266dad53252638e95ac0b",
+  "snapshotDigest": "3191dfa3aa078b55c151a37557c83b4ff6be7c69256a713a68587cb71a29988a",
+  "trustTier": "ci_replay_verified",
+  "epochsReplayed": 1,
+  "allExactPayloadMatch": false,
+  "replayPassed": true,
+  "verifiedAt": "2026-12-30T09:37:43Z"
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "storage": "github_release",
+  "releaseTag": "roman-archive-data-v1",
+  "assetName": "gbtds_f3_wfi02__kkollsga__19910922da0e.rcab.gz",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-archive-data-v1/gbtds_f3_wfi02__kkollsga__19910922da0e.rcab.gz",
+  "sha256": "7e03aaebacb65787d22e100e34f84b80cf26943586639842d7b438dea21f7028",
+  "bytes": 4257050,
+  "snapshotDigest": "19910922da0ec9fc0dd3817a7c1185f20b599e5a9e35f0b466bb27defe0f7494",
+  "catalogDigest": "d4dfe61ef42e655485cb1ac53ffabd7dc8e9f48904f20e77aabe5f37f6de2cee",
+  "epochsCount": 7
+}
