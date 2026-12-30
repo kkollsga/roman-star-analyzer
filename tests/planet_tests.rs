@@ -531,3 +531,201 @@ fn periodic_phase_folded_super_earth_passes_without_single_point_3p5_sigma() {
         "Periodic phase-folded Super-Earth must classify as transit_candidate even when max_dip={max_dip:.2} < 3.5σ"
     );
 }
+
+#[test]
+fn shallow_single_transit_on_lmc_579_cadence_is_not_classified_as_quiet_star() {
+    // Reproduces Astra's exact diagnostic injection: ideal 2-hour 0.7% and 0.3% dips across
+    // 579 2-minute LMC exposures where no individual exposure exceeds 3.5σ.
+    use roman_star_analyzer::planet::fast_integrated_event_screen;
+    use roman_star_analyzer::timeseries::classify_proof_signal;
+
+    let n = 579usize;
+    let dt_hr = 116.8 / 3600.0; // exact Program 1018 LMC cadence (~2 min)
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * dt_hr).collect();
+    let valid = vec![true; n];
+
+    for &(depth, err_val) in &[
+        (0.007f32, 0.006f32),
+        (0.007f32, 0.003f32),
+        (0.003f32, 0.003f32),
+    ] {
+        let flux: Vec<f32> = hours
+            .iter()
+            .map(|&t| {
+                if (t - 10.0).abs() <= 1.0 {
+                    1.0 - depth
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let err = vec![err_val; n];
+        let max_dip = depth / err_val;
+        assert!(
+            max_dip < 3.5,
+            "precondition: single-point dip {max_dip} < 3.5σ"
+        );
+
+        let ev = fast_integrated_event_screen(&hours, &flux, &err, &valid)
+            .expect("integrated event screen should trigger on shallow coherent dip");
+        assert!(
+            ev.dip_snr >= 6.0,
+            "integrated dip screen must exceed 6σ for depth={depth}, err={err_val}, got {}",
+            ev.dip_snr
+        );
+
+        let analysis = analyze_light_curve(&hours, &flux, &err, &valid, 1.0, 0.5);
+        let cls = classify_proof_signal(&analysis, max_dip, 0.0, 0.5, 1.2);
+        assert_eq!(
+            cls, "transit_candidate",
+            "Shallow coherent 2h dip (depth={depth}, err={err_val}) must NOT be rejected as quiet_star, got {cls}"
+        );
+    }
+}
+
+#[test]
+fn shallow_high_u0_microlensing_recovers_rubin_szapudi_regime() {
+    // Reproduces Rubin & Szapudi (Dec 2026) shallow high-u0 microlensing regime:
+    // ~2.5% peak brightening (u0 ~ 2.6-3.5) across 579 2-minute LMC exposures.
+    use roman_star_analyzer::planet::{fast_integrated_event_screen, paczynski_amp_fs};
+    use roman_star_analyzer::timeseries::classify_proof_signal;
+
+    let n = 579usize;
+    let dt_hr = 116.8 / 3600.0;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * dt_hr).collect();
+    let valid = vec![true; n];
+    let t0 = 10.5;
+    let te = 1.6;
+    let u0 = 2.65; // peak excess ~2.4% (far below old 6% cutoff!)
+    let rho = 0.5;
+    let flux: Vec<f32> = hours
+        .iter()
+        .map(|&t| paczynski_amp_fs(t, t0, te, u0, rho) as f32)
+        .collect();
+    let err = vec![0.008f32; n];
+    let peak = flux.iter().copied().fold(1.0f32, f32::max);
+    assert!(
+        peak > 1.018 && peak < 1.055,
+        "test precondition: shallow peak {peak}"
+    );
+
+    let ev = fast_integrated_event_screen(&hours, &flux, &err, &valid)
+        .expect("sign-symmetric brightening screen should trigger");
+    assert!(
+        ev.bright_snr >= 6.0,
+        "brightening screen must detect shallow microlensing bump, got {}",
+        ev.bright_snr
+    );
+
+    let fit = fit_paczynski_microlensing(&hours, &flux, &err, &valid, 0.5)
+        .expect("shallow high-u0 microlensing event must be fitted");
+    assert!(
+        (fit.t0_hr - t0).abs() < 0.25,
+        "Expected t0 near {t0}h, got {}",
+        fit.t0_hr
+    );
+    let analysis = analyze_light_curve(&hours, &flux, &err, &valid, 1.0, 0.5);
+    let max_spike = (peak - 1.0) / 0.008;
+    let cls = classify_proof_signal(&analysis, 0.0, max_spike, 0.12, 2.0);
+    assert_eq!(
+        cls, "microlensing_candidate",
+        "Shallow high-u0 microlensing must classify as microlensing_candidate, got {cls}"
+    );
+}
+
+#[test]
+fn extraction_profile_digest_binds_max_stars_cap_honestly() {
+    use roman_star_analyzer::archive::{
+        ExtractionProfile, CANONICAL_MAX_STARS, UNCAPPED_MAX_STARS,
+    };
+
+    let p_uncapped = ExtractionProfile::for_max_stars(UNCAPPED_MAX_STARS);
+    let p_10k = ExtractionProfile::for_max_stars(CANONICAL_MAX_STARS);
+    let p_100k = ExtractionProfile::for_max_stars(100_000);
+
+    assert_ne!(p_uncapped.digest(), p_10k.digest());
+    assert_ne!(p_10k.digest(), p_100k.digest());
+    assert_ne!(p_uncapped.digest(), p_100k.digest());
+    assert!(ExtractionProfile::is_accepted_canonical_digest(
+        &p_uncapped.digest()
+    ));
+    assert!(ExtractionProfile::is_accepted_canonical_digest(
+        &p_10k.digest()
+    ));
+    assert!(!ExtractionProfile::is_accepted_canonical_digest(
+        &p_100k.digest()
+    ));
+}
+
+#[test]
+fn moving_seed_pairs_work_on_lmc_2min_cadence_and_ades_uses_code_289() {
+    use roman_star_analyzer::cutout::{
+        build_moving_seed_pairs, export_tracks_ades_psv, MovingObjectSearchReport,
+        MovingObjectTrack, MovingTrackPoint,
+    };
+
+    // 579 exposures at 2-min cadence (21.2h): previously 0 seed pairs passed!
+    let hrs: Vec<f64> = (0..579).map(|i| i as f64 * (116.8 / 3600.0)).collect();
+    let pairs = build_moving_seed_pairs(&hrs);
+    assert!(
+        pairs.len() >= 8,
+        "Expected >= 8 distributed seed pairs across 2-min LMC cadence, got {}",
+        pairs.len()
+    );
+    assert!(
+        pairs.iter().all(|&(a, b)| hrs[b] - hrs[a] >= 0.15),
+        "Every LMC seed pair must span >= 0.15h"
+    );
+    assert!(
+        pairs.iter().any(|&(a, _)| a > 200),
+        "Seed pairs must cover late-entering objects past frame 200"
+    );
+
+    let rep = MovingObjectSearchReport {
+        detector: "WFI14".into(),
+        filter: "F146".into(),
+        frames_scanned: 15,
+        baseline_hours: 2.0,
+        transients_per_frame: vec![1; 15],
+        tracks: vec![MovingObjectTrack {
+            track_id: 1,
+            matched_frames: 5,
+            total_frames: 15,
+            speed_px_per_hour: 403.0,
+            speed_arcsec_per_hour: 44.3,
+            vx_px_per_hour: 390.0,
+            vy_px_per_hour: 100.0,
+            total_displacement_px: 758.0,
+            total_displacement_arcsec: 83.4,
+            linear_rms_px: 0.29,
+            median_snr: 18.0,
+            mid_x: 2000.0,
+            mid_y: 2000.0,
+            mid_ra_deg: 266.41,
+            mid_dec_deg: -29.02,
+            points: (0..5)
+                .map(|i| MovingTrackPoint {
+                    frame_index: i,
+                    obs_id: format!("r01054_exp{i}"),
+                    start_time: format!("2026-09-29T23:4{i}:00.000"),
+                    hours: i as f64 * 0.2,
+                    x: 1800.0 + i as f64 * 80.0,
+                    y: 1900.0 + i as f64 * 20.0,
+                    ra_deg: 266.41 + i as f64 * 0.002,
+                    dec_deg: -29.02 + i as f64 * 0.0005,
+                    peak_snr: 18.0,
+                    flux: 120.0,
+                })
+                .collect(),
+        }],
+    };
+    let ades = export_tracks_ades_psv(&rep);
+    assert!(
+        ades.contains("! mpcCode 289"),
+        "ADES must use Roman MPC code 289"
+    );
+    assert!(
+        ades.contains("RSA0001|CCD|289|"),
+        "ADES must emit tracklet rows"
+    );
+}

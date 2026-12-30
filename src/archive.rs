@@ -102,12 +102,14 @@ impl ApertureChoice {
 /// Current offline planet/variability detection & vetting version stamped into inventories.
 /// Advancing this version triggers zero-redownload fleet reanalysis (`reanalyze-inventory`)
 /// across all verified `RCE3` shards without touching NASA STScI S3!
-pub const DETECTION_ALGORITHM_VERSION: &str = "det-v4-ofir128-veto";
+pub const DETECTION_ALGORITHM_VERSION: &str = "det-v5-uncapped-shallow-ml";
 
-/// Canonical per-chip star catalog cap for GitHub-hosted community shards (~10 MB / 20 epochs,
-/// safely under GitHub's 100 MB file cap) so independent contributors produce bit-identical
-/// `catalog_digest`s on the same Roman WFI detector.
+/// Legacy per-chip star catalog cap retained for backwards verification of existing 10k shards.
 pub const CANONICAL_MAX_STARS: usize = 10_000;
+
+/// Uncapped science extraction sentinel (`0` = retain every source above the SNR floor,
+/// recovering faint red dwarfs and microlensing hosts missed by fixed-count caps).
+pub const UNCAPPED_MAX_STARS: usize = 0;
 
 fn default_max_stars_cap() -> usize {
     CANONICAL_MAX_STARS
@@ -131,6 +133,14 @@ pub struct ExtractionProfile {
 
 impl Default for ExtractionProfile {
     fn default() -> Self {
+        Self::for_max_stars(CANONICAL_MAX_STARS)
+    }
+}
+
+impl ExtractionProfile {
+    /// Builds a deterministic extraction profile whose SHA-256 digest explicitly binds
+    /// the actual `max_stars_cap` (`0` = uncapped SNR-thresholded extraction).
+    pub fn for_max_stars(max_stars_cap: usize) -> Self {
         Self {
             algorithm_version: "roman-l2-v4-mjy-rce3".to_string(),
             aperture_radii_px: [1.5, 2.5, 3.5],
@@ -140,12 +150,17 @@ impl Default for ExtractionProfile {
             min_align_stars: 15,
             flux_unit: "MJy/sr".to_string(),
             stamp_size: 15,
-            max_stars_cap: CANONICAL_MAX_STARS,
+            max_stars_cap,
         }
     }
-}
 
-impl ExtractionProfile {
+    /// Returns true if `digest` matches either the uncapped research profile (`0`)
+    /// or the legacy `10_000`-star community profile so both verify cleanly without mixing.
+    pub fn is_accepted_canonical_digest(digest: &str) -> bool {
+        digest == Self::for_max_stars(UNCAPPED_MAX_STARS).digest()
+            || digest == Self::for_max_stars(CANONICAL_MAX_STARS).digest()
+    }
+
     pub fn digest(&self) -> String {
         let canonical = serde_json::to_vec(self).unwrap_or_default();
         sha256_hex(&canonical)

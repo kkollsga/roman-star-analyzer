@@ -276,10 +276,9 @@ enum Commands {
         #[arg(long)]
         catalog: Option<PathBuf>,
 
-        /// Maximum number of bright stars tracked if initializing a new master catalog
-        /// (defaults to canonical 10,000 for GitHub-safe shards & identical cross-contributor digests;
-        /// pass `0` for uncapped local research)
-        #[arg(long, default_value_t = roman_star_analyzer::archive::CANONICAL_MAX_STARS)]
+        /// Maximum number of stars tracked if initializing a new master catalog
+        /// (`0` = uncapped SNR-thresholded extraction, default; pass `10000` to match legacy 10k shards)
+        #[arg(long, default_value_t = roman_star_analyzer::archive::UNCAPPED_MAX_STARS)]
         max_stars: usize,
 
         /// Photometry mode for initial analysis (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
@@ -787,6 +786,10 @@ enum Commands {
         /// Optional output JSON file for the detected moving-object tracks
         #[arg(long)]
         out_json: Option<PathBuf>,
+
+        /// Optional output MPC ADES PSV file (Roman observatory code 289) for tracks with >= 5 detections
+        #[arg(long)]
+        ades_out: Option<PathBuf>,
     },
 }
 
@@ -2631,6 +2634,7 @@ fn main() {
             min_speed_px_hr,
             max_speed_px_hr,
             out_json,
+            ades_out,
         } => {
             let sources: Vec<String> =
                 serde_json::from_slice(&std::fs::read(&sources_json).unwrap_or_else(|e| {
@@ -2660,6 +2664,15 @@ fn main() {
                     }
                 }
                 let _ = std::fs::write(&p, &json);
+            }
+            if let Some(ades_path) = ades_out {
+                if let Some(par) = ades_path.parent() {
+                    if !par.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                }
+                let psv = roman_star_analyzer::cutout::export_tracks_ades_psv(&report);
+                let _ = std::fs::write(&ades_path, psv);
             }
             println!("{json}");
         }

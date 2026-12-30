@@ -296,6 +296,8 @@ pub struct AsdfMetadata {
     pub conversion_megajanskys: Option<f64>,
     pub pixel_area_sr: Option<f64>,
     pub start_time: Option<String>,
+    pub mid_time: Option<String>,
+    pub end_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
     pub wcs: Option<AsdfWcs>,
@@ -315,16 +317,35 @@ pub struct AsdfScienceImage {
     pub conversion_megajanskys: Option<f64>,
     pub pixel_area_sr: Option<f64>,
     pub start_time: Option<String>,
+    pub mid_time: Option<String>,
+    pub end_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
     pub wcs: Option<AsdfWcs>,
     pub data: Vec<f32>,
+    /// Optional Roman L2 `dumo` plane (uniform-weight minus optimal-weight jump-corrected ramp,
+    /// scaled to `MJy/sr` when `is_level2`). Adding `data + dumo` recovers flux clipped by
+    /// jump detection on moving asteroids (Xu & Liu 2026, arXiv:2612.44369).
+    pub dumo: Option<Vec<f32>>,
     pub err: Option<Vec<f32>>,
     pub weight: Option<Vec<f32>>,
     pub dq: Option<Vec<u32>>,
 }
 
 impl AsdfScienceImage {
+    /// Returns uniform-weight (`data + dumo`) pixel flux when `dumo` is present, or `data` otherwise.
+    pub fn data_plus_dumo(&self) -> Vec<f32> {
+        match self.dumo {
+            Some(ref dumo) if dumo.len() == self.data.len() => self
+                .data
+                .iter()
+                .zip(dumo.iter())
+                .map(|(&d, &u)| if u.is_finite() { d + u } else { d })
+                .collect(),
+            _ => self.data.clone(),
+        }
+    }
+
     /// Returns the best available pixel solid angle in steradians:
     /// official `photometry.pixel_area` -> WCS Jacobian -> nominal 0.11"/px fallback.
     pub fn effective_pixel_area_sr(&self) -> f64 {
@@ -439,6 +460,8 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
         conversion_megajanskys: parsed.conversion_megajanskys,
         pixel_area_sr: parsed.pixel_area_sr,
         start_time: parsed.start_time,
+        mid_time: parsed.mid_time,
+        end_time: parsed.end_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
         wcs,
@@ -509,6 +532,15 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         None => None,
     };
 
+    let mut dumo = match parsed.arrays.iter().find(|a| {
+        a.name == "dumo"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    }) {
+        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
+        None => None,
+    };
+
     let dq = match parsed
         .arrays
         .iter()
@@ -535,6 +567,13 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
                         }
                     }
                 }
+                if let Some(ref mut d_plane) = dumo {
+                    for u in d_plane.iter_mut() {
+                        if u.is_finite() {
+                            *u *= c;
+                        }
+                    }
+                }
             }
         }
     }
@@ -557,10 +596,13 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         conversion_megajanskys: parsed.conversion_megajanskys,
         pixel_area_sr: parsed.pixel_area_sr,
         start_time: parsed.start_time,
+        mid_time: parsed.mid_time,
+        end_time: parsed.end_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
         wcs,
         data,
+        dumo,
         err,
         weight,
         dq,
@@ -925,6 +967,8 @@ struct ParsedYaml {
     conversion_megajanskys: Option<f64>,
     pixel_area_sr: Option<f64>,
     start_time: Option<String>,
+    mid_time: Option<String>,
+    end_time: Option<String>,
     ra_v1: Option<f64>,
     dec_v1: Option<f64>,
     wcs: Option<AsdfWcs>,
@@ -941,6 +985,10 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut pixel_area_sr = None;
     let mut start_time = None;
     let mut exposure_start_time = None;
+    let mut mid_time = None;
+    let mut exposure_mid_time = None;
+    let mut end_time = None;
+    let mut exposure_end_time = None;
     let mut ra_v1 = None;
     let mut dec_v1 = None;
     let mut wcs = None;
@@ -987,6 +1035,38 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                     exposure_start_time = Some(iso.to_string());
                 } else if start_time.is_none() {
                     start_time = Some(iso.to_string());
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("mid_time:") {
+            let val = rest.trim();
+            let iso = val
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches('\'')
+                .trim_matches('"');
+            if iso.contains('T') && iso.len() >= 19 {
+                if in_exposure_block.is_some() && exposure_mid_time.is_none() {
+                    exposure_mid_time = Some(iso.to_string());
+                } else if mid_time.is_none() {
+                    mid_time = Some(iso.to_string());
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("end_time:") {
+            let val = rest.trim();
+            let iso = val
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches('\'')
+                .trim_matches('"');
+            if iso.contains('T') && iso.len() >= 19 {
+                if in_exposure_block.is_some() && exposure_end_time.is_none() {
+                    exposure_end_time = Some(iso.to_string());
+                } else if end_time.is_none() {
+                    end_time = Some(iso.to_string());
                 }
             }
         }
@@ -1100,6 +1180,8 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         conversion_megajanskys,
         pixel_area_sr,
         start_time: exposure_start_time.or(start_time),
+        mid_time: exposure_mid_time.or(mid_time),
+        end_time: exposure_end_time.or(end_time),
         ra_v1,
         dec_v1,
         wcs,

@@ -4,7 +4,9 @@ use crate::archive::{
 };
 use crate::detect::{detect_stars_linear, LinearDetectConfig};
 use crate::io::asdf::{load_science_image, AsdfScienceImage};
-use crate::planet::{analyze_light_curve, fast_bls_screen, PlanetAnalysis};
+use crate::planet::{
+    analyze_light_curve, fast_bls_screen, fast_integrated_event_screen, PlanetAnalysis,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -530,21 +532,26 @@ pub fn ingest_l2_series(
     let _tmp_dir_guard = TempDirGuard(tmp_dir.clone());
 
     let t_start = Instant::now();
-    let profile = ExtractionProfile::default();
+    let profile = ExtractionProfile::for_max_stars(cfg.max_stars);
     let profile_digest = profile.digest();
 
     let (mut manifest, mut catalog) = if archive.has_manifest() {
         let m = archive.load_manifest()?;
-        if !m.profile_digest.is_empty() && m.profile_digest != profile_digest {
+        let actual_m_digest = m.extraction_profile.digest();
+        if !m.profile_digest.is_empty()
+            && (m.profile_digest != actual_m_digest || m.profile_digest != profile_digest)
+        {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Archive extraction profile mismatch (calibration/format version changed: existing={} [{}] vs current={} [{}]). Re-extract archive cleanly in v3 rather than mixing incompatible epochs.",
+                    "Archive extraction profile mismatch (existing={} [{} cap={}] vs requested={} [{} cap={}]). Match --max-stars to the archive or extract into a fresh directory.",
                     m.profile_digest,
                     m.extraction_profile.algorithm_version,
+                    m.extraction_profile.max_stars_cap,
                     profile_digest,
-                    profile.algorithm_version
+                    profile.algorithm_version,
+                    profile.max_stars_cap
                 ),
             ));
         }
@@ -737,7 +744,10 @@ pub fn ingest_l2_series(
 
         let want_stamps =
             cfg.store_stamps && (manifest.epochs.is_empty() || manifest.stamps_archived);
-        let extract_stamps_now = want_stamps || cfg.run_analysis;
+        // Never dump temporary 15x15 stamps for all 100k-250k stars during uncapped deep runs
+        // (avoids 70-160 GB temp disk blowup on 648+ epoch sequences).
+        let bulk_temp_stamps = cfg.run_analysis && catalog.len() <= 20_000;
+        let extract_stamps_now = want_stamps || bulk_temp_stamps;
         let ref_slice = ref_frame_cache
             .as_ref()
             .filter(|(_, _, _, _, rw, rh)| *rw == img.width && *rh == img.height)
@@ -1309,59 +1319,80 @@ pub fn reanalyze_archive(
 
     let mut epoch_metas: Vec<EpochMeta> = Vec::with_capacity(n_epochs);
     let mut zp_scales: Vec<f32> = Vec::with_capacity(n_epochs);
-    let mut flux_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut err_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut r15_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut r35_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut dx_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut dy_table: Vec<Vec<f32>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut clean_table: Vec<Vec<bool>> = vec![Vec::with_capacity(n_epochs); n_stars];
-    let mut ref_epoch_idx: Option<usize> = None;
+    let ref_epoch_idx: Option<usize> = accepted_entries
+        .iter()
+        .position(|ep| ep.obs_id == manifest.master_obs_id);
+    let master_idx = ref_epoch_idx.unwrap_or(0);
 
-    // Load all accepted epoch records once so we ALWAYS normalize zeropoints strictly between
-    // identical estimators (`master_recs[si].flux(ap) / recs[si].flux(ap)`), eliminating P0.1!
-    let mut loaded_epochs: Vec<Vec<RawStarEpoch>> = Vec::with_capacity(n_epochs);
-    for (ei, ep) in accepted_entries.iter().enumerate() {
-        if ep.obs_id == manifest.master_obs_id {
-            ref_epoch_idx = Some(ei);
+    // Memory-bounded streaming strategy:
+    // - Small shards (`n_stars * n_epochs <= 4_000_000`, e.g., 10k x 35 = 350k): keep epochs in RAM
+    //   for instant single-pass analysis (~100 MB peak).
+    // - Deep uncapped archives (`n_stars * n_epochs > 4_000_000`, e.g., 226k x 795): stream epoch
+    //   files in 4,096-star blocks so peak RAM stays under ~250 MB on 16 GiB laptops/Mac Minis!
+    let keep_all_epochs_in_ram = n_stars.saturating_mul(n_epochs) <= 4_000_000;
+    let mut loaded_epochs: Vec<Vec<RawStarEpoch>> = Vec::new();
+    let master_recs_owned: Vec<RawStarEpoch>;
+
+    if keep_all_epochs_in_ram {
+        loaded_epochs.reserve(n_epochs);
+        for ep in &accepted_entries {
+            let recs = archive.load_epoch_records(&ep.epoch_file)?;
+            if recs.len() != n_stars {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Epoch {} star count {} != catalog size {}",
+                        ep.obs_id,
+                        recs.len(),
+                        n_stars
+                    ),
+                ));
+            }
+            loaded_epochs.push(recs);
         }
-        let recs = archive.load_epoch_records(&ep.epoch_file)?;
-        if recs.len() != n_stars {
+        master_recs_owned = Vec::new();
+    } else {
+        master_recs_owned = archive.load_epoch_records(&accepted_entries[master_idx].epoch_file)?;
+        if master_recs_owned.len() != n_stars {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Epoch {} star count {} != catalog size {}",
-                    ep.obs_id,
-                    recs.len(),
+                    "Master epoch {} star count {} != catalog size {}",
+                    accepted_entries[master_idx].obs_id,
+                    master_recs_owned.len(),
                     n_stars
                 ),
             ));
         }
-        loaded_epochs.push(recs);
     }
-    let master_idx = ref_epoch_idx.unwrap_or(0);
-    let master_recs = &loaded_epochs[master_idx];
 
+    // Pass 1: Compute identical-estimator differential zeropoints & EpochMeta once per epoch.
     for (ei, ep) in accepted_entries.iter().enumerate() {
-        let recs = &loaded_epochs[ei];
         let zp = if ei == master_idx {
             1.0
+        } else if keep_all_epochs_in_ram {
+            compute_differential_zeropoint(
+                &catalog,
+                Some(&loaded_epochs[master_idx]),
+                &loaded_epochs[ei],
+                cfg.aperture,
+            )
         } else {
-            compute_differential_zeropoint(&catalog, Some(master_recs), recs, cfg.aperture)
+            let recs = archive.load_epoch_records(&ep.epoch_file)?;
+            if recs.len() != n_stars {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Epoch {} star count {} != catalog size {}",
+                        ep.obs_id,
+                        recs.len(),
+                        n_stars
+                    ),
+                ));
+            }
+            compute_differential_zeropoint(&catalog, Some(&master_recs_owned), &recs, cfg.aperture)
         };
         zp_scales.push(zp);
-
-        for (si, r) in recs.iter().enumerate() {
-            let f = r.flux(cfg.aperture) * zp;
-            let fe = r.flux_err(cfg.aperture) * zp;
-            flux_table[si].push(f);
-            err_table[si].push(fe);
-            r15_table[si].push(r.flux_r15 * zp);
-            r35_table[si].push(r.flux_r35 * zp);
-            dx_table[si].push(r.dx_px);
-            dy_table[si].push(r.dy_px);
-            clean_table[si].push(r.dq_clean(cfg.aperture));
-        }
 
         epoch_metas.push(EpochMeta {
             epoch_idx: ei,
@@ -1379,6 +1410,7 @@ pub fn reanalyze_archive(
             matched_align_stars: ep.matched_align_stars,
         });
     }
+    drop(master_recs_owned);
 
     let hours_vec: Vec<f64> = epoch_metas.iter().map(|e| e.hours_since_start).collect();
 
@@ -1392,6 +1424,7 @@ pub fn reanalyze_archive(
         max_spike_sig: f32,
         bls_screen_snr: f32,
         bls_screen_depth: f32,
+        bright_screen_snr: f32,
         med_f: f32,
         med_mag: f32,
         min_ep: usize,
@@ -1411,130 +1444,196 @@ pub fn reanalyze_archive(
     let mut epoch_clean_cnt = vec![0usize; n_epochs];
     let mut epoch_dip_cnt = vec![0usize; n_epochs];
 
-    for si in 0..n_stars {
-        let mut clean_fluxes: Vec<f32> = (0..n_epochs)
-            .filter(|&ei| {
-                clean_table[si][ei] && flux_table[si][ei].is_finite() && flux_table[si][ei] > 0.0
-            })
-            .map(|ei| flux_table[si][ei])
-            .collect();
-        if clean_fluxes.len() < (n_epochs * 3 / 4).max(2) {
-            continue;
+    // Pass 2: Block-streaming star scoring (4,096 stars per block keeps peak RAM tiny even at 226k x 795!).
+    const BLOCK_STARS: usize = 4_096;
+    let block_size = if keep_all_epochs_in_ram {
+        n_stars.max(1)
+    } else {
+        BLOCK_STARS
+    };
+    let mut blk_flux: Vec<Vec<f32>> = Vec::new();
+    let mut blk_err: Vec<Vec<f32>> = Vec::new();
+    let mut blk_clean: Vec<Vec<bool>> = Vec::new();
+
+    for block_start in (0..n_stars).step_by(block_size) {
+        let block_end = (block_start + block_size).min(n_stars);
+        let b_len = block_end - block_start;
+        blk_flux.clear();
+        blk_err.clear();
+        blk_clean.clear();
+        blk_flux.resize_with(b_len, || vec![0.0f32; n_epochs]);
+        blk_err.resize_with(b_len, || vec![0.0f32; n_epochs]);
+        blk_clean.resize_with(b_len, || vec![false; n_epochs]);
+
+        for (ei, ep) in accepted_entries.iter().enumerate() {
+            let zp = zp_scales[ei];
+            let recs_guard;
+            let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
+                &loaded_epochs[ei]
+            } else {
+                recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                &recs_guard
+            };
+            for (bi, r) in recs[block_start..block_end].iter().enumerate() {
+                blk_flux[bi][ei] = r.flux(cfg.aperture) * zp;
+                blk_err[bi][ei] = r.flux_err(cfg.aperture) * zp;
+                blk_clean[bi][ei] = r.dq_clean(cfg.aperture);
+            }
         }
-        clean_fluxes.sort_by(|a, b| a.total_cmp(b));
-        let med_f = clean_fluxes[clean_fluxes.len() / 2];
-        median_fluxes[si] = med_f;
-        let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
-        median_mags[si] = med_mag;
 
-        let rels: Vec<f64> = (0..n_epochs)
-            .filter(|&ei| {
-                clean_table[si][ei] && flux_table[si][ei].is_finite() && flux_table[si][ei] > 0.0
-            })
-            .map(|ei| (flux_table[si][ei] / med_f) as f64)
-            .collect();
-        let mean_r = rels.iter().sum::<f64>() / rels.len() as f64;
-        let var_r =
-            rels.iter().map(|r| (r - mean_r).powi(2)).sum::<f64>() / (rels.len() - 1).max(1) as f64;
-        all_rms_pct.push(var_r.sqrt() * 100.0);
-
-        let diff_sq = rels.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>()
-            / (rels.len() - 1).max(1) as f64;
-        let eta = if var_r > 1e-9 {
-            (diff_sq / var_r) as f32
-        } else {
-            2.0
-        };
-
-        let sys_err = med_f * cfg.sys_floor_frac;
-        let mut chi2 = 0.0f64;
-        let mut n_good = 0usize;
-        let mut max_dip_sig = 0.0f32;
-        let mut max_spike_sig = 0.0f32;
-        let mut min_f = f32::INFINITY;
-        let mut max_f = f32::NEG_INFINITY;
-        let mut min_ep = 0usize;
-        let mut max_ep = 0usize;
-
-        for ei in 0..n_epochs {
-            let f = flux_table[si][ei];
-            let fe = err_table[si][ei];
-            let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
-            rel_buf[ei] = if med_f > 0.0 { f / med_f } else { 1.0 };
-            err_buf[ei] = if med_f > 0.0 { sig / med_f } else { 0.02 };
-
-            if !clean_table[si][ei] || !f.is_finite() || f <= 0.0 {
+        for bi in 0..b_len {
+            let si = block_start + bi;
+            let mut clean_fluxes: Vec<f32> = (0..n_epochs)
+                .filter(|&ei| {
+                    blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                })
+                .map(|ei| blk_flux[bi][ei])
+                .collect();
+            if clean_fluxes.len() < (n_epochs * 3 / 4).max(2) {
                 continue;
             }
-            let dev = (f - med_f) / sig;
-            if catalog[si].ref_snr >= 25.0 {
-                epoch_clean_cnt[ei] += 1;
-                if dev <= -2.5 {
-                    epoch_dip_cnt[ei] += 1;
+            clean_fluxes.sort_by(|a, b| a.total_cmp(b));
+            let med_f = clean_fluxes[clean_fluxes.len() / 2];
+            median_fluxes[si] = med_f;
+            let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
+            median_mags[si] = med_mag;
+
+            let rels: Vec<f64> = (0..n_epochs)
+                .filter(|&ei| {
+                    blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                })
+                .map(|ei| (blk_flux[bi][ei] / med_f) as f64)
+                .collect();
+            let mean_r = rels.iter().sum::<f64>() / rels.len() as f64;
+            let var_r = rels.iter().map(|r| (r - mean_r).powi(2)).sum::<f64>()
+                / (rels.len() - 1).max(1) as f64;
+            all_rms_pct.push(var_r.sqrt() * 100.0);
+
+            let diff_sq = rels.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>()
+                / (rels.len() - 1).max(1) as f64;
+            let eta = if var_r > 1e-9 {
+                (diff_sq / var_r) as f32
+            } else {
+                2.0
+            };
+
+            let sys_err = med_f * cfg.sys_floor_frac;
+            let mut chi2 = 0.0f64;
+            let mut n_good = 0usize;
+            let mut max_dip_sig = 0.0f32;
+            let mut max_spike_sig = 0.0f32;
+            let mut min_f = f32::INFINITY;
+            let mut max_f = f32::NEG_INFINITY;
+            let mut min_ep = 0usize;
+            let mut max_ep = 0usize;
+
+            for ei in 0..n_epochs {
+                let f = blk_flux[bi][ei];
+                let fe = blk_err[bi][ei];
+                let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
+                rel_buf[ei] = if med_f > 0.0 { f / med_f } else { 1.0 };
+                err_buf[ei] = if med_f > 0.0 { sig / med_f } else { 0.02 };
+
+                if !blk_clean[bi][ei] || !f.is_finite() || f <= 0.0 {
+                    continue;
+                }
+                let dev = (f - med_f) / sig;
+                if catalog[si].ref_snr >= 25.0 {
+                    epoch_clean_cnt[ei] += 1;
+                    if dev <= -2.5 {
+                        epoch_dip_cnt[ei] += 1;
+                    }
+                }
+                chi2 += (dev as f64) * (dev as f64);
+                n_good += 1;
+                if -dev > max_dip_sig {
+                    max_dip_sig = -dev;
+                }
+                if dev > max_spike_sig {
+                    max_spike_sig = dev;
+                }
+                if f < min_f {
+                    min_f = f;
+                    min_ep = ei;
+                }
+                if f > max_f {
+                    max_f = f;
+                    max_ep = ei;
                 }
             }
-            chi2 += (dev as f64) * (dev as f64);
-            n_good += 1;
-            if -dev > max_dip_sig {
-                max_dip_sig = -dev;
+            if n_good < 2 || min_f <= 0.0 {
+                continue;
             }
-            if dev > max_spike_sig {
-                max_spike_sig = dev;
+            let chi2_red = (chi2 / (n_good - 1) as f64) as f32;
+            star_var_chi2[si] = chi2_red;
+            if chi2_red < 2.2 {
+                quiet_rms_pct.push(var_r.sqrt() * 100.0);
             }
-            if f < min_f {
-                min_f = f;
-                min_ep = ei;
-            }
-            if f > max_f {
-                max_f = f;
-                max_ep = ei;
-            }
-        }
-        if n_good < 2 || min_f <= 0.0 {
-            continue;
-        }
-        let chi2_red = (chi2 / (n_good - 1) as f64) as f32;
-        star_var_chi2[si] = chi2_red;
-        if chi2_red < 2.2 {
-            quiet_rms_pct.push(var_r.sqrt() * 100.0);
-        }
-        let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
+            let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
 
-        // Screen shallow periodic transits even when overall chi2_red is modest!
-        let mut bls_screen_snr = 0.0f32;
-        let mut bls_screen_depth = 0.0f32;
-        if catalog[si].ref_snr >= 25.0 && (max_dip_sig >= 2.5 || chi2_red >= 1.8) && n_good >= 6 {
-            if let Some((snr, depth)) =
-                fast_bls_screen(&hours_vec, &rel_buf, &err_buf, &clean_table[si])
-            {
-                bls_screen_snr = snr;
-                bls_screen_depth = depth;
-                if snr >= 6.0 && depth < 0.05 {
+            // Sign-symmetric O(m) integrated matched-filter screen across ALL eligible stars
+            // (ref_snr >= 10.0 so faint mag 21-23 red dwarfs & LMC microlensing hosts are included!):
+            // detects shallow coherent 0.3%-0.7% transits AND 1.5%-10% microlensing brightenings
+            // WITHOUT requiring any individual exposure to exceed 2.5σ or 3.5σ!
+            let mut bls_screen_snr = 0.0f32;
+            let mut bls_screen_depth = 0.0f32;
+            let mut bright_screen_snr = 0.0f32;
+            let mut bright_screen_amp = 0.0f32;
+            if catalog[si].ref_snr >= 10.0 && n_good >= 6 {
+                if let Some(ev) =
+                    fast_integrated_event_screen(&hours_vec, &rel_buf, &err_buf, &blk_clean[bi])
+                {
+                    bls_screen_snr = ev.dip_snr;
+                    bls_screen_depth = ev.dip_depth;
+                    bright_screen_snr = ev.bright_snr;
+                    bright_screen_amp = ev.bright_amp;
+                }
+                // Run periodic BLS fold screen for promising dip or moderate-variability stars
+                if (bls_screen_snr >= 4.0 || max_dip_sig >= 2.5 || chi2_red >= 1.8)
+                    && catalog[si].ref_snr >= 15.0
+                {
+                    if let Some((snr, depth)) =
+                        fast_bls_screen(&hours_vec, &rel_buf, &err_buf, &blk_clean[bi])
+                    {
+                        if snr > bls_screen_snr {
+                            bls_screen_snr = snr;
+                            bls_screen_depth = depth;
+                        }
+                    }
+                }
+                if bls_screen_snr >= 6.0 && bls_screen_depth < 0.05 {
                     transit_candidates_found += 1;
                 }
             }
-        }
 
-        let forced = cfg.force_include_star_id == Some(catalog[si].id);
-        let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
-        let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
-        if forced || ((passes_var || passes_bls) && catalog[si].ref_snr >= 25.0) {
-            star_scores.push(StarScore {
-                si,
-                chi2_red,
-                eta,
-                amp_mag,
-                max_dip_sig,
-                max_spike_sig,
-                bls_screen_snr,
-                bls_screen_depth,
-                med_f,
-                med_mag,
-                min_ep,
-                max_ep,
-            });
+            let forced = cfg.force_include_star_id == Some(catalog[si].id);
+            let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
+            let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
+            let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.015;
+            if forced
+                || ((passes_var || passes_bls || passes_bright) && catalog[si].ref_snr >= 10.0)
+            {
+                star_scores.push(StarScore {
+                    si,
+                    chi2_red,
+                    eta,
+                    amp_mag,
+                    max_dip_sig,
+                    max_spike_sig,
+                    bls_screen_snr,
+                    bls_screen_depth,
+                    bright_screen_snr,
+                    med_f,
+                    med_mag,
+                    min_ep,
+                    max_ep,
+                });
+            }
         }
     }
+    drop(blk_flux);
+    drop(blk_err);
+    drop(blk_clean);
 
     let rms_pool = if !quiet_rms_pct.is_empty() {
         &mut quiet_rms_pct
@@ -1561,12 +1660,14 @@ pub fn reanalyze_archive(
     star_scores.sort_by(|a, b| {
         let smooth_a = 1.0 / a.eta.clamp(0.15, 2.5);
         let smooth_b = 1.0 / b.eta.clamp(0.15, 2.5);
-        let sa =
-            (a.max_dip_sig.max(a.max_spike_sig) * 2.0 + a.bls_screen_snr * 1.5 + a.chi2_red.sqrt())
-                * smooth_a;
-        let sb =
-            (b.max_dip_sig.max(b.max_spike_sig) * 2.0 + b.bls_screen_snr * 1.5 + b.chi2_red.sqrt())
-                * smooth_b;
+        let sa = (a.max_dip_sig.max(a.max_spike_sig) * 2.0
+            + a.bls_screen_snr.max(a.bright_screen_snr) * 1.5
+            + a.chi2_red.sqrt())
+            * smooth_a;
+        let sb = (b.max_dip_sig.max(b.max_spike_sig) * 2.0
+            + b.bls_screen_snr.max(b.bright_screen_snr) * 1.5
+            + b.chi2_red.sqrt())
+            * smooth_b;
         sb.total_cmp(&sa).then(a.si.cmp(&b.si))
     });
     let variable_candidates_found = star_scores.len();
@@ -1594,7 +1695,7 @@ pub fn reanalyze_archive(
                 && s.bls_screen_depth > 0.0
                 && s.bls_screen_depth <= 0.042
                 && s.amp_mag <= 0.08
-                && s.max_dip_sig >= s.max_spike_sig * 0.75
+                && s.max_dip_sig >= s.max_spike_sig * 0.65
         })
         .collect();
     shallow_idx.sort_by(|&a, &b| {
@@ -1610,21 +1711,27 @@ pub fn reanalyze_archive(
         }
     }
 
-    let micro_quota = (cfg.top_candidates / 4)
+    let micro_quota = (cfg.top_candidates / 3)
         .max(2)
         .min(cfg.top_candidates.saturating_sub(top_scores.len()));
     let mut micro_idx: Vec<usize> = (0..star_scores.len())
         .filter(|&i| {
             let s = &star_scores[i];
             !picked.contains(&s.si)
-                && s.max_spike_sig >= 4.0
-                && s.max_spike_sig > s.max_dip_sig * 1.15
-                && s.eta < 1.35
+                && (s.bright_screen_snr >= 5.5
+                    || (s.max_spike_sig >= 4.0 && s.max_spike_sig > s.max_dip_sig * 1.15))
+                && s.eta < 1.55
         })
         .collect();
     micro_idx.sort_by(|&a, &b| {
-        let sa = star_scores[a].max_spike_sig / star_scores[a].eta.clamp(0.15, 2.5);
-        let sb = star_scores[b].max_spike_sig / star_scores[b].eta.clamp(0.15, 2.5);
+        let sa = star_scores[a]
+            .bright_screen_snr
+            .max(star_scores[a].max_spike_sig)
+            / star_scores[a].eta.clamp(0.15, 2.5);
+        let sb = star_scores[b]
+            .bright_screen_snr
+            .max(star_scores[b].max_spike_sig)
+            / star_scores[b].eta.clamp(0.15, 2.5);
         sb.total_cmp(&sa)
             .then(star_scores[a].si.cmp(&star_scores[b].si))
     });
@@ -1643,6 +1750,79 @@ pub fn reanalyze_archive(
         }
     }
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
+
+    // Pre-select the 4 nearest quiet comparison stars for each top candidate so Pass 3 streams
+    // full curves ONLY for the ~12-100 top candidates + their comparison stars (tiny RAM!).
+    let mut comp_lists: Vec<Vec<(usize, f64)>> = Vec::with_capacity(top_scores.len());
+    let mut needed_stars = BTreeSet::<usize>::new();
+    for sc in &top_scores {
+        needed_stars.insert(sc.si);
+        let ms = &catalog[sc.si];
+        let mut comp_cands: Vec<(usize, f64)> = catalog
+            .iter()
+            .enumerate()
+            .filter(|&(j, other)| {
+                j != sc.si
+                    && median_fluxes[j] > 0.0
+                    && star_var_chi2[j] > 0.0
+                    && star_var_chi2[j] < 2.2
+                    && (median_mags[j] - sc.med_mag).abs() <= 0.8
+                    && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) >= 20.0
+            })
+            .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
+            .collect();
+        comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        comp_cands.truncate(4);
+        for &(j, _) in &comp_cands {
+            needed_stars.insert(j);
+        }
+        comp_lists.push(comp_cands);
+    }
+
+    let needed_vec: Vec<usize> = needed_stars.into_iter().collect();
+    let needed_pos: HashMap<usize, usize> = needed_vec
+        .iter()
+        .enumerate()
+        .map(|(pos, &si)| (si, pos))
+        .collect();
+    let n_needed = needed_vec.len();
+    let mut flux_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut err_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut r15_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut r15_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
+    let mut r35_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut psf_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut psf_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
+    let mut dx_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut dy_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
+
+    if n_needed > 0 {
+        for (ei, ep) in accepted_entries.iter().enumerate() {
+            let zp = zp_scales[ei];
+            let recs_guard;
+            let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
+                &loaded_epochs[ei]
+            } else {
+                recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                &recs_guard
+            };
+            for (pos, &si) in needed_vec.iter().enumerate() {
+                let r = &recs[si];
+                flux_table[pos][ei] = r.flux(cfg.aperture) * zp;
+                err_table[pos][ei] = r.flux_err(cfg.aperture) * zp;
+                r15_table[pos][ei] = r.flux_r15 * zp;
+                r15_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R15);
+                r35_table[pos][ei] = r.flux_r35 * zp;
+                psf_table[pos][ei] = r.flux_psf * zp;
+                psf_clean_table[pos][ei] = r.dq_clean(ApertureChoice::Psf);
+                dx_table[pos][ei] = r.dx_px;
+                dy_table[pos][ei] = r.dy_px;
+                clean_table[pos][ei] = r.dq_clean(cfg.aperture);
+            }
+        }
+    }
+    drop(loaded_epochs);
 
     // Load 15x15 cutouts ONLY for the selected top candidates from full RCS1 stamp cubes
     // (if archived) OR from compact isolated `analysis/candidate_stamps.json`!
@@ -1686,6 +1866,7 @@ pub fn reanalyze_archive(
     let mut packets: Vec<ProofPacket> = Vec::with_capacity(top_scores.len());
     for (ci, sc) in top_scores.into_iter().enumerate() {
         let si = sc.si;
+        let pos = needed_pos[&si];
         let ms = &catalog[si];
 
         let mut lc_points = Vec::with_capacity(n_epochs);
@@ -1696,8 +1877,8 @@ pub fn reanalyze_archive(
 
         let sys_err = sc.med_f * cfg.sys_floor_frac;
         for (ei, em) in epoch_metas.iter().enumerate() {
-            let f = flux_table[si][ei];
-            let fe = err_table[si][ei];
+            let f = flux_table[pos][ei];
+            let fe = err_table[pos][ei];
             let tot_err = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
             let rel_f = if sc.med_f > 0.0 { f / sc.med_f } else { 1.0 };
             let rel_e = if sc.med_f > 0.0 {
@@ -1705,7 +1886,7 @@ pub fn reanalyze_archive(
             } else {
                 0.02
             };
-            let ok = clean_table[si][ei] && f.is_finite() && f > 0.0;
+            let ok = clean_table[pos][ei] && f.is_finite() && f > 0.0;
             hrs.push(em.hours_since_start);
             rfl.push(rel_f);
             rer.push(rel_e);
@@ -1718,8 +1899,8 @@ pub fn reanalyze_archive(
                 rel_flux: (rel_f * 10000.0).round() / 10000.0,
                 ab_mag: (flux_to_ab_mag(f.max(1e-3), manifest.pixel_area_sr) * 1000.0).round()
                     / 1000.0,
-                dx_px: (dx_table[si][ei] * 1000.0).round() / 1000.0,
-                dy_px: (dy_table[si][ei] * 1000.0).round() / 1000.0,
+                dx_px: (dx_table[pos][ei] * 1000.0).round() / 1000.0,
+                dy_px: (dy_table[pos][ei] * 1000.0).round() / 1000.0,
                 dq_clean: ok,
             });
         }
@@ -1737,8 +1918,8 @@ pub fn reanalyze_archive(
         .to_string();
 
         let mut ratios_blend: Vec<f32> = (0..n_epochs)
-            .filter(|&ei| val_mask[ei] && r15_table[si][ei] > 1e-3 && r35_table[si][ei] > 1e-3)
-            .map(|ei| r35_table[si][ei] / r15_table[si][ei])
+            .filter(|&ei| val_mask[ei] && r15_table[pos][ei] > 1e-3 && r35_table[pos][ei] > 1e-3)
+            .map(|ei| r35_table[pos][ei] / r15_table[pos][ei])
             .collect();
         ratios_blend.sort_by(|a, b| a.total_cmp(b));
         let aperture_blend_ratio = ratios_blend
@@ -1755,8 +1936,8 @@ pub fn reanalyze_archive(
         let mut cent_n = 0usize;
         for ei in 0..n_epochs {
             if val_mask[ei] {
-                let dx = dx_table[si][ei];
-                let dy = dy_table[si][ei];
+                let dx = dx_table[pos][ei];
+                let dy = dy_table[pos][ei];
                 cent_sq += (dx * dx + dy * dy) as f64;
                 cent_n += 1;
             }
@@ -1766,7 +1947,7 @@ pub fn reanalyze_archive(
         } else {
             0.0
         };
-        let event_shift = dx_table[si][extreme_ep].hypot(dy_table[si][extreme_ep]);
+        let event_shift = dx_table[pos][extreme_ep].hypot(dy_table[pos][extreme_ep]);
         let vetting_status = if event_shift <= 0.25 && centroid_rms <= 0.25 {
             "PASS"
         } else if event_shift <= 0.50 {
@@ -1776,27 +1957,12 @@ pub fn reanalyze_archive(
         }
         .to_string();
 
-        let mut comp_cands: Vec<(usize, f64)> = catalog
+        let comparison_stars: Vec<ComparisonStarCurve> = comp_lists[ci]
             .iter()
-            .enumerate()
-            .filter(|&(j, other)| {
-                j != si
-                    && median_fluxes[j] > 0.0
-                    && star_var_chi2[j] > 0.0
-                    && star_var_chi2[j] < 2.2
-                    && (median_mags[j] - sc.med_mag).abs() <= 0.8
-                    && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) >= 20.0
-            })
-            .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
-            .collect();
-        comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-
-        let comparison_stars: Vec<ComparisonStarCurve> = comp_cands
-            .into_iter()
-            .take(4)
-            .map(|(j, dist)| {
+            .map(|&(j, dist)| {
+                let cpos = needed_pos[&j];
                 let mf = median_fluxes[j];
-                let rels: Vec<f32> = flux_table[j]
+                let rels: Vec<f32> = flux_table[cpos]
                     .iter()
                     .map(|&f| ((f / mf) * 10000.0).round() / 10000.0)
                     .collect();
@@ -2021,24 +2187,27 @@ pub fn reanalyze_archive(
         if in_eps.len() < 2 {
             continue;
         }
-        let si = pkt.star_id;
-        if si >= n_stars {
+        let Some(&si) = top_indices.get(pi) else {
             continue;
-        }
+        };
+        let Some(&pos) = needed_pos.get(&si) else {
+            continue;
+        };
         let core_depth = |use_psf: bool| -> Option<f64> {
             let mut in_vals = Vec::new();
             let mut out_vals = Vec::new();
             for ei in 0..n_epochs {
-                let r = &loaded_epochs[ei][si];
-                let ok = if use_psf {
-                    r.dq_clean(ApertureChoice::Psf) && r.flux_psf.is_finite() && r.flux_psf > 0.0
+                let (ok, f_val) = if use_psf {
+                    let f = psf_table[pos][ei];
+                    (psf_clean_table[pos][ei] && f.is_finite() && f > 0.0, f)
                 } else {
-                    r.dq_clean(ApertureChoice::R15) && r.flux_r15.is_finite() && r.flux_r15 > 0.0
+                    let f = r15_table[pos][ei];
+                    (r15_clean_table[pos][ei] && f.is_finite() && f > 0.0, f)
                 };
                 if !ok {
                     continue;
                 }
-                let f = (if use_psf { r.flux_psf } else { r.flux_r15 } * zp_scales[ei]) as f64;
+                let f = f_val as f64;
                 if in_eps.contains(&ei) {
                     in_vals.push(f);
                 } else {
@@ -2065,9 +2234,9 @@ pub fn reanalyze_archive(
         // a ~3.5% r25 dip are automatically caught as `BLENDED_BINARY`!
         let mut psf_vals: Vec<f64> = (0..n_epochs)
             .filter_map(|ei| {
-                let r = &loaded_epochs[ei][si];
-                if r.dq_clean(ApertureChoice::Psf) && r.flux_psf.is_finite() && r.flux_psf > 0.0 {
-                    Some((r.flux_psf * zp_scales[ei]) as f64)
+                let f = psf_table[pos][ei];
+                if psf_clean_table[pos][ei] && f.is_finite() && f > 0.0 {
+                    Some(f as f64)
                 } else {
                     None
                 }
@@ -2223,8 +2392,9 @@ fn detect_master_catalog(
             .then(a.y.total_cmp(&b.y))
             .then(a.x.total_cmp(&b.x))
     });
-    let cap = if uncapped { 350_000 } else { max_stars.max(10) };
-    selected.truncate(cap);
+    if !uncapped {
+        selected.truncate(max_stars.max(10));
+    }
 
     let catalog = selected
         .into_iter()
@@ -2434,7 +2604,7 @@ pub fn classify_proof_signal(
     let clean_micro = planet_analysis
         .microlensing
         .as_ref()
-        .filter(|ml| ml.a_max >= 1.05 && ml.delta_chi2 >= 25.0 && ml.outside_chi2_red <= 3.0);
+        .filter(|ml| ml.a_max >= 1.015 && ml.delta_chi2 >= 20.0 && ml.outside_chi2_red <= 3.0);
 
     // Model competition: if the light curve is clearly brightening-dominated (+spike > 1.25x -dip)
     // and cleanly explained by a resolved Paczyński microlensing curve, microlensing wins!
@@ -2449,16 +2619,19 @@ pub fn classify_proof_signal(
     }
 
     // Transit / eclipsing-binary classification:
-    // - Single-event dips (`period_hr.is_none()`) strictly require a genuine single-point
-    //   downward excursion (`max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75`)
-    //   so bright flares or smooth brightenings never trigger fake transits.
-    // - Periodic phase-folded transits (`period_hr.is_some()`) stack multiple shallow transits
-    //   (e.g., 400-1200 ppm Super-Earths in 1,000 ppm per-point noise where no single epoch
-    //   reaches 3.5σ). Allow them when >= 4 valid in-transit epochs fold coherently to
-    //   `bls_snr >= 6.5` AND there is no clean microlensing fit and no strong brightening
-    //   excursion (`max_spike_sig < 4.5 && max_dip_sig >= 1.5 && max_spike_sig <= max_dip_sig * 1.5`).
+    // - Strong single-event dips (`max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75`), OR
+    // - Coherent shallow multi-exposure single transits (`valid_in_transit >= 3 && bls_snr >= 6.0`
+    //   when no clean microlensing fit or bright flare is present, e.g., 0.3%-0.7% dips across
+    //   dozens of 2-minute LMC exposures where no individual exposure exceeds 3.5σ!), OR
+    // - Periodic phase-folded transits (`period_hr.is_some() && valid_in_transit >= 4 && bls_snr >= 6.5`).
     let genuine_single_dip = max_dip_sig >= 3.5 && max_dip_sig >= max_spike_sig * 0.75;
     if let Some(ref tr) = planet_analysis.transit {
+        let coherent_shallow_transit = tr.valid_in_transit >= 3
+            && tr.bls_snr >= 6.0
+            && clean_micro.is_none()
+            && max_spike_sig < 4.5
+            && max_dip_sig >= 0.8
+            && max_spike_sig <= max_dip_sig * 1.6;
         let periodic_folded_transit = tr.period_hr.is_some()
             && tr.valid_in_transit >= 4
             && tr.bls_snr >= 6.5
@@ -2466,7 +2639,7 @@ pub fn classify_proof_signal(
             && max_spike_sig < 4.5
             && max_dip_sig >= 1.5
             && max_spike_sig <= max_dip_sig * 1.5;
-        if genuine_single_dip || periodic_folded_transit {
+        if genuine_single_dip || coherent_shallow_transit || periodic_folded_transit {
             if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
                 return "transit_candidate";
             }
@@ -2765,7 +2938,19 @@ fn align_epoch_affine(
     });
     bright_k.truncate(600);
 
-    let bright_0: Vec<&ArchiveStar> = catalog.iter().take(600).collect();
+    // Explicitly select the 600 highest-SNR compact reference stars rather than assuming
+    // the catalog is pre-sorted (critical when using external STScI L4 catalogs!).
+    let mut bright_0: Vec<&ArchiveStar> = catalog.iter().filter(|s| !s.is_extended).collect();
+    if bright_0.len() < 100 {
+        bright_0 = catalog.iter().collect();
+    }
+    bright_0.sort_by(|a, b| {
+        b.ref_snr
+            .total_cmp(&a.ref_snr)
+            .then(a.y_ref.total_cmp(&b.y_ref))
+            .then(a.x_ref.total_cmp(&b.x_ref))
+    });
+    bright_0.truncate(600);
 
     const MAX_SHIFT: isize = 64;
     const SPAN: usize = (MAX_SHIFT * 2 + 1) as usize;

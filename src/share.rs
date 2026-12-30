@@ -665,14 +665,20 @@ pub fn export_contribution_shard_with_options(
         ));
     }
     let manifest = src.load_manifest()?;
-    let expected_profile = ExtractionProfile::default();
+    let expected_profile =
+        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap);
     let expected_digest = expected_profile.digest();
-    if manifest.profile_digest != expected_digest {
+    if manifest.profile_digest != expected_digest
+        || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Archive profile_digest {} does not match current canonical profile {} ({})",
-                manifest.profile_digest, expected_digest, expected_profile.algorithm_version
+                "Archive profile_digest {} does not match an accepted canonical profile (expected {} for cap={} or uncapped {})",
+                manifest.profile_digest,
+                expected_digest,
+                expected_profile.max_stars_cap,
+                ExtractionProfile::for_max_stars(crate::archive::UNCAPPED_MAX_STARS).digest()
             ),
         ));
     }
@@ -1006,16 +1012,17 @@ fn verify_contribution_shard_inner(
     }
 
     let manifest = archive.load_manifest()?;
-    let canonical_profile = ExtractionProfile::default();
-    let canonical_digest = canonical_profile.digest();
-    let profile_match_ok = manifest.profile_digest == canonical_digest
-        && meta.profile_digest == canonical_digest
+    let expected_manifest_digest =
+        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    let profile_match_ok = manifest.profile_digest == expected_manifest_digest
+        && ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+        && meta.profile_digest == manifest.profile_digest
         && meta.catalog_digest == manifest.catalog_digest
         && meta.snapshot_digest == manifest.snapshot_digest;
     if !profile_match_ok {
         errors.push(format!(
             "Digest/profile mismatch: manifest={} meta={} expected={}",
-            manifest.profile_digest, meta.profile_digest, canonical_digest
+            manifest.profile_digest, meta.profile_digest, expected_manifest_digest
         ));
     }
 
@@ -1312,11 +1319,14 @@ pub fn write_verification_receipt(
         ));
     }
     let manifest = archive.load_manifest()?;
-    let canonical_digest = ExtractionProfile::default().digest();
-    if manifest.profile_digest != canonical_digest {
+    let expected_digest =
+        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    if manifest.profile_digest != expected_digest
+        || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Archive profile_digest does not match current canonical profile",
+            "Archive profile_digest does not match an accepted canonical profile",
         ));
     }
     let rep = verify_archive_with_replay(&archive, replay_count.max(1))?;
@@ -1367,11 +1377,14 @@ pub fn write_verification_receipt_from_report(
     }
     let archive = RomanArchive::open_existing(shard_dir)?;
     let manifest = archive.load_manifest()?;
-    let canonical_digest = ExtractionProfile::default().digest();
-    if manifest.profile_digest != canonical_digest {
+    let expected_digest =
+        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    if manifest.profile_digest != expected_digest
+        || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Archive profile_digest does not match current canonical profile",
+            "Archive profile_digest does not match an accepted canonical profile",
         ));
     }
     let receipt = VerificationReceipt {
@@ -1774,12 +1787,16 @@ fn build_community_inventory_inner(
                 continue;
             }
         };
-        if manifest.profile_digest != canonical_digest {
+        let expected_shard_digest =
+            ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+        if manifest.profile_digest != expected_shard_digest
+            || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+        {
             skipped_shards.push(SkippedShard {
                 path: rel_display,
                 reason: format!(
                     "Non-canonical profile_digest {} (expected {})",
-                    manifest.profile_digest, canonical_digest
+                    manifest.profile_digest, expected_shard_digest
                 ),
             });
             continue;
@@ -1793,7 +1810,7 @@ fn build_community_inventory_inner(
             .filter(|r| {
                 r.replay_passed
                     && r.epochs_replayed > 0
-                    && r.profile_digest == canonical_digest
+                    && r.profile_digest == manifest.profile_digest
                     && !r.catalog_digest.is_empty()
                     && r.catalog_digest == manifest.catalog_digest
                     && !r.snapshot_digest.is_empty()

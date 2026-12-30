@@ -259,8 +259,11 @@ pub fn evaluate_submission_guardrails(
     let archive = RomanArchive::open_existing(archive_dir)?;
     let val = archive.validate()?;
     let manifest = archive.load_manifest()?;
-    let canonical_profile = ExtractionProfile::default();
-    let canonical_digest = canonical_profile.digest();
+    let expected_profile =
+        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap);
+    let canonical_digest = expected_profile.digest();
+    let archive_profile_ok = manifest.profile_digest == canonical_digest
+        && ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest);
 
     // Run read-only archive-wide reanalysis in memory with `force_include_star_id` so
     // `BLENDED_BINARY` and `EPOCH_SYSTEMATIC` vetoes can NEVER be bypassed in crowded fields
@@ -289,7 +292,7 @@ pub fn evaluate_submission_guardrails(
     }
 
     // 1. Archive cryptographic integrity & canonical profile
-    let archive_ok = val.valid && manifest.profile_digest == canonical_digest;
+    let archive_ok = val.valid && archive_profile_ok;
     checks.push(GuardrailCheck {
         name: "archive_integrity_and_profile".into(),
         passed: archive_ok,

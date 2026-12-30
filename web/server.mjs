@@ -99,7 +99,7 @@ function listStsciS3Keys(prefix, maxPages = 3) {
   });
 }
 
-function matchesPointingFilter(prefix, s3Key, det, filt) {
+function matchesPointingFilter(prefix, s3Key, det, filt, refObsId = '') {
   const low = s3Key.toLowerCase();
   if (!low.endsWith(`_${det}_${filt}_cal.asdf`)) return false;
   if (prefix.includes('/1054/L2/r0105402002001')) {
@@ -107,8 +107,21 @@ function matchesPointingFilter(prefix, s3Key, det, filt) {
     const stem = fname.split('_')[0] || '';
     if (stem.length !== 20 || !stem.startsWith('r0105402002001')) return false;
     const pass = stem.slice(14, 17);
-    const visit = stem.slice(17, 20);
-    return (pass === '002' || pass === '003') && ['001', '007', '013', '019', '025'].includes(visit);
+    const visitNum = Number.parseInt(stem.slice(17, 20), 10);
+    if ((pass !== '002' && pass !== '003') || !Number.isFinite(visitNum) || visitNum < 1 || visitNum > 30) {
+      return false;
+    }
+    // Derive exact Bulge Field (1..6) from the archive's own reference exposure instead of hardcoding Field 1!
+    let targetField = 1;
+    const refStem = String(refObsId || '').split('_')[0] || '';
+    if (refStem.length === 20 && refStem.startsWith('r0105402002001')) {
+      const refVisit = Number.parseInt(refStem.slice(17, 20), 10);
+      if (Number.isFinite(refVisit) && refVisit >= 1 && refVisit <= 30) {
+        targetField = ((refVisit - 1) % 6) + 1;
+      }
+    }
+    const keyField = ((visitNum - 1) % 6) + 1;
+    return keyField === targetField;
   }
   return true;
 }
@@ -148,7 +161,7 @@ async function checkNewStsciExposures(region, { onlyWritable = false } = {}) {
       s3PrefixCache.set(prefix, keys);
     }
 
-    const matching = keys.filter((k) => matchesPointingFilter(prefix, k, det, filt));
+    const matching = keys.filter((k) => matchesPointingFilter(prefix, k, det, filt, firstObs));
     const unseen = matching.filter((k) => {
       const fname = k.split('/').pop() || '';
       const obsId = fname.replace(/\.asdf$/i, '');
@@ -665,15 +678,19 @@ function safeReadJson(filePath) {
   }
 }
 
-const REGION_AVAILABLE_EPOCHS = {
-  'milky-way-heart': 6 * 18 * 35, // 6 Bulge fields × 18 detectors × 35 Group-02 exposures = 3,780
-  'lmc': 18 * 35,                 // 18 detectors × 35 evenly-spaced Group-02 exposures (21.2h) = 630
+const REGION_SURVEY_MANIFEST = {
+  'milky-way-heart': { sectors: 6 * 18, targetEpochsPerSector: 35 }, // Program 1054: 6 Bulge fields × 18 detectors × 35 Group-02 exposures
+  'lmc': { sectors: 18, targetEpochsPerSector: 35 },                 // Program 1018: 18 detectors × 35 community target (up to 579/648 research depth)
 };
-const CANONICAL_SURVEY_SECTORS = 126; // 108 Bulge (Fields 1–6) + 18 LMC
-const CANONICAL_TARGET_EPOCHS_PER_SECTOR = 35;
-const CANONICAL_AVAILABLE_EPOCHS_TOTAL = CANONICAL_SURVEY_SECTORS * CANONICAL_TARGET_EPOCHS_PER_SECTOR; // 4,410
+const CANONICAL_SURVEY_SECTORS = Object.values(REGION_SURVEY_MANIFEST).reduce((a, r) => a + r.sectors, 0);
+const CANONICAL_AVAILABLE_EPOCHS_TOTAL = Object.values(REGION_SURVEY_MANIFEST).reduce(
+  (a, r) => a + r.sectors * r.targetEpochsPerSector,
+  0
+);
 
 function getRegionInfo(region) {
+  const regSpec = REGION_SURVEY_MANIFEST[region.id] || { sectors: region.archives.length, targetEpochsPerSector: 35 };
+  const targetPerSector = regSpec.targetEpochsPerSector;
   const availableArchives = region.archives.filter((dir) =>
     fs.existsSync(path.join(dir, 'manifest.json'))
   );
@@ -689,19 +706,19 @@ function getRegionInfo(region) {
         ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length
         : Number(manifest.epochCount || 0);
       totalEpochs += ep;
-      startedRemainingPasses += Math.ceil(Math.max(0, CANONICAL_TARGET_EPOCHS_PER_SECTOR - ep) / 7);
+      startedRemainingPasses += Math.ceil(Math.max(0, targetPerSector - ep) / 7);
     }
     const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
     if (Array.isArray(packets)) {
       existingSignals += packets.filter((p) => !p.vettingStatus || p.vettingStatus === 'PASS').length;
     }
   }
-  const regionTotalSectors = region.id === 'lmc' ? 18 : 6 * 18;
+  const regionTotalSectors = regSpec.sectors;
   const openRegionSectors = Math.max(0, regionTotalSectors - availableArchives.length);
-  const availableEpochs = REGION_AVAILABLE_EPOCHS[region.id] || totalEpochs;
+  const availableEpochs = Math.max(totalEpochs, regionTotalSectors * targetPerSector);
   const remainingEpochs = Math.max(0, availableEpochs - totalEpochs);
   const remainingPasses7ep =
-    startedRemainingPasses + openRegionSectors * Math.ceil(CANONICAL_TARGET_EPOCHS_PER_SECTOR / 7);
+    startedRemainingPasses + openRegionSectors * Math.ceil(targetPerSector / 7);
   return {
     id: region.id,
     name: region.name,
@@ -1425,7 +1442,8 @@ const server = http.createServer((req, res) => {
       }
     }
     const planetSurveyedTiles = [...tileMap.values()].map((t) => {
-      const avail = REGION_AVAILABLE_EPOCHS[t.regionId] || t.epochsCount;
+      const regSpec = REGION_SURVEY_MANIFEST[t.regionId];
+      const avail = regSpec ? regSpec.sectors * regSpec.targetEpochsPerSector : t.epochsCount;
       const rem = Math.max(0, avail - t.epochsCount);
       return {
         ...t,
@@ -2418,7 +2436,8 @@ function getCommunityInventoryStatus() {
   for (const s of sectors) {
     const ep = Number(s.epochsCount || 0);
     totalEpochs += ep;
-    const targetEp = CANONICAL_TARGET_EPOCHS_PER_SECTOR;
+    const regId = s.regionId || (String(s.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
+    const targetEp = Number(s.availableEpochs || REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35);
     if (ep >= targetEp) completeSectors += 1;
     else if (ep > 0) partialSectors += 1;
     const rem = Math.max(0, targetEp - ep);
@@ -2459,8 +2478,9 @@ function getCommunityInventoryStatus() {
   const startedSectors = sectors.length;
   const openSectors = Math.max(0, CANONICAL_SURVEY_SECTORS - startedSectors);
   const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - totalEpochs);
+  const defaultOpenPasses = Math.ceil((REGION_SURVEY_MANIFEST['milky-way-heart']?.targetEpochsPerSector || 35) / 7);
   const remainingPasses7ep =
-    startedRemainingPasses + openSectors * Math.ceil(CANONICAL_TARGET_EPOCHS_PER_SECTOR / 7);
+    startedRemainingPasses + openSectors * defaultOpenPasses;
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,

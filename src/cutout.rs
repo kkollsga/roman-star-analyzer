@@ -1574,10 +1574,79 @@ pub struct MovingObjectSearchReport {
     pub tracks: Vec<MovingObjectTrack>,
 }
 
+/// Builds time-distributed seed frame pairs across the full observation window so constant-velocity
+/// linear track linking works cleanly at BOTH Bulge cadence (21–47 min) AND LMC cadence (2 min),
+/// and recovers objects entering mid-sequence!
+pub fn build_moving_seed_pairs(hrs: &[f64]) -> Vec<(usize, usize)> {
+    let n = hrs.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let span = (hrs[n - 1] - hrs[0]).max(0.0);
+    if span <= 1e-6 {
+        return Vec::new();
+    }
+    let target_dt = (span * 0.15).clamp(0.15, 0.75);
+    let max_seeds = 16usize;
+    let step = (n / max_seeds).max(1);
+    let mut pairs = Vec::new();
+    let mut fa = 0usize;
+    while fa + 1 < n && pairs.len() < max_seeds {
+        // Find first frame fb with elapsed separation >= target_dt (fallback to at least 2 frames ahead)
+        let mut fb = (fa + 2).min(n - 1);
+        for cand in (fa + 1)..n {
+            if hrs[cand] - hrs[fa] >= target_dt {
+                fb = cand;
+                break;
+            }
+        }
+        if fb > fa && hrs[fb] - hrs[fa] >= 0.05 {
+            pairs.push((fa, fb));
+        }
+        fa += step;
+    }
+    pairs
+}
+
+/// Formats validated moving-object tracks (`matched_frames >= 5`) in Minor Planet Center
+/// ADES PSV format using Roman's official MPC observatory code `289` (Horizons `-211`).
+///
+/// NOTE: Per MPC's Dec 11, 2026 archival submission policy, real archival submissions require
+/// verified submitter status and exact L2 spacecraft `pos1/pos2/pos3` offsets from JPL Horizons `-211`.
+pub fn export_tracks_ades_psv(report: &MovingObjectSearchReport) -> String {
+    let mut out = String::new();
+    out.push_str("# version=2022\n");
+    out.push_str("# observatory\n");
+    out.push_str("! mpcCode 289\n");
+    out.push_str("! name Nancy Grace Roman Space Telescope\n");
+    out.push_str("# submitter\n");
+    out.push_str("! name roman-star-analyzer (DRAFT - verify archival submitter & L2 pos1/pos2/pos3 before MPC submission)\n");
+    out.push_str("trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|astCat|band|notes\n");
+    for tr in &report.tracks {
+        if tr.matched_frames < 5 {
+            continue;
+        }
+        let trk_sub = format!("RSA{:04}", tr.track_id);
+        let rms_arcsec = (tr.linear_rms_px * ROMAN_NATIVE_PIXSCALE_ARCSEC).max(0.01);
+        for pt in &tr.points {
+            let obs_time = if pt.start_time.ends_with('Z') {
+                pt.start_time.clone()
+            } else {
+                format!("{}Z", pt.start_time)
+            };
+            out.push_str(&format!(
+                "{}|CCD|289|{}|{:.6}|{:.6}|{:.3}|{:.3}|Gaia3|{}|MIDPOINT_UTC_CHECK_L2_EPHEM\n",
+                trk_sub, obs_time, pt.ra_deg, pt.dec_deg, rms_arcsec, rms_arcsec, report.filter
+            ));
+        }
+    }
+    out
+}
+
 /// Scans a chronological stack of full `4088x4088` Roman L2 `.asdf` exposures for real moving
 /// Solar System objects (Main-Belt Asteroids, Trojans, KBOs) via full-chip GWCS registration,
-/// robust pixel-wise median+MAD subtraction, PSF-shape cosmic-ray rejection, and constant-velocity
-/// linear track linking across visits.
+/// bounded-RAM pixel-wise median+MAD subtraction, `DATA + DUMO` jump recovery (Xu & Liu 2026),
+/// PSF-shape cosmic-ray rejection, and time-distributed constant-velocity linear track linking.
 pub fn find_moving_objects(
     sources: &[String],
     cache_dir: &Path,
@@ -1592,27 +1661,75 @@ pub fn find_moving_objects(
         ));
     }
 
-    struct ChipFrame {
+    struct FrameMeta {
         obs_id: String,
-        start_time: String,
+        local_path: PathBuf,
+        mid_time_iso: String,
         time_sec: f64,
-        aligned: Vec<f32>,
-        sky_sigma: f32,
     }
 
-    // Load Frame 0 first to establish the canonical detector coordinate grid + WCS
-    let mut loaded_meta = Vec::with_capacity(sources.len());
-    for (i, src) in sources.iter().enumerate() {
+    // Load exposure metadata and strictly compute midpoint UTC (fixes ~0.4" start-time astrometric bias
+    // and rejects missing timestamps instead of fabricating 30-minute spacing!).
+    let mut loaded_meta: Vec<FrameMeta> = Vec::with_capacity(sources.len());
+    for src in sources {
         let local = materialize_asdf_cached_with_policy(src, cache_dir, true)?;
         let meta = crate::io::asdf::inspect_asdf(&local)?;
-        let st = meta.start_time.clone().unwrap_or_default();
-        let ts = parse_iso_seconds(&st).unwrap_or(i as f64 * 1800.0);
-        loaded_meta.push((ts, local, st));
+        let (mid_iso, ts) = if let Some(ref mt) = meta.mid_time {
+            let t = parse_iso_seconds(mt).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unparseable mid_time '{mt}' in {}", local.display()),
+                )
+            })?;
+            (mt.clone(), t)
+        } else if let (Some(ref st), Some(ref et)) = (&meta.start_time, &meta.end_time) {
+            let t_s = parse_iso_seconds(st).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unparseable start_time '{st}' in {}", local.display()),
+                )
+            })?;
+            let t_e = parse_iso_seconds(et).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unparseable end_time '{et}' in {}", local.display()),
+                )
+            })?;
+            (st.clone(), 0.5 * (t_s + t_e))
+        } else if let Some(ref st) = meta.start_time {
+            let t = parse_iso_seconds(st).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unparseable start_time '{st}' in {}", local.display()),
+                )
+            })?;
+            (st.clone(), t)
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Exposure {} is missing valid UTC start_time/mid_time metadata",
+                    local.display()
+                ),
+            ));
+        };
+        let obs_id = local
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("exp")
+            .to_string();
+        loaded_meta.push(FrameMeta {
+            obs_id,
+            local_path: local,
+            mid_time_iso: mid_iso,
+            time_sec: ts,
+        });
     }
-    loaded_meta.sort_by(|a, b| a.0.total_cmp(&b.0));
+    loaded_meta.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
 
-    let t0 = loaded_meta[0].0;
-    let first_img = load_science_image(&loaded_meta[0].1)?;
+    let t0 = loaded_meta[0].time_sec;
+    let n_fr = loaded_meta.len();
+    let first_img = load_science_image(&loaded_meta[0].local_path)?;
     let w = first_img.width;
     let h = first_img.height;
     let ref_wcs = first_img
@@ -1628,7 +1745,7 @@ pub fn find_moving_objects(
         .clone()
         .unwrap_or_else(|| "F146".to_string());
 
-    // Sample 9 anchor sky coordinates on Frame 0 for exact global 2D affine alignment of every frame onto Frame 0!
+    // Sample 9 anchor sky coordinates on Frame 0 for exact global 2D affine alignment onto Frame 0!
     let anchors_xy: Vec<(f64, f64)> = [0.15, 0.5, 0.85]
         .iter()
         .flat_map(|&fy| {
@@ -1676,23 +1793,6 @@ pub fn find_moving_objects(
         (out, sig)
     };
 
-    let (aligned0, sig0) = clean_and_sub(&first_img.data, first_img.dq.as_deref());
-    let mut frames: Vec<ChipFrame> = Vec::with_capacity(loaded_meta.len());
-    frames.push(ChipFrame {
-        obs_id: loaded_meta[0]
-            .1
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("exp0")
-            .to_string(),
-        start_time: loaded_meta[0].2.clone(),
-        time_sec: loaded_meta[0].0,
-        aligned: aligned0,
-        sky_sigma: sig0,
-    });
-    drop(first_img);
-
-    // Solve 3x3 least-squares affine (ref_x, ref_y) -> (src_x, src_y) from the 9 GWCS anchors
     type AnchorPair = ((f64, f64), (f64, f64));
     let fit_affine = |pairs: &[AnchorPair]| -> ([f64; 3], [f64; 3]) {
         let mut ata = [[0.0f64; 3]; 3];
@@ -1747,14 +1847,14 @@ pub fn find_moving_objects(
         (solve3(ata, bx), solve3(ata, by))
     };
 
-    for (idx, (ts, local, st)) in loaded_meta.iter().enumerate().skip(1) {
-        eprintln!(
-            "[find-moving {}/{}] Aligning {} ...",
-            idx + 1,
-            loaded_meta.len(),
-            local.file_name().and_then(|s| s.to_str()).unwrap_or("")
-        );
+    let align_one_frame = |local: &Path, is_frame0: bool| -> io::Result<(Vec<f32>, f32)> {
         let img = load_science_image(local)?;
+        // Use DATA + DUMO when present to recover flux clipped by jump detection on fast movers!
+        let sci_plane = img.data_plus_dumo();
+        let (clean_src, sig) = clean_and_sub(&sci_plane, img.dq.as_deref());
+        if is_frame0 {
+            return Ok((clean_src, sig));
+        }
         let wcs = img
             .wcs
             .clone()
@@ -1766,7 +1866,6 @@ pub fn find_moving_objects(
             }
         }
         let (ax, ay) = fit_affine(&pairs);
-        let (clean_src, sig) = clean_and_sub(&img.data, img.dq.as_deref());
         let mut aligned = vec![f32::NAN; w * h];
         let sw = img.width;
         let sh = img.height;
@@ -1796,31 +1895,49 @@ pub fn find_moving_objects(
                 }
             }
         }
-        frames.push(ChipFrame {
-            obs_id: local
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("exp")
-                .to_string(),
-            start_time: st.clone(),
-            time_sec: *ts,
-            aligned,
-            sky_sigma: sig,
-        });
+        Ok((aligned, sig))
+    };
+
+    drop(first_img);
+
+    // Bounded-RAM reference median+MAD: sample at most 25 evenly spaced frames (~1.6 GB max!)
+    // instead of holding all 648 aligned 4088x4088 float32 images (~43 GB!) in memory at once!
+    const MAX_REF_FRAMES: usize = 25;
+    let ref_indices: Vec<usize> = if n_fr <= MAX_REF_FRAMES {
+        (0..n_fr).collect()
+    } else {
+        (0..MAX_REF_FRAMES)
+            .map(|k| (k * (n_fr - 1)) / (MAX_REF_FRAMES - 1))
+            .collect()
+    };
+    let keep_aligned_cache = n_fr <= MAX_REF_FRAMES;
+    let mut ref_aligned: Vec<(usize, Vec<f32>, f32)> = Vec::with_capacity(ref_indices.len());
+    for (k, &fi) in ref_indices.iter().enumerate() {
+        eprintln!(
+            "[find-moving ref {}/{}] Aligning {} ...",
+            k + 1,
+            ref_indices.len(),
+            loaded_meta[fi].obs_id
+        );
+        let (aligned, sig) = align_one_frame(&loaded_meta[fi].local_path, fi == 0)?;
+        ref_aligned.push((fi, aligned, sig));
     }
 
-    // Build full 4088x4088 pixelwise median + MAD noise map (suppresses all fixed stars & PSF wings!)
-    eprintln!("[find-moving] Building 4088x4088 pixel-wise median & MAD reference...");
+    eprintln!(
+        "[find-moving] Building {}x{} pixel-wise median & MAD reference ({} ref frames)...",
+        w,
+        h,
+        ref_aligned.len()
+    );
     let n_pix = w * h;
-    let n_fr = frames.len();
     let mut ref_med = vec![f32::NAN; n_pix];
     let mut ref_mad = vec![0.0f32; n_pix];
-    let mut vals = Vec::with_capacity(n_fr);
-    let mut devs = Vec::with_capacity(n_fr);
+    let mut vals = Vec::with_capacity(ref_aligned.len());
+    let mut devs = Vec::with_capacity(ref_aligned.len());
     for i in 0..n_pix {
         vals.clear();
-        for f in &frames {
-            let v = f.aligned[i];
+        for (_, al, _) in &ref_aligned {
+            let v = al[i];
             if v.is_finite() {
                 vals.push(v);
             }
@@ -1838,7 +1955,16 @@ pub fn find_moving_objects(
         }
     }
 
-    // Extract clean PSF-shaped moving transients from each frame
+    let mut cached_by_frame: Vec<Option<(Vec<f32>, f32)>> = vec![None; n_fr];
+    if keep_aligned_cache {
+        for (fi, al, sig) in ref_aligned {
+            cached_by_frame[fi] = Some((al, sig));
+        }
+    } else {
+        drop(ref_aligned);
+    }
+
+    // Stream through every frame one at a time to extract clean PSF-shaped moving transients
     #[derive(Clone)]
     struct Det {
         x: f64,
@@ -1848,12 +1974,24 @@ pub fn find_moving_objects(
     }
     let mut dets_by_frame: Vec<Vec<Det>> = Vec::with_capacity(n_fr);
     let mut transients_per_frame = Vec::with_capacity(n_fr);
-    for fr in &frames {
+    for fi in 0..n_fr {
+        let (aligned, sky_sigma) = match cached_by_frame[fi].take() {
+            Some(pair) => pair,
+            None => {
+                eprintln!(
+                    "[find-moving scan {}/{}] Streaming {} ...",
+                    fi + 1,
+                    n_fr,
+                    loaded_meta[fi].obs_id
+                );
+                align_one_frame(&loaded_meta[fi].local_path, fi == 0)?
+            }
+        };
         let mut frame_dets = Vec::new();
-        let floor_sig = fr.sky_sigma.max(1e-3);
+        let floor_sig = sky_sigma.max(1e-3);
         let diff_at = |x: usize, y: usize| -> f32 {
             let idx = y * w + x;
-            let v = fr.aligned[idx];
+            let v = aligned[idx];
             let m = ref_med[idx];
             if v.is_finite() && m.is_finite() {
                 v - m
@@ -1865,7 +2003,7 @@ pub fn find_moving_objects(
             let row = y * w;
             for x in 8..(w - 8) {
                 let idx = row + x;
-                let v = fr.aligned[idx];
+                let v = aligned[idx];
                 let m = ref_med[idx];
                 if !v.is_finite() || !m.is_finite() {
                     continue;
@@ -1875,7 +2013,6 @@ pub fn find_moving_objects(
                 if d < local_sig * 5.5 {
                     continue;
                 }
-                // Local 5x5 maximum check
                 let mut is_max = true;
                 'nbr: for dy in -2isize..=2 {
                     for dx in -2isize..=2 {
@@ -1891,8 +2028,6 @@ pub fn find_moving_objects(
                 if !is_max {
                     continue;
                 }
-                // PSF-shape check for undersampled Roman WFI (~1.1-1.3 px FWHM):
-                // reject 1-pixel cosmic rays, require >= 2 of 4 orthogonal neighbors > 0.05 * peak
                 let n4 = [
                     diff_at(x - 1, y),
                     diff_at(x + 1, y),
@@ -1903,7 +2038,6 @@ pub fn find_moving_objects(
                 if good_n < 2 {
                     continue;
                 }
-                // Reject huge diffraction spikes or negative-ring PSF residuals (require positive sum in 3x3)
                 let mut flux = 0.0f64;
                 let mut cx = 0.0f64;
                 let mut cy = 0.0f64;
@@ -1928,7 +2062,7 @@ pub fn find_moving_objects(
             }
         }
         frame_dets.sort_by(|a, b| b.snr.total_cmp(&a.snr));
-        frame_dets.truncate(1200);
+        frame_dets.truncate(2400);
         transients_per_frame.push(frame_dets.len());
         dets_by_frame.push(frame_dets);
     }
@@ -1938,8 +2072,11 @@ pub fn find_moving_objects(
         transients_per_frame
     );
 
-    // Pair-seeded constant-velocity linear track linker across all frames!
-    let hrs: Vec<f64> = frames.iter().map(|f| (f.time_sec - t0) / 3600.0).collect();
+    // Time-distributed pair-seeded constant-velocity linear track linker across all frames!
+    let hrs: Vec<f64> = loaded_meta
+        .iter()
+        .map(|f| (f.time_sec - t0) / 3600.0)
+        .collect();
     struct RawTrack {
         matched: Vec<(usize, usize)>,
         mx: f64,
@@ -1949,23 +2086,14 @@ pub fn find_moving_objects(
         rms: f64,
     }
     let mut raw_tracks: Vec<RawTrack> = Vec::new();
-    let seed_pairs: &[(usize, usize)] = &[
-        (0, 2),
-        (0, 3),
-        (1, 4),
-        (2, 5),
-        (3, 6),
-        (4, 7),
-        (5, 8),
-        (6, 9),
-    ];
+    let seed_pairs = build_moving_seed_pairs(&hrs);
 
-    for &(fa, fb) in seed_pairs {
+    for &(fa, fb) in &seed_pairs {
         if fb >= n_fr {
             continue;
         }
         let dt = hrs[fb] - hrs[fa];
-        if dt < 0.2 {
+        if dt < 0.05 {
             continue;
         }
         let min_dist = min_speed_px_hr * dt;
@@ -2101,8 +2229,8 @@ pub fn find_moving_objects(
             snrs.push(d.snr);
             pts.push(MovingTrackPoint {
                 frame_index: fc,
-                obs_id: frames[fc].obs_id.clone(),
-                start_time: frames[fc].start_time.clone(),
+                obs_id: loaded_meta[fc].obs_id.clone(),
+                start_time: loaded_meta[fc].mid_time_iso.clone(),
                 hours: (hrs[fc] * 10000.0).round() / 10000.0,
                 x: (d.x * 100.0).round() / 100.0,
                 y: (d.y * 100.0).round() / 100.0,
@@ -2116,7 +2244,7 @@ pub fn find_moving_objects(
         snrs.sort_by(|a, b| a.total_cmp(b));
         let med_snr = snrs[snrs.len() / 2];
         let disp_px = (pts.last().unwrap().x - pts[0].x).hypot(pts.last().unwrap().y - pts[0].y);
-        if disp_px < 12.0 {
+        if disp_px < 4.0 {
             continue;
         }
         let spd = fvx.hypot(fvy);

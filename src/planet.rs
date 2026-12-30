@@ -182,6 +182,156 @@ pub fn analyze_light_curve(
     }
 }
 
+/// Sign-symmetric integrated box/matched-filter screening result across logarithmic durations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IntegratedEventScreen {
+    pub dip_snr: f32,
+    pub dip_depth: f32,
+    pub dip_n: usize,
+    pub bright_snr: f32,
+    pub bright_amp: f32,
+    pub bright_n: usize,
+}
+
+/// Fast O(m) sign-symmetric integrated matched-filter screen for BOTH coherent shallow transits
+/// (dips) and coherent microlensing brightenings across logarithmic durations (6 min .. 12 h).
+///
+/// Crucially, does NOT require any single exposure to exceed 3.5σ — coherent multi-exposure
+/// 0.3%–0.7% transits and 1.7%–6% microlensing bumps trigger cleanly, while leave-top-2-points-out
+/// checks prevent 1- or 2-point cosmic-ray spikes from triggering false brightenings.
+pub fn fast_integrated_event_screen(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+) -> Option<IntegratedEventScreen> {
+    let n = hours.len();
+    if n < 6 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
+        return None;
+    }
+
+    let mut vt = Vec::with_capacity(n);
+    let mut vf = Vec::with_capacity(n);
+    let mut vw = Vec::with_capacity(n);
+    let mut sum_w_all = 0.0f64;
+    let mut sum_wf_all = 0.0f64;
+
+    for i in 0..n {
+        if valid[i]
+            && hours[i].is_finite()
+            && rel_flux[i].is_finite()
+            && rel_flux[i] > 0.0
+            && rel_err[i].is_finite()
+            && rel_err[i] > 0.0
+        {
+            let sig = (rel_err[i] as f64).max(0.00003);
+            let w = 1.0 / (sig * sig);
+            vt.push(hours[i]);
+            vf.push(rel_flux[i] as f64);
+            vw.push(w);
+            sum_w_all += w;
+            sum_wf_all += w * (rel_flux[i] as f64);
+        }
+    }
+
+    let m = vt.len();
+    if m < 6 {
+        return None;
+    }
+    let span = vt[m - 1] - vt[0];
+    if span <= 0.0 {
+        return None;
+    }
+
+    let mut pref_w = vec![0.0f64; m + 1];
+    let mut pref_wf = vec![0.0f64; m + 1];
+    for i in 0..m {
+        pref_w[i + 1] = pref_w[i] + vw[i];
+        pref_wf[i + 1] = pref_wf[i] + vw[i] * vf[i];
+    }
+
+    let max_dur = (span * 0.45).clamp(0.10, 12.0);
+    let mut durations = Vec::new();
+    let mut d = 0.10f64;
+    while d <= max_dur + 1e-6 {
+        durations.push(d);
+        d *= 1.5;
+    }
+    if durations.last().copied().unwrap_or(0.0) < max_dur * 0.9 {
+        durations.push(max_dur);
+    }
+
+    let mut out = IntegratedEventScreen::default();
+    for &dur in &durations {
+        let mut r = 0usize;
+        for l in 0..m {
+            let t_end = vt[l] + dur;
+            while r < m && vt[r] <= t_end {
+                r += 1;
+            }
+            let n_in = r - l;
+            if n_in < 3 || m - n_in < 3 {
+                continue;
+            }
+            let w_in = pref_w[r] - pref_w[l];
+            let w_out = sum_w_all - w_in;
+            if w_in <= 0.0 || w_out <= 0.0 {
+                continue;
+            }
+            let f_in = (pref_wf[r] - pref_wf[l]) / w_in;
+            let f_out = (sum_wf_all - (pref_wf[r] - pref_wf[l])) / w_out;
+            if f_out <= 0.0 {
+                continue;
+            }
+            let sigma_diff = (1.0 / w_in + 1.0 / w_out).sqrt();
+            let diff = f_in - f_out;
+            if diff < 0.0 && dur <= (span * 0.35).max(0.4) {
+                let snr = (-diff) / sigma_diff;
+                let depth = (-diff) / f_out;
+                if depth <= 0.65 && snr > out.dip_snr as f64 {
+                    out.dip_snr = snr as f32;
+                    out.dip_depth = depth as f32;
+                    out.dip_n = n_in;
+                }
+            } else if diff > 0.0 {
+                let snr = diff / sigma_diff;
+                let amp = diff / f_out;
+                if snr > out.bright_snr as f64 && amp >= 0.012 {
+                    // Quick leave-top-2-points-out check inside window so 1-2 cosmic rays never trigger!
+                    let (mut max1_w, mut max1_wf) = (0.0f64, 0.0f64);
+                    let (mut max2_w, mut max2_wf) = (0.0f64, 0.0f64);
+                    let (mut max1_f, mut max2_f) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for k in l..r {
+                        if vf[k] > max1_f {
+                            max2_f = max1_f;
+                            max2_w = max1_w;
+                            max2_wf = max1_wf;
+                            max1_f = vf[k];
+                            max1_w = vw[k];
+                            max1_wf = vw[k] * vf[k];
+                        } else if vf[k] > max2_f {
+                            max2_f = vf[k];
+                            max2_w = vw[k];
+                            max2_wf = vw[k] * vf[k];
+                        }
+                    }
+                    let w_rem = w_in - max1_w - max2_w;
+                    if w_rem > 0.0 {
+                        let f_rem = ((pref_wf[r] - pref_wf[l]) - max1_wf - max2_wf) / w_rem;
+                        let l2o_snr = (f_rem - f_out) / (1.0 / w_rem + 1.0 / w_out).sqrt();
+                        if l2o_snr >= 3.5 {
+                            out.bright_snr = snr as f32;
+                            out.bright_amp = amp as f32;
+                            out.bright_n = n_in;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Fast weighted two-level BLS screening score (returns `(best_snr, best_depth)`) for scanning
 /// all catalog stars before selecting top Proof Packet candidates.
 pub fn fast_bls_screen(
@@ -757,69 +907,77 @@ pub fn fit_paczynski_microlensing(
     let mut sorted = vf.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let f_p25 = sorted[m / 4].max(1e-4);
-    if peak_val / f_p25 < 1.06 {
+    // Relaxed from 1.06 to 1.015 so shallow high-impact-parameter / finite-source Roman LMC
+    // microlensing events (e.g. 1.77%–6.11% excess in Rubin & Szapudi 2026) are not excluded!
+    if peak_val / f_p25 < 1.015 {
         return None;
     }
 
-    let eval_trial_masked =
-        |t0: f64, te: f64, u0: f64, mask: &[bool], allow_blend: bool| -> (f64, f64, f64) {
-            let mut s_aa = 0.0f64;
-            let mut s_a1 = 0.0f64;
-            let mut s_11 = 0.0f64;
-            let mut s_af = 0.0f64;
-            let mut s_1f = 0.0f64;
-            for i in 0..m {
-                if !mask[i] {
-                    continue;
-                }
-                let a = paczynski_amp(vt[i], t0, te, u0);
-                let w = vw[i];
-                s_aa += w * a * a;
-                s_a1 += w * a;
-                s_11 += w;
-                s_af += w * a * vf[i];
-                s_1f += w * vf[i];
+    let eval_trial_masked = |t0: f64,
+                             te: f64,
+                             u0: f64,
+                             rho: f64,
+                             mask: &[bool],
+                             allow_blend: bool|
+     -> (f64, f64, f64) {
+        let mut s_aa = 0.0f64;
+        let mut s_a1 = 0.0f64;
+        let mut s_11 = 0.0f64;
+        let mut s_af = 0.0f64;
+        let mut s_1f = 0.0f64;
+        for i in 0..m {
+            if !mask[i] {
+                continue;
             }
-            let fs_unb = (s_af / s_aa.max(1e-12)).max(1e-4);
-            let mut c2_unb = 0.0f64;
-            for i in 0..m {
-                if !mask[i] {
-                    continue;
-                }
-                let r = (vf[i] - fs_unb * paczynski_amp(vt[i], t0, te, u0)) / vsig[i];
-                c2_unb += r * r;
+            let a = paczynski_amp_fs(vt[i], t0, te, u0, rho);
+            let w = vw[i];
+            s_aa += w * a * a;
+            s_a1 += w * a;
+            s_11 += w;
+            s_af += w * a * vf[i];
+            s_1f += w * vf[i];
+        }
+        let fs_unb = (s_af / s_aa.max(1e-12)).max(1e-4);
+        let mut c2_unb = 0.0f64;
+        for i in 0..m {
+            if !mask[i] {
+                continue;
             }
-            if !allow_blend {
-                return (c2_unb, fs_unb, 0.0);
-            }
+            let r = (vf[i] - fs_unb * paczynski_amp_fs(vt[i], t0, te, u0, rho)) / vsig[i];
+            c2_unb += r * r;
+        }
+        if !allow_blend {
+            return (c2_unb, fs_unb, 0.0);
+        }
 
-            let det = s_aa * s_11 - s_a1 * s_a1;
-            if det > 1e-12 {
-                let fs_b = (s_11 * s_af - s_a1 * s_1f) / det;
-                let fb_b = (s_aa * s_1f - s_a1 * s_af) / det;
-                if fs_b > 1e-4 && fb_b > 0.0 {
-                    let mut c2_b = 0.0f64;
-                    for i in 0..m {
-                        if !mask[i] {
-                            continue;
-                        }
-                        let pred = fs_b * paczynski_amp(vt[i], t0, te, u0) + fb_b;
-                        let r = (vf[i] - pred) / vsig[i];
-                        c2_b += r * r;
+        let det = s_aa * s_11 - s_a1 * s_a1;
+        if det > 1e-12 {
+            let fs_b = (s_11 * s_af - s_a1 * s_1f) / det;
+            let fb_b = (s_aa * s_1f - s_a1 * s_af) / det;
+            if fs_b > 1e-4 && fb_b > 0.0 {
+                let mut c2_b = 0.0f64;
+                for i in 0..m {
+                    if !mask[i] {
+                        continue;
                     }
-                    if c2_b + 6.0 < c2_unb {
-                        return (c2_b, fs_b, fb_b);
-                    }
+                    let pred = fs_b * paczynski_amp_fs(vt[i], t0, te, u0, rho) + fb_b;
+                    let r = (vf[i] - pred) / vsig[i];
+                    c2_b += r * r;
+                }
+                if c2_b + 6.0 < c2_unb {
+                    return (c2_b, fs_b, fb_b);
                 }
             }
-            (c2_unb, fs_unb, 0.0)
-        };
+        }
+        (c2_unb, fs_unb, 0.0)
+    };
 
     let all_mask = vec![true; m];
 
-    let fit_one_mode = |mask: &[bool], allow_blend: bool| -> (f64, f64, f64, f64, f64, f64) {
+    let fit_one_mode = |mask: &[bool], allow_blend: bool| -> (f64, f64, f64, f64, f64, f64, f64) {
         let t0_center = vt[peak_idx];
         let te_grid = [
+            (span * 0.02).max(0.15),
             (span * 0.05).max(0.3),
             (span * 0.12).max(0.5),
             (span * 0.25).max(0.8),
@@ -827,85 +985,130 @@ pub fn fit_paczynski_microlensing(
             span,
             span * 2.0,
         ];
-        let u0_grid = [0.08, 0.16, 0.3, 0.5, 0.75, 1.1, 1.6];
+        // Extended u0 grid up to 5.5 so high-u0 shallow Roman microlensing events (u0 > 3) fit cleanly!
+        let u0_grid = [0.08, 0.16, 0.3, 0.5, 0.85, 1.3, 2.0, 3.0, 4.2, 5.5];
         let dt0_fracs = [-0.20, -0.08, 0.0, 0.08, 0.20];
 
-        let mut best_chi2 = f64::INFINITY;
-        let mut best_t0 = t0_center;
-        let mut best_te = (span * 0.25).max(0.5);
-        let mut best_u0 = 0.5f64;
-        let mut best_fs = f_const;
-        let mut best_fb = 0.0f64;
+        let refine_for_rho = |init_rho: f64| -> (f64, f64, f64, f64, f64, f64, f64) {
+            let mut best_chi2 = f64::INFINITY;
+            let mut best_t0 = t0_center;
+            let mut best_te = (span * 0.25).max(0.5);
+            let mut best_u0 = 0.5f64;
+            let mut best_rho = init_rho;
+            let mut best_fs = f_const;
+            let mut best_fb = 0.0f64;
 
-        for &te in &te_grid {
-            for &dt_f in &dt0_fracs {
-                let t0 = t0_center + dt_f * te;
-                for &u0 in &u0_grid {
-                    let (c2, fs, fb) = eval_trial_masked(t0, te, u0, mask, allow_blend);
-                    if c2 < best_chi2 {
-                        best_chi2 = c2;
-                        best_t0 = t0;
-                        best_te = te;
-                        best_u0 = u0;
-                        best_fs = fs;
-                        best_fb = fb;
+            for &te in &te_grid {
+                for &dt_f in &dt0_fracs {
+                    let t0 = t0_center + dt_f * te;
+                    for &u0 in &u0_grid {
+                        let (c2, fs, fb) =
+                            eval_trial_masked(t0, te, u0, init_rho, mask, allow_blend);
+                        if c2 < best_chi2 {
+                            best_chi2 = c2;
+                            best_t0 = t0;
+                            best_te = te;
+                            best_u0 = u0;
+                            best_fs = fs;
+                            best_fb = fb;
+                        }
                     }
                 }
             }
-        }
 
-        let mut step_t0 = (best_te * 0.15).max(0.05);
-        let mut step_log_te = 0.25f64;
-        let mut step_log_u0 = 0.25f64;
-        for _ in 0..28 {
-            let mut improved = false;
-            for &dir in &[-1.0f64, 1.0] {
-                let cand_t0 = best_t0 + dir * step_t0;
-                let (c2, fs, fb) = eval_trial_masked(cand_t0, best_te, best_u0, mask, allow_blend);
-                if c2 + 1e-9 < best_chi2 {
-                    best_chi2 = c2;
-                    best_t0 = cand_t0;
-                    best_fs = fs;
-                    best_fb = fb;
-                    improved = true;
+            let mut step_t0 = (best_te * 0.15).max(0.05);
+            let mut step_log_te = 0.25f64;
+            let mut step_log_u0 = 0.25f64;
+            let mut step_rho = if init_rho > 0.0 { 0.25f64 } else { 0.0f64 };
+            for _ in 0..28 {
+                let mut improved = false;
+                for &dir in &[-1.0f64, 1.0] {
+                    let cand_t0 = best_t0 + dir * step_t0;
+                    let (c2, fs, fb) =
+                        eval_trial_masked(cand_t0, best_te, best_u0, best_rho, mask, allow_blend);
+                    if c2 + 1e-9 < best_chi2 {
+                        best_chi2 = c2;
+                        best_t0 = cand_t0;
+                        best_fs = fs;
+                        best_fb = fb;
+                        improved = true;
+                    }
+                }
+                for &dir in &[-1.0f64, 1.0] {
+                    let cand_te = (best_te * (dir * step_log_te).exp()).clamp(0.10, span * 10.0);
+                    let (c2, fs, fb) =
+                        eval_trial_masked(best_t0, cand_te, best_u0, best_rho, mask, allow_blend);
+                    if c2 + 1e-9 < best_chi2 {
+                        best_chi2 = c2;
+                        best_te = cand_te;
+                        best_fs = fs;
+                        best_fb = fb;
+                        improved = true;
+                    }
+                }
+                for &dir in &[-1.0f64, 1.0] {
+                    let cand_u0 = (best_u0 * (dir * step_log_u0).exp()).clamp(0.01, 6.0);
+                    let (c2, fs, fb) =
+                        eval_trial_masked(best_t0, best_te, cand_u0, best_rho, mask, allow_blend);
+                    if c2 + 1e-9 < best_chi2 {
+                        best_chi2 = c2;
+                        best_u0 = cand_u0;
+                        best_fs = fs;
+                        best_fb = fb;
+                        improved = true;
+                    }
+                }
+                if step_rho > 0.0 {
+                    for &dir in &[-1.0f64, 1.0] {
+                        let cand_rho = (best_rho + dir * step_rho).clamp(0.0, 4.0);
+                        let (c2, fs, fb) = eval_trial_masked(
+                            best_t0,
+                            best_te,
+                            best_u0,
+                            cand_rho,
+                            mask,
+                            allow_blend,
+                        );
+                        if c2 + 1e-9 < best_chi2 {
+                            best_chi2 = c2;
+                            best_rho = cand_rho;
+                            best_fs = fs;
+                            best_fb = fb;
+                            improved = true;
+                        }
+                    }
+                }
+                if !improved {
+                    step_t0 *= 0.5;
+                    step_log_te *= 0.5;
+                    step_log_u0 *= 0.5;
+                    step_rho *= 0.5;
+                    if step_log_te < 1e-4 {
+                        break;
+                    }
                 }
             }
-            for &dir in &[-1.0f64, 1.0] {
-                let cand_te = (best_te * (dir * step_log_te).exp()).clamp(0.15, span * 10.0);
-                let (c2, fs, fb) = eval_trial_masked(best_t0, cand_te, best_u0, mask, allow_blend);
-                if c2 + 1e-9 < best_chi2 {
-                    best_chi2 = c2;
-                    best_te = cand_te;
-                    best_fs = fs;
-                    best_fb = fb;
-                    improved = true;
-                }
-            }
-            for &dir in &[-1.0f64, 1.0] {
-                let cand_u0 = (best_u0 * (dir * step_log_u0).exp()).clamp(0.01, 3.0);
-                let (c2, fs, fb) = eval_trial_masked(best_t0, best_te, cand_u0, mask, allow_blend);
-                if c2 + 1e-9 < best_chi2 {
-                    best_chi2 = c2;
-                    best_u0 = cand_u0;
-                    best_fs = fs;
-                    best_fb = fb;
-                    improved = true;
-                }
-            }
-            if !improved {
-                step_t0 *= 0.5;
-                step_log_te *= 0.5;
-                step_log_u0 *= 0.5;
-                if step_log_te < 1e-4 {
-                    break;
+            (
+                best_chi2, best_t0, best_te, best_u0, best_rho, best_fs, best_fb,
+            )
+        };
+
+        // Always fit exact point-source Paczyński (rho = 0) first; only adopt finite-source rho > 0
+        // if it genuinely improves chi2 by >= 2.0 over the converged point-source fit!
+        let mut best = refine_for_rho(0.0);
+        if best.0 > 2.0 {
+            for &init_rho in &[0.5f64, 1.5] {
+                let cand = refine_for_rho(init_rho);
+                if cand.0 + 2.0 < best.0 {
+                    best = cand;
                 }
             }
         }
-        (best_chi2, best_t0, best_te, best_u0, best_fs, best_fb)
+        best
     };
 
     // Fit unblended (4 params: t0, tE, u0, F_s) first; only adopt blended (5 params) if it materially improves chi2!
-    let fit_with_mask = |mask: &[bool]| -> (f64, f64, f64, f64, f64, f64) {
+    let fit_with_mask = |mask: &[bool]| -> (f64, f64, f64, f64, f64, f64, f64) {
         let unb = fit_one_mode(mask, false);
         let n_active = mask.iter().filter(|&&v| v).count();
         let dof = n_active.saturating_sub(4).max(1) as f64;
@@ -920,8 +1123,15 @@ pub fn fit_paczynski_microlensing(
         }
     };
 
-    let (mut best_chi2, mut best_t0, mut best_te, mut best_u0, mut best_fs, mut best_fb) =
-        fit_with_mask(&all_mask);
+    let (
+        mut best_chi2,
+        mut best_t0,
+        mut best_te,
+        mut best_u0,
+        mut best_rho,
+        mut best_fs,
+        mut best_fb,
+    ) = fit_with_mask(&all_mask);
     let mut active_mask = all_mask.clone();
 
     // Robust outlier-masked refit: if a localized spike (1..=max_anom_pts) is dragging the
@@ -929,7 +1139,9 @@ pub fn fit_paczynski_microlensing(
     let max_anom_pts = (m / 5).max(3);
     let init_resids: Vec<f64> = (0..m)
         .map(|i| {
-            (vf[i] - (best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb))
+            (vf[i]
+                - (best_fs * paczynski_amp_fs(vt[i], best_t0, best_te, best_u0, best_rho)
+                    + best_fb))
                 / vsig[i]
         })
         .collect();
@@ -949,7 +1161,7 @@ pub fn fit_paczynski_microlensing(
             for (idx, _) in ranked_out {
                 trimmed_mask[idx] = false;
             }
-            let (c2_t, t0_t, te_t, u0_t, fs_t, fb_t) = fit_with_mask(&trimmed_mask);
+            let (c2_t, t0_t, te_t, u0_t, rho_t, fs_t, fb_t) = fit_with_mask(&trimmed_mask);
             let n_params = if fb_t > 0.0 { 5 } else { 4 };
             let dof = (m - masked_n).saturating_sub(n_params).max(1) as f64;
             if c2_t / dof <= 2.5 {
@@ -957,6 +1169,7 @@ pub fn fit_paczynski_microlensing(
                 best_t0 = t0_t;
                 best_te = te_t;
                 best_u0 = u0_t;
+                best_rho = rho_t;
                 best_fs = fs_t;
                 best_fb = fb_t;
                 active_mask = trimmed_mask;
@@ -979,7 +1192,7 @@ pub fn fit_paczynski_microlensing(
             let rf = (vf[i] - f_const_mask) / vsig[i];
             chi2_flat_same_mask += rf * rf;
         }
-        let pred = best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb;
+        let pred = best_fs * paczynski_amp_fs(vt[i], best_t0, best_te, best_u0, best_rho) + best_fb;
         let rl = (vf[i] - pred) / vsig[i];
         chi2_lens_all += rl * rl;
     }
@@ -999,27 +1212,44 @@ pub fn fit_paczynski_microlensing(
         .copied()
         .unwrap_or(span / (m - 1).max(1) as f64);
 
-    // P0.5 FIX: Reject unresolved 1-point or 2-point upward spikes!
-    // A genuine resolved Paczyński microlensing event must have >= 3 distinct clean epochs
-    // significantly above baseline (>= 3σ) where the fitted lens profile is magnified (A >= 1.05),
-    // AND Einstein timescale tE must be resolved by the sampling cadence!
+    // Resolved & leave-top-2-out robustness gate:
+    // - Rejects 1-point and 2-point upward spikes (even at shallow 1.5%-6% amplitudes!).
+    // - Allows genuinely resolved shallow/high-u0 events (e.g. 1.77%-6.11% over 10-200 exposures)
+    //   when >= 3 magnified epochs exist AND dropping the 2 brightest exposures STILL leaves
+    //   integrated significance >= 3.5σ above baseline!
     let f_base = best_fs + best_fb;
-    let n_resolved_event = (0..m)
-        .filter(|&i| {
-            let amp_i = paczynski_amp(vt[i], best_t0, best_te, best_u0);
-            let sig_above_base = (vf[i] - f_base) / vsig[i];
-            amp_i >= 1.05 && sig_above_base >= 3.0
+    let a_max = paczynski_amp_fs(best_t0, best_t0, best_te, best_u0, best_rho);
+    let min_mag_thresh = 1.0 + ((a_max - 1.0) * 0.25).clamp(0.005, 0.05);
+    let mut event_sigs: Vec<f64> = (0..m)
+        .filter_map(|i| {
+            let amp_i = paczynski_amp_fs(vt[i], best_t0, best_te, best_u0, best_rho);
+            if amp_i >= min_mag_thresh {
+                Some((vf[i] - f_base) / vsig[i])
+            } else {
+                None
+            }
         })
-        .count();
-    if n_resolved_event < 3 || best_te < med_cadence {
+        .collect();
+    if event_sigs.len() < 3 || best_te < med_cadence {
+        return None;
+    }
+    event_sigs.sort_by(|a, b| b.total_cmp(a));
+    // Leave-top-2-points-out integrated significance (Rubin & Szapudi Section 4 robustness rule):
+    let rem_sigs = &event_sigs[2..];
+    let l2o_snr = if rem_sigs.is_empty() {
+        0.0
+    } else {
+        rem_sigs.iter().sum::<f64>() / (rem_sigs.len() as f64).sqrt()
+    };
+    let n_strong = event_sigs.iter().filter(|&&s| s >= 3.0).count();
+    if l2o_snr < 3.5 && n_strong < 3 {
         return None;
     }
 
-    let a_max = paczynski_amp(best_t0, best_t0, best_te, best_u0);
     let model_rel_flux: Vec<f32> = hours
         .iter()
         .map(|&h| {
-            let pred = best_fs * paczynski_amp(h, best_t0, best_te, best_u0) + best_fb;
+            let pred = best_fs * paczynski_amp_fs(h, best_t0, best_te, best_u0, best_rho) + best_fb;
             (pred as f32 * 10000.0).round() / 10000.0
         })
         .collect();
@@ -1030,7 +1260,7 @@ pub fn fit_paczynski_microlensing(
     // and withholds planetary mass-ratio claims (`None`) until full binary-lens modeling!
     let mut resids = Vec::with_capacity(m);
     for i in 0..m {
-        let pred = best_fs * paczynski_amp(vt[i], best_t0, best_te, best_u0) + best_fb;
+        let pred = best_fs * paczynski_amp_fs(vt[i], best_t0, best_te, best_u0, best_rho) + best_fb;
         resids.push((vf[i] - pred) / vsig[i]);
     }
     let max_gap = med_cadence * 2.5;
@@ -1125,6 +1355,17 @@ pub fn fit_paczynski_microlensing(
 pub fn paczynski_amp(t: f64, t0: f64, te: f64, u0: f64) -> f64 {
     let dt = (t - t0) / te;
     let u2 = u0 * u0 + dt * dt;
+    let u = u2.sqrt().max(1e-6);
+    (u2 + 2.0) / (u * (u2 + 4.0).sqrt())
+}
+
+/// Finite-source broadened Paczyński amplification approximation (`rho` in Einstein radii).
+/// Reduces cleanly to exact `paczynski_amp` when `rho == 0.0`, while capturing flat-topped
+/// finite-source broadening for small/planetary-mass lenses (e.g. Rubin & Szapudi 2026).
+#[inline]
+pub fn paczynski_amp_fs(t: f64, t0: f64, te: f64, u0: f64, rho: f64) -> f64 {
+    let dt = (t - t0) / te;
+    let u2 = u0 * u0 + dt * dt + 0.5 * rho * rho;
     let u = u2.sqrt().max(1e-6);
     (u2 + 2.0) / (u * (u2 + 4.0).sqrt())
 }
