@@ -2258,11 +2258,19 @@ const server = http.createServer((req, res) => {
       path.join(REPO_ROOT, 'out', 'bluesky', '08_roman_sgra_supermassive_blackhole.mp4'),
       path.join(PUBLIC_DIR, 'sgra', 'sgra_supermassive_blackhole.mp4'),
     ];
+    const asteroidVideoCandidates = [
+      path.join(REPO_ROOT, 'out', 'sgra_asteroid', 'asteroid_fromm_past_sgra.mp4'),
+      path.join(REPO_ROOT, 'out', 'bluesky', '09_roman_asteroid_fromm_past_sgra.mp4'),
+      path.join(PUBLIC_DIR, 'sgra', 'asteroid_fromm_past_sgra.mp4'),
+    ];
     const hasVideo = videoCandidates.some((p) => fs.existsSync(p));
+    const hasAsteroidVideo = asteroidVideoCandidates.some((p) => fs.existsSync(p));
     sendJson(res, 200, {
       available: true,
       hasVideo,
       videoUrl: hasVideo ? '/api/sgra/video' : null,
+      hasAsteroidVideo,
+      asteroidVideoUrl: hasAsteroidVideo ? '/api/sgra/asteroid-video' : null,
       mediaBase: '/api/sgra/media/',
       manifest,
     });
@@ -2313,12 +2321,19 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (pathname === '/api/sgra/video') {
-    const videoCandidates = [
-      path.join(REPO_ROOT, 'out', 'sgra_timelapse', 'sgra_supermassive_blackhole.mp4'),
-      path.join(REPO_ROOT, 'out', 'bluesky', '08_roman_sgra_supermassive_blackhole.mp4'),
-      path.join(PUBLIC_DIR, 'sgra', 'sgra_supermassive_blackhole.mp4'),
-    ];
+  if (pathname === '/api/sgra/video' || pathname === '/api/sgra/asteroid-video') {
+    const videoCandidates =
+      pathname === '/api/sgra/asteroid-video'
+        ? [
+            path.join(REPO_ROOT, 'out', 'sgra_asteroid', 'asteroid_fromm_past_sgra.mp4'),
+            path.join(REPO_ROOT, 'out', 'bluesky', '09_roman_asteroid_fromm_past_sgra.mp4'),
+            path.join(PUBLIC_DIR, 'sgra', 'asteroid_fromm_past_sgra.mp4'),
+          ]
+        : [
+            path.join(REPO_ROOT, 'out', 'sgra_timelapse', 'sgra_supermassive_blackhole.mp4'),
+            path.join(REPO_ROOT, 'out', 'bluesky', '08_roman_sgra_supermassive_blackhole.mp4'),
+            path.join(PUBLIC_DIR, 'sgra', 'sgra_supermassive_blackhole.mp4'),
+          ];
     const videoFile = videoCandidates.find((p) => fs.existsSync(p));
     if (!videoFile) {
       res.writeHead(404);

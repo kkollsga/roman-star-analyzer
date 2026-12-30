@@ -600,7 +600,8 @@
         </div>
         <div class="sgra-header-actions">
           <div class="sgra-view-tabs" role="tablist">
-            <button id="sgra-tab-video" class="sgra-tab active" type="button" role="tab" aria-selected="true">Full-Res Video (35 Timestamps)</button>
+            <button id="sgra-tab-video" class="sgra-tab active" type="button" role="tab" aria-selected="true">Sgr A* Video (35 Timestamps)</button>
+            <button id="sgra-tab-asteroid" class="sgra-tab" type="button" role="tab" aria-selected="false">Live Motion: Asteroid Fromm</button>
             <button id="sgra-tab-timelapse" class="sgra-tab" type="button" role="tab" aria-selected="false">Interactive Scrubber</button>
             <button id="sgra-tab-rgb" class="sgra-tab" type="button" role="tab" aria-selected="false">Multi-Band IR RGB</button>
           </div>
@@ -626,6 +627,7 @@
             <button class="sgra-chip sgra-zoom-btn active" data-zoom="1" type="button">1× Wide (56" · 7.3 ly)</button>
             <button class="sgra-chip sgra-zoom-btn" data-zoom="2.2" type="button">2.2× Core (25" · 3.3 ly)</button>
             <button class="sgra-chip sgra-zoom-btn" data-zoom="4" type="button">4× Sgr A* (14" · 1.8 ly)</button>
+            <button class="sgra-chip sgra-zoom-btn" data-zoom="8" type="button" title="Pixel-level crop showing Roman's 0.11&quot;/px sensor grid and S2's ~2x2 px orbit">8× Pixel Core (7" · 0.9 ly)</button>
           </div>
           <div class="sgra-control-group">
             <label class="sgra-toggle"><input id="sgra-chk-crosshair" type="checkbox" checked /> Sgr A* Crosshair</label>
@@ -719,8 +721,19 @@
         <div class="sgra-video-wrap">
           <video id="sgra-video-el" class="sgra-video-el" controls autoplay muted loop playsinline preload="metadata"></video>
           <div class="sgra-video-footer">
-            <span id="sgra-video-caption">Native 0.11"/px Roman WFI14 time-lapse across all 35 timestamps + Multi-Band IR RGB context</span>
-            <a id="sgra-video-download" class="btn btn-primary" href="/api/sgra/video" download="roman_sgra_supermassive_blackhole.mp4">Download High-Res MP4</a>
+            <span id="sgra-video-caption">Native 0.11"/px Roman WFI14 time-lapse across all 35 timestamps + Multi-Band IR RGB context (1 px = ~900 AU; star orbits take years to shift)</span>
+            <a id="sgra-video-download" class="btn btn-primary" href="/api/sgra/video" download="roman_sgra_supermassive_blackhole.mp4">Download Sgr A* MP4</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel 4: Real Moving Asteroid (11520) Fromm Passing Sgr A* -->
+      <div id="sgra-panel-asteroid" class="sgra-panel" hidden>
+        <div class="sgra-video-wrap">
+          <video id="sgra-asteroid-el" class="sgra-video-el" controls autoplay muted loop playsinline preload="metadata"></video>
+          <div class="sgra-video-footer">
+            <span>Main-Belt Asteroid <strong>(11520) Fromm (1991 GE8)</strong> (2.46 AU · JPL Horizons L2 verified ~1.0″) gliding 83.4″ (758 px) at 44.3″/hr across 15 exposures just 47″ south of Sagittarius A*</span>
+            <a id="sgra-asteroid-download" class="btn btn-primary" href="/api/sgra/asteroid-video" download="roman_asteroid_fromm_past_sgra.mp4">Download Asteroid MP4</a>
           </div>
         </div>
       </div>

@@ -1526,3 +1526,628 @@ pub fn extract_target_timelapse(
     )?;
     Ok(manifest)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovingTrackPoint {
+    pub frame_index: usize,
+    pub obs_id: String,
+    pub start_time: String,
+    pub hours: f64,
+    pub x: f64,
+    pub y: f64,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub peak_snr: f64,
+    pub flux: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovingObjectTrack {
+    pub track_id: usize,
+    pub matched_frames: usize,
+    pub total_frames: usize,
+    pub speed_px_per_hour: f64,
+    pub speed_arcsec_per_hour: f64,
+    pub vx_px_per_hour: f64,
+    pub vy_px_per_hour: f64,
+    pub total_displacement_px: f64,
+    pub total_displacement_arcsec: f64,
+    pub linear_rms_px: f64,
+    pub median_snr: f64,
+    pub mid_x: f64,
+    pub mid_y: f64,
+    pub mid_ra_deg: f64,
+    pub mid_dec_deg: f64,
+    pub points: Vec<MovingTrackPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovingObjectSearchReport {
+    pub detector: String,
+    pub filter: String,
+    pub frames_scanned: usize,
+    pub baseline_hours: f64,
+    pub transients_per_frame: Vec<usize>,
+    pub tracks: Vec<MovingObjectTrack>,
+}
+
+/// Scans a chronological stack of full `4088x4088` Roman L2 `.asdf` exposures for real moving
+/// Solar System objects (Main-Belt Asteroids, Trojans, KBOs) via full-chip GWCS registration,
+/// robust pixel-wise median+MAD subtraction, PSF-shape cosmic-ray rejection, and constant-velocity
+/// linear track linking across visits.
+pub fn find_moving_objects(
+    sources: &[String],
+    cache_dir: &Path,
+    min_frames: usize,
+    min_speed_px_hr: f64,
+    max_speed_px_hr: f64,
+) -> io::Result<MovingObjectSearchReport> {
+    if sources.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "At least 4 exposures are required to link moving object tracks",
+        ));
+    }
+
+    struct ChipFrame {
+        obs_id: String,
+        start_time: String,
+        time_sec: f64,
+        aligned: Vec<f32>,
+        sky_sigma: f32,
+    }
+
+    // Load Frame 0 first to establish the canonical detector coordinate grid + WCS
+    let mut loaded_meta = Vec::with_capacity(sources.len());
+    for (i, src) in sources.iter().enumerate() {
+        let local = materialize_asdf_cached_with_policy(src, cache_dir, true)?;
+        let meta = crate::io::asdf::inspect_asdf(&local)?;
+        let st = meta.start_time.clone().unwrap_or_default();
+        let ts = parse_iso_seconds(&st).unwrap_or(i as f64 * 1800.0);
+        loaded_meta.push((ts, local, st));
+    }
+    loaded_meta.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let t0 = loaded_meta[0].0;
+    let first_img = load_science_image(&loaded_meta[0].1)?;
+    let w = first_img.width;
+    let h = first_img.height;
+    let ref_wcs = first_img
+        .wcs
+        .clone()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Reference frame lacks WCS"))?;
+    let detector = first_img
+        .detector
+        .clone()
+        .unwrap_or_else(|| "WFI".to_string());
+    let filter = first_img
+        .filter
+        .clone()
+        .unwrap_or_else(|| "F146".to_string());
+
+    // Sample 9 anchor sky coordinates on Frame 0 for exact global 2D affine alignment of every frame onto Frame 0!
+    let anchors_xy: Vec<(f64, f64)> = [0.15, 0.5, 0.85]
+        .iter()
+        .flat_map(|&fy| {
+            [0.15, 0.5, 0.85]
+                .iter()
+                .map(move |&fx| (fx * (w as f64 - 1.0), fy * (h as f64 - 1.0)))
+        })
+        .collect();
+    let anchors_sky: Vec<(f64, f64)> = anchors_xy
+        .iter()
+        .map(|&(x, y)| ref_wcs.pixel_to_sky(x, y))
+        .collect();
+
+    let clean_and_sub = |data: &[f32], dq: Option<&[u32]>| -> (Vec<f32>, f32) {
+        let mut samp = Vec::with_capacity(65536);
+        let step = (data.len() / 65536).max(1);
+        for idx in (0..data.len()).step_by(step) {
+            let bad = dq.is_some_and(|d| (d[idx] & 0x0000_0003) != 0);
+            let v = data[idx];
+            if !bad && v.is_finite() {
+                samp.push(v);
+            }
+        }
+        samp.sort_by(|a, b| a.total_cmp(b));
+        let bg = samp.get((samp.len() * 8) / 100).copied().unwrap_or(0.0);
+        let mut devs: Vec<f32> = samp
+            .iter()
+            .take((samp.len() * 40) / 100)
+            .map(|&v| (v - bg).abs())
+            .collect();
+        devs.sort_by(|a, b| a.total_cmp(b));
+        let sig = (devs.get(devs.len() / 2).copied().unwrap_or(1.0) * 1.4826).max(1e-3);
+        let out: Vec<f32> = data
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let bad = dq.is_some_and(|d| (d[i] & 0x0000_0003) != 0);
+                if bad || !v.is_finite() {
+                    f32::NAN
+                } else {
+                    v - bg
+                }
+            })
+            .collect();
+        (out, sig)
+    };
+
+    let (aligned0, sig0) = clean_and_sub(&first_img.data, first_img.dq.as_deref());
+    let mut frames: Vec<ChipFrame> = Vec::with_capacity(loaded_meta.len());
+    frames.push(ChipFrame {
+        obs_id: loaded_meta[0]
+            .1
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("exp0")
+            .to_string(),
+        start_time: loaded_meta[0].2.clone(),
+        time_sec: loaded_meta[0].0,
+        aligned: aligned0,
+        sky_sigma: sig0,
+    });
+    drop(first_img);
+
+    // Solve 3x3 least-squares affine (ref_x, ref_y) -> (src_x, src_y) from the 9 GWCS anchors
+    type AnchorPair = ((f64, f64), (f64, f64));
+    let fit_affine = |pairs: &[AnchorPair]| -> ([f64; 3], [f64; 3]) {
+        let mut ata = [[0.0f64; 3]; 3];
+        let mut bx = [0.0f64; 3];
+        let mut by = [0.0f64; 3];
+        for &((rx, ry), (sx, sy)) in pairs {
+            let row = [rx, ry, 1.0];
+            for r in 0..3 {
+                bx[r] += row[r] * sx;
+                by[r] += row[r] * sy;
+                for c in 0..3 {
+                    ata[r][c] += row[r] * row[c];
+                }
+            }
+        }
+        let solve3 = |mut a: [[f64; 3]; 3], mut b: [f64; 3]| -> [f64; 3] {
+            for col in 0..3 {
+                let mut piv = col;
+                for r in (col + 1)..3 {
+                    if a[r][col].abs() > a[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                a.swap(col, piv);
+                b.swap(col, piv);
+                let diag = a[col][col];
+                if diag.abs() < 1e-18 {
+                    continue;
+                }
+                for r in (col + 1)..3 {
+                    let f = a[r][col] / diag;
+                    for c in col..3 {
+                        a[r][c] -= f * a[col][c];
+                    }
+                    b[r] -= f * b[col];
+                }
+            }
+            let mut x = [0.0; 3];
+            for r in (0..3).rev() {
+                let mut s = b[r];
+                for c in (r + 1)..3 {
+                    s -= a[r][c] * x[c];
+                }
+                x[r] = if a[r][r].abs() > 1e-18 {
+                    s / a[r][r]
+                } else {
+                    0.0
+                };
+            }
+            x
+        };
+        (solve3(ata, bx), solve3(ata, by))
+    };
+
+    for (idx, (ts, local, st)) in loaded_meta.iter().enumerate().skip(1) {
+        eprintln!(
+            "[find-moving {}/{}] Aligning {} ...",
+            idx + 1,
+            loaded_meta.len(),
+            local.file_name().and_then(|s| s.to_str()).unwrap_or("")
+        );
+        let img = load_science_image(local)?;
+        let wcs = img
+            .wcs
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Exposure lacks WCS"))?;
+        let mut pairs = Vec::with_capacity(anchors_xy.len());
+        for (&rxy, &(ra, dec)) in anchors_xy.iter().zip(anchors_sky.iter()) {
+            if let Some(sxy) = wcs.sky_to_pixel(ra, dec, img.width, img.height) {
+                pairs.push((rxy, sxy));
+            }
+        }
+        let (ax, ay) = fit_affine(&pairs);
+        let (clean_src, sig) = clean_and_sub(&img.data, img.dq.as_deref());
+        let mut aligned = vec![f32::NAN; w * h];
+        let sw = img.width;
+        let sh = img.height;
+        for ry in 0..h {
+            let fy = ry as f64;
+            let base_sx = ax[1] * fy + ax[2];
+            let base_sy = ay[1] * fy + ay[2];
+            let row_out = ry * w;
+            for rx in 0..w {
+                let fx = rx as f64;
+                let sx = ax[0] * fx + base_sx;
+                let sy = ay[0] * fx + base_sy;
+                if sx >= 0.0 && sy >= 0.0 && sx < (sw - 1) as f64 && sy < (sh - 1) as f64 {
+                    let x0 = sx as usize;
+                    let y0 = sy as usize;
+                    let tx = (sx - x0 as f64) as f32;
+                    let ty = (sy - y0 as f64) as f32;
+                    let v00 = clean_src[y0 * sw + x0];
+                    let v10 = clean_src[y0 * sw + x0 + 1];
+                    let v01 = clean_src[(y0 + 1) * sw + x0];
+                    let v11 = clean_src[(y0 + 1) * sw + x0 + 1];
+                    if v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite() {
+                        let top = v00 + (v10 - v00) * tx;
+                        let bot = v01 + (v11 - v01) * tx;
+                        aligned[row_out + rx] = top + (bot - top) * ty;
+                    }
+                }
+            }
+        }
+        frames.push(ChipFrame {
+            obs_id: local
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("exp")
+                .to_string(),
+            start_time: st.clone(),
+            time_sec: *ts,
+            aligned,
+            sky_sigma: sig,
+        });
+    }
+
+    // Build full 4088x4088 pixelwise median + MAD noise map (suppresses all fixed stars & PSF wings!)
+    eprintln!("[find-moving] Building 4088x4088 pixel-wise median & MAD reference...");
+    let n_pix = w * h;
+    let n_fr = frames.len();
+    let mut ref_med = vec![f32::NAN; n_pix];
+    let mut ref_mad = vec![0.0f32; n_pix];
+    let mut vals = Vec::with_capacity(n_fr);
+    let mut devs = Vec::with_capacity(n_fr);
+    for i in 0..n_pix {
+        vals.clear();
+        for f in &frames {
+            let v = f.aligned[i];
+            if v.is_finite() {
+                vals.push(v);
+            }
+        }
+        if vals.len() >= 4 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let med = vals[vals.len() / 2];
+            ref_med[i] = med;
+            devs.clear();
+            for &v in &vals {
+                devs.push((v - med).abs());
+            }
+            devs.sort_by(|a, b| a.total_cmp(b));
+            ref_mad[i] = devs[devs.len() / 2] * 1.4826;
+        }
+    }
+
+    // Extract clean PSF-shaped moving transients from each frame
+    #[derive(Clone)]
+    struct Det {
+        x: f64,
+        y: f64,
+        snr: f64,
+        flux: f64,
+    }
+    let mut dets_by_frame: Vec<Vec<Det>> = Vec::with_capacity(n_fr);
+    let mut transients_per_frame = Vec::with_capacity(n_fr);
+    for fr in &frames {
+        let mut frame_dets = Vec::new();
+        let floor_sig = fr.sky_sigma.max(1e-3);
+        let diff_at = |x: usize, y: usize| -> f32 {
+            let idx = y * w + x;
+            let v = fr.aligned[idx];
+            let m = ref_med[idx];
+            if v.is_finite() && m.is_finite() {
+                v - m
+            } else {
+                0.0
+            }
+        };
+        for y in 8..(h - 8) {
+            let row = y * w;
+            for x in 8..(w - 8) {
+                let idx = row + x;
+                let v = fr.aligned[idx];
+                let m = ref_med[idx];
+                if !v.is_finite() || !m.is_finite() {
+                    continue;
+                }
+                let d = v - m;
+                let local_sig = (floor_sig).max(ref_mad[idx] * 2.2).max(m.abs() * 0.12);
+                if d < local_sig * 5.5 {
+                    continue;
+                }
+                // Local 5x5 maximum check
+                let mut is_max = true;
+                'nbr: for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if diff_at((x as isize + dx) as usize, (y as isize + dy) as usize) > d {
+                            is_max = false;
+                            break 'nbr;
+                        }
+                    }
+                }
+                if !is_max {
+                    continue;
+                }
+                // PSF-shape check for undersampled Roman WFI (~1.1-1.3 px FWHM):
+                // reject 1-pixel cosmic rays, require >= 2 of 4 orthogonal neighbors > 0.05 * peak
+                let n4 = [
+                    diff_at(x - 1, y),
+                    diff_at(x + 1, y),
+                    diff_at(x, y - 1),
+                    diff_at(x, y + 1),
+                ];
+                let good_n = n4.iter().filter(|&&nv| nv > d * 0.05).count();
+                if good_n < 2 {
+                    continue;
+                }
+                // Reject huge diffraction spikes or negative-ring PSF residuals (require positive sum in 3x3)
+                let mut flux = 0.0f64;
+                let mut cx = 0.0f64;
+                let mut cy = 0.0f64;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        let pv = diff_at((x as isize + dx) as usize, (y as isize + dy) as usize)
+                            .max(0.0) as f64;
+                        flux += pv;
+                        cx += pv * (x as f64 + dx as f64);
+                        cy += pv * (y as f64 + dy as f64);
+                    }
+                }
+                if flux <= 0.0 {
+                    continue;
+                }
+                frame_dets.push(Det {
+                    x: cx / flux,
+                    y: cy / flux,
+                    snr: (d / local_sig) as f64,
+                    flux,
+                });
+            }
+        }
+        frame_dets.sort_by(|a, b| b.snr.total_cmp(&a.snr));
+        frame_dets.truncate(1200);
+        transients_per_frame.push(frame_dets.len());
+        dets_by_frame.push(frame_dets);
+    }
+
+    eprintln!(
+        "[find-moving] Transients per frame: {:?}",
+        transients_per_frame
+    );
+
+    // Pair-seeded constant-velocity linear track linker across all frames!
+    let hrs: Vec<f64> = frames.iter().map(|f| (f.time_sec - t0) / 3600.0).collect();
+    struct RawTrack {
+        matched: Vec<(usize, usize)>,
+        mx: f64,
+        my: f64,
+        fvx: f64,
+        fvy: f64,
+        rms: f64,
+    }
+    let mut raw_tracks: Vec<RawTrack> = Vec::new();
+    let seed_pairs: &[(usize, usize)] = &[
+        (0, 2),
+        (0, 3),
+        (1, 4),
+        (2, 5),
+        (3, 6),
+        (4, 7),
+        (5, 8),
+        (6, 9),
+    ];
+
+    for &(fa, fb) in seed_pairs {
+        if fb >= n_fr {
+            continue;
+        }
+        let dt = hrs[fb] - hrs[fa];
+        if dt < 0.2 {
+            continue;
+        }
+        let min_dist = min_speed_px_hr * dt;
+        let max_dist = max_speed_px_hr * dt;
+        for (ia, da) in dets_by_frame[fa].iter().enumerate() {
+            for (ib, db) in dets_by_frame[fb].iter().enumerate() {
+                let dx = db.x - da.x;
+                let dy = db.y - da.y;
+                let dist = dx.hypot(dy);
+                if dist < min_dist || dist > max_dist {
+                    continue;
+                }
+                let vx = dx / dt;
+                let vy = dy / dt;
+                // Collect nearest matching detection in every frame within 2.8 px
+                let mut matched: Vec<(usize, usize)> = Vec::with_capacity(n_fr);
+                for fc in 0..n_fr {
+                    if fc == fa {
+                        matched.push((fa, ia));
+                        continue;
+                    }
+                    if fc == fb {
+                        matched.push((fb, ib));
+                        continue;
+                    }
+                    let px = da.x + vx * (hrs[fc] - hrs[fa]);
+                    let py = da.y + vy * (hrs[fc] - hrs[fa]);
+                    if px < 4.0 || py < 4.0 || px > (w - 4) as f64 || py > (h - 4) as f64 {
+                        continue;
+                    }
+                    let mut best_j = None;
+                    let mut best_r2 = 2.8 * 2.8;
+                    for (jc, dc) in dets_by_frame[fc].iter().enumerate() {
+                        let r2 = (dc.x - px).powi(2) + (dc.y - py).powi(2);
+                        if r2 < best_r2 {
+                            best_r2 = r2;
+                            best_j = Some(jc);
+                        }
+                    }
+                    if let Some(jc) = best_j {
+                        matched.push((fc, jc));
+                    }
+                }
+                if matched.len() < min_frames {
+                    continue;
+                }
+                // Linear OLS refit on matched detections
+                let n = matched.len() as f64;
+                let mt = matched.iter().map(|&(fc, _)| hrs[fc]).sum::<f64>() / n;
+                let mx = matched
+                    .iter()
+                    .map(|&(fc, jc)| dets_by_frame[fc][jc].x)
+                    .sum::<f64>()
+                    / n;
+                let my = matched
+                    .iter()
+                    .map(|&(fc, jc)| dets_by_frame[fc][jc].y)
+                    .sum::<f64>()
+                    / n;
+                let mut stt = 0.0;
+                let mut stx = 0.0;
+                let mut sty = 0.0;
+                for &(fc, jc) in &matched {
+                    let dtc = hrs[fc] - mt;
+                    stt += dtc * dtc;
+                    stx += dtc * (dets_by_frame[fc][jc].x - mx);
+                    sty += dtc * (dets_by_frame[fc][jc].y - my);
+                }
+                if stt < 1e-6 {
+                    continue;
+                }
+                let fvx = stx / stt;
+                let fvy = sty / stt;
+                let spd = fvx.hypot(fvy);
+                if spd < min_speed_px_hr || spd > max_speed_px_hr {
+                    continue;
+                }
+                let rms = (matched
+                    .iter()
+                    .map(|&(fc, jc)| {
+                        let dtc = hrs[fc] - mt;
+                        let ex = dets_by_frame[fc][jc].x - (mx + fvx * dtc);
+                        let ey = dets_by_frame[fc][jc].y - (my + fvy * dtc);
+                        ex * ex + ey * ey
+                    })
+                    .sum::<f64>()
+                    / n)
+                    .sqrt();
+                if rms <= 1.25 {
+                    raw_tracks.push(RawTrack {
+                        matched,
+                        mx,
+                        my,
+                        fvx,
+                        fvy,
+                        rms,
+                    });
+                }
+            }
+        }
+    }
+
+    // Deduplicate overlapping tracks, keeping the best (most frames, lowest RMS)
+    raw_tracks.sort_by(|a, b| {
+        b.matched
+            .len()
+            .cmp(&a.matched.len())
+            .then_with(|| a.rms.total_cmp(&b.rms))
+    });
+    let mut used = std::collections::HashSet::<(usize, usize)>::new();
+    let mut tracks = Vec::new();
+    for RawTrack {
+        matched,
+        mx,
+        my,
+        fvx,
+        fvy,
+        rms,
+    } in raw_tracks
+    {
+        let overlap = matched.iter().filter(|k| used.contains(k)).count();
+        if overlap * 2 >= matched.len() {
+            continue;
+        }
+        for &k in &matched {
+            used.insert(k);
+        }
+        let mut pts = Vec::with_capacity(matched.len());
+        let mut snrs = Vec::with_capacity(matched.len());
+        for &(fc, jc) in &matched {
+            let d = &dets_by_frame[fc][jc];
+            let (ra, dec) = ref_wcs.pixel_to_sky(d.x, d.y);
+            snrs.push(d.snr);
+            pts.push(MovingTrackPoint {
+                frame_index: fc,
+                obs_id: frames[fc].obs_id.clone(),
+                start_time: frames[fc].start_time.clone(),
+                hours: (hrs[fc] * 10000.0).round() / 10000.0,
+                x: (d.x * 100.0).round() / 100.0,
+                y: (d.y * 100.0).round() / 100.0,
+                ra_deg: (ra * 1e6).round() / 1e6,
+                dec_deg: (dec * 1e6).round() / 1e6,
+                peak_snr: (d.snr * 10.0).round() / 10.0,
+                flux: (d.flux * 10.0).round() / 10.0,
+            });
+        }
+        pts.sort_by_key(|p| p.frame_index);
+        snrs.sort_by(|a, b| a.total_cmp(b));
+        let med_snr = snrs[snrs.len() / 2];
+        let disp_px = (pts.last().unwrap().x - pts[0].x).hypot(pts.last().unwrap().y - pts[0].y);
+        if disp_px < 12.0 {
+            continue;
+        }
+        let spd = fvx.hypot(fvy);
+        let (mid_ra, mid_dec) = ref_wcs.pixel_to_sky(mx, my);
+        tracks.push(MovingObjectTrack {
+            track_id: tracks.len() + 1,
+            matched_frames: pts.len(),
+            total_frames: n_fr,
+            speed_px_per_hour: (spd * 100.0).round() / 100.0,
+            speed_arcsec_per_hour: (spd * ROMAN_NATIVE_PIXSCALE_ARCSEC * 100.0).round() / 100.0,
+            vx_px_per_hour: (fvx * 100.0).round() / 100.0,
+            vy_px_per_hour: (fvy * 100.0).round() / 100.0,
+            total_displacement_px: (disp_px * 100.0).round() / 100.0,
+            total_displacement_arcsec: (disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC * 100.0).round()
+                / 100.0,
+            linear_rms_px: (rms * 1000.0).round() / 1000.0,
+            median_snr: (med_snr * 10.0).round() / 10.0,
+            mid_x: (mx * 100.0).round() / 100.0,
+            mid_y: (my * 100.0).round() / 100.0,
+            mid_ra_deg: (mid_ra * 1e6).round() / 1e6,
+            mid_dec_deg: (mid_dec * 1e6).round() / 1e6,
+            points: pts,
+        });
+    }
+
+    Ok(MovingObjectSearchReport {
+        detector,
+        filter,
+        frames_scanned: n_fr,
+        baseline_hours: (hrs.last().copied().unwrap_or(0.0) * 1000.0).round() / 1000.0,
+        transients_per_frame,
+        tracks,
+    })
+}

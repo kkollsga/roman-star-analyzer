@@ -761,6 +761,33 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         cleanup_downloads: bool,
     },
+
+    /// Scan full 4088x4088 Roman exposures for real moving Solar System objects (asteroids, Trojans, KBOs)
+    FindMoving {
+        /// JSON file containing an array of ASDF URLs or local paths (one per visit)
+        #[arg(long)]
+        sources_json: PathBuf,
+
+        /// Scratch cache directory for downloading raw `.asdf` files
+        #[arg(long, default_value = "out/moving_asdf_cache")]
+        cache_dir: PathBuf,
+
+        /// Minimum distinct visits required to confirm a linear moving track (default: 5)
+        #[arg(long, default_value_t = 5)]
+        min_frames: usize,
+
+        /// Minimum angular speed in pixels/hour (default: 4.0 px/h = 0.44"/h)
+        #[arg(long, default_value_t = 4.0)]
+        min_speed_px_hr: f64,
+
+        /// Maximum angular speed in pixels/hour (default: 550.0 px/h = 60.5"/h)
+        #[arg(long, default_value_t = 550.0)]
+        max_speed_px_hr: f64,
+
+        /// Optional output JSON file for the detected moving-object tracks
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2595,6 +2622,46 @@ fn main() {
                 "{}",
                 serde_json::to_string_pretty(&manifest).unwrap_or_default()
             );
+        }
+
+        Commands::FindMoving {
+            sources_json,
+            cache_dir,
+            min_frames,
+            min_speed_px_hr,
+            max_speed_px_hr,
+            out_json,
+        } => {
+            let sources: Vec<String> =
+                serde_json::from_slice(&std::fs::read(&sources_json).unwrap_or_else(|e| {
+                    eprintln!("Failed to read {}: {e}", sources_json.display());
+                    std::process::exit(1);
+                }))
+                .unwrap_or_else(|e| {
+                    eprintln!("Invalid sources JSON {}: {e}", sources_json.display());
+                    std::process::exit(1);
+                });
+            let report = roman_star_analyzer::cutout::find_moving_objects(
+                &sources,
+                &cache_dir,
+                min_frames,
+                min_speed_px_hr,
+                max_speed_px_hr,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("find-moving failed: {e}");
+                std::process::exit(1);
+            });
+            let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+            if let Some(p) = out_json {
+                if let Some(par) = p.parent() {
+                    if !par.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                }
+                let _ = std::fs::write(&p, &json);
+            }
+            println!("{json}");
         }
     }
 }

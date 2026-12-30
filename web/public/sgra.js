@@ -17,9 +17,11 @@ export function createSgrAViewer({ onClose } = {}) {
   const tabTimelapse = document.getElementById('sgra-tab-timelapse');
   const tabRgb = document.getElementById('sgra-tab-rgb');
   const tabVideo = document.getElementById('sgra-tab-video');
+  const tabAsteroid = document.getElementById('sgra-tab-asteroid');
   const panelTimelapse = document.getElementById('sgra-panel-timelapse');
   const panelRgb = document.getElementById('sgra-panel-rgb');
   const panelVideo = document.getElementById('sgra-panel-video');
+  const panelAsteroid = document.getElementById('sgra-panel-asteroid');
 
   const btnCadenceVisits = document.getElementById('sgra-cadence-visits');
   const btnCadenceAll = document.getElementById('sgra-cadence-all');
@@ -56,12 +58,15 @@ export function createSgrAViewer({ onClose } = {}) {
 
   const videoEl = document.getElementById('sgra-video-el');
   const videoDownloadEl = document.getElementById('sgra-video-download');
+  const asteroidEl = document.getElementById('sgra-asteroid-el');
+  const asteroidDownloadEl = document.getElementById('sgra-asteroid-download');
 
   const state = {
     open: false,
     loaded: false,
     mediaBase: '/api/sgra/media/',
     videoUrl: null,
+    asteroidVideoUrl: null,
     manifest: null,
     activeTab: 'video',
     cadenceMode: 'visits', // 'visits' | 'all'
@@ -176,15 +181,30 @@ export function createSgrAViewer({ onClose } = {}) {
       ctx.font = '700 11px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.fillText('Sgr A*', cx + 16, cy - 12);
 
-      // 1 light-year scale bar (at 8.2 kpc = 26,670 ly, 1 ly = 7.73 arcsec = 70.3 native Roman pixels)
+      // At 8x ultra-zoom, show the exact ~0.22" (~2x2 native Roman pixel) S2 orbital zone & scale note!
       const pxPerArcsec = (W / (sw * (state.manifest?.pixscaleArcsec || 0.11)));
+      if (zoom >= 7) {
+        const s2BoxPx = Math.max(10, 0.22 * pxPerArcsec);
+        ctx.strokeStyle = 'rgba(110, 220, 255, 0.9)';
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(cx - s2BoxPx * 0.5, cy - s2BoxPx * 0.5, s2BoxPx, s2BoxPx);
+        ctx.fillStyle = 'rgba(4, 7, 15, 0.78)';
+        ctx.fillRect(14, 14, 344, 40);
+        ctx.fillStyle = '#9fdcff';
+        ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, monospace';
+        ctx.fillText('1 native Roman px = 0.11" = ~900 AU (22× Pluto orbit)', 22, 31);
+        ctx.fillStyle = '#dce6fa';
+        ctx.fillText('Cyan box = S2 entire 16-yr orbit (~2×2 px; 0.001 px / 5h)', 22, 46);
+      }
+
+      // Light-year scale bar (at 8.2 kpc = 26,670 ly, 1 ly = 7.73 arcsec = 70.3 native Roman pixels)
       const oneLyPx = 7.73 * pxPerArcsec;
-      const barLy = oneLyPx > W * 0.42 ? 0.5 : 1.0;
+      const barLy = zoom >= 7 ? 0.2 : (oneLyPx > W * 0.42 ? 0.5 : 1.0);
       const barPx = barLy * oneLyPx;
       const bx = 18;
       const by = H - 20;
       ctx.fillStyle = 'rgba(4, 7, 15, 0.65)';
-      ctx.fillRect(bx - 6, by - 18, Math.max(barPx + 14, 92), 26);
+      ctx.fillRect(bx - 6, by - 18, Math.max(barPx + 14, 118), 26);
       ctx.strokeStyle = '#f5f7fc';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -369,9 +389,14 @@ export function createSgrAViewer({ onClose } = {}) {
     tabTimelapse?.classList.toggle('active', tab === 'timelapse');
     tabRgb?.classList.toggle('active', tab === 'rgb');
     tabVideo?.classList.toggle('active', tab === 'video');
+    tabAsteroid?.classList.toggle('active', tab === 'asteroid');
     if (panelTimelapse) panelTimelapse.hidden = tab !== 'timelapse';
     if (panelRgb) panelRgb.hidden = tab !== 'rgb';
     if (panelVideo) panelVideo.hidden = tab !== 'video';
+    if (panelAsteroid) panelAsteroid.hidden = tab !== 'asteroid';
+
+    if (tab !== 'video' && videoEl) videoEl.pause();
+    if (tab !== 'asteroid' && asteroidEl) asteroidEl.pause();
 
     if (tab === 'timelapse') {
       renderCurrentStep();
@@ -382,6 +407,10 @@ export function createSgrAViewer({ onClose } = {}) {
       if (tab === 'video' && videoEl && state.videoUrl) {
         if (!videoEl.src) videoEl.src = state.videoUrl;
         videoEl.play().catch(() => {});
+      }
+      if (tab === 'asteroid' && asteroidEl && state.asteroidVideoUrl) {
+        if (!asteroidEl.src) asteroidEl.src = state.asteroidVideoUrl;
+        asteroidEl.play().catch(() => {});
       }
     }
   }
@@ -399,6 +428,7 @@ export function createSgrAViewer({ onClose } = {}) {
       state.manifest = data.manifest;
       state.mediaBase = data.mediaBase || '/api/sgra/media/';
       state.videoUrl = data.videoUrl || null;
+      state.asteroidVideoUrl = data.asteroidVideoUrl || null;
       if (!state.videoUrl && state.activeTab === 'video') {
         state.activeTab = 'timelapse';
       }
@@ -411,7 +441,9 @@ export function createSgrAViewer({ onClose } = {}) {
       if (btnCadenceVisits) btnCadenceVisits.textContent = `${state.manifest.totalVisits} Visits (Stacked)`;
       if (btnCadenceAll) btnCadenceAll.textContent = `All ${state.manifest.totalExposures} Timestamps`;
       if (tabVideo) tabVideo.hidden = !state.videoUrl;
+      if (tabAsteroid) tabAsteroid.hidden = !state.asteroidVideoUrl;
       if (videoDownloadEl && state.videoUrl) videoDownloadEl.href = state.videoUrl;
+      if (asteroidDownloadEl && state.asteroidVideoUrl) asteroidDownloadEl.href = state.asteroidVideoUrl;
       if (varsSummaryEl && Array.isArray(state.manifest.variableSpots)) {
         const nVars = state.manifest.variableSpots.length;
         varsSummaryEl.textContent = nVars > 0
@@ -452,6 +484,7 @@ export function createSgrAViewer({ onClose } = {}) {
     state.open = false;
     stopPlayback();
     if (videoEl) videoEl.pause();
+    if (asteroidEl) asteroidEl.pause();
     overlay.hidden = true;
     if (typeof onClose === 'function') onClose();
   }
@@ -477,6 +510,7 @@ export function createSgrAViewer({ onClose } = {}) {
   tabTimelapse?.addEventListener('click', () => setTab('timelapse'));
   tabRgb?.addEventListener('click', () => setTab('rgb'));
   tabVideo?.addEventListener('click', () => setTab('video'));
+  tabAsteroid?.addEventListener('click', () => setTab('asteroid'));
 
   btnCadenceVisits?.addEventListener('click', () => {
     state.cadenceMode = 'visits';
