@@ -940,13 +940,15 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
         .sort((a, b) => a.hours - b.hours)
     : [];
 
-  // Quiet nearby comparison star light curves for analytical plot overlay
+  // Quiet nearby comparison star light curves for separate reference mini-plots
   const comparisonCurves = Array.isArray(pkt.comparisonStars)
     ? pkt.comparisonStars
         .filter((cs) => cs && Array.isArray(cs.relFluxes) && cs.relFluxes.length >= 4)
         .slice(0, 3)
         .map((cs) => ({
           starId: cs.starId,
+          distancePx: Number.isFinite(cs.distancePx) ? Math.round(Number(cs.distancePx) * 10) / 10 : null,
+          medianAbMag: Number.isFinite(cs.medianAbMag) ? Math.round(Number(cs.medianAbMag) * 100) / 100 : null,
           relFluxes: cs.relFluxes.map((v) => Math.round(Number(v) * 10000) / 10000),
         }))
     : [];

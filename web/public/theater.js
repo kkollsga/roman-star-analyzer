@@ -898,7 +898,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailClockHours = 0;
     t.detailShowAllExposures = false;
     if (!t.detailMainPlot) t.detailMainPlot = 'target_lc';
-    if (!t.detailMiniPlots) t.detailMiniPlots = ['comparison_lc', 'centroid', 'diff_pixels'];
+    if (!t.detailMiniPlots) t.detailMiniPlots = ['ref_0', 'ref_1', 'ref_2'];
     t.detailVisits = buildDetailSteps(item, false);
     t.detailBaselineCache = computeDetailBaseline(item, t.detailVisits);
     t.detailLastTickMs = performance.now();
@@ -1344,24 +1344,46 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     target_lc: {
       shortTitle: 'Target Star',
       fullTitle: 'Target Star Light Curve (Roman F146)',
+      color: '#6ec8ff',
       legendHtml: '<span><i class="pleg-dot"></i>Visit-combined</span><span><i class="pleg-model"></i>Model / ±1σ</span>',
     },
-    comparison_lc: {
-      shortTitle: 'Quiet Refs',
-      fullTitle: 'Quiet Neighbor Comparison Stars (Zero-Point Check)',
-      legendHtml: '<span><i class="pleg-ref" style="background:#7ce2b2"></i>Ref #1</span><span><i class="pleg-ref" style="background:#7cc2ff"></i>Ref #2</span><span><i class="pleg-ref" style="background:#d6a8ff"></i>Ref #3</span>',
+    ref_0: {
+      shortTitle: 'Ref Star #1',
+      fullTitle: 'Quiet Neighbor Ref Star #1 (Zero-Point Check)',
+      color: '#7ce2b2',
+      refIdx: 0,
+      legendHtml: '<span><i class="pleg-ref" style="background:#7ce2b2"></i>Visit-combined</span><span>Faint dots: exposures</span>',
     },
-    centroid: {
-      shortTitle: 'Centroid Δr',
-      fullTitle: 'Astrometric Centroid Stability (Δx, Δy vs 0.50 px Limit)',
-      legendHtml: '<span><i class="pleg-dot" style="background:#7ce2b2"></i>Epochs</span><span><i class="pleg-dot"></i>Active</span>',
+    ref_1: {
+      shortTitle: 'Ref Star #2',
+      fullTitle: 'Quiet Neighbor Ref Star #2 (Zero-Point Check)',
+      color: '#c4b5fd',
+      refIdx: 1,
+      legendHtml: '<span><i class="pleg-ref" style="background:#c4b5fd"></i>Visit-combined</span><span>Faint dots: exposures</span>',
     },
-    diff_pixels: {
-      shortTitle: 'Diff Pixels',
-      fullTitle: 'Magnified Difference Pixels (CUR − BASELINE · 15×15 px)',
-      legendHtml: '<span style="color:#4ad2ff">■ Dim</span><span style="color:#ff8450">■ Bright</span>',
+    ref_2: {
+      shortTitle: 'Ref Star #3',
+      fullTitle: 'Quiet Neighbor Ref Star #3 (Zero-Point Check)',
+      color: '#fbbf24',
+      refIdx: 2,
+      legendHtml: '<span><i class="pleg-ref" style="background:#fbbf24"></i>Visit-combined</span><span>Faint dots: exposures</span>',
     },
   };
+
+  function computeSharedFluxRange(item) {
+    const rawPts = item.lightCurve || [];
+    const cleanPts = rawPts.filter((p) => p && p.clean !== false);
+    const pts = cleanPts.length >= 2 ? cleanPts : rawPts;
+    const allFluxes = pts.flatMap((p) => {
+      const e = Number(p.relFluxErr || 0.012);
+      const arr = [Number(p.relFlux || 1) - e, Number(p.relFlux || 1) + e];
+      if (Number.isFinite(p.modelFlux)) arr.push(Number(p.modelFlux));
+      return arr;
+    });
+    const minF = Math.min(0.96, ...allFluxes) - 0.012;
+    const maxF = Math.max(1.04, ...allFluxes) + 0.012;
+    return { minF, maxF };
+  }
 
   function buildTargetLcSvg(item, activeIdx, isMini) {
     const rawPts = item.lightCurve || [];
@@ -1380,14 +1402,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     const minT = rawPts[0].hours;
     const maxT = Math.max(minT + 0.01, rawPts[rawPts.length - 1].hours);
-    const allFluxes = pts.flatMap((p) => {
-      const e = Number(p.relFluxErr || 0.012);
-      const arr = [p.relFlux - e, p.relFlux + e];
-      if (Number.isFinite(p.modelFlux)) arr.push(p.modelFlux);
-      return arr;
-    });
-    const minF = Math.min(0.965, ...allFluxes) - 0.012;
-    const maxF = Math.max(1.035, ...allFluxes) + 0.012;
+    const { minF, maxF } = computeSharedFluxRange(item);
     const mapX = (hr) => padL + ((hr - minT) / (maxT - minT)) * plotW;
     const mapY = (fl) => padT + plotH - ((fl - minF) / Math.max(0.02, maxF - minF)) * plotH;
 
@@ -1441,13 +1456,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     `;
   }
 
-  function buildComparisonLcSvg(item, activeIdx, isMini) {
-    const pts = item.lightCurve || [];
-    const comps = (item.comparisonCurves || []).slice(0, 3);
+  function buildSingleRefLcSvg(item, refIdx, activeIdx, isMini) {
+    const rawPts = item.lightCurve || [];
+    const comp = (item.comparisonCurves || [])[refIdx];
     const W = isMini ? 180 : 500;
     const H = isMini ? 84 : 206;
-    if (pts.length < 2 || comps.length === 0) {
-      return `<svg viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#8595b0" font-size="${isMini ? 10 : 12}">No comparison star curves</text></svg>`;
+    if (rawPts.length < 2 || !comp || !Array.isArray(comp.relFluxes) || comp.relFluxes.length < 2) {
+      return `<svg viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#8595b0" font-size="${isMini ? 9.5 : 12}">No quiet ref #${refIdx + 1}</text></svg>`;
     }
     const padL = isMini ? 8 : 48;
     const padR = isMini ? 8 : 16;
@@ -1455,161 +1470,135 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const padB = isMini ? 10 : 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const minT = pts[0].hours;
-    const maxT = Math.max(minT + 0.01, pts[pts.length - 1].hours);
-    const allF = comps.flatMap((c) => (c.relFluxes || []).slice(0, pts.length).map(Number).filter(Number.isFinite));
-    const minF = Math.min(0.96, ...allF) - 0.012;
-    const maxF = Math.max(1.04, ...allF) + 0.012;
+    const minT = rawPts[0].hours;
+    const maxT = Math.max(minT + 0.01, rawPts[rawPts.length - 1].hours);
+
+    const hasClean = rawPts.some((p) => p && p.clean !== false);
+    const paired = [];
+    const nLen = Math.min(rawPts.length, comp.relFluxes.length);
+    for (let i = 0; i < nLen; i++) {
+      const pt = rawPts[i];
+      if (hasClean && pt.clean === false) continue;
+      const f = Number(comp.relFluxes[i]);
+      if (!Number.isFinite(f)) continue;
+      paired.push({ h: Number(pt.hours || 0), f });
+    }
+    if (paired.length < 2) {
+      return `<svg viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#8595b0" font-size="${isMini ? 9.5 : 12}">No clean ref #${refIdx + 1}</text></svg>`;
+    }
+
+    // Group comparison star into the exact same 0.12h visits so it's smooth & directly comparable
+    const grouped = [];
+    for (const p of paired) {
+      const prev = grouped[grouped.length - 1];
+      if (prev && Math.abs(p.h - prev.firstH) <= 0.12) {
+        prev.hs.push(p.h);
+        prev.fs.push(p.f);
+      } else {
+        grouped.push({ firstH: p.h, hs: [p.h], fs: [p.f] });
+      }
+    }
+    const vPts = grouped.map((g) => {
+      const fs = g.fs.slice().sort((a, b) => a - b);
+      return {
+        h: g.hs.reduce((a, b) => a + b, 0) / g.hs.length,
+        f: fs[Math.floor(fs.length / 2)],
+      };
+    });
+
+    // Share Y-axis scale with target star (expanded slightly if ref exceeds) so flatness is visually honest!
+    const shared = computeSharedFluxRange(item);
+    const refVals = vPts.map((v) => v.f);
+    const minF = Math.min(shared.minF, ...refVals) - 0.004;
+    const maxF = Math.max(shared.maxF, ...refVals) + 0.004;
     const mapX = (hr) => padL + ((hr - minT) / (maxT - minT)) * plotW;
     const mapY = (fl) => padT + plotH - ((fl - minF) / Math.max(0.02, maxF - minF)) * plotH;
     const yBase = mapY(1.0);
-    const activePt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))];
+    const activePt = rawPts[Math.max(0, Math.min(rawPts.length - 1, activeIdx))] || rawPts[0];
     const playX = mapX(activePt.hours);
-    const palette = ['#7ce2b2', '#7cc2ff', '#d6a8ff'];
+    const col = ['#7ce2b2', '#c4b5fd', '#fbbf24'][refIdx % 3];
 
-    // Group each comparison star into visits too so it matches cleanly without zig-zag clutter!
-    const paths = comps.map((cc, ci) => {
-      const col = palette[ci % palette.length];
-      const arr = (cc.relFluxes || []).slice(0, pts.length);
-      const grouped = [];
-      for (let i = 0; i < arr.length; i++) {
-        const h = Number(pts[i].hours || 0);
-        const f = Number(arr[i] || 1);
-        const prev = grouped[grouped.length - 1];
-        if (prev && Math.abs(h - prev.firstH) <= 0.12) {
-          prev.hs.push(h); prev.fs.push(f);
-        } else {
-          grouped.push({ firstH: h, hs: [h], fs: [f] });
-        }
-      }
-      const vPts = grouped.map((g) => {
-        const fs = g.fs.slice().sort((a, b) => a - b);
-        return {
-          h: g.hs.reduce((a, b) => a + b, 0) / g.hs.length,
-          f: fs[Math.floor(fs.length / 2)],
-        };
-      });
-      const d = vPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.h).toFixed(1)} ${mapY(p.f).toFixed(1)}`).join(' ');
-      const dots = isMini ? '' : vPts.map((p) => `<circle cx="${mapX(p.h).toFixed(1)}" cy="${mapY(p.f).toFixed(1)}" r="2.8" fill="${col}" />`).join('');
-      return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${isMini ? 1.5 : 2.1}" opacity="0.88" />${dots}`;
-    }).join('');
+    const rawDots = paired.map((p) =>
+      `<circle cx="${mapX(p.h).toFixed(1)}" cy="${mapY(p.f).toFixed(1)}" r="${isMini ? 1.3 : 2.3}" fill="${col}" opacity="0.28" />`
+    ).join('');
+    const d = vPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.h).toFixed(1)} ${mapY(p.f).toFixed(1)}`).join(' ');
+    const dots = vPts.map((p) =>
+      `<circle cx="${mapX(p.h).toFixed(1)}" cy="${mapY(p.f).toFixed(1)}" r="${isMini ? 2.0 : 3.8}" fill="${col}" stroke="#06080D" stroke-width="${isMini ? 0.5 : 1}" />`
+    ).join('');
 
+    const sepStr = Number.isFinite(comp.distancePx) ? ` · ${(comp.distancePx * 0.11).toFixed(1)}″ away` : '';
+    const magStr = Number.isFinite(comp.medianAbMag) ? ` · AB ${comp.medianAbMag.toFixed(2)}` : '';
     const axisLabels = isMini ? '' : `
       <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#989DA8" font-size="10">${maxF.toFixed(2)}×</text>
       <text x="${padL - 6}" y="${(yBase + 3).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="10">1.00×</text>
       <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="10">${minF.toFixed(2)}×</text>
       <text x="${padL}" y="${H - 8}" fill="#989DA8" font-size="10">T + ${minT.toFixed(1)}h</text>
-      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Steady neighboring stars prove zero-point stability</text>
+      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Neighbor #${comp.starId ?? (refIdx + 1)}${sepStr}${magStr} (same Roman detector)</text>
       <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#989DA8" font-size="10">T + ${maxT.toFixed(1)}h</text>
     `;
 
     return `
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
-        <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${W - padR}" y2="${yBase.toFixed(1)}" stroke="rgba(255,255,255,0.22)" stroke-dasharray="4 4" />
+        <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${W - padR}" y2="${yBase.toFixed(1)}" stroke="rgba(255,255,255,0.20)" stroke-dasharray="4 4" />
         <line x1="${playX.toFixed(1)}" y1="${padT}" x2="${playX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,240,214,0.45)" stroke-width="${isMini ? 1 : 1.3}" stroke-dasharray="3 3" />
-        ${paths}
-        ${axisLabels}
-      </svg>
-    `;
-  }
-
-  function buildCentroidSvg(item, activeIdx, isMini) {
-    const rawPts = item.lightCurve || [];
-    const cleanPts = rawPts.filter((p) => p && p.clean !== false);
-    const pts = cleanPts.length >= 2 ? cleanPts : rawPts;
-    const W = isMini ? 180 : 500;
-    const H = isMini ? 84 : 206;
-    const cx = W * 0.5;
-    const cy = H * (isMini ? 0.5 : 0.46);
-    const maxPx = 0.65;
-    const R = isMini ? 32 : 76;
-    const scale = R / maxPx;
-    const threshR = 0.5 * scale;
-
-    const rawAct = rawPts[Math.max(0, Math.min(rawPts.length - 1, activeIdx))] || pts[0] || { dxPx: 0, dyPx: 0 };
-    const actPt = rawAct.clean !== false ? rawAct : (pts[0] || { dxPx: 0, dyPx: 0 });
-    const dots = pts.map((p) => {
-      const dx = Math.max(-maxPx, Math.min(maxPx, Number(p.dxPx || 0)));
-      const dy = Math.max(-maxPx, Math.min(maxPx, Number(p.dyPx || 0)));
-      const x = cx + dx * scale;
-      const y = cy - dy * scale;
-      const isAct = p === actPt;
-      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAct ? (isMini ? 3.4 : 5.2) : (isMini ? 1.8 : 2.8)}" fill="${isAct ? '#FFF0D6' : '#7CE2B2'}" opacity="${isAct ? 1 : 0.72}" />`;
-    }).join('');
-
-    const ax = cx + Math.max(-maxPx, Math.min(maxPx, Number(actPt.dxPx || 0))) * scale;
-    const ay = cy - Math.max(-maxPx, Math.min(maxPx, Number(actPt.dyPx || 0))) * scale;
-    const labels = isMini ? '' : `
-      <text x="${cx + threshR + 8}" y="${cy - 4}" fill="#7ce2b2" font-size="10.5">0.50 px blend veto limit</text>
-      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10.5">Sub-pixel center-of-light scatter across ${pts.length} DQ-clean exposures (Δr = ${item.algoMetrics?.centroidShiftPx ?? '—'} px)</text>
-    `;
-
-    return `
-      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
-        <line x1="${cx - R}" y1="${cy}" x2="${cx + R}" y2="${cy}" stroke="rgba(255,255,255,0.14)" />
-        <line x1="${cx}" y1="${cy - R}" x2="${cx}" y2="${cy + R}" stroke="rgba(255,255,255,0.14)" />
-        <circle cx="${cx}" cy="${cy}" r="${threshR.toFixed(1)}" fill="none" stroke="rgba(124,226,178,0.55)" stroke-dasharray="4 3" stroke-width="${isMini ? 1.1 : 1.5}" />
-        <circle cx="${cx}" cy="${cy}" r="${(0.2 * scale).toFixed(1)}" fill="none" stroke="rgba(255,255,255,0.14)" />
+        ${rawDots}
+        <path d="${d}" fill="none" stroke="${col}" stroke-width="${isMini ? 1.7 : 2.5}" opacity="0.92" />
         ${dots}
-        <circle cx="${ax.toFixed(1)}" cy="${ay.toFixed(1)}" r="${isMini ? 5.5 : 9}" fill="none" stroke="#F4D9AC" stroke-width="1.4" />
-        ${labels}
+        ${axisLabels}
       </svg>
     `;
   }
 
   function renderPlotIntoContainer(container, plotId, item, visitObj, isMini) {
     if (!container) return;
-    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, t.detailVisits);
-    if (plotId === 'diff_pixels') {
-      const dim = isMini ? 72 : 204;
-      let canvas = container.querySelector('canvas');
-      if (!canvas || canvas.width !== dim) {
-        container.innerHTML = '';
-        canvas = document.createElement('canvas');
-        canvas.width = dim;
-        canvas.height = dim;
-        container.appendChild(canvas);
-      }
-      const isDip = Number(visitObj.relFlux || 1) <= 0.985;
-      paintDetailPixelGrid(canvas.getContext('2d'), dim, visitObj.frame, baseInfo, 'diff', isDip);
-      return;
-    }
     if (plotId === 'target_lc') {
       container.innerHTML = buildTargetLcSvg(item, visitObj.repIdx, isMini);
-    } else if (plotId === 'comparison_lc') {
-      container.innerHTML = buildComparisonLcSvg(item, visitObj.repIdx, isMini);
-    } else if (plotId === 'centroid') {
-      container.innerHTML = buildCentroidSvg(item, visitObj.repIdx, isMini);
+    } else if (plotId.startsWith('ref_')) {
+      const refIdx = Number(plotId.slice(4)) || 0;
+      container.innerHTML = buildSingleRefLcSvg(item, refIdx, visitObj.repIdx, isMini);
     }
+  }
+
+  function getPlotCardLabels(pid, item) {
+    const meta = PLOT_META[pid] || PLOT_META.target_lc;
+    if (pid.startsWith('ref_')) {
+      const refIdx = Number(pid.slice(4)) || 0;
+      const comp = (item.comparisonCurves || [])[refIdx];
+      const title = comp?.starId != null ? `Ref #${refIdx + 1} · #${comp.starId}` : meta.shortTitle;
+      const badge = comp && Number.isFinite(comp.distancePx)
+        ? `${(comp.distancePx * 0.11).toFixed(1)}″`
+        : 'quiet';
+      const fullTitle = comp?.starId != null
+        ? `Quiet Neighbor Ref #${refIdx + 1} (Star #${comp.starId}) — Zero-Point Check`
+        : meta.fullTitle;
+      return { title, badge, fullTitle, legendHtml: meta.legendHtml };
+    }
+    return {
+      title: meta.shortTitle,
+      badge: `${item.peakPctChange || item.amplitudePct || item.scatterPct || '0'}%`,
+      fullTitle: meta.fullTitle,
+      legendHtml: meta.legendHtml,
+    };
   }
 
   function renderSwappableDetailPlots(item, _visitIdx, visitObj) {
     const mainId = t.detailMainPlot || 'target_lc';
-    const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
-    const mainMeta = PLOT_META[mainId] || PLOT_META.target_lc;
+    const minis = t.detailMiniPlots || ['ref_0', 'ref_1', 'ref_2'];
+    const mainLabels = getPlotCardLabels(mainId, item);
 
-    if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = mainMeta.fullTitle;
-    if (detailMainPlotLegendEl) detailMainPlotLegendEl.innerHTML = mainMeta.legendHtml;
+    if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = mainLabels.fullTitle;
+    if (detailMainPlotLegendEl) detailMainPlotLegendEl.innerHTML = mainLabels.legendHtml;
     renderPlotIntoContainer(detailMainPlotStageEl, mainId, item, visitObj, false);
 
     detailMiniCards.forEach((card, slotIdx) => {
       const pid = minis[slotIdx];
       if (!pid) return;
-      const meta = PLOT_META[pid] || PLOT_META.target_lc;
+      const labels = getPlotCardLabels(pid, item);
       const titleEl = card.querySelector('.mini-plot-title');
       const badgeEl = card.querySelector('.mini-plot-badge');
       const stageEl = card.querySelector('.mini-plot-stage');
-      if (titleEl) titleEl.textContent = meta.shortTitle;
-      if (badgeEl) {
-        if (pid === 'centroid') badgeEl.textContent = `${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
-        else if (pid === 'comparison_lc') badgeEl.textContent = `${(item.comparisonCurves || []).length} refs`;
-        else if (pid === 'diff_pixels') {
-          const dp = (Number(visitObj.relFlux || 1) - 1) * 100;
-          badgeEl.textContent = `${dp >= 0 ? '+' : ''}${dp.toFixed(1)}%`;
-        } else {
-          badgeEl.textContent = `${item.peakPctChange || item.amplitudePct}%`;
-        }
-      }
+      if (titleEl) titleEl.textContent = labels.title;
+      if (badgeEl) badgeEl.textContent = labels.badge;
       renderPlotIntoContainer(stageEl, pid, item, visitObj, true);
     });
   }
@@ -1619,64 +1608,30 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     scanPlotsCardEl.hidden = false;
     if (intuitionEl) intuitionEl.hidden = true;
     const mainId = t.detailMainPlot || 'target_lc';
-    const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
-    const mainMeta = PLOT_META[mainId] || PLOT_META.target_lc;
+    const minis = t.detailMiniPlots || ['ref_0', 'ref_1', 'ref_2'];
+    const mainLabels = getPlotCardLabels(mainId, item);
     const visits = buildDetailVisits(item);
     const baseInfo = computeDetailBaseline(item, visits);
     const repVisit = visits[baseInfo.minIdx] || visits[0] || {
       hours: 0, relFlux: 1, dxPx: 0, dyPx: 0, ditherCount: 1, ditherGlitch: false, frame: null, repIdx: 0,
     };
 
-    const renderTargetInto = (container, pid, isMini) => {
-      if (!container) return;
-      if (pid === 'diff_pixels') {
-        const dim = isMini ? 52 : 120;
-        let canvas = container.querySelector('canvas');
-        if (!canvas || canvas.width !== dim) {
-          container.innerHTML = '';
-          canvas = document.createElement('canvas');
-          canvas.width = dim;
-          canvas.height = dim;
-          container.appendChild(canvas);
-        }
-        const isDip = Number(repVisit.relFlux || 1) <= 0.985;
-        paintDetailPixelGrid(canvas.getContext('2d'), dim, repVisit.frame, baseInfo, 'diff', isDip);
-        return;
-      }
-      if (pid === 'target_lc') {
-        container.innerHTML = buildTargetLcSvg(item, repVisit.repIdx, isMini);
-      } else if (pid === 'comparison_lc') {
-        container.innerHTML = buildComparisonLcSvg(item, repVisit.repIdx, isMini);
-      } else if (pid === 'centroid') {
-        container.innerHTML = buildCentroidSvg(item, repVisit.repIdx, isMini);
-      }
-    };
-
     if (scanMainPlotTitleEl) {
-      scanMainPlotTitleEl.textContent = `${mainMeta.fullTitle} · ${item.friendlyName || ''}`;
+      scanMainPlotTitleEl.textContent = `${mainLabels.fullTitle} · ${item.friendlyName || ''}`;
     }
-    if (scanMainPlotLegendEl) scanMainPlotLegendEl.innerHTML = mainMeta.legendHtml;
-    renderTargetInto(scanMainPlotStageEl, mainId, false);
+    if (scanMainPlotLegendEl) scanMainPlotLegendEl.innerHTML = mainLabels.legendHtml;
+    renderPlotIntoContainer(scanMainPlotStageEl, mainId, item, repVisit, false);
 
     scanMiniCards.forEach((card, slotIdx) => {
       const pid = minis[slotIdx];
       if (!pid) return;
-      const meta = PLOT_META[pid] || PLOT_META.target_lc;
+      const labels = getPlotCardLabels(pid, item);
       const titleEl = card.querySelector('.mini-plot-title');
       const badgeEl = card.querySelector('.mini-plot-badge');
       const stageEl = card.querySelector('.mini-plot-stage');
-      if (titleEl) titleEl.textContent = meta.shortTitle;
-      if (badgeEl) {
-        if (pid === 'centroid') badgeEl.textContent = `${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
-        else if (pid === 'comparison_lc') badgeEl.textContent = `${(item.comparisonCurves || []).length} refs`;
-        else if (pid === 'diff_pixels') {
-          const dp = (Number(repVisit.relFlux || 1) - 1) * 100;
-          badgeEl.textContent = `${dp >= 0 ? '+' : ''}${dp.toFixed(1)}%`;
-        } else {
-          badgeEl.textContent = `${item.peakPctChange || item.amplitudePct || item.scatterPct || '0'}%`;
-        }
-      }
-      renderTargetInto(stageEl, pid, true);
+      if (titleEl) titleEl.textContent = labels.title;
+      if (badgeEl) badgeEl.textContent = labels.badge;
+      renderPlotIntoContainer(stageEl, pid, item, repVisit, true);
     });
   }
 
@@ -2386,7 +2341,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   scanMiniCards.forEach((card) => {
     card.addEventListener('click', () => {
       const slot = Number(card.dataset.slot);
-      const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+      const minis = t.detailMiniPlots || ['ref_0', 'ref_1', 'ref_2'];
       const clickedId = minis[slot];
       if (!clickedId) return;
       const prevMain = t.detailMainPlot || 'target_lc';
@@ -2401,7 +2356,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     card.addEventListener('click', () => {
       if (!t.detailItem) return;
       const slot = Number(card.dataset.slot);
-      const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+      const minis = t.detailMiniPlots || ['ref_0', 'ref_1', 'ref_2'];
       const clickedId = minis[slot];
       if (!clickedId) return;
       const prevMain = t.detailMainPlot || 'target_lc';
