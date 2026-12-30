@@ -2107,8 +2107,14 @@ fn build_community_inventory_inner(
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .filter(|r: &CandidateRegistry| {
-                    !r.catalog_digest.is_empty() && r.catalog_digest == manifest.catalog_digest
+                    !r.catalog_digest.is_empty()
+                        && r.catalog_digest == manifest.catalog_digest
+                        && (r.snapshot_digest.is_empty()
+                            || r.snapshot_digest == manifest.snapshot_digest)
                 });
+        let reg_snapshot_fresh = reg.as_ref().is_some_and(|r| {
+            !r.snapshot_digest.is_empty() && r.snapshot_digest == manifest.snapshot_digest
+        });
         let (p1_cnt, p2_cnt, p3_cnt) = classify_sector_priority_counts(&packets, reg.as_ref());
         entry.p1_active_candidates = entry.p1_active_candidates.max(p1_cnt);
         entry.p2_unexplained_signals = entry.p2_unexplained_signals.max(p2_cnt);
@@ -2118,9 +2124,9 @@ fn build_community_inventory_inner(
             .map(|r| r.entries.iter().map(|e| (e.star_id, e)).collect())
             .unwrap_or_default();
 
-        let reg_checked_ok = reg
-            .as_ref()
-            .is_some_and(|r| r.gaia_checked && r.vsx_checked && r.catalog_errors == 0);
+        let reg_checked_ok = reg.as_ref().is_some_and(|r| {
+            r.gaia_checked && r.vsx_checked && r.catalog_errors == 0 && reg_snapshot_fresh
+        });
         let reg_has_err = reg.as_ref().is_some_and(|r| r.catalog_errors > 0);
         let tns_csv_path = Path::new("out/tns_public.csv");
         let tns_cache_available = tns_csv_path.exists();
@@ -2164,16 +2170,10 @@ fn build_community_inventory_inner(
                         | "microlensing_planet_candidate"
                         | "microlensing_candidate"
                 );
-            let is_high_value_group = is_vetted_pass
-                && !is_known
-                && matches!(
-                    grp,
-                    crate::planet::DiscoveryGroup::ExplosionTransient
-                        | crate::planet::DiscoveryGroup::StellarFlare
-                );
-            // Keep PASS planets/lenses, PASS explosions/flares, known variables, AND explicitly
-            // cataloged blended eclipsing binaries (`BLENDED_BINARY` -> Group 5, NEVER Group 1!).
-            if !is_known && !is_planet && !is_high_value_group && !is_blended_eb {
+            // Ledger completeness across ALL 7 groups: include every vetted PASS signal
+            // (Groups 1, 3, 4, 5, 6, 7), known systems, AND explicitly vetoed blended binaries
+            // (Group 5, NEVER promoted to planet_candidate!).
+            if p.classification == "quiet_star" && !is_known {
                 continue;
             }
             if !is_vetted_pass && !is_blended_eb {
@@ -2183,35 +2183,47 @@ fn build_community_inventory_inner(
                 "confirmed_planet"
             } else if is_planet {
                 "planet_candidate"
-            } else if is_blended_eb {
-                "eclipsing_binary"
+            } else if is_blended_eb || grp == crate::planet::DiscoveryGroup::EclipsingBinary {
+                if is_known {
+                    "known_system_redetected"
+                } else {
+                    "eclipsing_binary"
+                }
             } else if grp == crate::planet::DiscoveryGroup::ExplosionTransient {
                 "explosion_transient"
             } else if grp == crate::planet::DiscoveryGroup::StellarFlare {
                 "stellar_flare"
-            } else {
+            } else if is_known {
                 "known_system_redetected"
+            } else if grp == crate::planet::DiscoveryGroup::PulsatingRotatingVariable {
+                "variable_star"
+            } else {
+                "unexplained_signal"
             };
-            let tns_hit = if grp == crate::planet::DiscoveryGroup::ExplosionTransient
+            let (tns_hit, tns_err) = if grp == crate::planet::DiscoveryGroup::ExplosionTransient
                 && tns_cache_available
             {
                 if let (Some(ra), Some(dec)) = (p.ra_deg, p.dec_deg) {
-                    crate::registry::query_tns_cache(ra, dec, 2.5, tns_csv_path)
-                        .ok()
-                        .flatten()
+                    match crate::registry::query_tns_cache(ra, dec, 2.5, tns_csv_path) {
+                        Ok(hit) => (hit, false),
+                        Err(_) => (None, true),
+                    }
                 } else {
-                    None
+                    (None, false)
                 }
             } else {
-                None
+                (None, false)
             };
+            // Strict novelty honesty: require an ACTUAL fresh registry entry (`re.is_some()`)
+            // covering THIS star before certifying `NOVEL_CANDIDATE`!
+            let star_catalog_checked = re.is_some() && reg_checked_ok && !tns_err;
             let novelty = crate::registry::map_entry_novelty_status(
                 is_known_exo && is_vetted_pass,
                 false,
                 tns_hit.is_some(),
                 is_known,
-                reg_has_err,
-                !reg_checked_ok,
+                reg_has_err || tns_err,
+                !star_catalog_checked,
                 is_vetted_pass,
             );
             let cand_id = re
@@ -2259,7 +2271,9 @@ fn build_community_inventory_inner(
             .filter(|e| e.alignment_accepted && e.transient_file.is_some())
             .count();
 
-        if manifest.transients_archived && verified_transient_epochs >= 4 {
+        if manifest.transients_archived
+            && verified_transient_epochs >= crate::transients::MIN_MOVER_LINK_EPOCHS
+        {
             let movers_src = work_dir.join("analysis").join("movers.json");
             if let Ok(bytes) = fs::read(&movers_src) {
                 if let Ok(rep) =
@@ -2316,29 +2330,26 @@ fn build_community_inventory_inner(
             }
         }
 
-        if manifest.transients_archived && verified_transient_epochs >= 3 {
+        if manifest.transients_archived
+            && verified_transient_epochs >= crate::transients::MIN_NEW_SOURCE_EPOCHS
+        {
             let trans_src = work_dir.join("analysis").join("new_sources.json");
             if let Ok(bytes) = fs::read(&trans_src) {
                 if let Ok(rep) =
                     serde_json::from_slice::<crate::transients::NewSourceSearchReport>(&bytes)
                 {
                     for cand in rep.transients {
-                        let tns_hit = if tns_cache_available {
-                            crate::registry::query_tns_cache(
+                        let novelty = if tns_cache_available {
+                            match crate::registry::query_tns_cache(
                                 cand.ra_deg,
                                 cand.dec_deg,
                                 2.5,
                                 tns_csv_path,
-                            )
-                            .ok()
-                            .flatten()
-                        } else {
-                            None
-                        };
-                        let novelty = if tns_hit.is_some() {
-                            crate::planet::NoveltyStatus::KnownTnsTransient
-                        } else if tns_cache_available {
-                            crate::planet::NoveltyStatus::NovelCandidate
+                            ) {
+                                Ok(Some(_)) => crate::planet::NoveltyStatus::KnownTnsTransient,
+                                Ok(None) => crate::planet::NoveltyStatus::NovelCandidate,
+                                Err(_) => crate::planet::NoveltyStatus::UnverifiedCatalogError,
+                            }
                         } else {
                             crate::planet::NoveltyStatus::UnverifiedCatalogSkipped
                         };

@@ -153,6 +153,7 @@ fn rctd1_and_ref_diff_roundtrip_and_tamper_detection() {
         stamps_archived: false,
         transients_archived: true,
         ref_frame_digest: Some(rf_digest),
+        master_dia_digest: None,
         raw_bytes_ingested_total: 1000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -267,6 +268,7 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
         stamps_archived: false,
         transients_archived: true,
         ref_frame_digest: None,
+        master_dia_digest: None,
         raw_bytes_ingested_total: 8000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -309,7 +311,8 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
             roundness: 0.03,
             neg_dipole_ratio: 0.05,
             nearest_star_sep_px: 20.0,
-            flags: TRANSIENT_FLAG_BLANK_SKY,
+            flags: TRANSIENT_FLAG_BLANK_SKY
+                | roman_star_analyzer::transients::TRANSIENT_FLAG_HAS_WCS,
             stamp_9x9: vec![20.0f32; 81],
         }];
         if ei >= 3 {
@@ -325,7 +328,8 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
                 roundness: 0.02,
                 neg_dipole_ratio: 0.04,
                 nearest_star_sep_px: 35.0,
-                flags: TRANSIENT_FLAG_BLANK_SKY,
+                flags: TRANSIENT_FLAG_BLANK_SKY
+                    | roman_star_analyzer::transients::TRANSIENT_FLAG_HAS_WCS,
                 stamp_9x9: vec![30.0f32; 81],
             });
         }
@@ -593,6 +597,7 @@ fn link_visits_flare_periodic_and_tns_cache_work() {
             stamps_archived: false,
             transients_archived: false,
             ref_frame_digest: None,
+            master_dia_digest: None,
             raw_bytes_ingested_total: 1000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -727,6 +732,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
             stamps_archived: false,
             transients_archived: true,
             ref_frame_digest: None,
+            master_dia_digest: None,
             raw_bytes_ingested_total: 4000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -988,6 +994,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
             stamps_archived: false,
             transients_archived: false,
             ref_frame_digest: None,
+            master_dia_digest: None,
             raw_bytes_ingested_total: 1000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -1002,6 +1009,164 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         "Rotated 12.76° footprint must reject the outside-chip corner source and keep ONLY the interior new source!"
     );
     assert!((cv_rot.cross_visit_new_sources[0].ra_deg - ra_in).abs() < 1e-5);
+
+    // 5. Additional Astra P0/P1 regression tests:
+    //    a) Undefined RCTD1 flag bits rejected
+    let bad_flag_ep = Rctd1Epoch {
+        mjd_mid: 61373.5,
+        sky_sigma: 1.0,
+        p_t: 6.0,
+        catalog_digest_prefix: *b"0123456789abcdef",
+        detections: vec![Rctd1Detection {
+            x_ref: 100.0,
+            y_ref: 100.0,
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            flux: 50.0,
+            snr: 10.0,
+            ref_flux: 0.0,
+            peak_conc: 0.3,
+            roundness: 0.0,
+            neg_dipole_ratio: 0.0,
+            nearest_star_sep_px: 10.0,
+            flags: 1 << 15, // undefined flag bit!
+            stamp_9x9: Vec::new(),
+        }],
+    };
+    let bad_flag_bytes = encode_rctd1(&bad_flag_ep);
+    assert!(
+        decode_rctd1(&bad_flag_bytes).is_err(),
+        "Undefined RCTD1 flag bits MUST be rejected"
+    );
+
+    //    b) NaN pixel in MasterDiaRef & tampered digest rejected
+    let nan_dir = root.join("nan_ref");
+    fs::create_dir_all(&nan_dir).unwrap();
+    let mdia_ok = MasterDiaRef {
+        width: 4,
+        height: 4,
+        master_obs_id: "m0".into(),
+        catalog_digest: "d".repeat(64),
+        clean: vec![1.0f32; 16],
+        valid: vec![1u8; 16],
+        ref_local_bgs: vec![1.0f32; 1],
+        ref_flux_psf: vec![10.0f32; 1],
+    };
+    let ok_dig = mdia_ok.save(&nan_dir).unwrap();
+    assert!(MasterDiaRef::load_checked(&nan_dir, Some(&ok_dig)).is_ok());
+    assert!(
+        MasterDiaRef::load_checked(&nan_dir, Some(&"0".repeat(64))).is_err(),
+        "Mismatched MasterDiaRef digest MUST be rejected"
+    );
+    let mdia_nan = MasterDiaRef {
+        clean: vec![f32::NAN; 16],
+        ..mdia_ok
+    };
+    mdia_nan.save(&nan_dir).unwrap();
+    assert!(
+        MasterDiaRef::load(&nan_dir).is_err(),
+        "MasterDiaRef with NaN pixels MUST be rejected"
+    );
+
+    //    c) Empty / corrupt TNS cache fails closed (Err) instead of returning Ok(None) -> NOVEL!
+    let empty_tns = root.join("empty_tns.csv");
+    fs::write(&empty_tns, "name,ra,declination,type\n").unwrap();
+    assert!(
+        query_tns_cache(80.6, -69.3, 2.0, &empty_tns).is_err(),
+        "Header-only empty TNS CSV MUST return Err so it never certifies NOVEL_CANDIDATE"
+    );
+    let bad_tns = root.join("bad_tns.csv");
+    fs::write(&bad_tns, "not_a_tns_file\ngarbage\n").unwrap();
+    assert!(
+        query_tns_cache(80.6, -69.3, 2.0, &bad_tns).is_err(),
+        "Invalid TNS CSV MUST return Err"
+    );
+
+    //    d) Four transient epochs (< MIN_MOVER_LINK_EPOCHS=5) MUST invalidate stale movers.json!
+    let stale_dir = root.join("stale_4ep");
+    let stale_arc = RomanArchive::open_or_create(&stale_dir).unwrap();
+    let cd_s = stale_arc.save_catalog(&stars).unwrap();
+    let mut man_s = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "roman-l2-v4-mjy-rce3".into(),
+        profile_digest: prof.digest(),
+        extraction_profile: prof.clone(),
+        catalog_digest: cd_s.clone(),
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
+        stamps_archived: false,
+        transients_archived: true,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        raw_bytes_ingested_total: 4000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    let mut cp_s = [0u8; 16];
+    cp_s.copy_from_slice(&cd_s.as_bytes()[..16]);
+    for ei in 0..4usize {
+        let obs_id = format!("ep_{ei:03}");
+        let recs: Vec<RawStarEpoch> = (0..stars.len()).map(|_| make_quiet_rec(1000.0)).collect();
+        let (ef, psha, asha) = stale_arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let rctd = Rctd1Epoch {
+            mjd_mid: 61312.8336574 + ei as f64 / 96.0,
+            sky_sigma: 1.0,
+            p_t: 6.0,
+            catalog_digest_prefix: cp_s,
+            detections: Vec::new(),
+        };
+        let (tf, tsha) = stale_arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+        man_s.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"),
+            start_time: format!("2026-09-29T20:{:02}:00Z", ei * 15),
+            mid_time: Some(format!("2026-09-29T20:{:02}:28Z", ei * 15)),
+            exp_time_s: Some(56.0),
+            hours_since_start: ei as f64 * 0.25,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: Some(tf),
+            transient_sha256: Some(tsha),
+            transient_count: Some(0),
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.05,
+            matched_align_stars: 30,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            alignment_accepted: true,
+        });
+    }
+    stale_arc.save_manifest(&mut man_s).unwrap();
+    fs::create_dir_all(stale_arc.analysis_dir()).unwrap();
+    fs::write(stale_arc.analysis_dir().join("movers.json"), b"{}").unwrap();
+    let _ = link_movers_from_archive(&stale_arc, 5, 0.5, 1600.0, true).unwrap();
+    assert!(
+        !stale_arc.analysis_dir().join("movers.json").exists(),
+        "4 transient epochs (< 5) MUST remove stale movers.json"
+    );
     let _ = TRANSIENT_FLAG_HAS_WCS;
 
     let _ = fs::remove_dir_all(&root);

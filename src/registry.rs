@@ -1727,6 +1727,10 @@ fn parse_sexagesimal_deg(s: &str, is_ra: bool) -> Option<f64> {
 
 /// Searches a local Transient Name Server (TNS) public CSV cache (`out/tns_public.csv`) for any
 /// cataloged supernova, nova, TDE, or kilonova within `radius_arcsec` of `(ra_deg, dec_deg)`.
+///
+/// Fails closed (`Err(InvalidData)`) if the file exists but is empty, lacks explicit `name`, `ra`,
+/// and `dec` header columns, or contains zero parseable transient records — so an empty or corrupt
+/// TNS cache can NEVER certify an unchecked transient as `NOVEL_CANDIDATE`!
 pub fn query_tns_cache(
     ra_deg: f64,
     dec_deg: f64,
@@ -1739,7 +1743,10 @@ pub fn query_tns_cache(
     let text = fs::read_to_string(csv_path)?;
     let mut lines = text.lines();
     let Some(header_line) = lines.next() else {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TNS CSV cache is empty",
+        ));
     };
     let headers: Vec<String> = header_line
         .split(',')
@@ -1748,13 +1755,29 @@ pub fn query_tns_cache(
     let find_col = |names: &[&str]| -> Option<usize> {
         headers.iter().position(|h| names.contains(&h.as_str()))
     };
-    let name_idx = find_col(&["name", "objname", "tns_name"]).unwrap_or(0);
-    let ra_idx = find_col(&["ra", "ra_deg", "radeg"]).unwrap_or(1);
-    let dec_idx = find_col(&["declination", "dec", "dec_deg", "decdeg"]).unwrap_or(2);
+    let Some(name_idx) = find_col(&["name", "objname", "tns_name"]) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TNS CSV cache missing required name column",
+        ));
+    };
+    let Some(ra_idx) = find_col(&["ra", "ra_deg", "radeg"]) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TNS CSV cache missing required RA column",
+        ));
+    };
+    let Some(dec_idx) = find_col(&["declination", "dec", "dec_deg", "decdeg"]) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TNS CSV cache missing required Dec column",
+        ));
+    };
     let type_idx = find_col(&["type", "objtype", "object_type"]);
     let date_idx = find_col(&["discoverydate", "discovery_date", "disc_date"]);
     let z_idx = find_col(&["redshift", "z"]);
 
+    let mut valid_rows = 0usize;
     let mut best: Option<TnsMatch> = None;
     for line in lines {
         let trimmed = line.trim();
@@ -1770,12 +1793,19 @@ pub fn query_tns_cache(
         else {
             continue;
         };
+        if name_s.is_empty() {
+            continue;
+        }
         let (Some(ra), Some(dec)) = (
             parse_sexagesimal_deg(ra_s, true),
             parse_sexagesimal_deg(dec_s, false),
         ) else {
             continue;
         };
+        if !ra.is_finite() || !dec.is_finite() || !(-90.0..=90.0).contains(&dec) {
+            continue;
+        }
+        valid_rows += 1;
         let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
         if sep <= radius_arcsec && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
             best = Some(TnsMatch {
@@ -1795,6 +1825,12 @@ pub fn query_tns_cache(
                 sep_arcsec: (sep * 1000.0).round() / 1000.0,
             });
         }
+    }
+    if valid_rows == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TNS CSV cache contains zero valid transient rows",
+        ));
     }
     Ok(best)
 }

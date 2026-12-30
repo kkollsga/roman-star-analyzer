@@ -477,6 +477,8 @@ pub struct ArchiveManifest {
     pub transients_archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_frame_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_dia_digest: Option<String>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -631,6 +633,8 @@ pub struct ArchiveStatusReport {
     pub transients_archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_frame_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_dia_digest: Option<String>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -722,12 +726,30 @@ impl RomanArchive {
         Ok((rel, sha))
     }
 
-    /// Loads and decodes an archived `RCTD1` transient catalog safely.
+    /// Loads and decodes an archived `RCTD1` transient catalog safely, checking the compressed
+    /// file size BEFORE allocating memory.
     pub fn load_epoch_transients(
         &self,
         rel_path: &str,
     ) -> io::Result<crate::transients::Rctd1Epoch> {
         let full = self.resolve_safe_rel(rel_path)?;
+        let md = fs::symlink_metadata(&full)?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing to read symlinked transient file: {rel_path}"),
+            ));
+        }
+        if md.len() > crate::transients::RCTD1_MAX_COMPRESSED_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Transient file {rel_path} size {} exceeds safety limit {}",
+                    md.len(),
+                    crate::transients::RCTD1_MAX_COMPRESSED_BYTES
+                ),
+            ));
+        }
         let bytes = fs::read(&full)?;
         crate::transients::decode_rctd1(&bytes)
     }
@@ -1285,56 +1307,76 @@ impl RomanArchive {
                 }
                 match self.resolve_safe_rel(tf) {
                     Err(e) => errors.push(format!("Transients {} path invalid: {e}", ep.obs_id)),
-                    Ok(full) => match fs::read(&full) {
+                    Ok(full) => match fs::symlink_metadata(&full) {
                         Err(e) => errors.push(format!("Transients {} unreadable: {e}", ep.obs_id)),
-                        Ok(bytes) => {
-                            if let Some(ref expected) = ep.transient_sha256 {
-                                let got = sha256_hex(&bytes);
-                                if &got != expected {
-                                    errors.push(format!(
+                        Ok(md) if md.file_type().is_symlink() || !md.is_file() => errors
+                            .push(format!("Transients {} is a symlink or non-file", ep.obs_id)),
+                        Ok(md)
+                            if md.len() > crate::transients::RCTD1_MAX_COMPRESSED_BYTES as u64 =>
+                        {
+                            errors.push(format!(
+                                "Transients {} compressed size {} exceeds limit {}",
+                                ep.obs_id,
+                                md.len(),
+                                crate::transients::RCTD1_MAX_COMPRESSED_BYTES
+                            ));
+                        }
+                        Ok(_) => match fs::read(&full) {
+                            Err(e) => {
+                                errors.push(format!("Transients {} unreadable: {e}", ep.obs_id))
+                            }
+                            Ok(bytes) => {
+                                if let Some(ref expected) = ep.transient_sha256 {
+                                    let got = sha256_hex(&bytes);
+                                    if &got != expected {
+                                        errors.push(format!(
                                         "Transients {} sha256 mismatch: expected {expected}, got {got}",
                                         ep.obs_id
                                     ));
+                                    }
                                 }
-                            }
-                            match crate::transients::decode_rctd1(&bytes) {
-                                Err(e) => errors
-                                    .push(format!("Transients {} decode failed: {e}", ep.obs_id)),
-                                Ok(rctd) => {
-                                    if ep.transient_count != Some(rctd.detections.len()) {
-                                        errors.push(format!(
+                                match crate::transients::decode_rctd1(&bytes) {
+                                    Err(e) => errors.push(format!(
+                                        "Transients {} decode failed: {e}",
+                                        ep.obs_id
+                                    )),
+                                    Ok(rctd) => {
+                                        if ep.transient_count != Some(rctd.detections.len()) {
+                                            errors.push(format!(
                                             "Transients {} count mismatch: manifest {:?} != decoded {}",
                                             ep.obs_id,
                                             ep.transient_count,
                                             rctd.detections.len()
                                         ));
-                                    }
-                                    let mut cat_pref = [0u8; 16];
-                                    let cb = manifest.catalog_digest.as_bytes();
-                                    let clen = cb.len().min(16);
-                                    cat_pref[..clen].copy_from_slice(&cb[..clen]);
-                                    if !manifest.catalog_digest.is_empty()
-                                        && rctd.catalog_digest_prefix != cat_pref
-                                    {
-                                        errors.push(format!(
-                                            "Transients {} catalog digest prefix mismatch",
-                                            ep.obs_id
-                                        ));
-                                    }
-                                    if let Some(ref mt) = ep.mid_time {
-                                        if let Some(secs) = crate::cutout::parse_iso_seconds(mt) {
-                                            let exp_mjd = secs / 86400.0 + 40587.0;
-                                            if (rctd.mjd_mid - exp_mjd).abs() * 86400.0 > 10.0 {
-                                                errors.push(format!(
+                                        }
+                                        let mut cat_pref = [0u8; 16];
+                                        let cb = manifest.catalog_digest.as_bytes();
+                                        let clen = cb.len().min(16);
+                                        cat_pref[..clen].copy_from_slice(&cb[..clen]);
+                                        if !manifest.catalog_digest.is_empty()
+                                            && rctd.catalog_digest_prefix != cat_pref
+                                        {
+                                            errors.push(format!(
+                                                "Transients {} catalog digest prefix mismatch",
+                                                ep.obs_id
+                                            ));
+                                        }
+                                        if let Some(ref mt) = ep.mid_time {
+                                            if let Some(secs) = crate::cutout::parse_iso_seconds(mt)
+                                            {
+                                                let exp_mjd = secs / 86400.0 + 40587.0;
+                                                if (rctd.mjd_mid - exp_mjd).abs() * 86400.0 > 10.0 {
+                                                    errors.push(format!(
                                                     "Transients {} mjd_mid {:.6} disagrees with epoch mid_time {}",
                                                     ep.obs_id, rctd.mjd_mid, mt
                                                 ));
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
+                        },
                     },
                 }
             }
@@ -1386,6 +1428,7 @@ impl RomanArchive {
             stamps_archived: m.stamps_archived,
             transients_archived: m.transients_archived,
             ref_frame_digest: m.ref_frame_digest,
+            master_dia_digest: m.master_dia_digest,
             raw_bytes_ingested_total: m.raw_bytes_ingested_total,
             archive_bytes_total: m.archive_bytes_total,
             compression_ratio,

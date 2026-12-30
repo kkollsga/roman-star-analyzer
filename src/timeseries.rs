@@ -638,6 +638,7 @@ pub fn ingest_l2_series(
             stamps_archived: cfg.store_stamps,
             transients_archived: false,
             ref_frame_digest: None,
+            master_dia_digest: None,
             raw_bytes_ingested_total: 0,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -674,20 +675,24 @@ pub fn ingest_l2_series(
     // 2. `_ref_diff.rcr1.lz4`: Sky-subtracted median+MAD reference EXCLUSIVELY for `RCTD1` transients,
     //    verified against `manifest.ref_frame_digest`, with persistent `.ref_bootstrap/` across short runs!
     if !manifest.master_obs_id.is_empty() && !catalog.is_empty() {
-        if let Ok(mdia) = crate::transients::MasterDiaRef::load(archive_dir) {
-            if mdia.master_obs_id == manifest.master_obs_id
-                && mdia.catalog_digest == manifest.catalog_digest
-                && mdia.ref_local_bgs.len() == catalog.len()
-                && mdia.ref_flux_psf.len() == catalog.len()
+        if let Some(ref exp_mdia_digest) = manifest.master_dia_digest {
+            if let Ok(mdia) =
+                crate::transients::MasterDiaRef::load_checked(archive_dir, Some(exp_mdia_digest))
             {
-                ref_frame_cache = Some((
-                    mdia.clean,
-                    mdia.valid,
-                    mdia.ref_local_bgs,
-                    mdia.ref_flux_psf,
-                    mdia.width,
-                    mdia.height,
-                ));
+                if mdia.master_obs_id == manifest.master_obs_id
+                    && mdia.catalog_digest == manifest.catalog_digest
+                    && mdia.ref_local_bgs.len() == catalog.len()
+                    && mdia.ref_flux_psf.len() == catalog.len()
+                {
+                    ref_frame_cache = Some((
+                        mdia.clean,
+                        mdia.valid,
+                        mdia.ref_local_bgs,
+                        mdia.ref_flux_psf,
+                        mdia.width,
+                        mdia.height,
+                    ));
+                }
             }
         }
         if let Ok(rdf) = crate::transients::RefDiffFrame::load_checked(
@@ -740,7 +745,9 @@ pub fn ingest_l2_series(
                         ref_local_bgs: ref_local_bgs.clone(),
                         ref_flux_psf: ref_flux_psf.clone(),
                     };
-                    let _ = mdia.save(archive_dir);
+                    if let Ok(mdig) = mdia.save(archive_dir) {
+                        manifest.master_dia_digest = Some(mdig);
+                    }
                     if ref_diff_cache.is_none() {
                         let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
                         let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
@@ -986,7 +993,9 @@ pub fn ingest_l2_series(
                 ref_local_bgs: ref_local_bgs.clone(),
                 ref_flux_psf: ref_flux_psf.clone(),
             };
-            let _ = mdia.save(archive_dir);
+            if let Ok(mdig) = mdia.save(archive_dir) {
+                manifest.master_dia_digest = Some(mdig);
+            }
             let _ = crate::transients::save_bootstrap_frame(
                 archive_dir,
                 0,
@@ -1680,44 +1689,33 @@ pub fn verify_archive_with_replay(
                             &dumo_c, &dumo_v, img.width, img.height, dumo_bg, affine,
                         );
                         let zp_scale = (1.0 / ep.zeropoint_r25_est.max(0.5)) as f32;
+                        let exp_mjd = exp_mjd_opt.unwrap_or(sub_rctd.mjd_mid);
+                        // Independently reconstruct full `RCTD1` detections (positions, fluxes,
+                        // SNRs, and GWCS sky coordinates derived strictly from replayed `img.wcs`!)
                         let check_against_ref = |rdf: &crate::transients::RefDiffFrame| -> bool {
                             if rdf.width != img.width || rdf.height != img.height {
                                 return false;
                             }
-                            let w = rdf.width;
-                            let h = rdf.height;
-                            let (_cur_bg, cur_sig) =
-                                crate::transients::estimate_sky_sigma(&al_f, &al_v);
-                            let base_sig = (cur_sig * cur_sig + rdf.sky_sigma * rdf.sky_sigma)
-                                .sqrt()
-                                .max(1e-4);
+                            let recon = crate::transients::extract_diff_transients(
+                                &al_f,
+                                &al_v,
+                                rdf,
+                                zp_scale,
+                                exp_mjd,
+                                affine,
+                                img.wcs.as_ref(),
+                                &catalog,
+                                &manifest.catalog_digest,
+                            );
                             for det in &sub_rctd.detections {
-                                let cx = det.x_ref.round() as isize;
-                                let cy = det.y_ref.round() as isize;
-                                if cx < 1
-                                    || cy < 1
-                                    || cx >= (w as isize - 1)
-                                    || cy >= (h as isize - 1)
-                                {
-                                    return false;
-                                }
-                                let mut max_snr = 0.0f32;
-                                for dy in -1..=1isize {
-                                    for dx in -1..=1isize {
-                                        let idx = (cy + dy) as usize * w + (cx + dx) as usize;
-                                        if al_v[idx] == 0 || rdf.valid[idx] == 0 {
-                                            continue;
+                                // Derive WCS availability strictly from the replayed exposure!
+                                let det_has_wcs =
+                                    (det.flags & crate::transients::TRANSIENT_FLAG_HAS_WCS) != 0;
+                                match img.wcs.as_ref() {
+                                    Some(w_k) => {
+                                        if !det_has_wcs {
+                                            return false;
                                         }
-                                        let dv = al_f[idx] * zp_scale - rdf.ref_med[idx];
-                                        let loc_sig = base_sig.max(rdf.ref_mad[idx]);
-                                        max_snr = max_snr.max(dv / loc_sig);
-                                    }
-                                }
-                                if max_snr < 4.0 {
-                                    return false;
-                                }
-                                if (det.flags & crate::transients::TRANSIENT_FLAG_HAS_WCS) != 0 {
-                                    if let Some(ref w_k) = img.wcs {
                                         let (dx_det, dy_det) =
                                             affine.apply(det.x_ref as f64, det.y_ref as f64);
                                         let (era, edec) = w_k.pixel_to_sky(dx_det, dy_det);
@@ -1727,10 +1725,29 @@ pub fn verify_archive_with_replay(
                                             era,
                                             edec,
                                         );
-                                        if sep > 0.25 {
+                                        if !sep.is_finite() || sep > 0.25 {
                                             return false;
                                         }
                                     }
+                                    None => {
+                                        if det_has_wcs || det.ra_deg != 0.0 || det.dec_deg != 0.0 {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                // Match submitted detection against independently reconstructed
+                                // detection: verify position, flux, AND SNR!
+                                let matched = recon.detections.iter().any(|rdet| {
+                                    let dist =
+                                        (rdet.x_ref - det.x_ref).hypot(rdet.y_ref - det.y_ref);
+                                    let flux_tol = (5.0f32).max(0.20 * rdet.flux.abs());
+                                    let snr_tol = (1.5f32).max(0.20 * rdet.snr.abs());
+                                    dist <= 0.75
+                                        && (det.flux - rdet.flux).abs() <= flux_tol
+                                        && (det.snr - rdet.snr).abs() <= snr_tol
+                                });
+                                if !matched {
+                                    return false;
                                 }
                             }
                             true
@@ -2590,10 +2607,10 @@ pub fn reanalyze_archive(
         .iter()
         .filter(|e| e.transient_file.is_some())
         .count();
-    let mover_mask = if transient_epochs_avail >= 4 {
+    let mover_mask = if transient_epochs_avail >= crate::transients::MIN_MOVER_LINK_EPOCHS {
         match crate::transients::link_movers_from_archive(
             archive,
-            5,
+            crate::transients::MIN_MOVER_LINK_EPOCHS,
             0.5,
             1600.0,
             cfg.write_outputs,
@@ -2609,11 +2626,11 @@ pub fn reanalyze_archive(
         }
         None
     };
-    if transient_epochs_avail >= 3 {
+    if transient_epochs_avail >= crate::transients::MIN_NEW_SOURCE_EPOCHS {
         let _ = crate::transients::find_new_source_transients(
             archive,
             mover_mask.as_ref(),
-            3,
+            crate::transients::MIN_NEW_SOURCE_EPOCHS,
             cfg.write_outputs,
         );
     } else if cfg.write_outputs {

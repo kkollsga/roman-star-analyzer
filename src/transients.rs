@@ -41,6 +41,14 @@ pub const TRANSIENT_FLAG_NEAR_EXTENDED: u16 = 1 << 0;
 pub const TRANSIENT_FLAG_BLANK_SKY: u16 = 1 << 1;
 pub const TRANSIENT_FLAG_HAS_STAMP: u16 = 1 << 2;
 pub const TRANSIENT_FLAG_HAS_WCS: u16 = 1 << 3;
+pub const RCTD1_ALLOWED_FLAGS_MASK: u16 = TRANSIENT_FLAG_NEAR_EXTENDED
+    | TRANSIENT_FLAG_BLANK_SKY
+    | TRANSIENT_FLAG_HAS_STAMP
+    | TRANSIENT_FLAG_HAS_WCS;
+
+/// Canonical shared minimum epoch thresholds for offline multi-channel transient analysis.
+pub const MIN_MOVER_LINK_EPOCHS: usize = 5;
+pub const MIN_NEW_SOURCE_EPOCHS: usize = 3;
 
 fn check_lz4_prepended_len(bytes: &[u8], max_raw: usize, label: &str) -> io::Result<usize> {
     if bytes.len() < 4 {
@@ -323,6 +331,15 @@ pub fn decode_rctd1(bytes: &[u8]) -> io::Result<Rctd1Epoch> {
                 "RCTD1 record contains non-finite scientific fields",
             ));
         }
+        if (det.flags & !RCTD1_ALLOWED_FLAGS_MASK) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "RCTD1 record contains undefined flag bits: 0x{:04x}",
+                    det.flags
+                ),
+            ));
+        }
         detections.push(det);
         off += RCTD1_RECORD_BYTES;
     }
@@ -447,6 +464,10 @@ impl MasterDiaRef {
     }
 
     pub fn load(archive_root: &Path) -> io::Result<Self> {
+        Self::load_checked(archive_root, None)
+    }
+
+    pub fn load_checked(archive_root: &Path, expected_digest: Option<&str>) -> io::Result<Self> {
         let path = archive_root.join(Self::FILENAME);
         let md = fs::symlink_metadata(&path)?;
         if md.file_type().is_symlink() || !md.is_file() {
@@ -462,6 +483,15 @@ impl MasterDiaRef {
             ));
         }
         let comp = fs::read(&path)?;
+        if let Some(exp) = expected_digest {
+            let got = sha256_hex(&comp);
+            if got != exp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MasterDiaRef digest mismatch: expected {exp}, got {got}"),
+                ));
+            }
+        }
         check_lz4_prepended_len(&comp, RCR1_MAX_RAW_BYTES, "RCM1")?;
         let raw = decompress_size_prepended(&comp)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCM1 lz4: {e}")))?;
@@ -519,19 +549,40 @@ impl MasterDiaRef {
         off += cat_len;
         let mut clean = Vec::with_capacity(n_px);
         for _ in 0..n_px {
-            clean.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCM1 contains non-finite clean pixel",
+                ));
+            }
+            clean.push(v);
             off += 4;
         }
         let valid = raw[off..off + n_px].to_vec();
         off += n_px;
         let mut ref_local_bgs = Vec::with_capacity(n_stars);
         for _ in 0..n_stars {
-            ref_local_bgs.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCM1 contains non-finite ref_local_bg",
+                ));
+            }
+            ref_local_bgs.push(v);
             off += 4;
         }
         let mut ref_flux_psf = Vec::with_capacity(n_stars);
         for _ in 0..n_stars {
-            ref_flux_psf.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCM1 contains non-finite ref_flux_psf",
+                ));
+            }
+            ref_flux_psf.push(v);
             off += 4;
         }
         Ok(Self {
@@ -772,6 +823,12 @@ impl RefDiffFrame {
         }
         let frames_combined = u32::from_le_bytes(raw[16..20].try_into().unwrap());
         let sky_sigma = f32::from_le_bytes(raw[20..24].try_into().unwrap());
+        if !sky_sigma.is_finite() || sky_sigma < 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCR1 contains non-finite or negative sky_sigma",
+            ));
+        }
         let n_stars = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
         let n_px = width
             .checked_mul(height)
@@ -792,24 +849,52 @@ impl RefDiffFrame {
         let mut off = 28;
         let mut ref_med = Vec::with_capacity(n_px);
         for _ in 0..n_px {
-            ref_med.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCR1 contains non-finite ref_med pixel",
+                ));
+            }
+            ref_med.push(v);
             off += 4;
         }
         let mut ref_mad = Vec::with_capacity(n_px);
         for _ in 0..n_px {
-            ref_mad.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() || v < 0.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCR1 contains non-finite or negative ref_mad pixel",
+                ));
+            }
+            ref_mad.push(v);
             off += 4;
         }
         let valid = raw[off..off + n_px].to_vec();
         off += n_px;
         let mut ref_local_bgs = Vec::with_capacity(n_stars);
         for _ in 0..n_stars {
-            ref_local_bgs.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCR1 contains non-finite ref_local_bg",
+                ));
+            }
+            ref_local_bgs.push(v);
             off += 4;
         }
         let mut ref_flux_psf = Vec::with_capacity(n_stars);
         for _ in 0..n_stars {
-            ref_flux_psf.push(f32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            if !v.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCR1 contains non-finite ref_flux_psf",
+                ));
+            }
+            ref_flux_psf.push(v);
             off += 4;
         }
         Ok(Self {
@@ -1302,7 +1387,13 @@ pub fn link_movers_from_archive(
         .clone()
         .unwrap_or_else(|| "F146".to_string());
 
-    if accepted.len() < min_frames.max(4) {
+    let req_frames = min_frames.max(MIN_MOVER_LINK_EPOCHS);
+    if accepted.len() < req_frames {
+        if write_outputs {
+            let adir = archive.analysis_dir();
+            let _ = fs::remove_file(adir.join("movers.json"));
+            let _ = fs::remove_file(adir.join("movers.ades.psv"));
+        }
         let empty = MovingObjectSearchReport {
             detector,
             filter,
@@ -1492,8 +1583,11 @@ pub fn link_movers_from_archive(
         let mut all_wcs = true;
         for &(fc, jc) in &matched {
             let d = &epochs_data[fc].detections[jc];
+            // Strictly trust ONLY the verified `TRANSIENT_FLAG_HAS_WCS` bit (never accept
+            // arbitrary nonzero coordinates without explicit WCS provenance!).
             let pt_has_wcs = (d.flags & TRANSIENT_FLAG_HAS_WCS) != 0
-                || (d.ra_deg.abs() > 1e-6 || d.dec_deg.abs() > 1e-6);
+                && d.ra_deg.is_finite()
+                && d.dec_deg.is_finite();
             if !pt_has_wcs {
                 all_wcs = false;
             }
@@ -1658,8 +1752,11 @@ pub fn find_new_source_transients(
         .clone()
         .unwrap_or_else(|| "F146".to_string());
 
-    let req = min_epochs.max(3);
+    let req = min_epochs.max(MIN_NEW_SOURCE_EPOCHS);
     if accepted.len() < req {
+        if write_outputs {
+            let _ = fs::remove_file(archive.analysis_dir().join("new_sources.json"));
+        }
         return Ok(NewSourceSearchReport {
             detector,
             filter,
