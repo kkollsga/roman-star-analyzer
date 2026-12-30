@@ -1753,9 +1753,11 @@ pub fn verify_archive_with_replay(
                                         && (det.ref_flux - rdet.ref_flux).abs() <= ref_tol
                                         && (det.flags & disc_flag_mask)
                                             == (rdet.flags & disc_flag_mask)
+                                        && (det.neg_dipole_ratio < 0.35)
+                                            == (rdet.neg_dipole_ratio < 0.35)
                                         && (det.neg_dipole_ratio - rdet.neg_dipole_ratio).abs()
-                                            <= 0.15
-                                        && (det.peak_conc - rdet.peak_conc).abs() <= 0.15
+                                            <= 0.02
+                                        && (det.peak_conc - rdet.peak_conc).abs() <= 0.05
                                         && (det.nearest_star_sep_px - rdet.nearest_star_sep_px)
                                             .abs()
                                             <= 1.0

@@ -1097,6 +1097,26 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         query_tns_cache(80.6, -69.3, 2.0, &mixed_tns).is_err(),
         "Partially malformed TNS cache MUST NOT certify Ok(None)"
     );
+    for (idx, bad_row) in [
+        "SN_B1,17:bad:10,-28:42:00,SN Ia",
+        "SN_B2,17:99:00,-28:42:00,SN Ia",
+        "SN_B3,-01:30:00,-28:42:00,SN Ia",
+        "SN_B4,17:30:00,-90:01:00,SN Ia",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = root.join(format!("bad_sexag_{idx}.csv"));
+        fs::write(
+            &p,
+            format!("name,ra,declination,type\nSN_OK,10.0,20.0,SN Ia\n{bad_row}\n"),
+        )
+        .unwrap();
+        assert!(
+            query_tns_cache(80.6, -69.3, 2.0, &p).is_err(),
+            "Malformed sexagesimal TNS row `{bad_row}` MUST fail closed"
+        );
+    }
 
     //    c2) 4-point mover inside an 8-epoch archive MUST be rejected even when min_frames=4 is passed!
     //        And no-WCS stationary cluster MUST set has_wcs=false!

@@ -1701,27 +1701,66 @@ pub struct JplMoverMatch {
 
 fn parse_sexagesimal_deg(s: &str, is_ra: bool) -> Option<f64> {
     let t = s.trim().trim_matches('"');
-    if let Ok(v) = t.parse::<f64>() {
-        return Some(v);
-    }
-    let sign = if t.starts_with('-') { -1.0 } else { 1.0 };
-    let clean = t.trim_start_matches(['+', '-']);
-    let parts: Vec<f64> = clean
-        .split([':', ' '])
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| p.parse::<f64>().ok())
-        .collect();
-    if parts.len() < 2 {
+    if t.is_empty() {
         return None;
     }
-    let h_or_d = parts[0];
-    let m = parts[1];
-    let sec = parts.get(2).copied().unwrap_or(0.0);
+    if !t.contains(':') && !t.contains(' ') {
+        let v = t.parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        if is_ra {
+            return (0.0..360.0).contains(&v).then_some(v);
+        }
+        return (-90.0..=90.0).contains(&v).then_some(v);
+    }
+    let has_neg = t.starts_with('-');
+    if is_ra && has_neg {
+        return None;
+    }
+    let sign = if has_neg { -1.0 } else { 1.0 };
+    let clean = t
+        .strip_prefix('+')
+        .or_else(|| t.strip_prefix('-'))
+        .unwrap_or(t);
+    let raw_parts: Vec<&str> = if clean.contains(':') {
+        clean.split(':').collect()
+    } else {
+        clean.split_whitespace().collect()
+    };
+    if !(2..=3).contains(&raw_parts.len()) {
+        return None;
+    }
+    // Strictly parse EVERY component (never drop invalid parts!) and disallow embedded signs.
+    let mut vals = Vec::with_capacity(raw_parts.len());
+    for part in &raw_parts {
+        if part.is_empty() || part.starts_with('+') || part.starts_with('-') {
+            return None;
+        }
+        let v = part.parse::<f64>().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        vals.push(v);
+    }
+    let h_or_d = vals[0];
+    let m = vals[1];
+    let sec = vals.get(2).copied().unwrap_or(0.0);
+    if h_or_d.fract() != 0.0 {
+        return None;
+    }
+    if raw_parts.len() == 3 && m.fract() != 0.0 {
+        return None;
+    }
+    if m >= 60.0 || sec >= 60.0 {
+        return None;
+    }
     let val = h_or_d + m / 60.0 + sec / 3600.0;
     if is_ra {
-        Some(val * 15.0)
+        (h_or_d < 24.0 && val < 24.0).then_some(val * 15.0)
     } else {
-        Some(sign * val)
+        let dec = sign * val;
+        (h_or_d <= 90.0 && (-90.0..=90.0).contains(&dec)).then_some(dec)
     }
 }
 
