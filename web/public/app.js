@@ -1464,9 +1464,14 @@ function drawOverlayPass(now) {
       ctx.roundRect(p0.x, p0.y, rw, rh, 10);
       ctx.stroke();
 
+      const availEp = Number(t.availableEpochs || t.epochsCount || 0);
+      const epPct = availEp > 0 ? ((Number(t.epochsCount || 0) / availEp) * 100).toFixed(1) : '0.0';
+      const epStr = availEp > Number(t.epochsCount || 0)
+        ? `${t.epochsCount || 0}/${availEp.toLocaleString()} epochs (${epPct}%)`
+        : `${t.epochsCount || 0} epochs`;
       const lbl = ti === 0
-        ? `✦ ${t.regionName || 'Roman Field'} · ${t.epochsCount || 0} epochs · ${nCand} ${candWord} · ${nConf} confirmed`
-        : `✦ ${t.regionName || 'Roman Field'} · ${t.epochsCount || 0} epochs`;
+        ? `✦ ${t.regionName || 'Roman Field'} · ${epStr} · ${nCand} ${candWord} · ${nConf} confirmed`
+        : `✦ ${t.regionName || 'Roman Field'} · ${epStr}`;
       ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
       const tw = ctx.measureText(lbl).width;
       const lx = p0.x + rw * 0.5 - (tw + 22) * 0.5;
@@ -2606,6 +2611,17 @@ document.getElementById('menu-planets-btn').addEventListener('click', () => {
   openPlanetSheet();
 });
 
+function formatInventorySubLabel(inv, statusSuffix = '') {
+  const started = Number(inv?.startedSectors ?? inv?.totalSectors ?? 0);
+  const totalSurvey = Number(inv?.totalSurveySectors || 36);
+  const complete = Number(inv?.completeSectors || 0);
+  const ep = Number(inv?.totalEpochs || 0);
+  const availEp = Number(inv?.totalAvailableEpochs || 12294);
+  const pct = availEp > 0 ? ((ep / availEp) * 100).toFixed(1) : '0.0';
+  const base = `${started}/${totalSurvey} sectors started (${complete} complete) · ${ep}/${availEp.toLocaleString()} epochs (${pct}%)`;
+  return statusSuffix ? `${base} · ${statusSuffix}` : base;
+}
+
 document.getElementById('menu-sync-inventory-btn')?.addEventListener('click', async () => {
   const sub = document.getElementById('menu-inventory-sub');
   if (sub) sub.textContent = 'Checking GitHub community inventory...';
@@ -2617,13 +2633,13 @@ document.getElementById('menu-sync-inventory-btn')?.addEventListener('click', as
     const nNew = Array.isArray(data.newSectorsFound) ? data.newSectorsFound.length : 0;
     if (sub) {
       sub.textContent = nNew > 0
-        ? `Updated · +${nNew} new (${nSec} verified sectors)`
-        : `${nSec} verified sectors · ${data.status === 'up_to_date' ? 'Up to date' : data.status || 'Synced'}`;
+        ? formatInventorySubLabel(inv, `+${nNew} new`)
+        : formatInventorySubLabel(inv, data.status === 'up_to_date' ? 'Up to date' : data.status || 'Synced');
     }
     showCaption(
       nNew > 0
         ? `Synced ${nNew} newly verified community Roman sector${nNew === 1 ? '' : 's'}!`
-        : `Community inventory up to date (${nSec} verified sectors).`,
+        : `Community inventory up to date (${nSec}/${Number(inv.totalSurveySectors || 36)} sectors started · ${Number(inv.remainingEpochs || 0).toLocaleString()} exposures still left).`,
       3600
     );
     // Refresh discoveries, regions & scanned tiles seamlessly
@@ -2947,6 +2963,10 @@ async function boot() {
     }
     if (!state.config.hasLiveScan) {
       menuLiveSub.textContent = 'Replays the saved 69.1M-star Roman scan';
+    }
+    const invSub = document.getElementById('menu-inventory-sub');
+    if (invSub && state.config.communityInventory?.available) {
+      invSub.textContent = formatInventorySubLabel(state.config.communityInventory);
     }
   }
 

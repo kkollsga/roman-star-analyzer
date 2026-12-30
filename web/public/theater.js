@@ -1405,9 +1405,14 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const switchBtn = document.createElement('button');
     switchBtn.type = 'button';
     switchBtn.className = 'btn btn-subtle full-width';
-    switchBtn.textContent = t.activeRegionId === 'lmc'
-      ? 'Switch to Heart of the Milky Way (16 epochs)'
-      : 'Switch to Large Magellanic Cloud (20 epochs)';
+    const nextRegId = t.activeRegionId === 'lmc' ? 'milky-way-heart' : 'lmc';
+    const nextRegMeta = (state.config?.regions || []).find((r) => r.id === nextRegId);
+    const nextEpLabel = nextRegMeta
+      ? `${nextRegMeta.totalEpochs || 0}/${(nextRegMeta.availableEpochs || nextRegMeta.totalEpochs || 0).toLocaleString()} epochs`
+      : 'multi-epoch';
+    switchBtn.textContent = nextRegId === 'milky-way-heart'
+      ? `Switch to Heart of the Milky Way (${nextEpLabel})`
+      : `Switch to Large Magellanic Cloud (${nextEpLabel})`;
     switchBtn.addEventListener('click', async () => {
       const nextReg = t.activeRegionId === 'lmc' ? 'milky-way-heart' : 'lmc';
       t.contextLabel = nextReg === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way';

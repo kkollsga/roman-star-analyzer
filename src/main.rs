@@ -624,9 +624,13 @@ enum Commands {
         #[arg(long)]
         inventory: Option<PathBuf>,
 
-        /// Show only open (unverified) sectors ready for community scanning
+        /// Show only open (unstarted, 0-epoch) sectors ready for first-pass scanning
         #[arg(long, default_value_t = false)]
         open: bool,
+
+        /// Show all incomplete sectors (both unstarted 0-epoch and partial sectors with remaining exposures)
+        #[arg(long, default_value_t = false)]
+        incomplete: bool,
 
         /// Optional NASA Roman program filter (`1054` for Galactic Bulge, `1018` for LMC)
         #[arg(long)]
@@ -699,6 +703,10 @@ enum BatchAction {
         /// Optional NASA Roman program filter (`1054` or `1018`)
         #[arg(long)]
         program: Option<String>,
+
+        /// Include partial sectors for multi-pass infill deepening (appending unscanned epochs onto existing shards)
+        #[arg(long, default_value_t = false)]
+        deepen: bool,
 
         /// Local working directory where temporary sector archives will be ingested
         #[arg(long, default_value = "out/batch_work")]
@@ -2189,14 +2197,16 @@ fn main() {
         Commands::Sectors {
             inventory,
             open,
+            incomplete,
             program,
             table,
         } => {
             let inv_path = inventory
                 .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
-            let rep = roman_star_analyzer::batch::list_survey_sectors(
+            let rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
                 &inv_path,
                 open,
+                incomplete,
                 program.as_deref(),
             )
             .unwrap_or_else(|e| {
@@ -2205,25 +2215,42 @@ fn main() {
             });
             if table {
                 println!(
-                    "Roman Public Survey Sectors ({} verified / {} open / {} total; min batch: {})",
+                    "Roman Public Survey Progress: {}/{} sectors started ({} complete, {} partial, {} open; min PR batch: {})",
                     rep.verified_sectors,
-                    rep.open_sectors,
                     rep.total_sectors,
+                    rep.complete_sectors,
+                    rep.partial_sectors,
+                    rep.open_sectors,
                     rep.recommended_min_batch
                 );
                 println!(
-                    "{:<18} {:<6} {:<16} {:<6} {:<10} {:>6}  CONTRIBUTORS",
-                    "SECTOR", "PROG", "REGION", "DET", "STATUS", "EPOCHS"
+                    "Epoch Depth: {} / {} available exposures analyzed ({:.2}% · {} epochs / {} passes of 7 remaining)",
+                    rep.verified_epochs_total,
+                    rep.available_epochs_total,
+                    rep.epoch_coverage_pct,
+                    rep.remaining_epochs_total,
+                    rep.remaining_passes_7ep_total
+                );
+                println!(
+                    "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>11}  CONTRIBUTORS",
+                    "SECTOR", "PROG", "REGION", "DET", "STATUS", "EPOCHS", "PASSES LEFT"
                 );
                 for s in &rep.sectors {
+                    let ep_str = format!("{}/{}", s.verified_epochs, s.available_epochs);
+                    let pass_str = if s.remaining_epochs == 0 {
+                        "done".to_string()
+                    } else {
+                        format!("{} left", s.remaining_passes_7ep)
+                    };
                     println!(
-                        "{:<18} {:<6} {:<16} {:<6} {:<10} {:>6}  {}",
+                        "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>11}  {}",
                         s.sector_id,
                         s.program_id,
                         s.region_id,
                         s.detector,
                         s.status,
-                        s.verified_epochs,
+                        ep_str,
+                        pass_str,
                         if s.contributors.is_empty() {
                             "-".to_string()
                         } else {
@@ -2242,18 +2269,20 @@ fn main() {
                 count,
                 epochs,
                 program,
+                deepen,
                 work_dir,
                 out,
             } => {
                 let inv_path = inventory
                     .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
-                let plan = roman_star_analyzer::batch::plan_contributor_batch(
+                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_options(
                     &inv_path,
                     &out,
                     &work_dir,
                     count,
                     epochs,
                     program.as_deref(),
+                    deepen,
                     None,
                 )
                 .unwrap_or_else(|e| {

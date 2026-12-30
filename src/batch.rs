@@ -24,6 +24,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Canonical available exposures per detector on NASA STScI S3 (Group 02 stared pointings).
+pub const GBTDS_F1_AVAILABLE_EPOCHS: usize = 35;
+pub const LMC_1018_AVAILABLE_EPOCHS: usize = 648;
+pub const DEFAULT_PASS_EPOCHS: usize = 7;
+
 /// Definition of one canonical Roman public survey sector.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +42,8 @@ pub struct SurveySectorSpec {
     pub tile_gx: u32,
     pub tile_gy: u32,
     pub s3_prefix: String,
+    #[serde(default)]
+    pub available_epochs: usize,
 }
 
 /// Status of a survey sector cross-referenced against `inventory/community_inventory.json`.
@@ -51,8 +58,12 @@ pub struct SurveySectorStatus {
     pub filter: String,
     pub tile_gx: u32,
     pub tile_gy: u32,
+    /// `"open"` (0 epochs), `"partial"` (0 < verified < available), or `"complete"` (all available epochs analyzed).
     pub status: String,
     pub verified_epochs: usize,
+    pub available_epochs: usize,
+    pub remaining_epochs: usize,
+    pub remaining_passes_7ep: usize,
     pub contributors: Vec<String>,
     pub trust_tier: Option<String>,
 }
@@ -64,7 +75,15 @@ pub struct SectorsListReport {
     pub inventory_path: String,
     pub total_sectors: usize,
     pub verified_sectors: usize,
+    pub partial_sectors: usize,
+    pub complete_sectors: usize,
     pub open_sectors: usize,
+    pub sectors_needing_work: usize,
+    pub verified_epochs_total: usize,
+    pub available_epochs_total: usize,
+    pub remaining_epochs_total: usize,
+    pub remaining_passes_7ep_total: usize,
+    pub epoch_coverage_pct: f64,
     pub recommended_min_batch: usize,
     pub sectors: Vec<SurveySectorStatus>,
 }
@@ -84,6 +103,12 @@ pub struct BatchSectorTask {
     pub status: String,
     #[serde(default)]
     pub epochs_ingested: usize,
+    /// Optional existing verified/local archive to append new epochs onto during an infill pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_archive: Option<String>,
+    /// Number of alignment-accepted epochs already in `seed_archive` prior to this pass.
+    #[serde(default)]
+    pub seed_epochs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -139,6 +164,7 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
                 tile_gy: 17,
                 // Group 02 stared Galactic Bulge time-series field (NOT Group 01 wide mosaic slews!)
                 s3_prefix: "roman/public/1054/L2/r0105402002001".to_string(),
+                available_epochs: GBTDS_F1_AVAILABLE_EPOCHS,
             });
         }
         if program_filter.is_none() || program_filter == Some("1018") {
@@ -153,6 +179,7 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
                 tile_gy: 16,
                 // Group 02 stared 21h LMC time-series field (NOT Group 01 mosaic slews!)
                 s3_prefix: "roman/public/1018/L2/r0101802001001".to_string(),
+                available_epochs: LMC_1018_AVAILABLE_EPOCHS,
             });
         }
     }
@@ -233,10 +260,20 @@ pub fn matches_sector_pointing(spec: &SurveySectorSpec, s3_key: &str) -> bool {
 }
 
 /// Lists canonical survey sectors and cross-references against `inventory_path` to identify
-/// which sectors are already verified vs. still open for community scanning.
+/// which sectors are open (0 epochs), partial (more passes available), or complete.
 pub fn list_survey_sectors(
     inventory_path: &Path,
     only_open: bool,
+    program_filter: Option<&str>,
+) -> io::Result<SectorsListReport> {
+    list_survey_sectors_filtered(inventory_path, only_open, false, program_filter)
+}
+
+/// Extended sector listing supporting both `--open` (0 epochs) and `--incomplete` (open + partial).
+pub fn list_survey_sectors_filtered(
+    inventory_path: &Path,
+    only_open: bool,
+    only_incomplete: bool,
     program_filter: Option<&str>,
 ) -> io::Result<SectorsListReport> {
     let inv: Option<CommunityInventory> = if inventory_path.exists() {
@@ -270,15 +307,37 @@ pub fn list_survey_sectors(
     let all_specs = canonical_survey_sectors(program_filter);
     let mut rows = Vec::with_capacity(all_specs.len());
     let mut verified_count = 0usize;
+    let mut partial_count = 0usize;
+    let mut complete_count = 0usize;
     let mut open_count = 0usize;
+    let mut verified_epochs_total = 0usize;
+    let mut available_epochs_total = 0usize;
+    let mut remaining_epochs_total = 0usize;
+    let mut remaining_passes_7ep_total = 0usize;
 
     for spec in all_specs {
         let matched = verified_by_id.get(&spec.sector_id).or_else(|| {
             verified_by_region_det.get(&(spec.region_id.clone(), spec.detector.clone()))
         });
+        let avail = spec.available_epochs;
+        available_epochs_total += avail;
         if let Some(sec) = matched {
+            let v_ep = sec.epochs_count;
+            let rem = avail.saturating_sub(v_ep);
+            let rem_passes = rem.div_ceil(DEFAULT_PASS_EPOCHS);
             verified_count += 1;
-            if !only_open {
+            verified_epochs_total += v_ep;
+            remaining_epochs_total += rem;
+            remaining_passes_7ep_total += rem_passes;
+            let status = if rem == 0 {
+                complete_count += 1;
+                "complete"
+            } else {
+                partial_count += 1;
+                "partial"
+            };
+            let include = !only_open && (!only_incomplete || rem > 0);
+            if include {
                 rows.push(SurveySectorStatus {
                     sector_id: spec.sector_id,
                     program_id: spec.program_id,
@@ -288,14 +347,20 @@ pub fn list_survey_sectors(
                     filter: spec.filter,
                     tile_gx: spec.tile_gx,
                     tile_gy: spec.tile_gy,
-                    status: "verified".to_string(),
-                    verified_epochs: sec.epochs_count,
+                    status: status.to_string(),
+                    verified_epochs: v_ep,
+                    available_epochs: avail,
+                    remaining_epochs: rem,
+                    remaining_passes_7ep: rem_passes,
                     contributors: sec.contributors.clone(),
                     trust_tier: Some(sec.trust_tier.clone()),
                 });
             }
         } else {
             open_count += 1;
+            let rem_passes = avail.div_ceil(DEFAULT_PASS_EPOCHS);
+            remaining_epochs_total += avail;
+            remaining_passes_7ep_total += rem_passes;
             rows.push(SurveySectorStatus {
                 sector_id: spec.sector_id,
                 program_id: spec.program_id,
@@ -307,6 +372,9 @@ pub fn list_survey_sectors(
                 tile_gy: spec.tile_gy,
                 status: "open".to_string(),
                 verified_epochs: 0,
+                available_epochs: avail,
+                remaining_epochs: avail,
+                remaining_passes_7ep: rem_passes,
                 contributors: Vec::new(),
                 trust_tier: None,
             });
@@ -332,12 +400,25 @@ pub fn list_survey_sectors(
         open_sectors: Some(global_open_count),
         ..Default::default()
     };
+    let epoch_coverage_pct = if available_epochs_total > 0 {
+        ((verified_epochs_total as f64 / available_epochs_total as f64) * 10000.0).round() / 100.0
+    } else {
+        0.0
+    };
 
     Ok(SectorsListReport {
         inventory_path: inventory_path.display().to_string(),
         total_sectors: verified_count + open_count,
         verified_sectors: verified_count,
+        partial_sectors: partial_count,
+        complete_sectors: complete_count,
         open_sectors: open_count,
+        sectors_needing_work: open_count + partial_count,
+        verified_epochs_total,
+        available_epochs_total,
+        remaining_epochs_total,
+        remaining_passes_7ep_total,
+        epoch_coverage_pct,
         recommended_min_batch: policy.required_min_sectors(),
         sectors: rows,
     })
@@ -430,7 +511,118 @@ pub fn select_spaced_urls(keys: &[String], limit: usize) -> Vec<String> {
     selected
 }
 
-/// Plans a resumable multi-sector contributor batch from open survey sectors.
+/// Finds the deepest valid existing archive for `spec` (checking `work_dir/<sector_id>` and
+/// `contributions/<sector_id>/*/`) whose master pointing matches `matches_sector_pointing(spec, ...)`.
+/// Returns `(seed_path, accepted_epochs, existing_obs_ids)` so infill passes append ONLY unscanned
+/// exposures without duplicating work or mixing incompatible pointing sequences.
+fn find_compatible_seed_archive(
+    spec: &SurveySectorSpec,
+    work_dir: &Path,
+) -> Option<(PathBuf, usize, BTreeSet<String>)> {
+    let mut candidates = Vec::new();
+    let local_work = work_dir.join(&spec.sector_id);
+    if local_work.join("manifest.json").is_file() {
+        candidates.push(local_work);
+    }
+    let contrib_sec_dir = PathBuf::from("contributions").join(&spec.sector_id);
+    if let Ok(rd) = fs::read_dir(&contrib_sec_dir) {
+        let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        subdirs.sort();
+        for p in subdirs {
+            if p.join("manifest.json").is_file() {
+                candidates.push(p);
+            }
+        }
+    }
+
+    let mut best: Option<(PathBuf, usize, BTreeSet<String>)> = None;
+    for dir in candidates {
+        let Ok(arc) = RomanArchive::open_existing(&dir) else {
+            continue;
+        };
+        let Ok(val) = arc.validate() else {
+            continue;
+        };
+        if !val.valid {
+            continue;
+        }
+        let Ok(m) = arc.load_manifest() else {
+            continue;
+        };
+        let master_compatible = m
+            .epochs
+            .iter()
+            .find(|e| e.obs_id == m.master_obs_id && e.alignment_accepted)
+            .and_then(|e| {
+                e.source_uri
+                    .strip_prefix("https://stpubdata.s3.amazonaws.com/")
+            })
+            .is_some_and(|k| matches_sector_pointing(spec, k));
+        if !master_compatible {
+            continue;
+        }
+        let accepted_ids: BTreeSet<String> = m
+            .epochs
+            .iter()
+            .filter(|e| e.alignment_accepted)
+            .map(|e| e.obs_id.clone())
+            .collect();
+        let n_acc = accepted_ids.len();
+        if n_acc == 0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| n_acc > b.1) {
+            best = Some((dir, n_acc, accepted_ids));
+        }
+    }
+    best
+}
+
+/// Copies a verified/local seed archive cleanly into `dst_dir` for an infill pass, omitting
+/// `verification.json`, `contribution.json`, and derived `analysis/` artifacts so the deepened
+/// archive gets freshly reanalyzed and never carries over stale receipts.
+fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    if fs::canonicalize(seed_dir).ok() == fs::canonicalize(dst_dir).ok() {
+        return Ok(());
+    }
+    if dst_dir.exists() {
+        fs::remove_dir_all(dst_dir)?;
+    }
+    fs::create_dir_all(dst_dir.join("epochs"))?;
+    fs::copy(seed_dir.join("catalog.rcc1"), dst_dir.join("catalog.rcc1"))?;
+    fs::copy(
+        seed_dir.join("manifest.json"),
+        dst_dir.join("manifest.json"),
+    )?;
+    if let Ok(rd) = fs::read_dir(seed_dir.join("epochs")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name() {
+                    fs::copy(&p, dst_dir.join("epochs").join(name))?;
+                }
+            }
+        }
+    }
+    let src_stamps = seed_dir.join("stamps");
+    if src_stamps.is_dir() {
+        fs::create_dir_all(dst_dir.join("stamps"))?;
+        if let Ok(rd) = fs::read_dir(&src_stamps) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        fs::copy(&p, dst_dir.join("stamps").join(name))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plans a resumable multi-sector contributor batch from open survey sectors (and automatically
+/// continues with partial-sector infill passes when fewer than `count` open sectors remain).
 pub fn plan_contributor_batch(
     inventory_path: &Path,
     out_plan_path: &Path,
@@ -440,13 +632,37 @@ pub fn plan_contributor_batch(
     program_filter: Option<&str>,
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
-    let report = list_survey_sectors(inventory_path, true, program_filter)?;
+    plan_contributor_batch_with_options(
+        inventory_path,
+        out_plan_path,
+        work_dir,
+        count,
+        epochs_per_sector,
+        program_filter,
+        false,
+        preloaded_keys,
+    )
+}
+
+/// Extended batch planner supporting `--deepen` multi-pass infill on partial sectors.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_contributor_batch_with_options(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    deepen: bool,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
+    let report = list_survey_sectors_filtered(inventory_path, false, true, program_filter)?;
     let global_open_sectors = if program_filter.is_some() {
         list_survey_sectors(inventory_path, true, None)?.open_sectors
     } else {
         report.open_sectors
     };
-    let target_epochs = epochs_per_sector.max(DEFAULT_MIN_EPOCHS_PER_SECTOR);
+    let target_epochs = epochs_per_sector.max(1);
     let target_count = count.max(1);
 
     let specs_by_id: BTreeMap<String, SurveySectorSpec> = canonical_survey_sectors(program_filter)
@@ -454,14 +670,35 @@ pub fn plan_contributor_batch(
         .map(|s| (s.sector_id.clone(), s))
         .collect();
 
+    // Order candidates: unstarted (`open`, 0 epochs) FIRST, then `partial` sectors sorted by
+    // fewest verified epochs ascending (preferring 35-epoch Bulge sectors to reach 35/35 cleanly!).
+    let mut ordered: Vec<SurveySectorStatus> = if deepen || report.open_sectors < target_count {
+        report.sectors
+    } else {
+        report
+            .sectors
+            .into_iter()
+            .filter(|s| s.status == "open")
+            .collect()
+    };
+    ordered.sort_by(|a, b| {
+        let a_is_open = a.status == "open";
+        let b_is_open = b.status == "open";
+        b_is_open
+            .cmp(&a_is_open)
+            .then(a.verified_epochs.cmp(&b.verified_epochs))
+            .then(a.available_epochs.cmp(&b.available_epochs))
+            .then(a.sector_id.cmp(&b.sector_id))
+    });
+
     let mut keys_cache: BTreeMap<String, Vec<String>> = preloaded_keys.cloned().unwrap_or_default();
     let mut tasks = Vec::new();
 
-    for open in report.sectors {
+    for cand in ordered {
         if tasks.len() >= target_count {
             break;
         }
-        let Some(spec) = specs_by_id.get(&open.sector_id) else {
+        let Some(spec) = specs_by_id.get(&cand.sector_id) else {
             continue;
         };
         if !keys_cache.contains_key(&spec.s3_prefix) {
@@ -470,17 +707,42 @@ pub fn plan_contributor_batch(
             let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 100)?;
             keys_cache.insert(spec.s3_prefix.clone(), fetched);
         }
+        let (seed_archive, seed_epochs, existing_obs_ids) = if cand.verified_epochs > 0 {
+            match find_compatible_seed_archive(spec, work_dir) {
+                Some((p, n, ids)) => (Some(p.display().to_string()), n, ids),
+                None => (None, 0, BTreeSet::new()),
+            }
+        } else {
+            (None, 0, BTreeSet::new())
+        };
         let matching: Vec<String> = keys_cache
             .get(&spec.s3_prefix)
             .into_iter()
             .flatten()
             .filter(|k| matches_sector_pointing(spec, k))
+            .filter(|k| {
+                let oid = k.rsplit('/').next().unwrap_or(k).trim_end_matches(".asdf");
+                !existing_obs_ids.contains(oid)
+            })
             .cloned()
             .collect();
-        if matching.len() < DEFAULT_MIN_EPOCHS_PER_SECTOR {
+        if matching.is_empty() {
             continue;
         }
-        let urls = select_spaced_urls(&matching, target_epochs);
+        let min_needed_new = if seed_epochs >= DEFAULT_MIN_EPOCHS_PER_SECTOR {
+            1
+        } else {
+            DEFAULT_MIN_EPOCHS_PER_SECTOR.saturating_sub(seed_epochs)
+        };
+        if matching.len() < min_needed_new {
+            continue;
+        }
+        let pick_n = if seed_epochs == 0 {
+            target_epochs.max(DEFAULT_MIN_EPOCHS_PER_SECTOR)
+        } else {
+            target_epochs.min(matching.len())
+        };
+        let urls = select_spaced_urls(&matching, pick_n);
         if urls.iter().all(|u| u.starts_with(OFFICIAL_STSCI_PREFIX)) {
             tasks.push(BatchSectorTask {
                 sector_id: spec.sector_id.clone(),
@@ -492,7 +754,9 @@ pub fn plan_contributor_batch(
                 tile_gy: spec.tile_gy,
                 urls,
                 status: "pending".to_string(),
-                epochs_ingested: 0,
+                epochs_ingested: seed_epochs,
+                seed_archive,
+                seed_epochs,
                 last_error: None,
             });
         }
@@ -501,7 +765,7 @@ pub fn plan_contributor_batch(
     if tasks.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "No open survey sectors with >= 6 public STScI L2 exposures were found",
+            "No open or incomplete survey sectors with unscanned public STScI L2 exposures were found",
         ));
     }
 
@@ -525,8 +789,8 @@ pub fn plan_contributor_batch(
     Ok(plan)
 }
 
-/// Executes a planned contributor batch with per-sector checkpointing (`--resume`) and automatic
-/// scratch cleanup after every sector.
+/// Executes a planned contributor batch with per-sector checkpointing (`--resume`),
+/// clean seed-archive infill copying, and automatic scratch cleanup after every sector.
 pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<BatchRunReport> {
     let mut plan: BatchPlan = serde_json::from_slice(&fs::read(plan_path)?).map_err(|e| {
         io::Error::new(
@@ -547,6 +811,8 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
     for idx in 0..total_tasks {
         let sector_id = plan.tasks[idx].sector_id.clone();
         let urls = plan.tasks[idx].urls.clone();
+        let seed_archive = plan.tasks[idx].seed_archive.clone();
+        let seed_epochs = plan.tasks[idx].seed_epochs;
         let arc_dir = work_root.join(&sector_id);
         let planned_obs_ids: BTreeSet<String> = urls
             .iter()
@@ -558,14 +824,25 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
                     .to_string()
             })
             .collect();
+        let seed_obs_ids: BTreeSet<String> = seed_archive
+            .as_deref()
+            .and_then(|s| RomanArchive::open_existing(Path::new(s)).ok())
+            .and_then(|a| a.load_manifest().ok())
+            .map(|m| m.epochs.into_iter().map(|e| e.obs_id).collect())
+            .unwrap_or_default();
+        let allowed_obs_ids: BTreeSet<String> =
+            seed_obs_ids.union(&planned_obs_ids).cloned().collect();
+        let min_new_aligned = urls.len().min(DEFAULT_MIN_EPOCHS_PER_SECTOR);
+        let min_total_aligned = (seed_epochs + min_new_aligned).max(DEFAULT_MIN_EPOCHS_PER_SECTOR);
+
         let existing_matches_plan = |dir: &Path| -> bool {
             RomanArchive::open_existing(dir)
                 .and_then(|a| {
                     let m = a.load_manifest()?;
                     let master_ok =
-                        !m.master_obs_id.is_empty() && planned_obs_ids.contains(&m.master_obs_id);
+                        !m.master_obs_id.is_empty() && allowed_obs_ids.contains(&m.master_obs_id);
                     let all_in_plan = !m.epochs.is_empty()
-                        && m.epochs.iter().all(|e| planned_obs_ids.contains(&e.obs_id));
+                        && m.epochs.iter().all(|e| allowed_obs_ids.contains(&e.obs_id));
                     Ok(master_ok && all_in_plan)
                 })
                 .unwrap_or(false)
@@ -576,8 +853,16 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
                     .and_then(|a| {
                         let v = a.validate()?;
                         let m = a.load_manifest()?;
-                        let aligned = m.epochs.iter().filter(|e| e.alignment_accepted).count();
-                        Ok(v.valid && aligned >= DEFAULT_MIN_EPOCHS_PER_SECTOR)
+                        let aligned_total =
+                            m.epochs.iter().filter(|e| e.alignment_accepted).count();
+                        let aligned_new = m
+                            .epochs
+                            .iter()
+                            .filter(|e| e.alignment_accepted && planned_obs_ids.contains(&e.obs_id))
+                            .count();
+                        Ok(v.valid
+                            && aligned_total >= min_total_aligned
+                            && aligned_new >= min_new_aligned)
                     })
                     .unwrap_or(false);
             if valid_on_disk {
@@ -590,7 +875,7 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
                 total_tasks,
                 sector_id,
                 arc_dir.display(),
-                DEFAULT_MIN_EPOCHS_PER_SECTOR
+                min_total_aligned
             );
             plan.tasks[idx].status = "pending".to_string();
         }
@@ -605,12 +890,46 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
             );
             let _ = fs::remove_dir_all(&arc_dir);
         }
+        // For infill passes, copy the verified seed archive into `arc_dir` when needed so
+        // new exposures append incrementally onto the existing master catalog!
+        if let Some(ref seed_str) = seed_archive {
+            if !arc_dir.join("manifest.json").exists() {
+                eprintln!(
+                    "[batch {}/{}] Seeding infill sector {} from {} ({} existing epochs)",
+                    idx + 1,
+                    total_tasks,
+                    sector_id,
+                    seed_str,
+                    seed_epochs
+                );
+                if let Err(e) = copy_seed_archive_clean(Path::new(seed_str), &arc_dir) {
+                    plan.tasks[idx].status = "failed".to_string();
+                    plan.tasks[idx].last_error = Some(format!("Failed to seed archive: {e}"));
+                    failed += 1;
+                    fs::write(
+                        plan_path,
+                        serde_json::to_vec_pretty(&plan).map_err(io::Error::other)?,
+                    )?;
+                    continue;
+                }
+            }
+        }
         eprintln!(
-            "[batch {}/{}] Scanning sector {} ({} exposures) -> {}",
+            "[batch {}/{}] {} sector {} ({} new exposures{}) -> {}",
             idx + 1,
             total_tasks,
+            if seed_epochs > 0 {
+                "Infilling"
+            } else {
+                "Scanning"
+            },
             sector_id,
             urls.len(),
+            if seed_epochs > 0 {
+                format!(", +{} seeded", seed_epochs)
+            } else {
+                String::new()
+            },
             arc_dir.display()
         );
         let cfg = IngestConfig {
@@ -626,17 +945,26 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
         };
         match ingest_l2_series(&urls, &arc_dir, &cfg) {
             Ok((_sum, _pkts, newly, skipped)) => {
-                let (accepted_epochs, total_epochs) = RomanArchive::open_existing(&arc_dir)
-                    .and_then(|a| a.load_manifest())
-                    .map(|m| {
-                        let acc = m.epochs.iter().filter(|e| e.alignment_accepted).count();
-                        (acc, m.epochs.len())
-                    })
-                    .unwrap_or((0, newly + skipped));
+                let (accepted_epochs, accepted_new, total_epochs) =
+                    RomanArchive::open_existing(&arc_dir)
+                        .and_then(|a| a.load_manifest())
+                        .map(|m| {
+                            let acc = m.epochs.iter().filter(|e| e.alignment_accepted).count();
+                            let acc_new = m
+                                .epochs
+                                .iter()
+                                .filter(|e| {
+                                    e.alignment_accepted && planned_obs_ids.contains(&e.obs_id)
+                                })
+                                .count();
+                            (acc, acc_new, m.epochs.len())
+                        })
+                        .unwrap_or((0, 0, newly + skipped));
                 plan.tasks[idx].epochs_ingested = accepted_epochs;
-                if accepted_epochs < DEFAULT_MIN_EPOCHS_PER_SECTOR {
+                if accepted_epochs < min_total_aligned || accepted_new < min_new_aligned {
                     let msg = format!(
-                        "Only {accepted_epochs} of {total_epochs} exposure(s) passed astrometric alignment (minimum required: {DEFAULT_MIN_EPOCHS_PER_SECTOR})"
+                        "Only {accepted_new}/{} new exposure(s) ({accepted_epochs}/{total_epochs} total) passed astrometric alignment (required: >= {min_new_aligned} new, >= {min_total_aligned} total)",
+                        urls.len()
                     );
                     eprintln!(
                         "[batch {}/{}] FAILED {}: {}",

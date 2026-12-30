@@ -1031,5 +1031,273 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         .join("sec_atomic_b/alice/manifest.json")
         .is_file());
 
+    // 15. Honest 3-state sector tracking (`open` / `partial` / `complete`) & multi-pass infill
+    //     planning must exclude already-ingested epochs and seed from compatible archives!
+    let depth_inv_path = root.join("depth_inventory.json");
+    let make_sec_json = |sid: &str, det: &str, ep: usize, snap: &str| {
+        serde_json::json!({
+            "sectorId": sid,
+            "regionId": "milky-way-heart",
+            "regionName": "The heart of the Milky Way",
+            "tileGx": 10,
+            "tileGy": 17,
+            "filter": "F146",
+            "detector": det,
+            "raV1": 268.5,
+            "decV1": -28.7,
+            "epochsCount": ep,
+            "masterStarsCount": 10000,
+            "timeSpanHours": 5.5,
+            "profileDigest": "test",
+            "catalogDigest": "cat",
+            "snapshotDigest": snap,
+            "detectionVersion": "det-v4-ofir128-veto",
+            "trustTier": "verified_community",
+            "contributors": ["alice"],
+            "shardPath": format!("contributions/{sid}/alice")
+        })
+    };
+    let depth_inv = serde_json::json!({
+        "schemaVersion": 1,
+        "repo": "kkollsga/roman-star-analyzer",
+        "profileVersion": "roman-l2-v4-mjy-rce3",
+        "profileDigest": "test",
+        "detectionVersion": "det-v4-ofir128-veto",
+        "updatedAt": "2026-12-30T07:00:00Z",
+        "totalSectors": 2,
+        "totalEpochs": 42,
+        "totalStarsTracked": 20000,
+        "totalPlanetCandidates": 0,
+        "totalKnownSystems": 0,
+        "contributors": ["alice"],
+        "sectors": [
+            make_sec_json("gbtds_f1_wfi01", "WFI01", 7, "snap_a"),
+            make_sec_json("gbtds_f1_wfi02", "WFI02", 35, "snap_b"),
+        ],
+        "discoveries": []
+    });
+    fs::write(
+        &depth_inv_path,
+        serde_json::to_vec_pretty(&depth_inv).unwrap(),
+    )
+    .unwrap();
+    let depth_rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
+        &depth_inv_path,
+        false,
+        false,
+        Some("1054"),
+    )
+    .unwrap();
+    assert_eq!(depth_rep.partial_sectors, 1);
+    assert_eq!(depth_rep.complete_sectors, 1);
+    assert_eq!(depth_rep.open_sectors, 16);
+    assert_eq!(depth_rep.available_epochs_total, 18 * 35);
+    assert_eq!(depth_rep.verified_epochs_total, 42);
+    let wfi01_row = depth_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi01")
+        .unwrap();
+    assert_eq!(wfi01_row.status, "partial");
+    assert_eq!(wfi01_row.remaining_epochs, 28);
+    assert_eq!(wfi01_row.remaining_passes_7ep, 4);
+    let wfi02_row = depth_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi02")
+        .unwrap();
+    assert_eq!(wfi02_row.status, "complete");
+    assert_eq!(wfi02_row.remaining_epochs, 0);
+    assert_eq!(wfi02_row.remaining_passes_7ep, 0);
+
+    // Build a 17-sector-started Bulge inventory where ONLY wfi01 is partial (7/35) and wfi02..18
+    // are complete (35/35), seed wfi01 in work_dir with 7 Field-1 exposures, and verify infill
+    // planning skips those 7 already-ingested obs_ids and picks 7 brand-new Field-1 exposures!
+    let mut infill_sectors = vec![make_sec_json("gbtds_f1_wfi01", "WFI01", 7, "snap_a")];
+    for d in 2..=18u32 {
+        infill_sectors.push(make_sec_json(
+            &format!("gbtds_f1_wfi{d:02}"),
+            &format!("WFI{d:02}"),
+            35,
+            &format!("snap_{d}"),
+        ));
+    }
+    let mut infill_inv = depth_inv.clone();
+    infill_inv["sectors"] = serde_json::Value::Array(infill_sectors);
+    let infill_inv_path = root.join("infill_inv.json");
+    fs::write(
+        &infill_inv_path,
+        serde_json::to_vec_pretty(&infill_inv).unwrap(),
+    )
+    .unwrap();
+
+    let infill_work = root.join("infill_work");
+    let seed_wfi01 = infill_work.join("gbtds_f1_wfi01");
+    let sa = RomanArchive::open_or_create(&seed_wfi01).unwrap();
+    let s_stars: Vec<ArchiveStar> = (0..5)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 20.0 + id as f64 * 10.0,
+            y_ref: 20.0 + id as f64 * 10.0,
+            ra_deg: Some(268.5 + id as f64 * 0.001),
+            dec_deg: Some(-28.7 - id as f64 * 0.001),
+            ref_flux_r15: 900.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 150.0,
+            fwhm_px: 2.0,
+            sharpness: 0.7,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let scd = sa.save_catalog(&s_stars).unwrap();
+    let spr = ExtractionProfile::default();
+    let mut all_f1_keys = Vec::new();
+    for pass in ["002", "003"] {
+        for visit in ["001", "007", "013", "019", "025"] {
+            for exp in 1..=3u32 {
+                all_f1_keys.push(format!(
+                    "roman/public/1054/L2/r0105402002001{pass}{visit}_{exp:04}_wfi01_f146_cal.asdf"
+                ));
+            }
+        }
+    }
+    all_f1_keys.sort();
+    let already_keys = &all_f1_keys[..7];
+    let already_obs: std::collections::BTreeSet<String> = already_keys
+        .iter()
+        .map(|k| {
+            k.rsplit('/')
+                .next()
+                .unwrap()
+                .trim_end_matches(".asdf")
+                .to_string()
+        })
+        .collect();
+    let mut sm = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: spr.digest(),
+        extraction_profile: spr,
+        catalog_digest: scd,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: already_keys[0]
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .trim_end_matches(".asdf")
+            .to_string(),
+        master_stars_count: s_stars.len(),
+        total_detected_ref_stars: s_stars.len(),
+        stamps_archived: false,
+        raw_bytes_ingested_total: 7000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for (ei, k) in already_keys.iter().enumerate() {
+        let oid = k
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .trim_end_matches(".asdf")
+            .to_string();
+        let recs: Vec<RawStarEpoch> = (0..s_stars.len())
+            .map(|_| RawStarEpoch {
+                flux_r15: 900.0,
+                flux_r25: 1000.0,
+                flux_r35: 1100.0,
+                err_r15: 1.0,
+                err_r25: 1.0,
+                err_r35: 1.0,
+                sky_bg: 10.0,
+                sky_rms: 0.2,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35
+                    | RawStarEpoch::FLAG_HAS_PSF_DIA
+                    | RawStarEpoch::FLAG_HAS_DIA,
+                flux_psf: 980.0,
+                err_psf: 1.0,
+                flux_dia: 980.0,
+                err_dia: 1.0,
+            })
+            .collect();
+        let (ef, psha, asha) = sa.save_epoch_records(&oid, &recs).unwrap();
+        sm.epochs.push(ArchiveEpochEntry {
+            obs_id: oid,
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/{k}"),
+            start_time: format!("2026-10-01T0{ei}:00:00Z"),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 300),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: roman_star_analyzer::timeseries::Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: s_stars.len(),
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    sa.save_manifest(&mut sm).unwrap();
+
+    let mut infill_pre = BTreeMap::new();
+    infill_pre.insert(
+        "roman/public/1054/L2/r0105402002001".to_string(),
+        all_f1_keys,
+    );
+    let infill_plan = roman_star_analyzer::batch::plan_contributor_batch_with_options(
+        &infill_inv_path,
+        &root.join("infill_plan.json"),
+        &infill_work,
+        2,
+        7,
+        Some("1054"),
+        true,
+        Some(&infill_pre),
+    )
+    .unwrap();
+    assert_eq!(infill_plan.tasks.len(), 1);
+    let t0 = &infill_plan.tasks[0];
+    assert_eq!(t0.sector_id, "gbtds_f1_wfi01");
+    assert_eq!(t0.seed_epochs, 7);
+    assert!(t0.seed_archive.is_some());
+    assert_eq!(t0.urls.len(), 7);
+    for u in &t0.urls {
+        let oid = u.rsplit('/').next().unwrap().trim_end_matches(".asdf");
+        assert!(
+            !already_obs.contains(oid),
+            "Infill plan must NEVER duplicate already-ingested exposure '{oid}'!"
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

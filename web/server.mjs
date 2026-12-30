@@ -665,6 +665,13 @@ function safeReadJson(filePath) {
   }
 }
 
+const REGION_AVAILABLE_EPOCHS = {
+  'milky-way-heart': 18 * 35,   // 18 detectors × 35 Group-02 Field-1 exposures = 630
+  'lmc': 18 * 648,              // 18 detectors × 648 Group-02 exposures = 11,664
+};
+const CANONICAL_SURVEY_SECTORS = 36;
+const CANONICAL_AVAILABLE_EPOCHS_TOTAL = 18 * 35 + 18 * 648; // 12,294
+
 function getRegionInfo(region) {
   const availableArchives = region.archives.filter((dir) =>
     fs.existsSync(path.join(dir, 'manifest.json'))
@@ -683,6 +690,8 @@ function getRegionInfo(region) {
       existingSignals += packets.filter((p) => !p.vettingStatus || p.vettingStatus === 'PASS').length;
     }
   }
+  const availableEpochs = REGION_AVAILABLE_EPOCHS[region.id] || totalEpochs;
+  const remainingEpochs = Math.max(0, availableEpochs - totalEpochs);
   return {
     id: region.id,
     name: region.name,
@@ -692,6 +701,10 @@ function getRegionInfo(region) {
     archiveCount: availableArchives.length,
     totalStars,
     totalEpochs,
+    availableEpochs,
+    remainingEpochs,
+    remainingPasses7ep: Math.ceil(remainingEpochs / 7),
+    epochCoveragePct: availableEpochs > 0 ? Math.round((totalEpochs / availableEpochs) * 10000) / 100 : 0,
     existingSignals,
   };
 }
@@ -1393,7 +1406,17 @@ const server = http.createServer((req, res) => {
         }
       }
     }
-    const planetSurveyedTiles = [...tileMap.values()];
+    const planetSurveyedTiles = [...tileMap.values()].map((t) => {
+      const avail = REGION_AVAILABLE_EPOCHS[t.regionId] || t.epochsCount;
+      const rem = Math.max(0, avail - t.epochsCount);
+      return {
+        ...t,
+        availableEpochs: avail,
+        remainingEpochs: rem,
+        remainingPasses7ep: Math.ceil(rem / 7),
+        epochCoveragePct: avail > 0 ? Math.round((t.epochsCount / avail) * 10000) / 100 : 0,
+      };
+    });
     const planetSurveyedBox = planetSurveyedTiles.length > 0
       ? {
           gxMin: Math.min(...planetSurveyedTiles.map((t) => t.gx)),
@@ -2185,18 +2208,42 @@ function readCurrentCommunityInventory() {
 
 function getCommunityInventoryStatus() {
   const inv = readCurrentCommunityInventory();
+  const sectors = Array.isArray(inv?.sectors) ? inv.sectors : [];
+  let completeSectors = 0;
+  let partialSectors = 0;
+  let totalEpochs = 0;
+  for (const s of sectors) {
+    const ep = Number(s.epochsCount || 0);
+    totalEpochs += ep;
+    const targetEp = String(s.regionId || '') === 'lmc' || String(s.sectorId || '').startsWith('lmc_') ? 648 : 35;
+    if (ep >= targetEp) completeSectors += 1;
+    else if (ep > 0) partialSectors += 1;
+  }
+  const startedSectors = sectors.length;
+  const openSectors = Math.max(0, CANONICAL_SURVEY_SECTORS - startedSectors);
+  const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - totalEpochs);
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,
     updatedAt: inv?.updatedAt || null,
     profileVersion: inv?.profileVersion || null,
-    totalSectors: Number(inv?.totalSectors || 0),
-    totalEpochs: Number(inv?.totalEpochs || 0),
+    totalSurveySectors: CANONICAL_SURVEY_SECTORS,
+    totalSectors: startedSectors,
+    startedSectors,
+    completeSectors,
+    partialSectors,
+    openSectors,
+    sectorsNeedingWork: openSectors + partialSectors,
+    totalEpochs,
+    totalAvailableEpochs: CANONICAL_AVAILABLE_EPOCHS_TOTAL,
+    remainingEpochs,
+    remainingPasses7ep: Math.ceil(remainingEpochs / 7),
+    epochCoveragePct: Math.round((totalEpochs / CANONICAL_AVAILABLE_EPOCHS_TOTAL) * 10000) / 100,
     totalStarsTracked: Number(inv?.totalStarsTracked || 0),
     totalPlanetCandidates: Number(inv?.totalPlanetCandidates || 0),
     totalKnownSystems: Number(inv?.totalKnownSystems || 0),
     contributors: Array.isArray(inv?.contributors) ? inv.contributors : [],
-    sectors: Array.isArray(inv?.sectors) ? inv.sectors : [],
+    sectors,
     sync: lastInventorySyncState,
   };
 }

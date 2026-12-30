@@ -54,11 +54,12 @@ Run an immediate **zero-network** lookup against the verified community archives
 Use the built-in `sectors` and `batch` workflow — no manual S3 URL hunting or shell loops required:
 
 ```bash
-# 1. Sync latest community inventory & list open (unscanned) Roman survey sectors
+# 1. Sync latest community inventory & inspect both unstarted sectors AND remaining epoch passes
 ./target/release/roman-star-analyzer sync-inventory
-./target/release/roman-star-analyzer sectors --open --table
+./target/release/roman-star-analyzer sectors --incomplete --table
 
-# 2. Plan a resumable 5-sector batch (automatically resolves STScI S3 exposure URLs)
+# 2. Plan a resumable batch (picks unstarted sectors first, then automatically infills partial
+#    sectors with their next 7 unscanned exposures; pass --deepen to target partial sectors directly)
 ./target/release/roman-star-analyzer batch plan \
   --count 5 \
   --epochs 7 \
