@@ -422,6 +422,28 @@ pub fn write_blob_ref_and_strip_binaries(shard_dir: &Path, blob_ref: &BlobRef) -
     Ok(freed)
 }
 
+/// Computes the deterministic cache directory path inside `cache_root` for a validated `BlobRef`.
+pub fn cache_dir_for_blob_ref(cache_root: &Path, blob_ref: &BlobRef) -> PathBuf {
+    let safe_stem: String = blob_ref
+        .asset_name
+        .trim_end_matches(".rcab.gz")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(80)
+        .collect();
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(blob_ref.asset_name.as_bytes());
+    key_hasher.update(b":");
+    key_hasher.update(blob_ref.sha256.as_bytes());
+    let key_hex: String = key_hasher
+        .finalize()
+        .iter()
+        .take(10)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    cache_root.join(format!("{safe_stem}_{key_hex}"))
+}
+
 /// Ensures `shard_dir`'s binary `catalog.rcc1` + `epochs/` are available locally without mutating
 /// tracked `contributions/`:
 /// - If `shard_dir` already has local binaries, returns `shard_dir` directly (0 network, 0 copy).
@@ -465,46 +487,56 @@ pub fn hydrate_shard_to_cache(
             ),
         ));
     }
-    let safe_stem: String = blob_ref
-        .asset_name
-        .trim_end_matches(".rcab.gz")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(80)
-        .collect();
-    let mut key_hasher = Sha256::new();
-    key_hasher.update(blob_ref.asset_name.as_bytes());
-    key_hasher.update(b":");
-    key_hasher.update(blob_ref.sha256.as_bytes());
-    let key_hex: String = key_hasher
-        .finalize()
-        .iter()
-        .take(10)
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let cache_dir = cache_root.join(format!("{safe_stem}_{key_hex}"));
+    let cache_dir = cache_dir_for_blob_ref(cache_root, &blob_ref);
+
+    // Reject a symlinked or non-directory `cache_dir` (or any symlink component) BEFORE any
+    // validation, canonicalization, cleanup, or online download!
+    if let Ok(meta) = fs::symlink_metadata(&cache_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to use or modify symlinked or non-directory cache entry '{}'",
+                    cache_dir.display()
+                ),
+            ));
+        }
+    }
+    if crate::timeseries::path_has_symlink_component(&cache_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to use cache path traversing a symlink '{}'",
+                cache_dir.display()
+            ),
+        ));
+    }
 
     // Fast path: already hydrated and validated on disk!
     if cache_dir.join("manifest.json").is_file() && cache_dir.join("catalog.rcc1").is_file() {
-        if !crate::timeseries::path_has_symlink_component(&cache_dir) {
-            if let Ok(arc) = RomanArchive::open_existing(&cache_dir) {
-                if let Ok(val) = arc.validate() {
-                    if val.valid {
-                        if let Ok(cm) = arc.load_manifest() {
-                            if cm.snapshot_digest == manifest.snapshot_digest {
-                                sync_thin_metadata_into_cache(shard_dir, &cache_dir)?;
-                                return Ok(cache_dir);
-                            }
+        if let Ok(arc) = RomanArchive::open_existing(&cache_dir) {
+            if let Ok(val) = arc.validate() {
+                if val.valid {
+                    if let Ok(cm) = arc.load_manifest() {
+                        if cm.snapshot_digest == manifest.snapshot_digest {
+                            sync_thin_metadata_into_cache(shard_dir, &cache_dir)?;
+                            return Ok(cache_dir);
                         }
                     }
                 }
             }
         }
-        if let (Ok(root_c), Ok(dir_c)) =
-            (fs::canonicalize(cache_root), fs::canonicalize(&cache_dir))
+        // Only remove stale real directories strictly inside `cache_root` (never follow symlinks!).
+        if fs::symlink_metadata(&cache_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
         {
-            if dir_c.starts_with(&root_c) && dir_c != root_c {
-                let _ = fs::remove_dir_all(&dir_c);
+            if let (Ok(root_c), Ok(dir_c)) =
+                (fs::canonicalize(cache_root), fs::canonicalize(&cache_dir))
+            {
+                if dir_c.starts_with(&root_c) && dir_c != root_c {
+                    let _ = fs::remove_dir_all(&dir_c);
+                }
             }
         }
     }
@@ -607,14 +639,20 @@ pub fn hydrate_shard_to_cache(
         ));
     }
 
-    let final_cache_dir = cache_root_canon.join(format!("{safe_stem}_{key_hex}"));
+    let final_cache_dir = cache_dir_for_blob_ref(&cache_root_canon, &blob_ref);
     if !final_cache_dir.starts_with(&cache_root_canon) || final_cache_dir == cache_root_canon {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Hydration cache path escaped cache_root",
         ));
     }
-    if final_cache_dir.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&final_cache_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to replace symlinked or non-directory cache destination",
+            ));
+        }
         let _ = fs::remove_dir_all(&final_cache_dir);
     }
     fs::rename(&unpack_dir, &final_cache_dir)?;
