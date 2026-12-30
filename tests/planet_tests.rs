@@ -814,46 +814,66 @@ fn fspl_uniform_disk_matches_2d_integration_and_rubin_szapudi_table3() {
 fn adversarial_flares_step_jumps_sinusoids_ar1_and_l2o_are_rejected() {
     use roman_star_analyzer::planet::{fit_paczynski_microlensing, run_synthetic_recovery_suite};
 
-    // 1. Self-contained benchmark suite (12 trials/cell): high recovery, near-zero FPs
-    let rep = run_synthetic_recovery_suite(12, 2026);
+    // 1. Self-contained benchmark suite (30 trials/cell): high recovery, zero flare/step FPs, strong AR(1) veto
+    let rep = run_synthetic_recovery_suite(30, 2026);
     assert!(
         rep.shallow_transit_recovery_pct >= 80.0,
         "Shallow 0.35% transit recovery too low: {}%",
         rep.shallow_transit_recovery_pct
     );
     assert!(
-        rep.fspl_microlensing_recovery_pct >= 80.0,
+        rep.fspl_microlensing_recovery_pct >= 90.0,
         "FSPL microlensing recovery too low: {}%",
         rep.fspl_microlensing_recovery_pct
     );
     assert_eq!(
         rep.flare_false_positives, 0,
-        "6% FRED flares must produce 0 false lenses, got {}",
+        "6% FRED flares must produce 0 false lenses across 30 trials, got {}",
         rep.flare_false_positives
     );
     assert_eq!(
         rep.step_jump_false_positives, 0,
-        "2.5% step jumps must produce 0 false transits, got {}",
+        "2.5% step jumps must produce 0 false transits across 30 trials, got {}",
         rep.step_jump_false_positives
     );
     assert!(
         rep.ar1_red_noise_false_positives <= 1,
-        "AR(1) r=0.85 red noise must be strongly suppressed, got {} FPs",
+        "AR(1) r=0.85 red noise must be strongly suppressed (<= 1/30), got {} FPs",
         rep.ar1_red_noise_false_positives
     );
 
-    // 2. Upward 2.5% step jump & smooth sinusoid must NEVER pass microlensing
+    // 2. 30-trial noisy upward 2.5% step jump sweep & smooth sinusoids must produce 0 false lenses
     let n = 120usize;
     let hours: Vec<f64> = (0..n).map(|i| i as f64 * (20.0 / (n - 1) as f64)).collect();
     let valid = vec![true; n];
-    let err = vec![0.004f32; n];
-    let up_step: Vec<f32> = hours
-        .iter()
-        .map(|&h| if h >= 10.0 { 1.025 } else { 1.0 })
-        .collect();
-    assert!(
-        fit_paczynski_microlensing(&hours, &up_step, &err, &valid, 0.5).is_none(),
-        "Upward permanent step jump must NOT pass microlensing"
+    let err = vec![0.005f32; n];
+    let mut rng = 0x5EED_1234_ABCD_9876u64;
+    let mut next_g = || -> f64 {
+        let mut u = || -> f64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((rng >> 11) as f64) / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
+        };
+        (-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos()
+    };
+    let mut step_up_fp = 0usize;
+    for t in 0..30 {
+        let t_step = 4.0 + 12.0 * (t as f64 / 29.0);
+        let up_step: Vec<f32> = hours
+            .iter()
+            .map(|&h| {
+                let base = if h >= t_step { 1.025 } else { 1.0 };
+                (base + 0.005 * next_g()) as f32
+            })
+            .collect();
+        if fit_paczynski_microlensing(&hours, &up_step, &err, &valid, 0.5).is_some() {
+            step_up_fp += 1;
+        }
+    }
+    assert_eq!(
+        step_up_fp, 0,
+        "Noisy upward 2.5% permanent step jumps must produce 0 false lenses, got {step_up_fp}"
     );
     let sinusoid: Vec<f32> = hours
         .iter()

@@ -344,7 +344,16 @@ fn rcts2_streaming_pack_preserves_psf_dia_and_sub_mmag_precision() {
     assert!((star80[10].err(ApertureChoice::R25) - 0.5).abs() < 0.01);
     assert!((star80[10].flux(ApertureChoice::Psf) - 980.0 * 0.9992).abs() < 0.1);
     assert!((star80[10].flux(ApertureChoice::Dia) - 975.0 * 0.9992).abs() < 0.1);
+    assert!((star80[10].err(ApertureChoice::Dia) - 0.42).abs() < 0.01);
     assert!(star80[10].dq_clean(ApertureChoice::Dia));
+
+    // Truncating timeseries.rcts2 by 1 byte must immediately fail `rcts2_matches_manifest`!
+    drop(rdr);
+    let rcts_file = tmp.join("timeseries.rcts2");
+    let orig_len = fs::metadata(&rcts_file).unwrap().len();
+    let f = fs::OpenOptions::new().write(true).open(&rcts_file).unwrap();
+    f.set_len(orig_len - 1).unwrap();
+    assert!(!rcts2_matches_manifest(&arc, &manifest));
 
     invalidate_rcts2(&arc);
     assert!(!rcts2_matches_manifest(&arc, &manifest));

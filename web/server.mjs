@@ -735,7 +735,7 @@ function getRegionInfo(region) {
     availableEpochs,
     remainingEpochs,
     remainingPasses7ep,
-    epochCoveragePct: availableEpochs > 0 ? Math.round((totalEpochs / availableEpochs) * 10000) / 100 : 0,
+    epochCoveragePct: availableEpochs > 0 ? Math.round((cappedEpochs / availableEpochs) * 10000) / 100 : 0,
     existingSignals,
   };
 }
@@ -1423,10 +1423,13 @@ const server = http.createServer((req, res) => {
     // Exact surveyed (gx, gy) tiles matching `/api/planets/coverage` and `/api/planets/scan-tile`!
     const tileMap = new Map();
     for (const r of regions) {
+      const regTarget = REGION_SURVEY_MANIFEST[r.id]?.targetEpochsPerSector || 35;
       for (const m of r.archiveMeta || []) {
         const gx = Number.isInteger(m.tileGx) ? m.tileGx : r.tileGx;
         const gy = Number.isInteger(m.tileGy) ? m.tileGy : r.tileGy;
         const k = `${gx},${gy}`;
+        const ep = Number(m.epochsCount || 0);
+        const capEp = Math.min(ep, regTarget);
         const prev = tileMap.get(k);
         if (!prev) {
           tileMap.set(k, {
@@ -1434,12 +1437,14 @@ const server = http.createServer((req, res) => {
             gy,
             regionId: r.id,
             regionName: r.name,
-            epochsCount: Number(m.epochsCount || 0),
+            epochsCount: ep,
+            cappedEpochs: capEp,
             starsCount: Number(m.starsCount || 0),
             sectorsCount: 1,
           });
         } else {
-          prev.epochsCount += Number(m.epochsCount || 0);
+          prev.epochsCount += ep;
+          prev.cappedEpochs += capEp;
           prev.starsCount += Number(m.starsCount || 0);
           prev.sectorsCount += 1;
         }
@@ -1448,13 +1453,19 @@ const server = http.createServer((req, res) => {
     const planetSurveyedTiles = [...tileMap.values()].map((t) => {
       const regSpec = REGION_SURVEY_MANIFEST[t.regionId];
       const avail = regSpec ? regSpec.sectors * regSpec.targetEpochsPerSector : t.epochsCount;
-      const rem = Math.max(0, avail - t.epochsCount);
+      const rem = Math.max(0, avail - t.cappedEpochs);
       return {
-        ...t,
+        gx: t.gx,
+        gy: t.gy,
+        regionId: t.regionId,
+        regionName: t.regionName,
+        epochsCount: t.epochsCount,
+        starsCount: t.starsCount,
+        sectorsCount: t.sectorsCount,
         availableEpochs: avail,
         remainingEpochs: rem,
         remainingPasses7ep: Math.ceil(rem / 7),
-        epochCoveragePct: avail > 0 ? Math.round((t.epochsCount / avail) * 10000) / 100 : 0,
+        epochCoveragePct: avail > 0 ? Math.round((t.cappedEpochs / avail) * 10000) / 100 : 0,
       };
     });
     const planetSurveyedBox = planetSurveyedTiles.length > 0
@@ -2445,6 +2456,7 @@ function getCommunityInventoryStatus() {
   let completeSectors = 0;
   let partialSectors = 0;
   let totalEpochs = 0;
+  let cappedEpochs = 0;
   let startedRemainingPasses = 0;
   const priorityFollowupSectors = [];
   for (const s of sectors) {
@@ -2452,6 +2464,7 @@ function getCommunityInventoryStatus() {
     totalEpochs += ep;
     const regId = s.regionId || (String(s.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
     const targetEp = Number(s.availableEpochs || REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35);
+    cappedEpochs += Math.min(ep, targetEp);
     if (ep >= targetEp) completeSectors += 1;
     else if (ep > 0) partialSectors += 1;
     const rem = Math.max(0, targetEp - ep);
@@ -2491,7 +2504,7 @@ function getCommunityInventoryStatus() {
   );
   const startedSectors = sectors.length;
   const openSectors = Math.max(0, CANONICAL_SURVEY_SECTORS - startedSectors);
-  const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - totalEpochs);
+  const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - cappedEpochs);
   const defaultOpenPasses = Math.ceil((REGION_SURVEY_MANIFEST['milky-way-heart']?.targetEpochsPerSector || 35) / 7);
   const remainingPasses7ep =
     startedRemainingPasses + openSectors * defaultOpenPasses;
@@ -2513,7 +2526,7 @@ function getCommunityInventoryStatus() {
     totalAvailableEpochs: CANONICAL_AVAILABLE_EPOCHS_TOTAL,
     remainingEpochs,
     remainingPasses7ep,
-    epochCoveragePct: Math.round((totalEpochs / CANONICAL_AVAILABLE_EPOCHS_TOTAL) * 10000) / 100,
+    epochCoveragePct: Math.round((cappedEpochs / CANONICAL_AVAILABLE_EPOCHS_TOTAL) * 10000) / 100,
     totalStarsTracked: Number(inv?.totalStarsTracked || 0),
     totalPlanetCandidates: Number(inv?.totalPlanetCandidates || 0),
     totalKnownSystems: Number(inv?.totalKnownSystems || 0),

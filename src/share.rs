@@ -1942,10 +1942,15 @@ fn build_community_inventory_inner(
                 p2_unexplained_signals: 0,
                 p3_ruled_out_signals: 0,
             });
+        let is_new_entry = entry.contributors.is_empty();
         let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
-        if accepted_epochs_count > entry.epochs_count {
-            // Atomically replace the entire winning shard entry so snapshot, catalog, profile,
-            // star count, shard path, and consensus contributors always belong to the SAME shard!
+        let shard_wins_sector = if is_new_entry {
+            entry.contributors.push(contributor.clone());
+            true
+        } else if accepted_epochs_count > entry.epochs_count {
+            // Atomically replace the entire winning shard entry AND prune stale discoveries
+            // from the superseded shallower shard so inventory metadata, priority counts, and
+            // discoveries always belong exclusively to the winning shard!
             entry.ra_v1 = manifest.ra_v1;
             entry.dec_v1 = manifest.dec_v1;
             entry.epochs_count = accepted_epochs_count;
@@ -1960,13 +1965,28 @@ fn build_community_inventory_inner(
             entry.p1_active_candidates = 0;
             entry.p2_unexplained_signals = 0;
             entry.p3_ruled_out_signals = 0;
+            discoveries_by_id
+                .retain(|_, d| !(d.region_id == region_id && d.sector_id == sector_id));
+            true
         } else if same_verified_snapshot {
             if !entry.contributors.contains(&contributor) {
                 entry.contributors.push(contributor.clone());
             }
             if entry.contributors.len() >= 2 {
                 entry.trust_tier = "consensus_verified".to_string();
+                for d in discoveries_by_id.values_mut() {
+                    if d.region_id == region_id && d.sector_id == sector_id {
+                        d.trust_tier = entry.trust_tier.clone();
+                    }
+                }
             }
+            true
+        } else {
+            // Losing shallower or superseded shard: NEVER leak its priority counts or discoveries!
+            false
+        };
+        if !shard_wins_sector {
+            continue;
         }
 
         let reg: Option<CandidateRegistry> =

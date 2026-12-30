@@ -1330,31 +1330,63 @@ pub fn fit_paczynski_microlensing(
         .unwrap_or(span / (m - 1).max(1) as f64);
 
     // Resolved & leave-top-2-out robustness gate:
-    // - Rejects 1-point and 2-point upward spikes (even at shallow 1.5%-6% amplitudes!).
-    // - Allows genuinely resolved shallow/high-u0 events (e.g. 1.77%-6.11% over 10-200 exposures)
-    //   when >= 3 magnified epochs exist AND dropping the 2 brightest exposures STILL leaves
-    //   integrated significance >= 3.5σ above baseline!
+    // - Thresholds strictly on OBSERVED flux excess `(pred_i - f_base) / f_base` (not unblended `amp_i`)
+    //   so extreme blend degeneracy (`f_source << f_blend`, `a_max = 20..85`) can NEVER swallow the
+    //   entire curve into `event_sigs` and bypass `pont_red_noise_beta`!
+    // - Rejects 1-point and 2-point upward spikes (unconditional leave-top-2-points-out).
+    // - Rejects unresolved edge-centered one-sided steps (`best_t0` outside observed span).
     let f_base = best_fs + best_fb;
+    if f_base <= 1e-6 || best_t0 < vt[0] || best_t0 > vt[m - 1] {
+        return None;
+    }
     let a_max = paczynski_amp_fs(best_t0, best_t0, best_te, best_u0, best_rho);
-    let min_mag_thresh = 1.0 + ((a_max - 1.0) * 0.25).clamp(0.004, 0.05);
+    let pred_peak = best_fs * a_max + best_fb;
+    let obs_peak_excess = (pred_peak - f_base) / f_base;
+    if obs_peak_excess < 0.012 {
+        return None;
+    }
+    let obs_exc_thresh = (obs_peak_excess * 0.25).clamp(0.004, 0.05);
     let mut event_sigs = Vec::new();
     let mut baseline_resids = Vec::new();
+    let mut all_resids = Vec::with_capacity(m);
     for i in 0..m {
         let amp_i = paczynski_amp_fs(vt[i], best_t0, best_te, best_u0, best_rho);
         let pred_i = best_fs * amp_i + best_fb;
-        if amp_i >= min_mag_thresh {
+        let obs_exc_i = (pred_i - f_base) / f_base;
+        let res_i = (vf[i] - pred_i) / vsig[i];
+        all_resids.push(res_i);
+        if obs_exc_i >= obs_exc_thresh {
             event_sigs.push((vf[i] - f_base) / vsig[i]);
         } else {
-            baseline_resids.push((vf[i] - pred_i) / vsig[i]);
+            baseline_resids.push(res_i);
         }
     }
     if event_sigs.len() < 3 || best_te < med_cadence {
         return None;
     }
 
-    // Pont et al. (2006) correlated red-noise beta factor on out-of-event residuals:
-    // suppresses AR(1) red-noise false microlensing detections while preserving white-noise lenses!
-    let beta_red = pont_red_noise_beta(&baseline_resids, event_sigs.len().max(3));
+    // Guard against one-sided boundary steps (e.g. an edge-centered large-rho FSPL placing its
+    // declining limb past `vt[m-1]` to mimic a permanent upward step jump!):
+    let pred_start_exc =
+        (best_fs * paczynski_amp_fs(vt[0], best_t0, best_te, best_u0, best_rho) + best_fb - f_base)
+            / f_base;
+    let pred_end_exc = (best_fs * paczynski_amp_fs(vt[m - 1], best_t0, best_te, best_u0, best_rho)
+        + best_fb
+        - f_base)
+        / f_base;
+    let one_sided_edge_step = (pred_end_exc > 0.60 * obs_peak_excess
+        && pred_start_exc < 0.25 * obs_peak_excess)
+        || (pred_start_exc > 0.60 * obs_peak_excess && pred_end_exc < 0.25 * obs_peak_excess);
+
+    // Pont et al. (2006) correlated red-noise beta factor:
+    // Use `baseline_resids` when >= 8 baseline points exist, otherwise fall back to `all_resids`
+    // so extreme blend or wide-event fits can NEVER zero out the red-noise beta veto to 1.0!
+    let red_pool = if baseline_resids.len() >= 8 {
+        &baseline_resids
+    } else {
+        &all_resids
+    };
+    let beta_red = pont_red_noise_beta(red_pool, event_sigs.len().max(3));
     let delta_chi2 = delta_chi2 / (beta_red * beta_red);
     if delta_chi2 < 15.0 {
         return None;
@@ -1374,23 +1406,28 @@ pub fn fit_paczynski_microlensing(
     }
 
     // Explicit astrophysical model competition (all evaluated on the same unmasked curve):
-    // 1. Fast-rise exponential-decay (FRED) stellar flare competitor (no a_max exemption!).
-    let chi2_flare = fit_fred_flare_chi2(&vt, &vf, &vsig, &vw, peak_idx, best_t0, best_te, span);
+    // 1. Fast-rise exponential-decay (FRED) stellar flare competitor using effective FSPL
+    //    duration `te_eff = best_te * (1.0 + best_rho)` so large-rho FSPL fits cannot undercut
+    //    the flare decay timescale search!
+    let te_eff = best_te * (1.0 + best_rho);
+    let chi2_flare = fit_fred_flare_chi2(&vt, &vf, &vsig, &vw, peak_idx, best_t0, te_eff, span);
     let delta_chi2_vs_flare = chi2_flare.map(|cf| ((cf - chi2_lens_all) * 10.0).round() / 10.0);
     if let Some(d_fl) = delta_chi2_vs_flare {
         if d_fl <= 0.0 {
             return None;
         }
     }
-    // 2. Permanent baseline step-jump competitor (rejects upward calibration/detector steps!).
+    // 2. Permanent baseline step-jump competitor (rejects upward calibration/detector steps,
+    //    with extra margin against one-sided edge-centered FSPL step mimics!).
     if let Some(chi2_step) = fit_step_jump_chi2(&vt, &vf, &vsig, &vw) {
-        if chi2_step <= chi2_lens_all + 4.0 {
+        let step_margin = if one_sided_edge_step { 25.0 } else { 6.0 };
+        if chi2_step <= chi2_lens_all + step_margin {
             return None;
         }
     }
     // 3. Periodic sinusoidal variable competitor (rejects smooth pulsating/rotational stars!).
     if let Some(chi2_sin) = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cadence) {
-        if chi2_sin + 6.0 < chi2_lens_all {
+        if chi2_sin + 4.0 < chi2_lens_all {
             return None;
         }
     }
@@ -1641,8 +1678,9 @@ impl FsplTable {
 }
 
 /// Genuine uniform-disk-integrated Finite-Source Point-Lens (FSPL) amplification (`rho` in Einstein radii).
-/// Reduces cleanly to exact `paczynski_amp` when `rho <= 1e-4`, and uses a precomputed 2D table
-/// backed by the exact Witt & Mao (1994) boundary integral (with exact quadrature near limb crossing `u ≈ rho`).
+/// Reduces cleanly to exact `paczynski_amp` when `rho <= 1e-4`, uses a precomputed 2D bilinear table
+/// over `z in [0, 6.0], rho in [0.01, 20.0]` backed by the exact Witt & Mao (1994) boundary integral,
+/// falls back to exact quadrature outside `rho in [0.01, 20.0]`, and uses the point-source limit for `z >= 6.0`.
 #[inline]
 pub fn paczynski_amp_fs(t: f64, t0: f64, te: f64, u0: f64, rho: f64) -> f64 {
     if rho <= 1e-4 {
@@ -1897,6 +1935,9 @@ fn fit_fred_flare_chi2(
     ];
     // Include adjacent sample timestamps and midpoints so sharp instantaneous-rise flares
     // peaking between two exposures never miss their onset sample!
+    if peak_idx > 1 {
+        tp_candidates.push(vt[peak_idx - 2]);
+    }
     if peak_idx > 0 {
         tp_candidates.push(vt[peak_idx - 1]);
         tp_candidates.push(0.5 * (vt[peak_idx - 1] + t_peak_obs));
@@ -1908,12 +1949,16 @@ fn fit_fred_flare_chi2(
     for &dt_f in &[-0.9, -0.5, -0.25, 0.0, 0.2] {
         tp_candidates.push(t0_hint + dt_f * te_hint);
     }
+    // Search BOTH `te_eff`-relative decay scales AND span-relative scales so large-rho FSPL
+    // fits can never undercut exponential flare tails!
     let tau_grid = [
-        (te_hint * 0.15).max(0.05),
-        (te_hint * 0.35).max(0.10),
-        (te_hint * 0.75).max(0.20),
-        (te_hint * 1.5).max(0.40),
-        (te_hint * 3.0).max(0.80).min(span.max(0.80)),
+        (te_hint * 0.12).max(0.05),
+        (te_hint * 0.28).max(0.10),
+        (te_hint * 0.60).max(0.20),
+        (te_hint * 1.25).max(0.45),
+        (te_hint * 2.50).max(0.90).min(span.max(0.90)),
+        (span * 0.06).max(0.15),
+        (span * 0.15).max(0.35),
     ];
     let rise_fracs = [0.015f64, 0.07, 0.18];
 

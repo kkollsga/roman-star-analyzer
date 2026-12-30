@@ -549,7 +549,8 @@ pub fn list_survey_sectors_filtered(
         ..Default::default()
     };
     let epoch_coverage_pct = if available_epochs_total > 0 {
-        ((verified_epochs_total as f64 / available_epochs_total as f64) * 10000.0).round() / 100.0
+        let covered = available_epochs_total.saturating_sub(remaining_epochs_total);
+        ((covered as f64 / available_epochs_total as f64) * 10000.0).round() / 100.0
     } else {
         0.0
     };

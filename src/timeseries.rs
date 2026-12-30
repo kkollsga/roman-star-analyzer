@@ -1615,9 +1615,15 @@ pub fn reanalyze_archive(
         if let (Some(bi), Some(ref mut rdr)) = (rcts2_bi, rcts2_reader.as_mut()) {
             let (_s0, stars_pts) = rdr.read_block(bi)?;
             for (bi_loc, pts) in stars_pts.iter().enumerate() {
+                let st = &catalog[block_start + bi_loc];
                 for (ei, pt) in pts.iter().enumerate() {
-                    blk_flux[bi_loc][ei] = pt.flux(cfg.aperture);
-                    blk_err[bi_loc][ei] = pt.err(cfg.aperture);
+                    let zp = if cfg.detrend {
+                        zp_planes[ei].eval(st.x_ref, st.y_ref)
+                    } else {
+                        zp_scales[ei]
+                    };
+                    blk_flux[bi_loc][ei] = pt.flux(cfg.aperture) * zp;
+                    blk_err[bi_loc][ei] = pt.err(cfg.aperture) * zp;
                     blk_clean[bi_loc][ei] = pt.dq_clean(cfg.aperture);
                 }
             }
@@ -2001,7 +2007,8 @@ pub fn reanalyze_archive(
 
     if n_needed > 0 {
         for (ei, ep) in accepted_entries.iter().enumerate() {
-            let zp = zp_scales[ei];
+            let zp_scalar = zp_scales[ei];
+            let plane = zp_planes[ei];
             let recs_guard;
             let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
                 &loaded_epochs[ei]
@@ -2010,6 +2017,12 @@ pub fn reanalyze_archive(
                 &recs_guard
             };
             for (pos, &si) in needed_vec.iter().enumerate() {
+                let zp = if cfg.detrend {
+                    let st = &catalog[si];
+                    plane.eval(st.x_ref, st.y_ref)
+                } else {
+                    zp_scalar
+                };
                 let r = &recs[si];
                 flux_table[pos][ei] = r.flux(cfg.aperture) * zp;
                 err_table[pos][ei] = r.flux_err(cfg.aperture) * zp;

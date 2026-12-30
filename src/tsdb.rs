@@ -751,9 +751,9 @@ fn hex_32(bytes: &[u8]) -> String {
 //    1 sequential read per block instead of re-decoding every epoch file per block.
 
 pub const RCTS2_MAGIC: &[u8; 4] = b"RCT2";
-pub const RCTS2_VERSION: u32 = 2;
+pub const RCTS2_VERSION: u32 = 3;
 pub const RCTS2_HEADER_BYTES: usize = 80;
-pub const RCTS2_RECORD_BYTES: usize = 36; // 5 fluxes (f32) + 2 errs (f32) + dx/dy (f16*2) + flags (u8) + pad (3)
+pub const RCTS2_RECORD_BYTES: usize = 40; // 5 fluxes (f32) + 3 errs (f32) + dx/dy (f16*2) + flags (u8) + pad (3)
 pub const RCTS2_DEFAULT_BLOCK_STARS: usize = 1024;
 
 pub const RCTS2_FLAG_IN_BOUNDS: u8 = 1 << 0;
@@ -763,8 +763,9 @@ pub const RCTS2_FLAG_CLEAN_R35: u8 = 1 << 3;
 pub const RCTS2_FLAG_CLEAN_PSF: u8 = 1 << 4;
 pub const RCTS2_FLAG_HAS_DIA: u8 = 1 << 5;
 
-/// One calibrated star-epoch measurement stored in star-major `RCTS2` (full f32 flux & error
-/// precision, preserving sub-mmag / 100 ppm sensitivity with zero artificial error floor).
+/// One raw un-zeropointed star-epoch measurement stored in star-major `RCTS2` (full f32 flux &
+/// error precision across all 5 apertures including `err_dia`, preserving sub-mmag / 100 ppm
+/// sensitivity with zero artificial error floor and exact Pass 2 / Pass 3 zeropoint parity).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Rcts2Point {
     pub flux_r15: f32,
@@ -774,6 +775,7 @@ pub struct Rcts2Point {
     pub flux_dia: f32,
     pub err_r25: f32,
     pub err_psf: f32,
+    pub err_dia: f32,
     pub dx_px: f32,
     pub dy_px: f32,
     pub flags: u8,
@@ -809,8 +811,20 @@ impl Rcts2Point {
     #[inline]
     pub fn err(&self, ap: ApertureChoice) -> f32 {
         match ap {
-            ApertureChoice::Psf | ApertureChoice::Dia => {
+            ApertureChoice::Psf => {
                 if self.err_psf.is_finite() && self.err_psf > 0.0 {
+                    self.err_psf
+                } else {
+                    self.err_r25
+                }
+            }
+            ApertureChoice::Dia => {
+                if (self.flags & RCTS2_FLAG_HAS_DIA) != 0
+                    && self.err_dia.is_finite()
+                    && self.err_dia > 0.0
+                {
+                    self.err_dia
+                } else if self.err_psf.is_finite() && self.err_psf > 0.0 {
                     self.err_psf
                 } else {
                     self.err_r25
@@ -855,12 +869,21 @@ pub fn rcts2_matches_manifest(archive: &RomanArchive, manifest: &ArchiveManifest
         .iter()
         .filter(|e| e.alignment_accepted)
         .count();
-    if meta.catalog_digest != manifest.catalog_digest
+    if manifest.catalog_digest.is_empty()
+        || manifest.snapshot_digest.is_empty()
+        || meta.catalog_digest != manifest.catalog_digest
         || meta.snapshot_digest != manifest.snapshot_digest
         || meta.star_count != manifest.master_stars_count
         || meta.epoch_count != accepted_count
         || meta.payload_sha256.is_empty()
+        || meta.file_bytes == 0
     {
+        return false;
+    }
+    let Ok(md) = fs::metadata(&rcts_path) else {
+        return false;
+    };
+    if md.len() != meta.file_bytes {
         return false;
     }
     let Ok(rdr) = Rcts2Reader::open(&rcts_path) else {
@@ -921,7 +944,6 @@ pub fn pack_archive_to_rcts2_streaming(
     let master_recs = archive.load_epoch_records(&accepted[master_idx].epoch_file)?;
     let keep_ram = n_stars.saturating_mul(n_epochs) <= 4_000_000;
     let mut ram_epochs: Vec<Vec<RawStarEpoch>> = Vec::new();
-    let mut zp_planes = Vec::with_capacity(n_epochs);
     let mut epoch_metas = Vec::with_capacity(n_epochs);
 
     for (ei, ep) in accepted.iter().enumerate() {
@@ -930,23 +952,22 @@ pub fn pack_archive_to_rcts2_streaming(
         } else {
             archive.load_epoch_records(&ep.epoch_file)?
         };
-        let plane = if ei == master_idx {
-            crate::detrend::SpatialZeropointPlane::default()
+        let zp_r25 = if ei == master_idx {
+            1.0
         } else {
-            crate::detrend::SpatialZeropointPlane::fit(
+            crate::timeseries::compute_differential_zeropoint(
                 &catalog,
                 Some(&master_recs),
                 &recs,
                 ApertureChoice::R25,
-            )
+            ) as f64
         };
         epoch_metas.push(RctsEpochMeta {
             hours_since_start: ep.hours_since_start,
-            zeropoint_r25: plane.c0,
+            zeropoint_r25: zp_r25,
             align_rms_px: ep.align_rms_px as f32,
-            flags: 2,
+            flags: 3,
         });
-        zp_planes.push(plane);
         if keep_ram {
             ram_epochs.push(recs);
         }
@@ -984,10 +1005,7 @@ pub fn pack_archive_to_rcts2_streaming(
                 recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
                 &recs_guard
             };
-            let plane = zp_planes[ei];
             for (local_i, sid) in (s0..s1).enumerate() {
-                let star = &catalog[sid];
-                let zp = plane.eval(star.x_ref, star.y_ref);
                 let r = recs.get(sid).copied().unwrap_or_default();
                 let mut fl = 0u8;
                 if r.in_bounds() {
@@ -1009,17 +1027,21 @@ pub fn pack_archive_to_rcts2_streaming(
                     fl |= RCTS2_FLAG_HAS_DIA;
                 }
 
+                // Store raw un-zeropointed fluxes & errors (including exact `err_dia`) so Pass 2
+                // can apply either scalar `zp_scales[ei]` (`--detrend=false`) or 2D `zp_planes[ei]`
+                // (`--detrend=true`) with 100% bit-for-bit parity against Pass 3 and RCE3 files!
                 let mut rec = [0u8; RCTS2_RECORD_BYTES];
-                rec[0..4].copy_from_slice(&(r.flux_r15 * zp).to_le_bytes());
-                rec[4..8].copy_from_slice(&(r.flux_r25 * zp).to_le_bytes());
-                rec[8..12].copy_from_slice(&(r.flux_r35 * zp).to_le_bytes());
-                rec[12..16].copy_from_slice(&(r.flux_psf * zp).to_le_bytes());
-                rec[16..20].copy_from_slice(&(r.flux_dia * zp).to_le_bytes());
-                rec[20..24].copy_from_slice(&(r.err_r25 * zp).to_le_bytes());
-                rec[24..28].copy_from_slice(&(r.err_psf * zp).to_le_bytes());
-                rec[28..30].copy_from_slice(&f32_to_f16_bits(r.dx_px).to_le_bytes());
-                rec[30..32].copy_from_slice(&f32_to_f16_bits(r.dy_px).to_le_bytes());
-                rec[32] = fl;
+                rec[0..4].copy_from_slice(&r.flux_r15.to_le_bytes());
+                rec[4..8].copy_from_slice(&r.flux_r25.to_le_bytes());
+                rec[8..12].copy_from_slice(&r.flux_r35.to_le_bytes());
+                rec[12..16].copy_from_slice(&r.flux_psf.to_le_bytes());
+                rec[16..20].copy_from_slice(&r.flux_dia.to_le_bytes());
+                rec[20..24].copy_from_slice(&r.err_r25.to_le_bytes());
+                rec[24..28].copy_from_slice(&r.err_psf.to_le_bytes());
+                rec[28..32].copy_from_slice(&r.err_dia.to_le_bytes());
+                rec[32..34].copy_from_slice(&f32_to_f16_bits(r.dx_px).to_le_bytes());
+                rec[34..36].copy_from_slice(&f32_to_f16_bits(r.dy_px).to_le_bytes());
+                rec[36] = fl;
 
                 let cell = local_i * n_epochs + ei;
                 // Byte-transposed SoA planes inside each star-major block for high LZ4 compression!
@@ -1276,9 +1298,10 @@ impl Rcts2Reader {
                     flux_dia: f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]),
                     err_r25: f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]),
                     err_psf: f32::from_le_bytes([rec[24], rec[25], rec[26], rec[27]]),
-                    dx_px: f16_bits_to_f32(u16::from_le_bytes([rec[28], rec[29]])),
-                    dy_px: f16_bits_to_f32(u16::from_le_bytes([rec[30], rec[31]])),
-                    flags: rec[32],
+                    err_dia: f32::from_le_bytes([rec[28], rec[29], rec[30], rec[31]]),
+                    dx_px: f16_bits_to_f32(u16::from_le_bytes([rec[32], rec[33]])),
+                    dy_px: f16_bits_to_f32(u16::from_le_bytes([rec[34], rec[35]])),
+                    flags: rec[36],
                 };
             }
         }

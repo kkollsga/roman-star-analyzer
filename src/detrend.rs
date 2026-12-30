@@ -99,48 +99,83 @@ impl SpatialZeropointPlane {
         devs.sort_by(|a, b| a.total_cmp(b));
         let mad_sig = (devs[devs.len() / 2] * 1.4826).max(0.005);
 
-        let mut ata = [[0.0f64; 3]; 3];
-        let mut atb = [0.0f64; 3];
-        let mut used = 0usize;
-        for &(u, v, ratio) in &pts {
-            if (ratio - med).abs() > 2.8 * mad_sig {
-                continue;
-            }
-            let row = [1.0, u, v];
-            for r in 0..3 {
-                atb[r] += row[r] * ratio;
-                for c in 0..3 {
-                    ata[r][c] += row[r] * row[c];
+        let fit_plane_from_mask = |mask: &[bool]| -> Option<(f64, f64, f64, usize)> {
+            let mut ata = [[0.0f64; 3]; 3];
+            let mut atb = [0.0f64; 3];
+            let mut used = 0usize;
+            for (idx, &(u, v, ratio)) in pts.iter().enumerate() {
+                if !mask[idx] {
+                    continue;
                 }
+                let row = [1.0, u, v];
+                for r in 0..3 {
+                    atb[r] += row[r] * ratio;
+                    for c in 0..3 {
+                        ata[r][c] += row[r] * row[c];
+                    }
+                }
+                used += 1;
             }
-            used += 1;
-        }
-        if used < 15 {
+            if used < 15 {
+                return None;
+            }
+            // Tiny scale-invariant ridge prevents singular fits when stars cluster without shrinking real tilts.
+            ata[1][1] += (ata[1][1] * 0.002).max(1e-4);
+            ata[2][2] += (ata[2][2] * 0.002).max(1e-4);
+            let sol = solve_3x3(ata, atb);
+            if sol[0].is_finite() && (0.85..=1.15).contains(&sol[0]) {
+                Some((
+                    sol[0],
+                    sol[1].clamp(-0.04, 0.04),
+                    sol[2].clamp(-0.04, 0.04),
+                    used,
+                ))
+            } else {
+                None
+            }
+        };
+
+        // Pass 1: median + MAD outlier filter removes gross variables before initial plane fit.
+        let mut mask: Vec<bool> = pts
+            .iter()
+            .map(|&(_, _, ratio)| (ratio - med).abs() <= 2.8 * mad_sig)
+            .collect();
+        let Some((mut c0, mut c1, mut c2, mut used)) = fit_plane_from_mask(&mask) else {
             return Self {
                 c0: med.clamp(0.85, 1.15),
                 c1: 0.0,
                 c2: 0.0,
-                stars_used: used,
+                stars_used: 0,
             };
+        };
+
+        // Pass 2: plane-residual sigma clipping removes subtle corner transits/variables that were
+        // hidden inside the global spatial gradient so they cannot pull the 2D zeropoint plane!
+        let mut plane_devs: Vec<f64> = pts
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| mask[i])
+            .map(|(_, &(u, v, ratio))| (ratio - (c0 + c1 * u + c2 * v)).abs())
+            .collect();
+        if plane_devs.len() >= 15 {
+            plane_devs.sort_by(|a, b| a.total_cmp(b));
+            let plane_mad = (plane_devs[plane_devs.len() / 2] * 1.4826).max(0.0015);
+            for (i, &(u, v, ratio)) in pts.iter().enumerate() {
+                mask[i] = (ratio - (c0 + c1 * u + c2 * v)).abs() <= 2.5 * plane_mad;
+            }
+            if let Some((rc0, rc1, rc2, rused)) = fit_plane_from_mask(&mask) {
+                c0 = rc0;
+                c1 = rc1;
+                c2 = rc2;
+                used = rused;
+            }
         }
-        // Small ridge on linear slopes prevents wild edge extrapolation when reference stars cluster.
-        ata[1][1] += 2.0;
-        ata[2][2] += 2.0;
-        let sol = solve_3x3(ata, atb);
-        if sol[0].is_finite() && (0.85..=1.15).contains(&sol[0]) {
-            Self {
-                c0: sol[0],
-                c1: sol[1].clamp(-0.04, 0.04),
-                c2: sol[2].clamp(-0.04, 0.04),
-                stars_used: used,
-            }
-        } else {
-            Self {
-                c0: med.clamp(0.85, 1.15),
-                c1: 0.0,
-                c2: 0.0,
-                stars_used: used,
-            }
+
+        Self {
+            c0,
+            c1,
+            c2,
+            stars_used: used,
         }
     }
 

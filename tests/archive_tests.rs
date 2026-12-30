@@ -1631,3 +1631,184 @@ fn phase2_epsf_crowded_scene_and_detrend_preserve_transit_depth() {
         rel_bias * 100.0
     );
 }
+
+#[test]
+fn reanalyze_detrend_pass3_removes_spatial_zp_tilt_with_low_depth_bias() {
+    let dir = std::env::temp_dir().join(format!("roman_detrend_zp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+
+    // 64 stars spread cleanly across the 4088x4088 detector; Star #0 sits in the corner (120, 120)
+    // and has a 1.00% transit while every non-master epoch carries a +/-2.5% spatial zeropoint tilt!
+    let n_stars = 64usize;
+    let n_epochs = 48usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| {
+            let ix = id % 8;
+            let iy = id / 8;
+            ArchiveStar {
+                id,
+                x_ref: 120.0 + ix as f64 * 540.0,
+                y_ref: 120.0 + iy as f64 * 540.0,
+                ra_deg: Some(268.5 + ix as f64 * 0.01),
+                dec_deg: Some(-28.6 - iy as f64 * 0.01),
+                ref_flux_r15: 900.0,
+                ref_flux_r25: 1000.0,
+                ref_flux_r35: 1050.0,
+                ref_snr: 300.0,
+                fwhm_px: 1.95,
+                sharpness: 0.72,
+                roundness: 0.01,
+                psf_chi2: 1.0,
+                is_extended: false,
+            }
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.6),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 48_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let obs_id = format!("ep_{ei:03}");
+        let tilt = if ei == 0 {
+            0.0f64
+        } else {
+            0.025 * ((ei as f64 * 0.35).sin())
+        };
+        let recs: Vec<RawStarEpoch> = catalog
+            .iter()
+            .map(|st| {
+                let u = (st.x_ref - 2044.0) / 2044.0;
+                let v = (st.y_ref - 2044.0) / 2044.0;
+                let spatial_gain = (1.0 + tilt * u - 0.6 * tilt * v) as f32;
+                let transit_mult = if st.id == 0 && (20..26).contains(&ei) {
+                    0.99f32
+                } else {
+                    1.0f32
+                };
+                let m = transit_mult / spatial_gain;
+                RawStarEpoch {
+                    flux_r15: 900.0 * m,
+                    flux_r25: 1000.0 * m,
+                    flux_r35: 1050.0 * m,
+                    err_r15: 0.9,
+                    err_r25: 1.0,
+                    err_r35: 1.1,
+                    sky_bg: 5.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 980.0 * m,
+                    err_psf: 0.95,
+                    flux_dia: 980.0 * m,
+                    err_dia: 0.95,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("local://ep_{ei:03}.asdf"),
+            start_time: format!("2026-10-01T{:02}:{:02}:00Z", (ei / 2) % 24, (ei % 2) * 30),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 5.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 12,
+        min_chi2_red: 3.0,
+        sys_floor_frac: 0.001,
+        export_csv: false,
+        write_outputs: false,
+        force_include_star_id: Some(0),
+        detrend: true,
+    };
+    let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
+    let p0 = pkts
+        .iter()
+        .find(|p| p.star_id == 0)
+        .expect("Corner transit star #0 must be recovered with --detrend");
+    let oot: Vec<f64> = p0
+        .light_curve
+        .iter()
+        .enumerate()
+        .filter(|(ei, _)| !(20..26).contains(ei))
+        .map(|(_, pt)| pt.rel_flux as f64)
+        .collect();
+    let oot_mean = oot.iter().sum::<f64>() / oot.len() as f64;
+    let oot_rms =
+        (oot.iter().map(|v| (v - oot_mean).powi(2)).sum::<f64>() / oot.len() as f64).sqrt();
+    assert!(
+        oot_rms < 0.001,
+        "Pass 3 spatial ZP detrending must remove 2.5% spatial tilt to <0.1% OOT RMS, got {:.4}%",
+        oot_rms * 100.0
+    );
+    let tr = p0
+        .planet_analysis
+        .transit
+        .as_ref()
+        .expect("Transit must be fitted on corner star #0");
+    let rel_bias = ((tr.depth - 0.01) / 0.01).abs();
+    assert!(
+        rel_bias < 0.05,
+        "Corner transit depth bias must stay <5% under 2.5% spatial ZP tilt, got depth={:.5} (bias={:.1}%)",
+        tr.depth,
+        rel_bias * 100.0
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
