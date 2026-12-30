@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi11",
+  "regionId": "lmc",
+  "tileGx": 15,
+  "tileGy": 16,
+  "contributor": "thaumoscientific",
+  "exportedDateUtc": "2026-12-30",
+  "profileVersion": "roman-l2-v4-mjy-rce3",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "1c9ee59380d375367dc0335e00eba84a425712291fe267a46bb8d3e59f7a8058",
+  "snapshotDigest": "be89db6f62c2d83f39977f7f34d4ff933df531e481389f97adeab680286e264d",
+  "filter": "F146",
+  "detector": "WFI11",
+  "epochsCount": 7,
+  "masterStarsCount": 10000,
+  "timeSpanHours": 1.719,
+  "claimsPlanetCandidate": false,
+  "totalBytes": 4852275
+}
