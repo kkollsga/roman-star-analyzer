@@ -193,7 +193,7 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(cfgTiles.some((t) => t.gx === 8 && t.gy === 15), false, 'Visual map must NOT mark (8,15) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 10 && t.gy === 17), true, 'Visual map must mark Bulge (10,17) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 15 && t.gy === 16), true, 'Visual map must mark LMC (15,16) surveyed');
-  assert.ok(cfg.communityInventory.totalAvailableEpochs === 12294, 'Community inventory must track total available STScI epochs');
+  assert.ok(cfg.communityInventory.totalAvailableEpochs === 15444, 'Community inventory must track total available STScI epochs');
   assert.ok(cfg.communityInventory.remainingEpochs > 0, 'Community inventory must honestly report remaining unscanned epochs');
   assert.ok(cfg.communityInventory.partialSectors > 0, '7-epoch sectors must be reported as partial, not complete');
 

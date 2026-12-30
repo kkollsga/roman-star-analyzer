@@ -61,6 +61,34 @@ jobs:
             done < <(find contributions -name contribution.json | sort)
           fi
 
+      - name: Offload verified binary epochs to GitHub Releases (keep Git lightweight!)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BIN="./target/release/roman-star-analyzer"
+          TAG="roman-archive-data-v1"
+          mkdir -p out/release_blobs
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Roman Archive Binary Data (RCAB1)" \
+              --notes "Immutable SHA-256-verified binary RCE3 epoch bundles offloaded from Git so repository clones stay lightweight."
+          fi
+          if [ -d contributions ]; then
+            while IFS= read -r contrib_json; do
+              [ -z "$contrib_json" ] && continue
+              shard_dir="$(dirname "$contrib_json")"
+              # Offload any verified shard that still has local catalog.rcc1 / epochs/
+              if [ -f "$shard_dir/verification.json" ] && [ -f "$shard_dir/catalog.rcc1" ]; then
+                echo "=== Packing & uploading GitHub Release blob for $shard_dir ==="
+                BLOB_JSON=$("$BIN" pack-release-blob --shard "$shard_dir" --out-dir out/release_blobs --tag "$TAG" --strip)
+                BLOB_PATH=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["blobPath"])' "$BLOB_JSON")
+                gh release upload "$TAG" "$BLOB_PATH" --clobber
+                rm -f "$BLOB_PATH"
+              fi
+            done < <(find contributions -name contribution.json | sort)
+          fi
+
       - name: Offline fleet reanalysis (0 NASA downloads) & inventory rebuild
         run: |
           set -euo pipefail
@@ -72,19 +100,15 @@ jobs:
             "$BIN" cleanup "${ROOTS[@]}"
           fi
 
-      - name: Commit minted receipts and updated community inventory
+      - name: Commit minted receipts, release blob refs, and updated community inventory
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add inventory/community_inventory.json || true
-          if [ -d contributions ]; then
-            find contributions -name verification.json -exec git add {} + || true
-            find contributions -path '*/analysis/proof_packets.json' -exec git add {} + || true
-          fi
+          git add -A contributions/ inventory/community_inventory.json || true
           if git diff --cached --quiet; then
             echo "No receipt or inventory updates needed."
             exit 0
           fi
-          git commit -m "Mint trusted receipts & update community inventory [skip ci]"
+          git commit -m "Mint trusted receipts, offload binary shards to GitHub Releases & update inventory [skip ci]"
           git push origin main

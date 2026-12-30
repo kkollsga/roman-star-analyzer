@@ -666,11 +666,11 @@ function safeReadJson(filePath) {
 }
 
 const REGION_AVAILABLE_EPOCHS = {
-  'milky-way-heart': 18 * 35,   // 18 detectors × 35 Group-02 Field-1 exposures = 630
-  'lmc': 18 * 648,              // 18 detectors × 648 Group-02 exposures = 11,664
+  'milky-way-heart': 6 * 18 * 35, // 6 Bulge fields × 18 detectors × 35 Group-02 exposures = 3,780
+  'lmc': 18 * 648,                // 18 detectors × 648 Group-02 exposures = 11,664
 };
-const CANONICAL_SURVEY_SECTORS = 36;
-const CANONICAL_AVAILABLE_EPOCHS_TOTAL = 18 * 35 + 18 * 648; // 12,294
+const CANONICAL_SURVEY_SECTORS = 126; // 108 Bulge (Fields 1–6) + 18 LMC
+const CANONICAL_AVAILABLE_EPOCHS_TOTAL = 6 * 18 * 35 + 18 * 648; // 15,444
 
 function getRegionInfo(region) {
   const availableArchives = region.archives.filter((dir) =>
@@ -1516,7 +1516,7 @@ const server = http.createServer((req, res) => {
       let meta = null;
       try { meta = JSON.parse(resRun.out); } catch {}
       const invNow = readCurrentCommunityInventory();
-      const openNow = Math.max(1, 36 - Number(invNow?.totalSectors || 0));
+      const openNow = Math.max(1, CANONICAL_SURVEY_SECTORS - Number(invNow?.totalSectors || 0));
       sendJson(res, 200, {
         ok: true,
         shardPath: `contributions/${archiveName}/${handle}`,

@@ -595,8 +595,8 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     //    Program 1054 Group 02 interleaves 6 distinct Bulge fields; Field 1 MUST select ONLY
     //    visits 001, 007, 013, 019, 025 in passes 002 & 003 (rejecting 002, 008, 014, 021, 028)!
     let list_rep = list_survey_sectors(&root.join("missing_inv.json"), true, Some("1054")).unwrap();
-    assert_eq!(list_rep.open_sectors, 18);
-    assert_eq!(list_rep.recommended_min_batch, 4);
+    assert_eq!(list_rep.open_sectors, 108);
+    assert_eq!(list_rep.recommended_min_batch, 5);
 
     let mut keys: Vec<String> = Vec::new();
     for pass in ["002", "003"] {
@@ -636,7 +636,34 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
             "Planned 1054 Field 1 URL '{u}' leaked non-Field-1 visit '{visit}'!"
         );
     }
-    assert_eq!(plan.open_sectors_at_plan_time, 36);
+    assert_eq!(plan.open_sectors_at_plan_time, 126);
+
+    // Verify Bulge Fields 2 and 6 pointing isolation (`visit % 6 == 2` and `visit % 6 == 0`)!
+    let specs_1054 = roman_star_analyzer::batch::canonical_survey_sectors(Some("1054"));
+    let f2 = specs_1054
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f2_wfi01")
+        .unwrap();
+    let f6 = specs_1054
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f6_wfi01")
+        .unwrap();
+    assert!(roman_star_analyzer::batch::matches_sector_pointing(
+        f2,
+        "roman/public/1054/L2/r0105402002001002008_0001_wfi01_f146_cal.asdf"
+    ));
+    assert!(!roman_star_analyzer::batch::matches_sector_pointing(
+        f2,
+        "roman/public/1054/L2/r0105402002001002007_0001_wfi01_f146_cal.asdf"
+    ));
+    assert!(roman_star_analyzer::batch::matches_sector_pointing(
+        f6,
+        "roman/public/1054/L2/r0105402002001003012_0001_wfi01_f146_cal.asdf"
+    ));
+    assert!(!roman_star_analyzer::batch::matches_sector_pointing(
+        f6,
+        "roman/public/1054/L2/r0105402002001003007_0001_wfi01_f146_cal.asdf"
+    ));
 
     // 5b. Verify `verify_contribution_shard` is strictly read-only (does NOT leak local path in run_summary.json!)
     let rs_path = shard_out.join("analysis").join("run_summary.json");
@@ -1090,8 +1117,8 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     .unwrap();
     assert_eq!(depth_rep.partial_sectors, 1);
     assert_eq!(depth_rep.complete_sectors, 1);
-    assert_eq!(depth_rep.open_sectors, 16);
-    assert_eq!(depth_rep.available_epochs_total, 18 * 35);
+    assert_eq!(depth_rep.open_sectors, 106);
+    assert_eq!(depth_rep.available_epochs_total, 108 * 35);
     assert_eq!(depth_rep.verified_epochs_total, 42);
     let wfi01_row = depth_rep
         .sectors
@@ -1110,17 +1137,22 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(wfi02_row.remaining_epochs, 0);
     assert_eq!(wfi02_row.remaining_passes_7ep, 0);
 
-    // Build a 17-sector-started Bulge inventory where ONLY wfi01 is partial (7/35) and wfi02..18
-    // are complete (35/35), seed wfi01 in work_dir with 7 Field-1 exposures, and verify infill
-    // planning skips those 7 already-ingested obs_ids and picks 7 brand-new Field-1 exposures!
+    // Build a 108-sector-started Bulge inventory where ONLY f1_wfi01 is partial (7/35) and all
+    // other 107 Bulge sectors are complete (35/35), seed wfi01 in work_dir with 7 Field-1 exposures,
+    // and verify infill planning skips those 7 already-ingested obs_ids and picks 7 brand-new ones!
     let mut infill_sectors = vec![make_sec_json("gbtds_f1_wfi01", "WFI01", 7, "snap_a")];
-    for d in 2..=18u32 {
-        infill_sectors.push(make_sec_json(
-            &format!("gbtds_f1_wfi{d:02}"),
-            &format!("WFI{d:02}"),
-            35,
-            &format!("snap_{d}"),
-        ));
+    for f in 1..=6u32 {
+        for d in 1..=18u32 {
+            if f == 1 && d == 1 {
+                continue;
+            }
+            infill_sectors.push(make_sec_json(
+                &format!("gbtds_f{f}_wfi{d:02}"),
+                &format!("WFI{d:02}"),
+                35,
+                &format!("snap_{f}_{d}"),
+            ));
+        }
     }
     let mut infill_inv = depth_inv.clone();
     infill_inv["sectors"] = serde_json::Value::Array(infill_sectors);
@@ -1298,6 +1330,84 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
             "Infill plan must NEVER duplicate already-ingested exposure '{oid}'!"
         );
     }
+
+    // 16. GitHub Releases `RCAB1` binary blob pack -> strip -> tamper rejection -> unpack -> offline guard!
+    let blob_shard = root.join("blob_roundtrip_shard");
+    export_contribution_shard(
+        &src_dir,
+        &blob_shard,
+        "alice",
+        "gbtds_f1_wfi01",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .unwrap();
+    let orig_snap = RomanArchive::open_existing(&blob_shard)
+        .unwrap()
+        .load_manifest()
+        .unwrap()
+        .snapshot_digest;
+    let blob_out_dir = root.join("release_blobs");
+    let (blob_path, blob_ref) = roman_star_analyzer::blob::pack_shard_blob(
+        &blob_shard,
+        &blob_out_dir,
+        "gbtds_f1_wfi01",
+        "alice",
+        roman_star_analyzer::blob::DEFAULT_RELEASE_TAG,
+    )
+    .unwrap();
+    assert!(blob_path.is_file());
+    assert!(roman_star_analyzer::blob::is_official_release_blob_url(
+        &blob_ref.download_url
+    ));
+    assert!(!roman_star_analyzer::blob::is_official_release_blob_url(
+        "https://evil.example.com/releases/download/v1/fake.rcab.gz"
+    ));
+
+    let freed =
+        roman_star_analyzer::blob::write_blob_ref_and_strip_binaries(&blob_shard, &blob_ref)
+            .unwrap();
+    assert!(freed > 0);
+    assert!(roman_star_analyzer::blob::is_thin_shard(&blob_shard));
+    assert!(!blob_shard.join("catalog.rcc1").exists());
+    assert!(!blob_shard.join("epochs").exists());
+    assert!(blob_shard.join("blob_ref.json").is_file());
+
+    // Offline hydration of an uncached thin shard MUST return PermissionDenied (zero network)!
+    let offline_err = roman_star_analyzer::blob::hydrate_shard_to_cache(
+        &blob_shard,
+        &root.join("blob_cache"),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(offline_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Tampered SHA-256 MUST fail unpack BEFORE writing files!
+    let bad_unpack = root.join("bad_unpack");
+    assert!(roman_star_analyzer::blob::unpack_blob_verified(
+        &blob_path,
+        &"0".repeat(64),
+        &bad_unpack
+    )
+    .is_err());
+    assert!(!bad_unpack.exists());
+
+    // Verified unpack restores bit-identical catalog & epochs passing `RomanArchive::validate()`!
+    let restored = root.join("restored_shard");
+    roman_star_analyzer::blob::unpack_blob_verified(&blob_path, &blob_ref.sha256, &restored)
+        .unwrap();
+    fs::copy(
+        blob_shard.join("manifest.json"),
+        restored.join("manifest.json"),
+    )
+    .unwrap();
+    let restored_arc = RomanArchive::open_existing(&restored).unwrap();
+    assert!(restored_arc.validate().unwrap().valid);
+    assert_eq!(
+        restored_arc.load_manifest().unwrap().snapshot_digest,
+        orig_snap
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

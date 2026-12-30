@@ -682,6 +682,37 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+
+    /// Pack a verified shard's binary catalog & epochs into a GitHub Release `RCAB1` bundle (`*.rcab.gz`)
+    /// and optionally strip the offloaded binaries from Git while writing `blob_ref.json`.
+    PackReleaseBlob {
+        /// Path to the verified contribution shard directory (e.g. `contributions/gbtds_f1_wfi03/kkollsga`)
+        #[arg(long)]
+        shard: PathBuf,
+
+        /// Output directory where `<sector>__<handle>__<snap12>.rcab.gz` will be written
+        #[arg(long, default_value = "out/release_blobs")]
+        out_dir: PathBuf,
+
+        /// GitHub Release tag hosting binary archive assets
+        #[arg(long, default_value = roman_star_analyzer::blob::DEFAULT_RELEASE_TAG)]
+        tag: String,
+
+        /// Write `blob_ref.json` into `--shard` and remove the offloaded binary `catalog.rcc1`/`epochs/` from disk
+        #[arg(long, default_value_t = false)]
+        strip: bool,
+    },
+
+    /// Download and SHA-256-verify a thin shard's binary archive from GitHub Releases into a local gitignored cache
+    Hydrate {
+        /// Path to a thin contribution shard directory containing `blob_ref.json`
+        #[arg(long)]
+        shard: PathBuf,
+
+        /// Local gitignored cache directory (default: `out/blob_cache`)
+        #[arg(long, default_value = "out/blob_cache")]
+        cache_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2370,6 +2401,71 @@ fn main() {
             if !rep.eligible {
                 std::process::exit(2);
             }
+        }
+
+        Commands::PackReleaseBlob {
+            shard,
+            out_dir,
+            tag,
+            strip,
+        } => {
+            let meta: roman_star_analyzer::share::ContributionMetadata = serde_json::from_slice(
+                &std::fs::read(shard.join("contribution.json")).unwrap_or_else(|e| {
+                    eprintln!(
+                        "Failed to read contribution.json in '{}': {e}",
+                        shard.display()
+                    );
+                    std::process::exit(1);
+                }),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Invalid contribution.json: {e}");
+                std::process::exit(1);
+            });
+            let (blob_path, blob_ref) = roman_star_analyzer::blob::pack_shard_blob(
+                &shard,
+                &out_dir,
+                &meta.sector_id,
+                &meta.contributor,
+                &tag,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("pack-release-blob failed: {e}");
+                std::process::exit(1);
+            });
+            let bytes_freed = if strip {
+                roman_star_analyzer::blob::write_blob_ref_and_strip_binaries(&shard, &blob_ref)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Failed to strip binaries after packing: {e}");
+                        std::process::exit(1);
+                    })
+            } else {
+                0
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "blobPath": blob_path.display().to_string(),
+                    "bytesFreedFromGit": bytes_freed,
+                    "blobRef": blob_ref,
+                })
+            );
+        }
+
+        Commands::Hydrate { shard, cache_dir } => {
+            let cached =
+                roman_star_analyzer::blob::hydrate_shard_to_cache(&shard, &cache_dir, true)
+                    .unwrap_or_else(|e| {
+                        eprintln!("hydrate failed: {e}");
+                        std::process::exit(1);
+                    });
+            println!(
+                "{}",
+                serde_json::json!({
+                    "shard": shard.display().to_string(),
+                    "hydratedPath": cached.display().to_string(),
+                })
+            );
         }
     }
 }

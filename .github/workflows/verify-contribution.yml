@@ -66,8 +66,8 @@ jobs:
             exit 1
           fi
 
-          if printf "%s\n" "$CHANGED" | grep -E '(^|/)verification\.json$' >/dev/null; then
-            echo "ERROR: PRs cannot include verification.json receipts (minted exclusively by trusted main CI after merge)."
+          if printf "%s\n" "$CHANGED" | grep -E '(^|/)(verification|blob_ref)\.json$' >/dev/null; then
+            echo "ERROR: PRs cannot include verification.json or blob_ref.json (minted exclusively by trusted main CI after merge)."
             exit 1
           fi
 

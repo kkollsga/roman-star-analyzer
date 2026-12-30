@@ -146,10 +146,11 @@ pub struct BatchExportReport {
 }
 
 /// Returns the deterministic catalog of canonical Roman Open Universe public survey sectors:
-/// - Program 1054: Galactic Bulge Time Domain Survey (`gbtds_f1_wfi01`..`wfi18`)
-/// - Program 1018: Large Magellanic Cloud (`lmc_f1_wfi01`..`wfi18`)
+/// - Program 1054: Galactic Bulge Time Domain Survey Fields 1–6 (`gbtds_f1_wfi01`..`gbtds_f6_wfi18`, 108 sectors × 35 epochs)
+/// - Program 1018: Large Magellanic Cloud (`lmc_1018_wfi01`..`wfi18`, 18 sectors × 648 epochs)
 pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySectorSpec> {
-    let mut specs = Vec::with_capacity(36);
+    let mut specs = Vec::with_capacity(126);
+    // Keep Field 1 + LMC first in order, followed by Bulge Fields 2–6.
     for det_num in 1..=18u32 {
         let det = format!("wfi{det_num:02}");
         if program_filter.is_none() || program_filter == Some("1054") {
@@ -181,6 +182,25 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
                 s3_prefix: "roman/public/1018/L2/r0101802001001".to_string(),
                 available_epochs: LMC_1018_AVAILABLE_EPOCHS,
             });
+        }
+    }
+    if program_filter.is_none() || program_filter == Some("1054") {
+        for field_num in 2..=6u32 {
+            for det_num in 1..=18u32 {
+                let det = format!("wfi{det_num:02}");
+                specs.push(SurveySectorSpec {
+                    sector_id: format!("gbtds_f{field_num}_{det}"),
+                    program_id: "1054".to_string(),
+                    region_id: "milky-way-heart".to_string(),
+                    region_name: "The heart of the Milky Way".to_string(),
+                    detector: det.to_ascii_uppercase(),
+                    filter: "F146".to_string(),
+                    tile_gx: 10,
+                    tile_gy: 17,
+                    s3_prefix: "roman/public/1054/L2/r0105402002001".to_string(),
+                    available_epochs: GBTDS_F1_AVAILABLE_EPOCHS,
+                });
+            }
         }
     }
     specs
@@ -242,18 +262,27 @@ pub fn matches_sector_pointing(spec: &SurveySectorSpec, s3_key: &str) -> bool {
         return false;
     }
     if spec.program_id == "1054" {
-        // Program 1054 Group 02 contains 6 distinct Galactic Bulge fields interleaved in 6-visit
-        // cycles; Field 1 (`gbtds_f1_*`) uses visits 001, 007, 013, 019, 025 in passes 002 & 003
-        // (all within ~0.40" of the exact same sky pointing).
+        // Program 1054 Group 02 interleaves 6 distinct Galactic Bulge fields in 6-visit cycles
+        // across passes 002 & 003 (35 exposures per field, each within ~0.40" pointing accuracy):
+        // Field k (1..=6) uses visits where `visit_num % 6 == (k % 6)` (e.g. Field 1: 001, 007, 013, 019, 025).
+        let field_num: u32 = spec
+            .sector_id
+            .strip_prefix("gbtds_f")
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|&k| (1..=6).contains(&k))
+            .unwrap_or(1);
         let fname = s3_key.rsplit('/').next().unwrap_or("");
         let stem = fname.split('_').next().unwrap_or("");
         if stem.len() != 20 || !stem.starts_with("r0105402002001") {
             return false;
         }
         let pass = &stem[14..17];
-        let visit = &stem[17..20];
+        let Ok(visit_num) = stem[17..20].parse::<u32>() else {
+            return false;
+        };
         let valid_pass = matches!(pass, "002" | "003");
-        let valid_visit = matches!(visit, "001" | "007" | "013" | "019" | "025");
+        let valid_visit = visit_num >= 1 && (visit_num % 6) == (field_num % 6);
         return valid_pass && valid_visit;
     }
     true
@@ -316,8 +345,14 @@ pub fn list_survey_sectors_filtered(
     let mut remaining_passes_7ep_total = 0usize;
 
     for spec in all_specs {
+        // Only fall back to `(region, detector)` for Program 1018 (LMC legacy `*_21h` names);
+        // Program 1054 has 6 distinct Bulge fields sharing `(milky-way-heart, detector)`!
         let matched = verified_by_id.get(&spec.sector_id).or_else(|| {
-            verified_by_region_det.get(&(spec.region_id.clone(), spec.detector.clone()))
+            if spec.program_id == "1018" {
+                verified_by_region_det.get(&(spec.region_id.clone(), spec.detector.clone()))
+            } else {
+                None
+            }
         });
         let avail = spec.available_epochs;
         available_epochs_total += avail;
@@ -388,8 +423,9 @@ pub fn list_survey_sectors_filtered(
             .into_iter()
             .filter(|spec| {
                 !verified_by_id.contains_key(&spec.sector_id)
-                    && !verified_by_region_det
-                        .contains_key(&(spec.region_id.clone(), spec.detector.clone()))
+                    && !(spec.program_id == "1018"
+                        && verified_by_region_det
+                            .contains_key(&(spec.region_id.clone(), spec.detector.clone())))
             })
             .count()
     } else {
@@ -537,17 +573,34 @@ fn find_compatible_seed_archive(
 
     let mut best: Option<(PathBuf, usize, BTreeSet<String>)> = None;
     for dir in candidates {
-        let Ok(arc) = RomanArchive::open_existing(&dir) else {
-            continue;
-        };
-        let Ok(val) = arc.validate() else {
-            continue;
-        };
-        if !val.valid {
-            continue;
-        }
-        let Ok(m) = arc.load_manifest() else {
-            continue;
+        let m: crate::archive::ArchiveManifest = if crate::blob::is_thin_shard(&dir) {
+            let Ok(m_bytes) = fs::read(dir.join("manifest.json")) else {
+                continue;
+            };
+            let Ok(m) = serde_json::from_slice::<crate::archive::ArchiveManifest>(&m_bytes) else {
+                continue;
+            };
+            let Ok(br) = crate::blob::load_blob_ref(&dir) else {
+                continue;
+            };
+            if br.snapshot_digest != m.snapshot_digest || br.catalog_digest != m.catalog_digest {
+                continue;
+            }
+            m
+        } else {
+            let Ok(arc) = RomanArchive::open_existing(&dir) else {
+                continue;
+            };
+            let Ok(val) = arc.validate() else {
+                continue;
+            };
+            if !val.valid {
+                continue;
+            }
+            let Ok(m) = arc.load_manifest() else {
+                continue;
+            };
+            m
         };
         let master_compatible = m
             .epochs
@@ -582,6 +635,12 @@ fn find_compatible_seed_archive(
 /// `verification.json`, `contribution.json`, and derived `analysis/` artifacts so the deepened
 /// archive gets freshly reanalyzed and never carries over stale receipts.
 fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    let hydrated_seed = if crate::blob::is_thin_shard(seed_dir) {
+        crate::blob::hydrate_shard_to_cache(seed_dir, Path::new("out/blob_cache"), true)?
+    } else {
+        seed_dir.to_path_buf()
+    };
+    let seed_dir = hydrated_seed.as_path();
     if fs::canonicalize(seed_dir).ok() == fs::canonicalize(dst_dir).ok() {
         return Ok(());
     }

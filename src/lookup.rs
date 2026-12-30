@@ -242,7 +242,12 @@ pub fn lookup_object(
     }
 
     let matched = resolve_in_archives(&archives, q_trim, cfg)?;
-    let arc = RomanArchive::open_existing(&matched.archive_path)?;
+    let hydrated_arc_path = crate::blob::hydrate_shard_to_cache(
+        &matched.archive_path,
+        std::path::Path::new("out/blob_cache"),
+        cfg.allow_online_resolve,
+    )?;
+    let arc = RomanArchive::open_existing(&hydrated_arc_path)?;
     let manifest = arc.load_manifest()?;
 
     // Fast random-access lookup of the single target star (avoids full-catalog decode on RCC1).

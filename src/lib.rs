@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod batch;
+pub mod blob;
 pub mod catalog;
 pub mod config;
 pub mod cutout;

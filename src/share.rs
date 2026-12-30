@@ -801,6 +801,7 @@ fn find_foreign_shard_entry(shard_root: &Path) -> io::Result<Option<String>> {
         "catalog.rcc1",
         "catalog.json",
         "verification.json",
+        "blob_ref.json",
     ];
     const ALLOWED_ANALYSIS_FILES: &[&str] = &[
         "proof_packets.json",
@@ -1594,7 +1595,22 @@ fn build_community_inventory_inner(
         if sweep_scratch {
             scratch_bytes_freed += cleanup_archive_scratch(&arc_dir).unwrap_or(0);
         }
-        let arc = match RomanArchive::open_existing(&arc_dir) {
+        let is_thin = crate::blob::is_thin_shard(&arc_dir);
+        let work_dir = if is_thin {
+            match crate::blob::hydrate_shard_to_cache(&arc_dir, Path::new("out/blob_cache"), true) {
+                Ok(cached) => cached,
+                Err(e) => {
+                    skipped_shards.push(SkippedShard {
+                        path: rel_display,
+                        reason: format!("Failed to hydrate GitHub Release blob: {e}"),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            arc_dir.clone()
+        };
+        let arc = match RomanArchive::open_existing(&work_dir) {
             Ok(a) => a,
             Err(e) => {
                 skipped_shards.push(SkippedShard {
@@ -1673,6 +1689,16 @@ fn build_community_inventory_inner(
         let packets = match reanalyze_archive(&arc, &re_cfg) {
             Ok((_sum, pkts)) => {
                 shards_reanalyzed += 1;
+                if is_thin {
+                    // Persist refreshed `proof_packets.json` back into the thin shard in Git!
+                    let dst_ana = arc_dir.join("analysis");
+                    let _ = fs::create_dir_all(&dst_ana);
+                    if let Ok(bytes) =
+                        fs::read(work_dir.join("analysis").join("proof_packets.json"))
+                    {
+                        let _ = fs::write(dst_ana.join("proof_packets.json"), bytes);
+                    }
+                }
                 pkts
             }
             Err(e) => {
