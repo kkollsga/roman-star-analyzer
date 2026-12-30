@@ -79,6 +79,12 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const algoStepsEl = document.getElementById('algo-steps');
 
   const timelineEl = document.getElementById('theater-timeline');
+  const scanPlotsCardEl = document.getElementById('scan-plots-card');
+  const scanMiniStripEl = document.getElementById('scan-mini-plots');
+  const scanMiniCards = scanMiniStripEl ? [...scanMiniStripEl.querySelectorAll('.scan-mini-card')] : [];
+  const scanMainPlotTitleEl = document.getElementById('scan-main-plot-title');
+  const scanMainPlotLegendEl = document.getElementById('scan-main-plot-legend');
+  const scanMainPlotStageEl = document.getElementById('scan-main-plot-stage');
   const timelineSvg = document.getElementById('timeline-svg');
   const playBtn = document.getElementById('timeline-play-btn');
   const playLabel = document.getElementById('timeline-play-label');
@@ -279,6 +285,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     peakCalloutEl.hidden = true;
     scanLivePill.hidden = true;
     timelineEl.hidden = true;
+    if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
     stageBadgeEl.hidden = false;
     stageBadgeEl.textContent = '1 epoch on disk · Multi-epoch Roman exposures required';
     stageEl.classList.add('photo-focus');
@@ -433,6 +440,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     algoFilmBarEl.hidden = true;
     peakCalloutEl.hidden = true;
     timelineEl.hidden = true;
+    if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
     scanLivePill.hidden = false;
     skyScanHudEl.hidden = false;
     singleBarEl.hidden = false;
@@ -571,6 +579,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     const item = t.scanQueue[t.scanIdx++];
     t.currentTarget = item;
+    renderScanSwappablePlots(item);
 
     if (item.streamRole === 'planetCandidate') {
       // Planet candidate (or confirmed planet win)! Sparkle burst on sky + callout -> open Detailed View!
@@ -886,8 +895,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailFrameIdx = 0;
     t.detailClockHours = 0;
     t.detailShowAllExposures = false;
-    t.detailMainPlot = 'target_lc';
-    t.detailMiniPlots = ['comparison_lc', 'centroid', 'diff_pixels'];
+    if (!t.detailMainPlot) t.detailMainPlot = 'target_lc';
+    if (!t.detailMiniPlots) t.detailMiniPlots = ['comparison_lc', 'centroid', 'diff_pixels'];
     t.detailVisits = buildDetailSteps(item, false);
     t.detailBaselineCache = computeDetailBaseline(item, t.detailVisits);
     t.detailLastTickMs = performance.now();
@@ -1582,6 +1591,71 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     });
   }
 
+  function renderScanSwappablePlots(item) {
+    if (!scanPlotsCardEl || !item) return;
+    scanPlotsCardEl.hidden = false;
+    const mainId = t.detailMainPlot || 'target_lc';
+    const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+    const mainMeta = PLOT_META[mainId] || PLOT_META.target_lc;
+    const visits = buildDetailVisits(item);
+    const baseInfo = computeDetailBaseline(item, visits);
+    const repVisit = visits[baseInfo.minIdx] || visits[0] || {
+      hours: 0, relFlux: 1, dxPx: 0, dyPx: 0, ditherCount: 1, ditherGlitch: false, frame: null, repIdx: 0,
+    };
+
+    const renderTargetInto = (container, pid, isMini) => {
+      if (!container) return;
+      if (pid === 'diff_pixels') {
+        const dim = isMini ? 52 : 120;
+        let canvas = container.querySelector('canvas');
+        if (!canvas || canvas.width !== dim) {
+          container.innerHTML = '';
+          canvas = document.createElement('canvas');
+          canvas.width = dim;
+          canvas.height = dim;
+          container.appendChild(canvas);
+        }
+        const isDip = Number(repVisit.relFlux || 1) <= 0.985;
+        paintDetailPixelGrid(canvas.getContext('2d'), dim, repVisit.frame, baseInfo, 'diff', isDip);
+        return;
+      }
+      if (pid === 'target_lc') {
+        container.innerHTML = buildTargetLcSvg(item, repVisit.repIdx, isMini);
+      } else if (pid === 'comparison_lc') {
+        container.innerHTML = buildComparisonLcSvg(item, repVisit.repIdx, isMini);
+      } else if (pid === 'centroid') {
+        container.innerHTML = buildCentroidSvg(item, repVisit.repIdx, isMini);
+      }
+    };
+
+    if (scanMainPlotTitleEl) {
+      scanMainPlotTitleEl.textContent = `${mainMeta.fullTitle} · ${item.friendlyName || ''}`;
+    }
+    if (scanMainPlotLegendEl) scanMainPlotLegendEl.innerHTML = mainMeta.legendHtml;
+    renderTargetInto(scanMainPlotStageEl, mainId, false);
+
+    scanMiniCards.forEach((card, slotIdx) => {
+      const pid = minis[slotIdx];
+      if (!pid) return;
+      const meta = PLOT_META[pid] || PLOT_META.target_lc;
+      const titleEl = card.querySelector('.mini-plot-title');
+      const badgeEl = card.querySelector('.mini-plot-badge');
+      const stageEl = card.querySelector('.mini-plot-stage');
+      if (titleEl) titleEl.textContent = meta.shortTitle;
+      if (badgeEl) {
+        if (pid === 'centroid') badgeEl.textContent = `${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+        else if (pid === 'comparison_lc') badgeEl.textContent = `${(item.comparisonCurves || []).length} refs`;
+        else if (pid === 'diff_pixels') {
+          const dp = (Number(repVisit.relFlux || 1) - 1) * 100;
+          badgeEl.textContent = `${dp >= 0 ? '+' : ''}${dp.toFixed(1)}%`;
+        } else {
+          badgeEl.textContent = `${item.peakPctChange || item.amplitudePct || item.scatterPct || '0'}%`;
+        }
+      }
+      renderTargetInto(stageEl, pid, true);
+    });
+  }
+
   function drawIsolatedSingleStar(c, s, item, flux, showProgressFrac = -1, showCrosshair = false, epochIdx = -1) {
     c.clearRect(0, 0, s, s);
     c.fillStyle = '#06080D';
@@ -1730,6 +1804,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     skyScanHudEl.hidden = true;
     singleBarEl.hidden = true;
     timelineEl.hidden = false;
+    if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
     stageEl.classList.remove('photo-focus');
     kickerEl.textContent = `ALGORITHM VERIFICATION · ${item.friendlyName.toUpperCase()}`;
     headlineEl.textContent = item.headline;
@@ -1767,6 +1842,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     romanBoxEl.hidden = true;
     algoFilmBarEl.hidden = true;
     timelineEl.hidden = true;
+    if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
     skyScanHudEl.hidden = false;
     singleBarEl.hidden = false;
     headlineEl.textContent = 'Scanning Roman starlight';
@@ -2279,6 +2355,20 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   popoutContinueBtn.addEventListener('click', () => closeCandidateDetailView(true));
   popoutInspectBtn.addEventListener('click', () => {
     if (t.detailItem) openDeepInspect(t.detailItem);
+  });
+
+  scanMiniCards.forEach((card) => {
+    card.addEventListener('click', () => {
+      const slot = Number(card.dataset.slot);
+      const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+      const clickedId = minis[slot];
+      if (!clickedId) return;
+      const prevMain = t.detailMainPlot || 'target_lc';
+      minis[slot] = prevMain;
+      t.detailMainPlot = clickedId;
+      t.detailMiniPlots = minis;
+      if (t.currentTarget) renderScanSwappablePlots(t.currentTarget);
+    });
   });
 
   detailMiniCards.forEach((card) => {
