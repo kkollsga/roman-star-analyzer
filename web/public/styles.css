@@ -2119,9 +2119,9 @@ body.theater-mode #theater-view {
 .scan-plots-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 20px;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 18px;
   background: rgba(15, 19, 28, 0.68);
   border: 1px solid rgba(255, 255, 255, 0.09);
   flex: 1 1 auto;
@@ -2149,20 +2149,20 @@ body.theater-mode #theater-view {
 .scan-main-plot-box {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 8px 11px;
-  border-radius: 14px;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 12px;
   background: rgba(255, 255, 255, 0.032);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 82px;
 }
 
 .scan-main-plot-stage {
   width: 100%;
-  flex: 1 1 118px;
-  min-height: 106px;
-  max-height: 148px;
+  flex: 1 1 68px;
+  min-height: 60px;
+  max-height: 136px;
   border-radius: 8px;
   overflow: hidden;
   background: rgba(6, 9, 15, 0.56);
@@ -2187,11 +2187,12 @@ body.theater-mode #theater-view {
 .qc-strip-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 8px 11px;
-  border-radius: 14px;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 12px;
   background: rgba(124, 226, 178, 0.04);
   border: 1px solid rgba(124, 226, 178, 0.16);
+  flex: 0 0 auto;
 }
 
 .qc-badge-pass {
@@ -2218,7 +2219,7 @@ body.theater-mode #theater-view {
 }
 
 .scan-qc-stage {
-  height: 56px;
+  height: 40px;
 }
 
 .qc-strip-stage svg {
