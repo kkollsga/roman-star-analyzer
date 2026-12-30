@@ -432,32 +432,61 @@ Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\
 
 #[test]
 fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
-    use roman_star_analyzer::registry::{CatalogLookupCache, VsxMatch};
+    use roman_star_analyzer::registry::{
+        is_vizier_backend_error, CandidateRegistry, CandidateRegistryEntry, CatalogLookupCache,
+        GaiaMatch, VsxMatch,
+    };
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "roman_catalog_cache_test_{}.json",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp_path);
+    let tmp_dir = std::env::temp_dir().join(format!("roman_cat_cache_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_path = tmp_dir.join("catalog_cache.json");
 
     let mut cache = CatalogLookupCache::load_or_empty(&tmp_path);
     assert!(cache.lookup_gaia(80.80, -69.40, 2.0, 2026.9).is_none());
 
-    // Record definitive Gaia miss at 2.0" (never records transient errors unless explicitly called)
-    cache.record_gaia(80.80, -69.40, 2.0, 2026.9, None);
-    // Hit within 0.15" and radius <= 2.0" and epoch within 0.5 yr
+    // 1. Exact coordinate/epoch/radius matching & separation recomputation (Astra P0 #2)
+    //    Store a Gaia variable 0.56" away at epoch 2026.9 in a 2.0" search cone.
+    let g_hit = GaiaMatch {
+        source_id: "4657988205468741632".into(),
+        sep_arcsec: 0.56,
+        ra_deg: 80.80,
+        dec_deg: -69.40 + 0.56 / 3600.0,
+        pmra_mas_yr: Some(0.0),
+        pmdec_mas_yr: Some(0.0),
+        g_mag: Some(17.2),
+        bp_rp: Some(0.8),
+        parallax_mas: None,
+        parallax_err_mas: None,
+        teff_k: None,
+        logg: None,
+        distance_pc: None,
+        phot_variable_flag: Some("VARIABLE".into()),
+    };
+    cache.record_gaia(80.80, -69.40, 2.0, 2026.9, Some(g_hit.clone()));
+
+    // Exact same star at 2.0" hits and returns recomputed ~0.56" match
+    let hit = cache
+        .lookup_gaia(80.80, -69.40, 2.0, 2026.9)
+        .expect("exact match cache hit")
+        .expect("Gaia match present");
+    assert!((hit.sep_arcsec - 0.56).abs() < 0.01);
+
+    // Narrower 0.20" query MUST NOT return the 0.56" match (returns Some(None) since closest in 2.0" is 0.56")
     assert!(matches!(
-        cache.lookup_gaia(80.80001, -69.40001, 2.0, 2026.9),
+        cache.lookup_gaia(80.80, -69.40, 0.20, 2026.9),
         Some(None)
     ));
+    // Neighboring target 0.12" away MUST miss cache completely (prevents cross-star aliasing!)
+    assert!(cache
+        .lookup_gaia(80.80, -69.40 + 0.12 / 3600.0, 2.0, 2026.9)
+        .is_none());
+    // 6-month epoch change MUST miss cache (prevents stale proper-motion separation!)
+    assert!(cache.lookup_gaia(80.80, -69.40, 2.0, 2027.4).is_none());
     // Larger requested radius (2.5" > cached 2.0") MUST miss cache!
     assert!(cache.lookup_gaia(80.80, -69.40, 2.5, 2026.9).is_none());
-    // Distant epoch (> 0.5 yr) MUST miss cache (proper motion)!
-    assert!(cache.lookup_gaia(80.80, -69.40, 2.0, 2028.0).is_none());
-    // VSX not yet checked -> returns None (lazy backfill can fill it later!)
-    assert!(cache.lookup_vsx(80.80, -69.40, 2.5).is_none());
 
-    // Lazy backfill fills VSX without wiping Gaia!
+    // 2. Lazy merge & read-merge-write concurrency (Astra P2)
     cache.record_vsx(
         80.80,
         -69.40,
@@ -473,9 +502,20 @@ fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
     );
     cache.save_atomic(&tmp_path).expect("save atomic cache");
 
+    // Independent second process saves a second star without having loaded the first -> merge must preserve BOTH!
+    let mut cache2 = CatalogLookupCache::default();
+    cache2.record_gaia(81.00, -69.50, 2.0, 2026.9, None);
+    cache2
+        .save_atomic(&tmp_path)
+        .expect("concurrent merge save");
+
     let reloaded = CatalogLookupCache::load_or_empty(&tmp_path);
+    assert!(reloaded
+        .lookup_gaia(80.80, -69.40, 2.0, 2026.9)
+        .and_then(|o| o)
+        .is_some());
     assert!(matches!(
-        reloaded.lookup_gaia(80.80, -69.40, 2.0, 2026.9),
+        reloaded.lookup_gaia(81.00, -69.50, 2.0, 2026.9),
         Some(None)
     ));
     let vsx = reloaded
@@ -483,5 +523,88 @@ fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
         .expect("VSX cache hit")
         .expect("VSX match present");
     assert_eq!(vsx.name, "OGLE-LMC-RRLYR-00001");
-    let _ = std::fs::remove_file(&tmp_path);
+
+    // 3. Tampered cache JSON (deleting Gaia match without updating recordsSha256) MUST be rejected!
+    let raw_json = std::fs::read_to_string(&tmp_path).unwrap();
+    let tampered = raw_json.replace("4657988205468741632", "0000000000000000000");
+    std::fs::write(&tmp_path, tampered).unwrap();
+    let rejected = CatalogLookupCache::load_or_empty(&tmp_path);
+    assert!(
+        rejected.records.is_empty(),
+        "Tampered catalog cache with mismatched recordsSha256 must be discarded"
+    );
+
+    // 4. Malformed VizieR response containing `#Table` AND `#ERROR` MUST be flagged as backend error (Astra P1 #3)
+    assert!(is_vizier_backend_error(
+        "#Table B/vsx/vsx\n#ERROR: database unavailable\n"
+    ));
+
+    // 5. Legacy skipped / stale / contradictory registry MUST NOT seed cache (Astra P0 #1)
+    let mut seed_cache = CatalogLookupCache::default();
+    let skipped_reg = CandidateRegistry {
+        schema_version: 2,
+        archive_dir: "x".into(),
+        catalog_digest: "cat_ok".into(),
+        snapshot_digest: "snap_ok".into(),
+        filter: None,
+        detector: None,
+        search_radius_arcsec: 2.0,
+        gaia_provider: "skipped".into(),
+        gaia_checked: false,
+        vsx_checked: true,
+        nasa_exoplanet_checked: false,
+        total_checked: 1,
+        gaia_matched: 0,
+        confirmed_exoplanets: 0,
+        known_variables: 0,
+        novel_candidates: 0,
+        catalog_errors: 0,
+        entries: vec![CandidateRegistryEntry {
+            star_id: 1,
+            candidate_id: "RSA J052312.00-692400.0".into(),
+            j2000_coord: "05:23:12.00 -69:24:00.0".into(),
+            ra_deg: 80.80,
+            dec_deg: -69.40,
+            coords_3d: None,
+            classification: "transit_candidate".into(),
+            vetting_status: "PASS".into(),
+            novelty_status: "UNVERIFIED_CATALOG_SKIPPED".into(),
+            host_classification: "optical_dropout_ir_only".into(),
+            median_ab_mag: 20.0,
+            amplitude_mag: 0.05,
+            von_neumann_eta: 0.5,
+            event_centroid_shift_px: 0.02,
+            bls_depth_pct: None,
+            bls_snr: None,
+            gaia_dr3: None,
+            two_mass: None,
+            vsx: None,
+            confirmed_exoplanet: None,
+        }],
+    };
+    seed_cache.seed_from_registry(&skipped_reg, "cat_ok", "snap_ok", 2026.9);
+    assert!(
+        seed_cache.lookup_gaia(80.80, -69.40, 2.0, 2026.9).is_none(),
+        "Legacy skipped Gaia entry must NEVER become a verified cached miss"
+    );
+    assert!(
+        seed_cache.lookup_vsx(80.80, -69.40, 2.5).is_none(),
+        "UNVERIFIED_CATALOG_SKIPPED entry must NEVER seed VSX cache"
+    );
+
+    // 6. Symlinked cache destination MUST be rejected with PermissionDenied (Astra P1 #4)
+    #[cfg(unix)]
+    {
+        let victim = tmp_dir.join("victim.txt");
+        std::fs::write(&victim, "keep-me").unwrap();
+        let sym = tmp_dir.join("symlink_cache.json");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        let err = cache2
+            .save_atomic(&sym)
+            .expect_err("symlinked cache destination must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
