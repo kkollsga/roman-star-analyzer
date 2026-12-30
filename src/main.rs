@@ -1859,6 +1859,7 @@ fn main() {
                 sys_floor_frac: (sys_floor_pct / 100.0).max(0.0005),
                 export_csv,
                 write_outputs: true,
+                force_include_star_id: None,
             };
             let (summary, _packets) = reanalyze_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Reanalysis failed: {e}");

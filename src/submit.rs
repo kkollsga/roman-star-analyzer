@@ -262,9 +262,10 @@ pub fn evaluate_submission_guardrails(
     let canonical_profile = ExtractionProfile::default();
     let canonical_digest = canonical_profile.digest();
 
-    // Run read-only archive-wide reanalysis in memory so `BLENDED_BINARY` and `EPOCH_SYSTEMATIC`
-    // vetoes can NEVER be bypassed when `analysis/proof_packets.json` is missing!
-    let mut effective_vetting = dossier.vetting_status.clone();
+    // Run read-only archive-wide reanalysis in memory with `force_include_star_id` so
+    // `BLENDED_BINARY` and `EPOCH_SYSTEMATIC` vetoes can NEVER be bypassed in crowded fields
+    // or when `analysis/proof_packets.json` is absent. Fail closed if vetting is unavailable!
+    let mut effective_vetting = "ARCHIVE_VETTING_UNAVAILABLE".to_string();
     if val.valid
         && manifest
             .epochs
@@ -277,13 +278,12 @@ pub fn evaluate_submission_guardrails(
             aperture,
             top_candidates: 200,
             write_outputs: false,
+            force_include_star_id: Some(dossier.star_id),
             ..Default::default()
         };
         if let Ok((_sum, packets)) = reanalyze_archive(&archive, &re_cfg) {
             if let Some(pkt) = packets.iter().find(|p| p.star_id == dossier.star_id) {
-                if pkt.vetting_status != "PASS" {
-                    effective_vetting = pkt.vetting_status.clone();
-                }
+                effective_vetting = pkt.vetting_status.clone();
             }
         }
     }
@@ -976,9 +976,17 @@ pub fn export_submission_bundle(
             .and_then(|b| serde_json::from_slice::<CandidateRegistry>(&b).ok())
             .is_some_and(|r| {
                 r.catalog_errors == 0
+                    && r.gaia_checked
+                    && r.vsx_checked
+                    && r.gaia_provider != "skipped"
                     && !r.catalog_digest.is_empty()
                     && r.catalog_digest == dossier.catalog_digest
-                    && r.entries.iter().any(|e| e.star_id == dossier.star_id)
+                    && r.entries.iter().any(|e| {
+                        e.star_id == dossier.star_id
+                            && !e.novelty_status.starts_with("UNVERIFIED_")
+                            && e.host_classification != "gaia_skipped"
+                            && e.host_classification != "gaia_lookup_unavailable"
+                    })
             });
 
     if cfg.lookup.enrich_online && (dossier.ra_deg.abs() > 1e-6 || dossier.dec_deg.abs() > 1e-6) {

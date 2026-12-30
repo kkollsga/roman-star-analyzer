@@ -1368,8 +1368,40 @@ const server = http.createServer((req, res) => {
         isContribution: m.isContribution,
       }))
     );
-    // Exact Milky Way 20x22 grid footprint covered by our multi-epoch Galactic Bulge Roman archive
-    const planetSurveyedBox = { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+    // Exact surveyed (gx, gy) tiles matching `/api/planets/coverage` and `/api/planets/scan-tile`!
+    const tileMap = new Map();
+    for (const r of regions) {
+      for (const m of r.archiveMeta || []) {
+        const gx = Number.isInteger(m.tileGx) ? m.tileGx : r.tileGx;
+        const gy = Number.isInteger(m.tileGy) ? m.tileGy : r.tileGy;
+        const k = `${gx},${gy}`;
+        const prev = tileMap.get(k);
+        if (!prev) {
+          tileMap.set(k, {
+            gx,
+            gy,
+            regionId: r.id,
+            regionName: r.name,
+            epochsCount: Number(m.epochsCount || 0),
+            starsCount: Number(m.starsCount || 0),
+            sectorsCount: 1,
+          });
+        } else {
+          prev.epochsCount += Number(m.epochsCount || 0);
+          prev.starsCount += Number(m.starsCount || 0);
+          prev.sectorsCount += 1;
+        }
+      }
+    }
+    const planetSurveyedTiles = [...tileMap.values()];
+    const planetSurveyedBox = planetSurveyedTiles.length > 0
+      ? {
+          gxMin: Math.min(...planetSurveyedTiles.map((t) => t.gx)),
+          gxMax: Math.max(...planetSurveyedTiles.map((t) => t.gx)),
+          gyMin: Math.min(...planetSurveyedTiles.map((t) => t.gy)),
+          gyMax: Math.max(...planetSurveyedTiles.map((t) => t.gy)),
+        }
+      : { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 };
     sendJson(res, 200, {
       startPresaved: START_PRESAVED && fs.existsSync(PRESAVED_PATH),
       hasPresaved: fs.existsSync(PRESAVED_PATH),
@@ -1377,6 +1409,7 @@ const server = http.createServer((req, res) => {
       regions: regions.map(getRegionInfo),
       availableArchives,
       planetSurveyedBox,
+      planetSurveyedTiles,
       timings: db.timings,
       localSystem: db.localSystem,
       discoverySummary: summarizeDiscoveriesDb(db),

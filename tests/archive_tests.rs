@@ -264,6 +264,7 @@ fn offline_reanalyze_switches_apertures_and_recovers_transit() {
             sys_floor_frac: 0.003,
             export_csv: false,
             write_outputs: true,
+            force_include_star_id: None,
         };
         let (summary, packets) = reanalyze_archive(&archive, &cfg).expect("reanalyze");
         assert_eq!(summary.aperture_used, ap.as_str());
@@ -912,6 +913,7 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
         sys_floor_frac: 0.002,
         export_csv: false,
         write_outputs: true,
+        force_include_star_id: None,
     };
     let (_sum_q, packets_q) = reanalyze_archive(&arc_q, &cfg).expect("reanalyze queue archive");
     let shallow_pkt = packets_q

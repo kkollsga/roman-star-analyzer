@@ -1571,6 +1571,26 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
     let det_str = d.detector.as_deref().unwrap_or("WFI");
     let cat_short: String = d.catalog_digest.chars().take(12).collect();
     let snap_short: String = d.snapshot_digest.chars().take(12).collect();
+    let primary_ap_btn = match d.aperture_used.as_str() {
+        "psf" => r#"<button class="active" data-ap="psf">PSF Fit (Primary)</button>"#,
+        "dia" => r#"<button class="active" data-ap="dia">DIA Diff (Primary)</button>"#,
+        _ => "",
+    };
+    let r25_cls = if d.aperture_used == "r25" {
+        r#" class="active""#
+    } else {
+        ""
+    };
+    let r15_cls = if d.aperture_used == "r15" {
+        r#" class="active""#
+    } else {
+        ""
+    };
+    let r35_cls = if d.aperture_used == "r35" {
+        r#" class="active""#
+    } else {
+        ""
+    };
 
     format!(
         r##"<!DOCTYPE html>
@@ -1738,9 +1758,10 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
       <div class="card-hdr">
         <h2>Multi-Aperture Roman Light Curve</h2>
         <div class="btns" id="apBtns">
-          <button class="active" data-ap="r25">r=2.5 px (Nominal)</button>
-          <button data-ap="r15">r=1.5 px (Core)</button>
-          <button data-ap="r35">r=3.5 px (Wide)</button>
+          {primary_ap_btn}
+          <button{r25_cls} data-ap="r25">r=2.5 px (Nominal)</button>
+          <button{r15_cls} data-ap="r15">r=1.5 px (Core)</button>
+          <button{r35_cls} data-ap="r35">r=3.5 px (Wide)</button>
           <button data-ap="all">Overlay All 3</button>
         </div>
       </div>
@@ -2293,5 +2314,9 @@ initPixelTimelineLoop();
         snap_short = snap_short,
         archive_dir = d.archive_dir,
         safe_json = safe_json,
+        primary_ap_btn = primary_ap_btn,
+        r25_cls = r25_cls,
+        r15_cls = r15_cls,
+        r35_cls = r35_cls,
     )
 }

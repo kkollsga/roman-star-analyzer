@@ -178,6 +178,8 @@ fn build_synthetic_archive(root: &std::path::Path) -> PathBuf {
         detector: Some("WFI01".into()),
         search_radius_arcsec: 2.0,
         gaia_provider: "esa_gaia_tap".into(),
+        gaia_checked: true,
+        vsx_checked: true,
         nasa_exoplanet_checked: true,
         total_checked: 1,
         gaia_matched: 1,

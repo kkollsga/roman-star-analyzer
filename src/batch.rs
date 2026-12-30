@@ -180,8 +180,18 @@ pub fn resolve_default_inventory_path() -> PathBuf {
     };
     let ts_cached = read_ts(&cached);
     let ts_committed = read_ts(&committed);
-    if !ts_cached.is_empty() && ts_cached >= ts_committed {
+    if !ts_cached.is_empty() && !ts_committed.is_empty() {
+        return if ts_cached >= ts_committed {
+            cached
+        } else {
+            committed
+        };
+    }
+    if !ts_cached.is_empty() {
         return cached;
+    }
+    if !ts_committed.is_empty() {
+        return committed;
     }
     let m_cached = fs::metadata(&cached).and_then(|m| m.modified()).ok();
     let m_committed = fs::metadata(&committed).and_then(|m| m.modified()).ok();
@@ -756,21 +766,63 @@ pub fn export_contributor_batch(
         });
     }
 
-    // Batch policy passed! Publish every shard into `out_root/<sector>/<contributor>/`.
-    let mut final_paths = Vec::with_capacity(completed_tasks.len());
+    // Preflight EVERY destination BEFORE modifying a single directory in `out_root` so a
+    // destination collision on sector #2 can NEVER leave sector #1 partially published!
     for task in &completed_tasks {
         let src_dir = work_root.join(&task.sector_id);
         let dst_dir = out_root.join(&task.sector_id).join(contributor);
-        export_contribution_shard_with_options(
-            &src_dir,
-            &dst_dir,
-            contributor,
-            &task.sector_id,
-            &task.region_id,
-            Some(task.tile_gx),
-            Some(task.tile_gy),
-            force,
-        )?;
+        crate::share::preflight_export_destination(&src_dir, &dst_dir, force)?;
+    }
+
+    // Batch policy & destination preflight passed! Move staged shards into
+    // `out_root/<sector>/<contributor>/` with transactional rollback on any mid-batch I/O error.
+    let mut final_paths = Vec::with_capacity(completed_tasks.len());
+    let mut published: Vec<(PathBuf, Option<PathBuf>, Option<PathBuf>)> =
+        Vec::with_capacity(completed_tasks.len());
+    for (idx, (task, stage_dst)) in completed_tasks.iter().zip(staged_paths.iter()).enumerate() {
+        let sector_parent = out_root.join(&task.sector_id);
+        let created_parent = if !sector_parent.exists() {
+            Some(sector_parent.clone())
+        } else {
+            None
+        };
+        let dst_dir = sector_parent.join(contributor);
+        let backup_dir = if dst_dir.exists() {
+            Some(stage_root.join(format!(".backup_{idx}")))
+        } else {
+            None
+        };
+
+        let publish_res: io::Result<()> = (|| {
+            fs::create_dir_all(&sector_parent)?;
+            if let Some(ref bkp) = backup_dir {
+                fs::rename(&dst_dir, bkp)?;
+            }
+            if let Err(e) = fs::rename(stage_dst, &dst_dir) {
+                if let Some(ref bkp) = backup_dir {
+                    let _ = fs::rename(bkp, &dst_dir);
+                }
+                return Err(e);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = publish_res {
+            for (pub_dst, pub_bkp, pub_parent) in published.into_iter().rev() {
+                let _ = fs::remove_dir_all(&pub_dst);
+                if let Some(bkp) = pub_bkp {
+                    let _ = fs::rename(&bkp, &pub_dst);
+                } else if let Some(parent) = pub_parent {
+                    let _ = fs::remove_dir(&parent);
+                }
+            }
+            if let Some(parent) = created_parent {
+                let _ = fs::remove_dir(&parent);
+            }
+            return Err(err);
+        }
+
+        published.push((dst_dir.clone(), backup_dir, created_parent));
         final_paths.push(dst_dir);
     }
 

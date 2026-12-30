@@ -230,6 +230,8 @@ fn build_synthetic_transit_archive_ext(
             detector: Some("WFI01".into()),
             search_radius_arcsec: 2.0,
             gaia_provider: "esa_gaia_tap".into(),
+            gaia_checked: true,
+            vsx_checked: true,
             nasa_exoplanet_checked: true,
             total_checked: 1,
             gaia_matched: 1,
@@ -395,6 +397,175 @@ fn submission_guardrails_reject_short_baseline_known_variables_and_unverified_ar
         "Blended binary must be vetoed even when proof_packets.json is absent"
     );
     assert_eq!(rep_blend.vetting_status, "BLENDED_BINARY");
+
+    // 5b. Crowded field (>220 higher-ranked variables pushing star #0 out of top-200) MUST STILL
+    //     veto star #0 as BLENDED_BINARY even when proof_packets.json is absent!
+    let crowded_dir = root.join("crowded_blend_100h");
+    let crowded_arc = RomanArchive::open_or_create(&crowded_dir).unwrap();
+    let n_crowded = 260usize;
+    let c_stars: Vec<ArchiveStar> = (0..n_crowded)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 50.0 + (id % 20) as f64 * 12.0,
+            y_ref: 50.0 + (id / 20) as f64 * 12.0,
+            ra_deg: Some(268.500 + (id % 20) as f64 * 0.001),
+            dec_deg: Some(-28.700 - (id / 20) as f64 * 0.001),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 300.0,
+            fwhm_px: 1.9,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let c_cat_digest = crowded_arc.save_catalog(&c_stars).unwrap();
+    let c_profile = ExtractionProfile::default();
+    let mut cm = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: c_profile.digest(),
+        extraction_profile: c_profile,
+        catalog_digest: c_cat_digest.clone(),
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: c_stars.len(),
+        total_detected_ref_stars: c_stars.len(),
+        stamps_archived: false,
+        raw_bytes_ingested_total: 120 * 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    let c_dt = 100.0 / 119.0;
+    for ei in 0..120usize {
+        let hrs = ei as f64 * c_dt;
+        let k = ((hrs - 6.0) / 24.0).round();
+        let in_tr = (hrs - (6.0 + k * 24.0)).abs() <= 1.25;
+        let recs: Vec<RawStarEpoch> = (0..n_crowded)
+            .map(|id| {
+                // Stars 1..=230 each have a 3-epoch +40% brightening flare at a distinct phase so
+                // their median stays 1.0 (zero downward dips!) while outranking star #0 in top-200!
+                let (sc, psf_sc) = if id == 0 && in_tr {
+                    (0.975f32, 0.88f32) // 2.5% r25 vs 12% PSF blended binary!
+                } else if (1..=230).contains(&id) {
+                    let peak_ep = (id * 3) % 120;
+                    let s = if ei >= peak_ep && ei < peak_ep + 3 {
+                        1.40
+                    } else {
+                        1.0
+                    };
+                    (s, s)
+                } else {
+                    (1.0, 1.0)
+                };
+                RawStarEpoch {
+                    flux_r15: 800.0 * sc,
+                    flux_r25: 1000.0 * sc,
+                    flux_r35: 1100.0 * sc,
+                    err_r15: 0.8,
+                    err_r25: 1.0,
+                    err_r35: 1.2,
+                    sky_bg: 10.0,
+                    sky_rms: 0.2,
+                    dx_px: 0.005,
+                    dy_px: -0.004,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 950.0 * psf_sc,
+                    err_psf: 0.9,
+                    flux_dia: 950.0 * psf_sc,
+                    err_dia: 0.9,
+                }
+            })
+            .collect();
+        let obs_id = format!("ep_{ei:03}");
+        let (ef, psha, asha) = crowded_arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let day = 1 + (hrs as u32) / 24;
+        let hr_of_day = (hrs as u32) % 24;
+        let min_of_hr = (((hrs - hrs.floor()) * 60.0) as u32) % 60;
+        cm.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}_wfi01_f146_cal.asdf"
+            ),
+            start_time: format!("2026-10-{day:02}T{hr_of_day:02}:{min_of_hr:02}:00Z"),
+            hours_since_start: hrs,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 500),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: c_stars.len(),
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    crowded_arc.save_manifest(&mut cm).unwrap();
+    let rep_crowded = export_submission_bundle(&[crowded_dir], "#0", None, &cfg).unwrap();
+    assert!(
+        !rep_crowded.eligible,
+        "Crowded-field blended binary behind 230 variables must STILL be vetoed!"
+    );
+    assert_eq!(rep_crowded.vetting_status, "BLENDED_BINARY");
+
+    // 5c. Skipped catalogs (`gaia_checked: false, vsx_checked: false`, `catalog_errors: 0`) MUST be blocked!
+    let skip_dir = build_synthetic_transit_archive(
+        &root.join("skipped_cat_100h"),
+        120,
+        100.0,
+        24.0,
+        2.5,
+        0.025,
+        true,
+        false,
+    );
+    let reg_path = skip_dir.join("analysis").join("candidate_registry.json");
+    let mut skip_reg: CandidateRegistry =
+        serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
+    skip_reg.gaia_provider = "skipped".into();
+    skip_reg.gaia_checked = false;
+    skip_reg.vsx_checked = false;
+    skip_reg.catalog_errors = 0;
+    fs::write(&reg_path, serde_json::to_vec_pretty(&skip_reg).unwrap()).unwrap();
+    let rep_skip = export_submission_bundle(&[skip_dir], "#0", None, &cfg).unwrap();
+    assert!(
+        !rep_skip.eligible,
+        "Skipped-catalog registry with catalog_errors=0 MUST NOT pass novelty check!"
+    );
+    assert!(rep_skip
+        .blocking_reasons
+        .iter()
+        .any(|r| r.contains("not_known_variable_star")));
 
     // 6. `--allow-unverified` marks REPORT.md & submission_packet.json prominently as UNVERIFIED DRY-RUN!
     let draft_out = root.join("draft_out");
@@ -567,6 +738,14 @@ fn submission_exporter_approves_robust_multi_transit_exoplanet_and_variable_trac
     let psf_html = fs::read_to_string(psf_out.join("dossier.html")).unwrap();
     assert!(psf_html.contains("D.apertureUsed || 'r25'"));
     assert!(psf_html.contains("\"apertureUsed\":\"psf\""));
+    assert!(
+        psf_html.contains(r#"<button class="active" data-ap="psf">PSF Fit (Primary)</button>"#),
+        "PSF dossier HTML must include an active PSF selector button"
+    );
+    assert!(
+        psf_html.contains(r#"<button data-ap="r25">r=2.5 px (Nominal)</button>"#),
+        "PSF dossier HTML must not highlight r25 as initially active"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -856,5 +856,180 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         "Failed batch export must clean up its staging directory completely!"
     );
 
+    // 14. Valid 2-sector (6-epoch) batch export where the 2nd destination is already occupied MUST
+    //     pass policy, fail destination preflight, and leave the 1st destination completely untouched!
+    let atomic_work = root.join("atomic_work");
+    for (sec_name, det, ra0, dec0, prog) in [
+        ("sec_atomic_a", "WFI01", 268.50f64, -28.70f64, "1054"),
+        ("sec_atomic_b", "WFI02", 80.90f64, -69.75f64, "1018"),
+    ] {
+        let sdir = atomic_work.join(sec_name);
+        let _ = fs::remove_dir_all(&sdir);
+        let a = RomanArchive::open_or_create(&sdir).unwrap();
+        let st: Vec<ArchiveStar> = (0..10)
+            .map(|id| ArchiveStar {
+                id,
+                x_ref: 20.0 + id as f64 * 12.0,
+                y_ref: 25.0 + id as f64 * 8.0,
+                ra_deg: Some(ra0 + id as f64 * 0.001),
+                dec_deg: Some(dec0 + id as f64 * 0.001),
+                ref_flux_r15: 900.0,
+                ref_flux_r25: 1100.0,
+                ref_flux_r35: 1200.0,
+                ref_snr: 180.0,
+                fwhm_px: 2.0,
+                sharpness: 0.72,
+                roundness: 0.01,
+                psf_chi2: 1.0,
+                is_extended: false,
+            })
+            .collect();
+        let cd = a.save_catalog(&st).unwrap();
+        let pr = ExtractionProfile::default();
+        let det_low = det.to_ascii_lowercase();
+        let mut man = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+            profile_digest: pr.digest(),
+            extraction_profile: pr,
+            catalog_digest: cd,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some(det.into()),
+            ra_v1: Some(ra0),
+            dec_v1: Some(dec0),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            stamp_size: 15,
+            master_obs_id: format!("r0{prog}02001001001001_0001_{det_low}_f146_cal"),
+            master_stars_count: st.len(),
+            total_detected_ref_stars: st.len(),
+            stamps_archived: false,
+            raw_bytes_ingested_total: 6000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in 0..6usize {
+            let obs_id = format!("r0{prog}0200100100100{}_0001_{det_low}_f146_cal", ei + 1);
+            let recs: Vec<RawStarEpoch> = (0..st.len())
+                .map(|_| RawStarEpoch {
+                    flux_r15: 900.0,
+                    flux_r25: 1100.0,
+                    flux_r35: 1200.0,
+                    err_r15: 1.0,
+                    err_r25: 1.2,
+                    err_r35: 1.4,
+                    sky_bg: 10.0,
+                    sky_rms: 0.2,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 1050.0,
+                    err_psf: 1.1,
+                    flux_dia: 1050.0,
+                    err_dia: 1.1,
+                })
+                .collect();
+            let (ef, psha, asha) = a.save_epoch_records(&obs_id, &recs).unwrap();
+            man.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/{prog}/L2/{obs_id}.asdf"
+                ),
+                start_time: format!("2026-10-01T0{ei}:00:00Z"),
+                hours_since_start: ei as f64,
+                filter: Some("F146".into()),
+                detector: Some(det.into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{:064x}", ei + if prog == "1054" { 10 } else { 100 }),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                affine: roman_star_analyzer::timeseries::Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: st.len(),
+                alignment_accepted: true,
+                global_sky_bg: 10.0,
+                zeropoint_r25_est: 1.0,
+            });
+        }
+        a.save_manifest(&mut man).unwrap();
+    }
+
+    let collide_out = root.join("atomic_collide_out");
+    let occupied_second = collide_out.join("sec_atomic_b").join("alice");
+    fs::create_dir_all(&occupied_second).unwrap();
+    fs::write(occupied_second.join("existing.txt"), b"occupied").unwrap();
+
+    let mut two_task_plan = one_task_plan.clone();
+    two_task_plan.work_dir = atomic_work.display().to_string();
+    two_task_plan.open_sectors_at_plan_time = 11; // min_batch = 2
+    two_task_plan.tasks[0].sector_id = "sec_atomic_a".to_string();
+    two_task_plan.tasks[0].detector = "WFI01".to_string();
+    two_task_plan.tasks[0].region_id = "milky-way-heart".to_string();
+    two_task_plan.tasks[0].status = "completed".to_string();
+    let mut second_task = two_task_plan.tasks[0].clone();
+    second_task.sector_id = "sec_atomic_b".to_string();
+    second_task.detector = "WFI02".to_string();
+    second_task.region_id = "lmc".to_string();
+    second_task.status = "completed".to_string();
+    two_task_plan.tasks.push(second_task);
+    let two_plan_path = root.join("two_task_collide_plan.json");
+    fs::write(
+        &two_plan_path,
+        serde_json::to_vec_pretty(&two_task_plan).unwrap(),
+    )
+    .unwrap();
+    let collide_res = roman_star_analyzer::batch::export_contributor_batch(
+        &two_plan_path,
+        "alice",
+        &collide_out,
+        false,
+    );
+    assert!(
+        collide_res.is_err(),
+        "Batch export with occupied 2nd destination must fail preflight!"
+    );
+    assert!(
+        !collide_out.join("sec_atomic_a").exists(),
+        "Failed 2nd destination must NEVER leave 1st sector partially published!"
+    );
+    assert!(occupied_second.join("existing.txt").exists());
+
+    // Removing the colliding 2nd destination allows the exact same 2-sector batch to publish cleanly!
+    fs::remove_dir_all(collide_out.join("sec_atomic_b")).unwrap();
+    let ok_batch = roman_star_analyzer::batch::export_contributor_batch(
+        &two_plan_path,
+        "alice",
+        &collide_out,
+        false,
+    )
+    .unwrap();
+    assert!(ok_batch.offline_policy_report.passed);
+    assert_eq!(ok_batch.exported_shards.len(), 2);
+    assert!(collide_out
+        .join("sec_atomic_a/alice/manifest.json")
+        .is_file());
+    assert!(collide_out
+        .join("sec_atomic_b/alice/manifest.json")
+        .is_file());
+
     let _ = fs::remove_dir_all(&root);
 }

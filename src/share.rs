@@ -507,31 +507,13 @@ pub fn export_contribution_shard(
 
 /// Exports a sanitized Contribution Shard using atomic staging, overlap guards, optional `--force`
 /// overwrite protection, and pre-commit `RomanArchive::validate()` verification.
-#[allow(clippy::too_many_arguments)]
-pub fn export_contribution_shard_with_options(
+/// Validates that exporting `archive_dir` into `out_dir` will not overlap the source archive
+/// or overwrite an occupied/unrelated directory (strictly verifying shard ownership under `force`).
+pub fn preflight_export_destination(
     archive_dir: &Path,
     out_dir: &Path,
-    contributor: &str,
-    sector_id: &str,
-    region_id: &str,
-    tile_gx: Option<u32>,
-    tile_gy: Option<u32>,
     force: bool,
-) -> io::Result<ContributionMetadata> {
-    if !is_valid_handle(contributor) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid contributor handle '{contributor}': must be 1-24 ASCII [A-Za-z0-9_-]"),
-        ));
-    }
-    if !is_valid_handle(sector_id) || !is_valid_handle(region_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "sector_id and region_id must be 1-24 ASCII [A-Za-z0-9_-]",
-        ));
-    }
-
-    let src = RomanArchive::open_existing(archive_dir)?;
+) -> io::Result<()> {
     let src_canon = fs::canonicalize(archive_dir)?;
     let out_canon = canonicalize_maybe_missing(out_dir)?;
     if out_canon == src_canon
@@ -593,6 +575,35 @@ pub fn export_contribution_shard_with_options(
             }
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_contribution_shard_with_options(
+    archive_dir: &Path,
+    out_dir: &Path,
+    contributor: &str,
+    sector_id: &str,
+    region_id: &str,
+    tile_gx: Option<u32>,
+    tile_gy: Option<u32>,
+    force: bool,
+) -> io::Result<ContributionMetadata> {
+    if !is_valid_handle(contributor) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid contributor handle '{contributor}': must be 1-24 ASCII [A-Za-z0-9_-]"),
+        ));
+    }
+    if !is_valid_handle(sector_id) || !is_valid_handle(region_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sector_id and region_id must be 1-24 ASCII [A-Za-z0-9_-]",
+        ));
+    }
+
+    let src = RomanArchive::open_existing(archive_dir)?;
+    preflight_export_destination(archive_dir, out_dir, force)?;
 
     let val = src.validate()?;
     if !val.valid {

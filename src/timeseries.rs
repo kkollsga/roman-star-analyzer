@@ -203,6 +203,9 @@ pub struct ReanalyzeConfig {
     /// Whether to write `proof_packets.json` and `run_summary.json` into `<archive>/analysis/`
     /// (set `false` for strictly read-only verification and submission audits!).
     pub write_outputs: bool,
+    /// Optional target `star_id` that MUST always be scored and vetted through the full
+    /// archive-wide pipeline regardless of top-K ranking (used by `export-submission`).
+    pub force_include_star_id: Option<usize>,
 }
 
 impl Default for ReanalyzeConfig {
@@ -214,6 +217,7 @@ impl Default for ReanalyzeConfig {
             sys_floor_frac: 0.006,
             export_csv: false,
             write_outputs: true,
+            force_include_star_id: None,
         }
     }
 }
@@ -1329,9 +1333,10 @@ pub fn reanalyze_archive(
             }
         }
 
+        let forced = cfg.force_include_star_id == Some(catalog[si].id);
         let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
         let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
-        if (passes_var || passes_bls) && catalog[si].ref_snr >= 25.0 {
+        if forced || ((passes_var || passes_bls) && catalog[si].ref_snr >= 25.0) {
             star_scores.push(StarScore {
                 si,
                 chi2_red,
@@ -1387,7 +1392,17 @@ pub fn reanalyze_archive(
     // Separate balanced candidate queues so shallow planet-depth transits (<= 4.2% depth) and
     // smooth brightenings/microlensing events are NEVER buried behind deep eclipsing binaries!
     let mut picked = HashSet::<usize>::new();
-    let mut top_scores: Vec<StarScore> = Vec::with_capacity(cfg.top_candidates);
+    let mut top_scores: Vec<StarScore> = Vec::with_capacity(cfg.top_candidates + 1);
+
+    // Always include explicitly requested target star first so archive-wide vetoes
+    // (`BLENDED_BINARY`, `EPOCH_SYSTEMATIC`) can NEVER be bypassed in crowded fields!
+    if let Some(target_id) = cfg.force_include_star_id {
+        if let Some(sc) = star_scores.iter().find(|s| catalog[s.si].id == target_id) {
+            if picked.insert(sc.si) {
+                top_scores.push(sc.clone());
+            }
+        }
+    }
 
     let shallow_quota = (cfg.top_candidates / 3).max(2).min(cfg.top_candidates);
     let mut shallow_idx: Vec<usize> = (0..star_scores.len())

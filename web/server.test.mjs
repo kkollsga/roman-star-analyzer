@@ -174,12 +174,17 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
     assert.equal('archiveDir' in c, false, 'Candidate payload must not expose local archiveDir');
   }
 
-  // Coverage endpoint MUST agree with scan-tile: (8,15) is single_epoch_only, (15,16) is surveyed LMC!
+  // Coverage endpoint AND /api/config planetSurveyedTiles MUST agree with scan-tile:
+  // (8,15) is single_epoch_only, (10,17) & (15,16) are surveyed!
   const covNeighbor = await (await fetch(`${baseUrl}/api/planets/coverage?gx=8&gy=15`)).json();
   assert.equal(covNeighbor.coverage, 'single_epoch_only');
   const covLmc = await (await fetch(`${baseUrl}/api/planets/coverage?gx=15&gy=16`)).json();
   assert.equal(covLmc.coverage, 'surveyed');
   assert.equal(covLmc.regionId, 'lmc');
+  const cfgTiles = Array.isArray(cfg.planetSurveyedTiles) ? cfg.planetSurveyedTiles : [];
+  assert.equal(cfgTiles.some((t) => t.gx === 8 && t.gy === 15), false, 'Visual map must NOT mark (8,15) surveyed');
+  assert.equal(cfgTiles.some((t) => t.gx === 10 && t.gy === 17), true, 'Visual map must mark Bulge (10,17) surveyed');
+  assert.equal(cfgTiles.some((t) => t.gx === 15 && t.gy === 16), true, 'Visual map must mark LMC (15,16) surveyed');
 
   // Discovery ledger MUST include all committed community discoveries and NOT mislabel them as local!
   const discRes = await (await fetch(`${baseUrl}/api/discoveries`)).json();

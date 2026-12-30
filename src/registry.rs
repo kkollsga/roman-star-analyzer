@@ -197,6 +197,10 @@ pub struct CandidateRegistry {
     pub search_radius_arcsec: f64,
     pub gaia_provider: String,
     #[serde(default)]
+    pub gaia_checked: bool,
+    #[serde(default)]
+    pub vsx_checked: bool,
+    #[serde(default)]
     pub nasa_exoplanet_checked: bool,
     pub total_checked: usize,
     pub gaia_matched: usize,
@@ -312,6 +316,8 @@ pub fn crossmatch_archive(
     let mut known_variables = 0usize;
     let mut novel_candidates = 0usize;
     let mut catalog_errors = 0usize;
+    let mut gaia_all_ok = cfg.query_gaia;
+    let mut vsx_all_ok = cfg.query_vsx;
 
     for (idx, p) in targets.iter().enumerate() {
         let ra = p.ra_deg.unwrap();
@@ -381,18 +387,33 @@ pub fn crossmatch_archive(
             None
         };
 
+        if !gaia_ok {
+            gaia_all_ok = false;
+        }
+        if !vsx_ok {
+            vsx_all_ok = false;
+        }
         if !gaia_ok || !vsx_ok {
             catalog_errors += 1;
         }
 
-        let host_classification = if !gaia_ok {
+        let host_classification = if !cfg.query_gaia {
+            "gaia_skipped".to_string()
+        } else if !gaia_ok {
             "gaia_lookup_unavailable".to_string()
         } else {
             classify_host_star(gaia_match.as_ref())
         };
         // P0.6 FIX: Positional NASA Exoplanet Archive proximity alone NEVER constitutes confirmed planet recovery!
-        let novelty_status = if !vsx_ok && vsx_match.is_none() {
+        let novelty_status = if !gaia_ok || !vsx_ok {
             "UNVERIFIED_CATALOG_ERROR".to_string()
+        } else if (!cfg.query_gaia || !cfg.query_vsx)
+            && gaia_match
+                .as_ref()
+                .is_none_or(|g| g.phot_variable_flag.as_deref() != Some("VARIABLE"))
+            && vsx_match.is_none()
+        {
+            "UNVERIFIED_CATALOG_SKIPPED".to_string()
         } else {
             classify_novelty_with_exoplanet(
                 &p.vetting_status,
@@ -452,6 +473,8 @@ pub fn crossmatch_archive(
         detector: manifest.detector,
         search_radius_arcsec: cfg.radius_arcsec,
         gaia_provider,
+        gaia_checked: gaia_all_ok,
+        vsx_checked: vsx_all_ok,
         nasa_exoplanet_checked,
         total_checked: entries.len(),
         gaia_matched,

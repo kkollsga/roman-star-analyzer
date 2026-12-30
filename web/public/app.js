@@ -117,7 +117,8 @@ const state = {
     hasPresaved: true,
     hasLiveScan: false,
     regions: [],
-    planetSurveyedBox: { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 },
+    planetSurveyedBox: { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 },
+    planetSurveyedTiles: [],
     timings: { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14, stsciExposureIngestAvgSec: 12.4 },
     localSystem: null,
     discoverySummary: null,
@@ -802,12 +803,20 @@ function renderDiscoveriesLedger() {
 }
 
 function isPlanetSurveyedCell(gx, gy) {
-  const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+  const tiles = state.config.planetSurveyedTiles;
+  if (Array.isArray(tiles) && tiles.length > 0) {
+    return tiles.some((t) => t.gx === gx && t.gy === gy);
+  }
+  const box = state.config.planetSurveyedBox || { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 };
   return gx >= box.gxMin && gx <= box.gxMax && gy >= box.gyMin && gy <= box.gyMax;
 }
 
 function getPlanetSurveyedCellCount() {
-  const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
+  const tiles = state.config.planetSurveyedTiles;
+  if (Array.isArray(tiles) && tiles.length > 0) {
+    return tiles.length;
+  }
+  const box = state.config.planetSurveyedBox || { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 };
   return Math.max(0, (box.gxMax - box.gxMin + 1) * (box.gyMax - box.gyMin + 1));
 }
 
@@ -1430,44 +1439,51 @@ function drawOverlayPass(now) {
   ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
   ctx.clearRect(0, 0, state.vw, state.vh);
 
-  // A0. Planet Discovery Mode — highlight the vivid surveyed Roman GBTDS footprint cleanly!
+  // A0. Planet Discovery Mode — highlight the exact surveyed Roman tiles matching `/api/planets/coverage`!
   if (state.appMode === 'planets') {
-    const box = state.config.planetSurveyedBox || { gxMin: 8, gxMax: 12, gyMin: 15, gyMax: 18 };
-    const p0 = worldToScreen(box.gxMin / GRID_COLS, box.gyMin / GRID_ROWS);
-    const p1 = worldToScreen((box.gxMax + 1) / GRID_COLS, (box.gyMax + 1) / GRID_ROWS);
-    const rw = Math.max(8, p1.x - p0.x);
-    const rh = Math.max(8, p1.y - p0.y);
+    const tiles = (Array.isArray(state.config.planetSurveyedTiles) && state.config.planetSurveyedTiles.length > 0)
+      ? state.config.planetSurveyedTiles
+      : [{ gx: 10, gy: 17, regionName: 'Roman Galactic Bulge', epochsCount: 112 }];
     const pulse = 0.55 + 0.25 * Math.sin(now * 0.0028);
-
-    ctx.save();
-    ctx.strokeStyle = `rgba(244, 217, 172, ${pulse.toFixed(3)})`;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.roundRect(p0.x, p0.y, rw, rh, 12);
-    ctx.stroke();
-
-    // Frosted label pill centered just above the vivid Roman footprint (bound dynamically to live ledger counts!)
     const ds = state.config.discoverySummary || {};
     const nCand = Number(ds.planetCandidates || 0);
     const nConf = Number(ds.confirmedPlanets || 0);
     const candWord = nCand === 1 ? 'candidate' : 'candidates';
-    const lbl = `✦ Roman Galactic Bulge · 16 epochs · ${nCand} ${candWord} · ${nConf} confirmed`;
-    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
-    const tw = ctx.measureText(lbl).width;
-    const lx = p0.x + rw * 0.5 - (tw + 22) * 0.5;
-    const ly = p0.y - 34;
-    if (ly > 54 && lx + tw + 22 > 0 && lx < state.vw) {
-      ctx.fillStyle = 'rgba(12, 15, 22, 0.82)';
+
+    for (let ti = 0; ti < tiles.length; ti++) {
+      const t = tiles[ti];
+      const p0 = worldToScreen(t.gx / GRID_COLS, t.gy / GRID_ROWS);
+      const p1 = worldToScreen((t.gx + 1) / GRID_COLS, (t.gy + 1) / GRID_ROWS);
+      const rw = Math.max(8, p1.x - p0.x);
+      const rh = Math.max(8, p1.y - p0.y);
+
+      ctx.save();
+      ctx.strokeStyle = `rgba(244, 217, 172, ${pulse.toFixed(3)})`;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.roundRect(lx, ly, tw + 22, 26, 13);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(244, 217, 172, 0.48)';
-      ctx.lineWidth = 1;
+      ctx.roundRect(p0.x, p0.y, rw, rh, 10);
       ctx.stroke();
-      ctx.fillStyle = '#FFF0D6';
-      ctx.fillText(lbl, lx + 11, ly + 17);
+
+      const lbl = ti === 0
+        ? `✦ ${t.regionName || 'Roman Field'} · ${t.epochsCount || 0} epochs · ${nCand} ${candWord} · ${nConf} confirmed`
+        : `✦ ${t.regionName || 'Roman Field'} · ${t.epochsCount || 0} epochs`;
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      const tw = ctx.measureText(lbl).width;
+      const lx = p0.x + rw * 0.5 - (tw + 22) * 0.5;
+      const ly = p0.y - 34;
+      if (ly > 54 && lx + tw + 22 > 0 && lx < state.vw) {
+        ctx.fillStyle = 'rgba(12, 15, 22, 0.82)';
+        ctx.beginPath();
+        ctx.roundRect(lx, ly, tw + 22, 26, 13);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(244, 217, 172, 0.48)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = '#FFF0D6';
+        ctx.fillText(lbl, lx + 11, ly + 17);
+      }
+      ctx.restore();
     }
-    ctx.restore();
 
     // Subtle crisp check marks on single-epoch tiles already checked by this system (honestly showing 0 detections checked!)
     for (const rec of Object.values(state.scannedTilesMap || {})) {
