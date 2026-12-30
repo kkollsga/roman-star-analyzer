@@ -59,10 +59,18 @@ test('classifyForHobbyist enforces scientific honesty vetoes', () => {
     },
   };
 
-  // 1. Clean vetted periodic transit -> planet candidate
-  const ok = classifyForHobbyist(basePkt, null, 'contributions/gbtds_f1_wfi03/kkollsga');
+  // 1. Clean vetted periodic transit -> planet candidate (with epochStamps & snapshotDigest preserved)
+  const sampleFrame = new Array(225).fill(0);
+  sampleFrame[112] = 180.0;
+  const ok = classifyForHobbyist(
+    { ...basePkt, stampSize: 15, snapshotDigest: 'snap123', epochStamps: [sampleFrame] },
+    null,
+    'contributions/gbtds_f1_wfi03/kkollsga'
+  );
   assert.equal(ok.isPlanetCandidate, true);
   assert.equal(ok.kind, 'transit');
+  assert.equal(ok.snapshotDigest, 'snap123');
+  assert.equal(Array.isArray(ok.epochStamps) && ok.epochStamps.length, 1);
 
   // 2. EPOCH_SYSTEMATIC / BLENDED_BINARY / CHECK_CENTROID -> never planet candidate
   for (const veto of ['EPOCH_SYSTEMATIC', 'BLENDED_BINARY', 'CHECK_CENTROID']) {

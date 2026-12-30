@@ -952,6 +952,10 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
   const stampMin = hasValidStamp(pkt.stampMin) ? pkt.stampMin : null;
   const stampMax = hasValidStamp(pkt.stampMax) ? pkt.stampMax : null;
   const stampDiff = hasValidStamp(pkt.stampDiff) ? pkt.stampDiff : null;
+  const epochStamps =
+    Array.isArray(pkt.epochStamps) && pkt.epochStamps.some((f) => hasValidStamp(f))
+      ? pkt.epochStamps.map((f) => (hasValidStamp(f) ? f : null))
+      : null;
   const stamp = stampMax || stampRef || null;
 
   const archiveName = getArchiveSectorName(archiveDir || '');
@@ -1050,6 +1054,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     stampMin,
     stampMax,
     stampDiff,
+    epochStamps,
+    snapshotDigest: String(pkt.snapshotDigest || ''),
     priority,
   };
 }
@@ -1726,12 +1732,15 @@ const server = http.createServer((req, res) => {
       sendJson(res, 400, { error: 'Invalid star cutout query.' });
       return;
     }
-    const cacheKey = `${archiveName}:${starId}`;
+    const archiveDir = findArchiveDirByName(archiveName);
+    const snapDigest = archiveDir
+      ? String(safeReadJson(path.join(archiveDir, 'manifest.json'))?.snapshotDigest || '')
+      : '';
+    const cacheKey = `${archiveName}:${snapDigest}:${starId}`;
     if (cutoutCache.has(cacheKey)) {
       sendJson(res, 200, cutoutCache.get(cacheKey));
       return;
     }
-    const archiveDir = findArchiveDirByName(archiveName);
     if (!RUST_BIN || !archiveDir || !fs.existsSync(ROMAN_IMAGE_DB_DIR)) {
       sendJson(res, 200, { cutouts: [] });
       return;
@@ -2029,7 +2038,8 @@ const server = http.createServer((req, res) => {
         }
         totalDetectedRef += Number(manifest.totalDetectedRefStars || 0);
       }
-      if (timeSteps.length === 0 && manifest && Array.isArray(manifest.epochs)) {
+      if (manifest && Array.isArray(manifest.epochs) && manifest.epochs.length > timeSteps.length) {
+        timeSteps.length = 0;
         manifest.epochs.forEach((ep, idx) => {
           timeSteps.push({
             index: idx + 1,

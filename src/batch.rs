@@ -618,6 +618,22 @@ fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             }
         }
     }
+    let src_cand_stamps = seed_dir.join("analysis").join("candidate_stamps.json");
+    if src_cand_stamps.is_file() {
+        fs::create_dir_all(dst_dir.join("analysis"))?;
+        fs::copy(
+            &src_cand_stamps,
+            dst_dir.join("analysis").join("candidate_stamps.json"),
+        )?;
+    }
+    let src_reg = seed_dir.join("analysis").join("candidate_registry.json");
+    if src_reg.is_file() {
+        fs::create_dir_all(dst_dir.join("analysis"))?;
+        fs::copy(
+            &src_reg,
+            dst_dir.join("analysis").join("candidate_registry.json"),
+        )?;
+    }
     Ok(())
 }
 

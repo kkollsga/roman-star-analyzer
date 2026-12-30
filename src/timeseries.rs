@@ -6,7 +6,7 @@ use crate::detect::{detect_stars_linear, LinearDetectConfig};
 use crate::io::asdf::{load_science_image, AsdfScienceImage};
 use crate::planet::{analyze_light_curve, fast_bls_screen, PlanetAnalysis};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -308,6 +308,54 @@ pub struct ProofPacket {
     pub stamp_min: Vec<f32>,
     pub stamp_max: Vec<f32>,
     pub stamp_diff: Vec<f32>,
+    /// Per-epoch neighbor-stripped `stamp_size x stamp_size` Roman pixel frames aligned 1-to-1
+    /// with `light_curve` for real looping pixel videos (zero neighboring stars).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_stamps: Vec<Vec<f32>>,
+}
+
+/// Compact per-epoch isolated `15x15` Roman pixel cutouts stored ONLY for flagged
+/// candidate/variable stars (`analysis/candidate_stamps.json`), enabling real looping star
+/// pixel videos across infill passes while keeping GitHub shards lightweight (~100-500 KB).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateStampStore {
+    pub schema_version: u32,
+    pub stamp_size: usize,
+    /// `star_id` -> (`obs_id` -> neighbor-stripped `stamp_size x stamp_size` pixel array)
+    pub stars: BTreeMap<usize, BTreeMap<String, Vec<f32>>>,
+}
+
+/// Applies a smooth radial neighbor-stripping mask (`r <= 3.6 px` full, cosine taper to `0` at
+/// `5.0 px`) so only the target star's own PSF pixels are retained with zero neighboring stars.
+pub fn isolate_stamp_radial(raw: &[f32], sz: usize) -> Vec<f32> {
+    if sz == 0 || raw.len() < sz * sz {
+        return Vec::new();
+    }
+    let half = (sz as f32 - 1.0) * 0.5;
+    let mut isolated = Vec::with_capacity(sz * sz);
+    for y in 0..sz {
+        for x in 0..sz {
+            let r = (x as f32 - half).hypot(y as f32 - half);
+            let w = if r <= 3.6 {
+                1.0
+            } else if r >= 5.0 {
+                0.0
+            } else {
+                let t = (r - 3.6) / 1.4;
+                0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+            };
+            let v = raw[y * sz + x] * w;
+            isolated.push((v * 100.0).round() / 100.0);
+        }
+    }
+    isolated
+}
+
+pub fn load_candidate_stamp_store(archive: &RomanArchive) -> Option<CandidateStampStore> {
+    let p = archive.analysis_dir().join("candidate_stamps.json");
+    let bytes = fs::read(p).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,6 +593,16 @@ pub fn ingest_l2_series(
 
     let mut seen_obs = manifest.obs_id_set();
     let mut newly_ingested = 0usize;
+    let want_stamps_archive =
+        cfg.store_stamps && (manifest.epochs.is_empty() || manifest.stamps_archived);
+    let mut pending_cand_stamps: Vec<(String, PathBuf)> = Vec::new();
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _tmp_dir_guard = TmpDirGuard(tmp_dir.clone());
     let mut skipped_dup = 0usize;
     // Retain ONLY the true master reference frame + its per-star local sky & PSF flux in RAM
     // for self-consistent 2D local Difference Image Analysis (never substitute an arbitrary frame!).
@@ -679,6 +737,7 @@ pub fn ingest_l2_series(
 
         let want_stamps =
             cfg.store_stamps && (manifest.epochs.is_empty() || manifest.stamps_archived);
+        let extract_stamps_now = want_stamps || cfg.run_analysis;
         let ref_slice = ref_frame_cache
             .as_ref()
             .filter(|(_, _, _, _, rw, rh)| *rw == img.width && *rh == img.height)
@@ -701,7 +760,7 @@ pub fn ingest_l2_series(
             &catalog,
             affine,
             ref_slice,
-            want_stamps,
+            extract_stamps_now,
         );
 
         if is_master_init {
@@ -773,6 +832,18 @@ pub fn ingest_l2_series(
             let (sf, ss) = archive.save_epoch_stamps(&obs_id, STAMP_SIZE, &stamps)?;
             (Some(sf), Some(ss))
         } else {
+            if cfg.run_analysis && !stamps.is_empty() && alignment_accepted {
+                let tmp_st_path = tmp_dir.join(format!("_cand_stamps_{obs_id}.bin"));
+                let mut raw_bytes = Vec::with_capacity(stamps.len() * STAMP_SIZE * STAMP_SIZE * 4);
+                for st in &stamps {
+                    for &v in st.iter().take(STAMP_SIZE * STAMP_SIZE) {
+                        raw_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                if fs::write(&tmp_st_path, &raw_bytes).is_ok() {
+                    pending_cand_stamps.push((obs_id.clone(), tmp_st_path));
+                }
+            }
             (None, None)
         };
 
@@ -825,8 +896,6 @@ pub fn ingest_l2_series(
         );
     }
 
-    let _ = fs::remove_dir_all(&tmp_dir);
-
     let accepted_count = manifest
         .epochs
         .iter()
@@ -845,7 +914,73 @@ pub fn ingest_l2_series(
         }
     }
 
-    let (mut summary, packets) = reanalyze_archive(&archive, &cfg.reanalyze)?;
+    let (mut summary, mut packets) = reanalyze_archive(&archive, &cfg.reanalyze)?;
+
+    // Persist neighbor-stripped 15x15 per-epoch Roman pixel frames ONLY for the flagged
+    // candidate/variable stars (updating existing infill candidates too!) so every candidate
+    // gets a real looping pixel video without bloating shards with quiet-star cutouts!
+    if !want_stamps_archive && !pending_cand_stamps.is_empty() && !packets.is_empty() {
+        let mut store = load_candidate_stamp_store(&archive).unwrap_or(CandidateStampStore {
+            schema_version: 1,
+            stamp_size: STAMP_SIZE,
+            stars: BTreeMap::new(),
+        });
+        store.schema_version = 1;
+        store.stamp_size = STAMP_SIZE;
+
+        let mut target_ids: BTreeSet<usize> = packets.iter().map(|p| p.star_id).collect();
+        for &existing_id in store.stars.keys() {
+            target_ids.insert(existing_id);
+        }
+        let id_to_idx: HashMap<usize, usize> = catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| target_ids.contains(&s.id))
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let n_st = STAMP_SIZE * STAMP_SIZE;
+        let bytes_per_star = n_st * 4;
+        let mut updated_any = false;
+        for (obs_id, tmp_st_path) in &pending_cand_stamps {
+            if let Ok(raw_buf) = fs::read(tmp_st_path) {
+                for (&star_id, &si) in &id_to_idx {
+                    let off = si * bytes_per_star;
+                    if off + bytes_per_star <= raw_buf.len() {
+                        let mut raw_stamp = Vec::with_capacity(n_st);
+                        for k in 0..n_st {
+                            let p = off + k * 4;
+                            raw_stamp.push(f32::from_le_bytes([
+                                raw_buf[p],
+                                raw_buf[p + 1],
+                                raw_buf[p + 2],
+                                raw_buf[p + 3],
+                            ]));
+                        }
+                        let iso = isolate_stamp_radial(&raw_stamp, STAMP_SIZE);
+                        store
+                            .stars
+                            .entry(star_id)
+                            .or_default()
+                            .insert(obs_id.clone(), iso);
+                        updated_any = true;
+                    }
+                }
+            }
+        }
+        if updated_any {
+            fs::create_dir_all(archive.analysis_dir())?;
+            fs::write(
+                archive.analysis_dir().join("candidate_stamps.json"),
+                serde_json::to_vec(&store).map_err(io::Error::other)?,
+            )?;
+            // Refresh proof packets offline (~20 ms) so `stampRef/Min/Max/Diff` & `epochStamps`
+            // immediately reflect the newly captured isolated pixel frames!
+            let (refreshed_sum, refreshed_pkts) = reanalyze_archive(&archive, &cfg.reanalyze)?;
+            summary = refreshed_sum;
+            packets = refreshed_pkts;
+        }
+    }
+
     summary.epochs_newly_ingested = newly_ingested;
     summary.epochs_skipped_duplicate = skipped_dup;
     summary.elapsed_sec = (t_start.elapsed().as_secs_f64() * 100.0).round() / 100.0;
@@ -1462,18 +1597,38 @@ pub fn reanalyze_archive(
     }
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
 
-    // Load 15x15 cutouts ONLY for the selected top candidates when stamp cubes are archived.
+    // Load 15x15 cutouts ONLY for the selected top candidates from full RCS1 stamp cubes
+    // (if archived) OR from compact isolated `analysis/candidate_stamps.json`!
     let n_st = manifest.stamp_size * manifest.stamp_size;
     let mut cand_stamps: Vec<Vec<Option<Vec<f32>>>> = vec![vec![None; n_epochs]; top_indices.len()];
+    let cand_store_opt = load_candidate_stamp_store(archive);
     if !top_indices.is_empty() {
         for (ei, ep) in accepted_entries.iter().enumerate() {
+            let zp = zp_scales[ei];
             if let Some(ref sf) = ep.stamp_file {
                 if let Ok((_, ep_stamps)) = archive.load_epoch_stamps(sf) {
-                    let zp = zp_scales[ei];
                     for (ci, &si) in top_indices.iter().enumerate() {
                         if let Some(st) = ep_stamps.get(si) {
                             let scaled: Vec<f32> = st.iter().take(n_st).map(|&v| v * zp).collect();
-                            cand_stamps[ci][ei] = Some(scaled);
+                            cand_stamps[ci][ei] =
+                                Some(isolate_stamp_radial(&scaled, manifest.stamp_size));
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(ref store) = cand_store_opt {
+                if store.stamp_size == manifest.stamp_size {
+                    for (ci, &si) in top_indices.iter().enumerate() {
+                        let sid = catalog[si].id;
+                        if let Some(st) = store.stars.get(&sid).and_then(|m| m.get(&ep.obs_id)) {
+                            if st.len() == n_st {
+                                let scaled: Vec<f32> = st
+                                    .iter()
+                                    .map(|&v| ((v * zp) * 100.0).round() / 100.0)
+                                    .collect();
+                                cand_stamps[ci][ei] = Some(scaled);
+                            }
                         }
                     }
                 }
@@ -1650,6 +1805,19 @@ pub fn reanalyze_archive(
                 .collect();
         }
 
+        let epoch_stamps: Vec<Vec<f32>> = if has_stamps {
+            cand_stamps[ci]
+                .iter()
+                .map(|o| {
+                    o.as_ref()
+                        .map(|st| st.iter().map(|&v| (v * 10.0).round() / 10.0).collect())
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         packets.push(ProofPacket {
             star_id: ms.id,
             classification,
@@ -1688,6 +1856,7 @@ pub fn reanalyze_archive(
             stamp_min,
             stamp_max,
             stamp_diff,
+            epoch_stamps,
         });
     }
 

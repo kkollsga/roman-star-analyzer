@@ -692,6 +692,13 @@ pub fn export_contribution_shard_with_options(
         packets = serde_json::from_slice(&bytes).unwrap_or_default();
         fs::write(stage_dir.join("analysis").join("proof_packets.json"), bytes)?;
     }
+    let cs_src = archive_dir.join("analysis").join("candidate_stamps.json");
+    if cs_src.exists() {
+        fs::copy(
+            &cs_src,
+            stage_dir.join("analysis").join("candidate_stamps.json"),
+        )?;
+    }
     let mut reg_opt: Option<CandidateRegistry> = None;
     let reg_src = archive_dir.join("analysis").join("candidate_registry.json");
     if reg_src.exists() {
@@ -798,6 +805,7 @@ fn find_foreign_shard_entry(shard_root: &Path) -> io::Result<Option<String>> {
     const ALLOWED_ANALYSIS_FILES: &[&str] = &[
         "proof_packets.json",
         "candidate_registry.json",
+        "candidate_stamps.json",
         "run_summary.json",
         "lightcurves.csv",
     ];

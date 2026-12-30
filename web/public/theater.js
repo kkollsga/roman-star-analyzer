@@ -980,7 +980,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         renderDetailFrame(item, idx);
       });
       detailFilmstripEl.appendChild(cell);
-      drawIsolatedSingleStar(c.getContext('2d'), 36, item, pt.relFlux, -1);
+      drawIsolatedSingleStar(c.getContext('2d'), 36, item, pt.relFlux, -1, false, idx);
       t.detailStripCanvases.push({ cell, idx });
     }
   }
@@ -993,7 +993,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const dr = Math.hypot(Number(pt.dxPx || 0), Number(pt.dyPx || 0));
 
     // 1. Large looping isolated single-star cutout (zero neighbors!)
-    drawIsolatedSingleStar(detailStarCtx, 220, item, pt.relFlux, (idx + 1) / pts.length, true);
+    drawIsolatedSingleStar(detailStarCtx, 220, item, pt.relFlux, (idx + 1) / pts.length, true, idx);
     detailLoopEpochEl.textContent = `Epoch ${String(idx + 1).padStart(2, '0')} / ${pts.length} · T + ${pt.hours.toFixed(2)}h`;
     detailLoopFluxEl.textContent = `Rel. Flux: ${pt.relFlux.toFixed(3)}×`;
     detailLoopShiftEl.textContent = `Δr: ${dr.toFixed(3)} px`;
@@ -1130,7 +1130,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     `;
   }
 
-  function drawIsolatedSingleStar(c, s, item, flux, showProgressFrac = -1, showCrosshair = false) {
+  function drawIsolatedSingleStar(c, s, item, flux, showProgressFrac = -1, showCrosshair = false, epochIdx = -1) {
     c.clearRect(0, 0, s, s);
     c.fillStyle = '#06080D';
     c.fillRect(0, 0, s, s);
@@ -1141,13 +1141,58 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const coreClipR = s * 0.30;
     const cacheKey = `${item?.archiveName}:${item?.starId}`;
     const cached = item?.hasNativeCutout ? t.cutoutCache.get(cacheKey) : null;
+    const sz = Number(item?.stampSize || 15);
+    const realFrame =
+      epochIdx >= 0 && Array.isArray(item?.epochStamps?.[epochIdx]) && item.epochStamps[epochIdx].length === sz * sz
+        ? item.epochStamps[epochIdx]
+        : (Array.isArray(item?.stampRef) && item.stampRef.length === sz * sz ? item.stampRef : null);
 
     c.save();
     c.beginPath();
     c.arc(cx, cy, coreClipR, 0, Math.PI * 2);
     c.clip();
 
-    if (cached?.origImg && cached.origImg.complete && cached.origImg.naturalWidth > 0) {
+    if (realFrame) {
+      // Render genuine per-epoch neighbor-stripped Roman F146 15x15 pixels!
+      // Normalize against the candidate's consistent reference peak so dips & brightenings
+      // remain photometrically faithful across every frame of the looping video.
+      let refPeak = 0;
+      const peakPool = Array.isArray(item?.stampMax) && item.stampMax.length === sz * sz
+        ? item.stampMax
+        : (Array.isArray(item?.stampRef) && item.stampRef.length === sz * sz ? item.stampRef : realFrame);
+      for (let k = 0; k < peakPool.length; k++) {
+        if (peakPool[k] > refPeak) refPeak = peakPool[k];
+      }
+      if (refPeak <= 1e-6) refPeak = 1.0;
+
+      const off = document.createElement('canvas');
+      off.width = sz;
+      off.height = sz;
+      const octx = off.getContext('2d');
+      const imgData = octx.createImageData(sz, sz);
+      const scaleK = 12.0;
+      const normDenom = Math.asinh(scaleK);
+      for (let k = 0; k < sz * sz; k++) {
+        const v = Math.max(0, Number(realFrame[k] || 0));
+        const norm = Math.max(0, Math.min(1, Math.asinh((v / refPeak) * scaleK) / normDenom));
+        const idx4 = k * 4;
+        imgData.data[idx4] = Math.round(6 + norm * 249);
+        imgData.data[idx4 + 1] = Math.round(8 + Math.pow(norm, 1.08) * 238);
+        imgData.data[idx4 + 2] = Math.round(13 + Math.pow(norm, 1.35) * 212);
+        imgData.data[idx4 + 3] = 255;
+      }
+      octx.putImageData(imgData, 0, 0);
+      c.imageSmoothingEnabled = s >= 120;
+      c.drawImage(off, cx - coreClipR, cy - coreClipR, coreClipR * 2, coreClipR * 2);
+      if (s >= 120) {
+        c.save();
+        c.font = '600 9px -apple-system, BlinkMacSystemFont, sans-serif';
+        c.fillStyle = 'rgba(124, 226, 178, 0.82)';
+        c.textAlign = 'center';
+        c.fillText('ROMAN F146', cx, cy + coreClipR - 6);
+        c.restore();
+      }
+    } else if (cached?.origImg && cached.origImg.complete && cached.origImg.naturalWidth > 0) {
       const iw = cached.origImg.naturalWidth;
       const ih = cached.origImg.naturalHeight;
       const crop = iw * 0.13;

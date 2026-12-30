@@ -768,7 +768,14 @@ pub fn lookup_object(
             sky_cutouts.push(first_ground);
         }
     }
-    let epoch_stamps = extract_epoch_stamps_isolated(&arc, &accepted_epochs, star_idx);
+    let epoch_stamps = extract_epoch_stamps_isolated(&arc, &accepted_epochs, star_idx, star.id);
+    let stamp_size = if stamp_size > 0 {
+        stamp_size
+    } else if let Some(first_nonempty) = epoch_stamps.iter().find(|f| !f.is_empty()) {
+        (first_nonempty.len() as f64).sqrt().round() as usize
+    } else {
+        0
+    };
     let lookup_elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     Ok(ObjectDossier {
@@ -1429,50 +1436,55 @@ fn extract_stamps_for_star(
 }
 
 /// Loads every epoch's `15x15` pixel cutout for `star_idx` when `RCS1` stamp cubes are archived,
-/// applying a smooth radial neighbor-stripping mask (`r <= 3.6 px` full, taper to `0` at `5.0 px`)
+/// OR falls back to compact isolated `analysis/candidate_stamps.json` for `star_id`.
+/// Applies a smooth radial neighbor-stripping mask (`r <= 3.6 px` full, taper to `0` at `5.0 px`)
 /// so only the target star's own pixels appear in the looping timeline without neighbor duplication.
 fn extract_epoch_stamps_isolated(
     arc: &RomanArchive,
     accepted_epochs: &[&crate::archive::ArchiveEpochEntry],
     star_idx: usize,
+    star_id: usize,
 ) -> Vec<Vec<f32>> {
-    if !accepted_epochs.iter().any(|e| e.stamp_file.is_some()) {
-        return Vec::new();
+    if accepted_epochs.iter().any(|e| e.stamp_file.is_some()) {
+        let mut frames = Vec::with_capacity(accepted_epochs.len());
+        for ep in accepted_epochs {
+            let Some(sf) = ep.stamp_file.as_deref() else {
+                frames.push(Vec::new());
+                continue;
+            };
+            let Ok((sz, cube)) = arc.load_epoch_stamps(sf) else {
+                frames.push(Vec::new());
+                continue;
+            };
+            let Some(raw) = cube.get(star_idx) else {
+                frames.push(Vec::new());
+                continue;
+            };
+            frames.push(crate::timeseries::isolate_stamp_radial(raw, sz));
+        }
+        return frames;
     }
-    let mut frames = Vec::with_capacity(accepted_epochs.len());
-    for ep in accepted_epochs {
-        let Some(sf) = ep.stamp_file.as_deref() else {
-            frames.push(Vec::new());
-            continue;
-        };
-        let Ok((sz, cube)) = arc.load_epoch_stamps(sf) else {
-            frames.push(Vec::new());
-            continue;
-        };
-        let Some(raw) = cube.get(star_idx) else {
-            frames.push(Vec::new());
-            continue;
-        };
-        let half = (sz as f32 - 1.0) * 0.5;
-        let mut isolated = Vec::with_capacity(raw.len());
-        for y in 0..sz {
-            for x in 0..sz {
-                let r = (x as f32 - half).hypot(y as f32 - half);
-                let w = if r <= 3.6 {
-                    1.0
-                } else if r >= 5.0 {
-                    0.0
-                } else {
-                    let t = (r - 3.6) / 1.4;
-                    0.5 * (1.0 + (std::f32::consts::PI * t).cos())
-                };
-                let v = raw[y * sz + x] * w;
-                isolated.push((v * 100.0).round() / 100.0);
+
+    // Fallback: compact per-epoch isolated candidate stamps (`analysis/candidate_stamps.json`)!
+    if let Some(store) = crate::timeseries::load_candidate_stamp_store(arc) {
+        if let Some(by_obs) = store.stars.get(&star_id) {
+            let n_st = store.stamp_size * store.stamp_size;
+            let frames: Vec<Vec<f32>> = accepted_epochs
+                .iter()
+                .map(|ep| {
+                    by_obs
+                        .get(&ep.obs_id)
+                        .filter(|st| st.len() == n_st)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            if frames.iter().any(|f| !f.is_empty()) {
+                return frames;
             }
         }
-        frames.push(isolated);
     }
-    frames
+    Vec::new()
 }
 
 /// Renders a standalone, zero-dependency interactive HTML dossier for a looked-up star

@@ -1014,3 +1014,166 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
     );
     let _ = fs::remove_dir_all(&dir_s);
 }
+
+#[test]
+fn candidate_stamps_store_populates_isolated_epoch_frames_without_full_rcs1() {
+    let dir = PathBuf::from(format!(
+        "/tmp/roman_cand_stamps_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+    let stars: Vec<ArchiveStar> = (0..10)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 50.0 + id as f64 * 40.0,
+            y_ref: 50.0 + id as f64 * 25.0,
+            ra_deg: Some(268.5 + id as f64 * 0.001),
+            dec_deg: Some(-28.7 - id as f64 * 0.001),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1100.0,
+            ref_snr: 180.0,
+            fwhm_px: 1.9,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&stars).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_0".into(),
+        master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
+        stamps_archived: false,
+        raw_bytes_ingested_total: 8000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    let mut store = roman_star_analyzer::timeseries::CandidateStampStore {
+        schema_version: 1,
+        stamp_size: 15,
+        stars: std::collections::BTreeMap::new(),
+    };
+    let center_px = 7 * 15 + 7;
+    for ei in 0..8usize {
+        let dip = ei == 3 || ei == 6;
+        let sc = if dip { 0.92f32 } else { 1.0f32 };
+        let recs: Vec<RawStarEpoch> = (0..stars.len())
+            .map(|id| {
+                let s = if id == 0 { sc } else { 1.0 };
+                RawStarEpoch {
+                    flux_r15: 800.0 * s,
+                    flux_r25: 1000.0 * s,
+                    flux_r35: 1100.0 * s,
+                    err_r15: 1.0,
+                    err_r25: 1.0,
+                    err_r35: 1.0,
+                    sky_bg: 10.0,
+                    sky_rms: 0.2,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35,
+                    flux_psf: 980.0 * s,
+                    err_psf: 1.0,
+                    flux_dia: 980.0 * s,
+                    err_dia: 1.0,
+                }
+            })
+            .collect();
+        let obs_id = format!("ep_{ei}");
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+            ),
+            start_time: format!("2026-10-01T0{ei}:00:00Z"),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: stars.len(),
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+        let mut raw_stamp = vec![50.0f32; 15 * 15]; // bright neighbor in corners!
+        raw_stamp[center_px] = 200.0 * sc;
+        let iso = roman_star_analyzer::timeseries::isolate_stamp_radial(&raw_stamp, 15);
+        assert_eq!(iso[0], 0.0, "Outer corner neighbor must be stripped to 0");
+        assert!((iso[center_px] - 200.0 * sc).abs() < 0.05);
+        store.stars.entry(0).or_default().insert(obs_id, iso);
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+    fs::create_dir_all(arc.analysis_dir()).unwrap();
+    fs::write(
+        arc.analysis_dir().join("candidate_stamps.json"),
+        serde_json::to_vec(&store).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 5,
+        min_chi2_red: 2.0,
+        sys_floor_frac: 0.003,
+        export_csv: false,
+        write_outputs: true,
+        force_include_star_id: None,
+    };
+    let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
+    let p0 = pkts.iter().find(|p| p.star_id == 0).unwrap();
+    assert_eq!(p0.epoch_stamps.len(), 8);
+    assert_eq!(p0.epoch_stamps[0].len(), 225);
+    assert_eq!(p0.epoch_stamps[0][0], 0.0);
+    assert!(p0.stamp_diff[center_px] < -10.0);
+
+    // Offline lookup must also pick up all 8 isolated frames from `candidate_stamps.json`!
+    let lcfg = roman_star_analyzer::lookup::LookupConfig::default();
+    let dossier =
+        roman_star_analyzer::lookup::lookup_object(std::slice::from_ref(&dir), "#0", &lcfg)
+            .unwrap();
+    assert_eq!(dossier.epoch_stamps.len(), 8);
+    assert_eq!(dossier.epoch_stamps[3].len(), 225);
+    assert_eq!(dossier.epoch_stamps[3][0], 0.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
