@@ -1154,4 +1154,23 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_fred_stellar_flare(&h10, &flare10_inter, &e10, &v10).is_some(),
         "Genuine 10-epoch isolated inter-exposure FRED flare (tp=1.95h) must NOT be rejected by Fourier2"
     );
+
+    //    (e) Astra 3e954ba sawtooth regression: 10 equally spaced epochs over 5.4h, period 6h,
+    //        phase 0.75, amp 10%, rise frac 0.15, sig 0.003 MUST be rejected as a flare!
+    let saw6: Vec<f32> = h10
+        .iter()
+        .map(|&h| {
+            let ph = ((h / 6.0) + 0.75) % 1.0;
+            let wave = if ph < 0.15 {
+                ph / 0.15
+            } else {
+                1.0 - (ph - 0.15) / 0.85
+            };
+            (0.95 + 0.10 * wave) as f32
+        })
+        .collect();
+    assert!(
+        fit_fred_stellar_flare(&h10, &saw6, &e10, &v10).is_none(),
+        "6h periodic sawtooth on 5.4h span (phase 0.75) must NOT pass as a stellar flare"
+    );
 }

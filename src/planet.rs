@@ -1988,47 +1988,47 @@ pub fn fit_fred_stellar_flare(
         return None;
     }
 
-    // Continuous local refinement of `(tp, td, tr)` so inter-exposure flare peaks achieve exact
-    // chi2 when competing against the continuously refined periodic Fourier competitors!
+    // Keep the coarse-grid FRED fit for all physical gates (`best_td`, `ev_sigs`, `base_resids`,
+    // `l1o_snr`, step/drift/sinusoid competitors) so baseline/event membership never regresses on
+    // narrow flares or widens into periodic sawtooths; compute a locally refined `refined_c2`
+    // ONLY for fair continuous competition against the 5-parameter `fit_fourier2_chi2`!
+    let mut refined_c2 = best_c2;
+    let mut ref_tp = best_tp;
+    let mut ref_td = best_td;
+    let mut ref_tr = best_tr;
     let mut step_tp = (span / (m - 1).max(1) as f64) * 0.45;
     let mut step_log_td = 0.35f64;
     let mut step_log_tr = 0.40f64;
     for _ in 0..10 {
         let mut improved = false;
         for &dir in &[-1.0f64, 1.0] {
-            let cand_tp = (best_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
-            if let Some((c2, base, amp)) = eval_fred(cand_tp, best_tr, best_td) {
-                if c2 + 1e-6 < best_c2 {
-                    best_c2 = c2;
-                    best_tp = cand_tp;
-                    best_base = base;
-                    best_amp = amp;
+            let cand_tp = (ref_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
+            if let Some((c2, _, _)) = eval_fred(cand_tp, ref_tr, ref_td) {
+                if c2 + 1e-6 < refined_c2 {
+                    refined_c2 = c2;
+                    ref_tp = cand_tp;
                     improved = true;
                 }
             }
         }
         for &dir in &[-1.0f64, 1.0] {
-            let cand_td = (best_td * (dir * step_log_td).exp()).clamp(0.02, td_max);
-            let cand_tr = best_tr.min(cand_td * 0.45).max(0.005);
-            if let Some((c2, base, amp)) = eval_fred(best_tp, cand_tr, cand_td) {
-                if c2 + 1e-6 < best_c2 {
-                    best_c2 = c2;
-                    best_td = cand_td;
-                    best_tr = cand_tr;
-                    best_base = base;
-                    best_amp = amp;
+            let cand_td = (ref_td * (dir * step_log_td).exp()).clamp(0.02, td_max);
+            let cand_tr = ref_tr.min(cand_td * 0.45).max(0.005);
+            if let Some((c2, _, _)) = eval_fred(ref_tp, cand_tr, cand_td) {
+                if c2 + 1e-6 < refined_c2 {
+                    refined_c2 = c2;
+                    ref_td = cand_td;
+                    ref_tr = cand_tr;
                     improved = true;
                 }
             }
         }
         for &dir in &[-1.0f64, 1.0] {
-            let cand_tr = (best_tr * (dir * step_log_tr).exp()).clamp(0.005, best_td * 0.45);
-            if let Some((c2, base, amp)) = eval_fred(best_tp, cand_tr, best_td) {
-                if c2 + 1e-6 < best_c2 {
-                    best_c2 = c2;
-                    best_tr = cand_tr;
-                    best_base = base;
-                    best_amp = amp;
+            let cand_tr = (ref_tr * (dir * step_log_tr).exp()).clamp(0.005, ref_td * 0.45);
+            if let Some((c2, _, _)) = eval_fred(ref_tp, cand_tr, ref_td) {
+                if c2 + 1e-6 < refined_c2 {
+                    refined_c2 = c2;
+                    ref_tr = cand_tr;
                     improved = true;
                 }
             }
@@ -2071,9 +2071,9 @@ pub fn fit_fred_stellar_flare(
             }
         }
         // Asymmetric periodic sawtooth variables (e.g., RR Lyrae repeating within `P <= 0.90*span`)
-        // have strong 2nd-harmonic power that beats an isolated FRED flare cleanly!
+        // have strong 2nd-harmonic power that beats even a continuously refined isolated FRED flare!
         if let Some(chi2_f2) = fit_fourier2_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
-            if chi2_f2 <= best_c2 + 6.0 {
+            if chi2_f2 <= refined_c2 + 6.0 {
                 return None;
             }
         }
