@@ -198,8 +198,12 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.ok(cfg.communityInventory.partialSectors > 0, '7-epoch sectors must be reported as partial, not complete');
 
   // Discovery ledger MUST include all committed community discoveries and NOT mislabel them as local!
+  const invCommitted = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'), 'utf8'));
   const discRes = await (await fetch(`${baseUrl}/api/discoveries`)).json();
-  assert.ok(discRes.discoveries.length >= 90, `Expected >=90 discoveries, got ${discRes.discoveries.length}`);
+  assert.ok(
+    invCommitted.discoveries.length > 0 && discRes.discoveries.length >= invCommitted.discoveries.length,
+    `Expected >=${invCommitted.discoveries.length} discoveries matching inventory, got ${discRes.discoveries.length}`
+  );
   const contribEntries = discRes.discoveries.filter((d) =>
     String(d.archiveName || '').startsWith('gbtds_f1_wfi03')
   );
