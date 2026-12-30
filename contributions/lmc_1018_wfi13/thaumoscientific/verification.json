@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi13",
+  "contributor": "thaumoscientific",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "6c29fe60e94b31e581eaf411fcd5c8a997a9b94f603db84ece3ef0232f4bf0ff",
+  "snapshotDigest": "0df3f41c601d1893e4250147acf40ead45d0ba92ea57ffe98e7c06af7fec8ea4",
+  "trustTier": "full_replay_verified",
+  "epochsReplayed": 7,
+  "allExactPayloadMatch": true,
+  "replayPassed": true,
+  "verifiedAt": "2026-12-30T06:59:55Z"
+}

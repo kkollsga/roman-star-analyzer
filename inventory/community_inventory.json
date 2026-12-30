@@ -4,14 +4,15 @@
   "profileVersion": "roman-l2-v4-mjy-rce3",
   "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
   "detectionVersion": "det-v4-ofir128-veto",
-  "updatedAt": "2026-12-30T01:52:10Z",
-  "totalSectors": 25,
-  "totalEpochs": 175,
-  "totalStarsTracked": 250000,
-  "totalPlanetCandidates": 9,
+  "updatedAt": "2026-12-30T07:00:06Z",
+  "totalSectors": 30,
+  "totalEpochs": 210,
+  "totalStarsTracked": 300000,
+  "totalPlanetCandidates": 10,
   "totalKnownSystems": 81,
   "contributors": [
-    "kkollsga"
+    "kkollsga",
+    "thaumoscientific"
   ],
   "sectors": [
     {
@@ -383,6 +384,29 @@
       "shardPath": "contributions/gbtds_f1_wfi18/kkollsga"
     },
     {
+      "sectorId": "lmc_1018_wfi01",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "tileGx": 15,
+      "tileGy": 16,
+      "filter": "F146",
+      "detector": "WFI01",
+      "raV1": 81.95036372375478,
+      "decV1": -69.60322436082737,
+      "epochsCount": 7,
+      "masterStarsCount": 10000,
+      "timeSpanHours": 1.7506,
+      "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+      "catalogDigest": "702c38b77d57a69641dee624b519d5e2a25c5bdbf54e91edebed38f00ee9fd59",
+      "snapshotDigest": "ac34ced660dad6382ae2efff32466edb3fc0913b48d1ed68ca9cdc4e592b0229",
+      "detectionVersion": "det-v4-ofir128-veto",
+      "trustTier": "ci_replay_verified",
+      "contributors": [
+        "thaumoscientific"
+      ],
+      "shardPath": "contributions/lmc_1018_wfi01/thaumoscientific"
+    },
+    {
       "sectorId": "lmc_1018_wfi02_21h",
       "regionId": "lmc",
       "regionName": "Large Magellanic Cloud",
@@ -588,6 +612,98 @@
         "kkollsga"
       ],
       "shardPath": "contributions/lmc_1018_wfi10_21h/kkollsga"
+    },
+    {
+      "sectorId": "lmc_1018_wfi11",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "tileGx": 15,
+      "tileGy": 16,
+      "filter": "F146",
+      "detector": "WFI11",
+      "raV1": 81.95036372375478,
+      "decV1": -69.60322436082737,
+      "epochsCount": 7,
+      "masterStarsCount": 10000,
+      "timeSpanHours": 1.719,
+      "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+      "catalogDigest": "1c9ee59380d375367dc0335e00eba84a425712291fe267a46bb8d3e59f7a8058",
+      "snapshotDigest": "be89db6f62c2d83f39977f7f34d4ff933df531e481389f97adeab680286e264d",
+      "detectionVersion": "det-v4-ofir128-veto",
+      "trustTier": "ci_replay_verified",
+      "contributors": [
+        "thaumoscientific"
+      ],
+      "shardPath": "contributions/lmc_1018_wfi11/thaumoscientific"
+    },
+    {
+      "sectorId": "lmc_1018_wfi12",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "tileGx": 15,
+      "tileGy": 16,
+      "filter": "F146",
+      "detector": "WFI12",
+      "raV1": 81.95036372375478,
+      "decV1": -69.60322436082737,
+      "epochsCount": 7,
+      "masterStarsCount": 10000,
+      "timeSpanHours": 1.719,
+      "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+      "catalogDigest": "50711a3a5f917abc38b4b7e85e5f8d0a123211d7741ccd1696f5e123f14b06d4",
+      "snapshotDigest": "cca3643df2d11165c0252acf08d496ebf9bf9c3dacb6f2e237827db0887fe31b",
+      "detectionVersion": "det-v4-ofir128-veto",
+      "trustTier": "ci_replay_verified",
+      "contributors": [
+        "thaumoscientific"
+      ],
+      "shardPath": "contributions/lmc_1018_wfi12/thaumoscientific"
+    },
+    {
+      "sectorId": "lmc_1018_wfi13",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "tileGx": 15,
+      "tileGy": 16,
+      "filter": "F146",
+      "detector": "WFI13",
+      "raV1": 81.95036372375478,
+      "decV1": -69.60322436082737,
+      "epochsCount": 7,
+      "masterStarsCount": 10000,
+      "timeSpanHours": 1.719,
+      "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+      "catalogDigest": "6c29fe60e94b31e581eaf411fcd5c8a997a9b94f603db84ece3ef0232f4bf0ff",
+      "snapshotDigest": "0df3f41c601d1893e4250147acf40ead45d0ba92ea57ffe98e7c06af7fec8ea4",
+      "detectionVersion": "det-v4-ofir128-veto",
+      "trustTier": "full_replay_verified",
+      "contributors": [
+        "thaumoscientific"
+      ],
+      "shardPath": "contributions/lmc_1018_wfi13/thaumoscientific"
+    },
+    {
+      "sectorId": "lmc_1018_wfi14",
+      "regionId": "lmc",
+      "regionName": "Large Magellanic Cloud",
+      "tileGx": 15,
+      "tileGy": 16,
+      "filter": "F146",
+      "detector": "WFI14",
+      "raV1": 81.95036372375478,
+      "decV1": -69.60322436082737,
+      "epochsCount": 7,
+      "masterStarsCount": 10000,
+      "timeSpanHours": 1.719,
+      "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+      "catalogDigest": "9ecf10dbf292dcff7e2e4e814aba5060a27b9562eede38868ca9642ec00eb532",
+      "snapshotDigest": "6b835311b4a4b166fe6666150ef7cd08546b6e3c4152838e84c0a35fac937163",
+      "detectionVersion": "det-v4-ofir128-veto",
+      "trustTier": "ci_replay_verified",
+      "contributors": [
+        "thaumoscientific"
+      ],
+      "shardPath": "contributions/lmc_1018_wfi14/thaumoscientific"
     }
   ],
   "discoveries": [
@@ -1022,6 +1138,22 @@
       "epochCount": 7,
       "trustTier": "full_replay_verified",
       "contributor": "kkollsga"
+    },
+    {
+      "id": "lmc:lmc_1018_wfi13:3856",
+      "sectorId": "lmc_1018_wfi13",
+      "regionId": "lmc",
+      "starId": 3856,
+      "name": "Star #3856",
+      "candidateId": "Star #3856",
+      "classification": "transit_candidate",
+      "tier": "planet_candidate",
+      "raDeg": 80.6519429,
+      "decDeg": -69.8307966,
+      "medianAbMag": 18.5,
+      "epochCount": 7,
+      "trustTier": "full_replay_verified",
+      "contributor": "thaumoscientific"
     },
     {
       "id": "milky-way-heart:gbtds_f1_wfi03:4353",
