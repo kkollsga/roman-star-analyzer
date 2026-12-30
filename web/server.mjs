@@ -940,11 +940,11 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
         .sort((a, b) => a.hours - b.hours)
     : [];
 
-  // Quiet nearby comparison star light curves for separate reference mini-plots
+  // Quiet nearby comparison star light curves for Ensemble QC control line
   const comparisonCurves = Array.isArray(pkt.comparisonStars)
     ? pkt.comparisonStars
         .filter((cs) => cs && Array.isArray(cs.relFluxes) && cs.relFluxes.length >= 4)
-        .slice(0, 3)
+        .slice(0, 4)
         .map((cs) => ({
           starId: cs.starId,
           distancePx: Number.isFinite(cs.distancePx) ? Math.round(Number(cs.distancePx) * 10) / 10 : null,

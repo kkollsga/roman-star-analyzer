@@ -452,28 +452,21 @@
           <span id="single-bar-sub" class="single-bar-sub" hidden></span>
         </div>
 
-        <!-- Live 4-Plot Swappable View (3 Separate Quiet Reference Stars on Top + 1 Large Target Plot Below) -->
+        <!-- Live Clean Light Curve + Ensemble QC Control Strip -->
         <div id="scan-plots-card" class="scan-plots-card" hidden>
-          <div id="scan-mini-plots" class="detail-mini-strip scan-mini-strip" role="group" aria-label="Nearby quiet reference star mini-plots — click any to expand into main plot">
-            <button class="mini-plot-card scan-mini-card" data-slot="0" type="button" title="Click to expand into main plot">
-              <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #1</span><span class="mini-plot-badge">↗</span></div>
-              <div class="mini-plot-stage"></div>
-            </button>
-            <button class="mini-plot-card scan-mini-card" data-slot="1" type="button" title="Click to expand into main plot">
-              <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #2</span><span class="mini-plot-badge">↗</span></div>
-              <div class="mini-plot-stage"></div>
-            </button>
-            <button class="mini-plot-card scan-mini-card" data-slot="2" type="button" title="Click to expand into main plot">
-              <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #3</span><span class="mini-plot-badge">↗</span></div>
-              <div class="mini-plot-stage"></div>
-            </button>
-          </div>
           <div class="scan-main-plot-box">
             <div class="plot-head">
               <span id="scan-main-plot-title" class="plot-title">Target Star Light Curve (Roman F146)</span>
               <span id="scan-main-plot-legend" class="plot-legend"></span>
             </div>
             <div id="scan-main-plot-stage" class="scan-main-plot-stage"></div>
+          </div>
+          <div class="qc-strip-card scan-qc-strip">
+            <div class="plot-head">
+              <span class="plot-title">Telescope QC Control (Average of Nearby Quiet Stars)</span>
+              <span id="scan-qc-badge" class="qc-badge-pass">QC PASS</span>
+            </div>
+            <div id="scan-qc-stage" class="qc-strip-stage scan-qc-stage"></div>
           </div>
         </div>
 
@@ -574,29 +567,22 @@
             <div id="popout-status-box" class="detail-status-box"></div>
           </div>
 
-          <!-- Right Column: 3 Clickable Quiet Reference Star Mini-Plots on Top + 1 Large Swappable Main Plot -->
+          <!-- Right Column: Clean Target Star Light Curve + Aligned Ensemble QC Control Line + Telemetry -->
           <div class="detail-plots-col">
-            <div id="detail-mini-plots" class="detail-mini-strip" role="group" aria-label="Quiet nearby reference stars — click any to swap into main view">
-              <button class="mini-plot-card" data-slot="0" type="button" title="Click to expand into main plot">
-                <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #1</span><span class="mini-plot-badge">↗</span></div>
-                <div class="mini-plot-stage"></div>
-              </button>
-              <button class="mini-plot-card" data-slot="1" type="button" title="Click to expand into main plot">
-                <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #2</span><span class="mini-plot-badge">↗</span></div>
-                <div class="mini-plot-stage"></div>
-              </button>
-              <button class="mini-plot-card" data-slot="2" type="button" title="Click to expand into main plot">
-                <div class="mini-plot-head"><span class="mini-plot-title">Ref Star #3</span><span class="mini-plot-badge">↗</span></div>
-                <div class="mini-plot-stage"></div>
-              </button>
-            </div>
-
             <div class="plot-card detail-main-plot-card">
               <div class="plot-head">
                 <span id="detail-main-plot-title" class="plot-title">Target Star Light Curve (Roman F146)</span>
                 <span id="detail-main-plot-legend" class="plot-legend"></span>
               </div>
               <div id="detail-main-plot-stage" class="detail-main-plot-stage"></div>
+            </div>
+
+            <div class="plot-card qc-strip-card">
+              <div class="plot-head">
+                <span class="plot-title">Telescope QC Control (Average of Nearby Quiet Stars)</span>
+                <span id="detail-qc-badge" class="qc-badge-pass">QC PASS</span>
+              </div>
+              <div id="detail-qc-stage" class="qc-strip-stage"></div>
             </div>
 
             <div class="plot-card detail-facts-card">
