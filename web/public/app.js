@@ -825,6 +825,19 @@ function renderDiscoveriesLedger() {
     const confPill = isLow
       ? `<span class="ledger-pill">LOW CONF · ${entry.epochCount || 0}/16 ep · Needs data</span>`
       : '';
+    const isMover = grpKey === 'solar_system_mover' || entry.tier === 'solar_system_mover';
+    const regimePill = isMover && entry.orbitalRegime
+      ? `<span class="ledger-pill regime">${escapeHtml(entry.orbitalRegime)}</span>`
+      : '';
+    const threatText = isMover && entry.threatClass ? String(entry.threatClass) : '';
+    const threatCls = /pha|hazard/i.test(threatText)
+      ? 'threat-hazard'
+      : /watch|follow/i.test(threatText)
+        ? 'threat-watch'
+        : 'threat-safe';
+    const threatPill = threatText
+      ? `<span class="ledger-pill ${threatCls}">${escapeHtml(threatText)}</span>`
+      : '';
     const dir = entry.isDip ? '−' : '+';
     const raStr = Number.isFinite(entry.raDeg) ? entry.raDeg.toFixed(4) : '—';
     const decStr = Number.isFinite(entry.decDeg) ? entry.decDeg.toFixed(4) : '—';
@@ -839,6 +852,8 @@ function renderDiscoveriesLedger() {
       <div class="ledger-pills-row">
         <span class="ledger-pill evidence">${escapeHtml(evidenceText)}</span>
         <span class="ledger-pill novelty ${isWin ? 'win' : ''}">${escapeHtml(noveltyText)}</span>
+        ${regimePill}
+        ${threatPill}
         ${confPill}
       </div>
       <div class="ledger-entry-meta">

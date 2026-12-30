@@ -1361,6 +1361,29 @@ impl MoverCrossingMask {
     }
 }
 
+/// Classifies a moving Solar System object's preliminary orbital regime and Earth-threat class
+/// from its sky-plane angular rate (honestly labeled as rate-based until a multi-day orbit or
+/// JPL Horizons `-211` spacecraft match confirms full orbital elements).
+pub fn classify_mover_regime_and_threat(speed_arcsec_hr: f64) -> (&'static str, &'static str) {
+    if !speed_arcsec_hr.is_finite() || speed_arcsec_hr <= 0.0 {
+        return ("Unknown Orbit (rate est.)", "Unassessed");
+    }
+    if speed_arcsec_hr < 8.0 {
+        ("Distant TNO / Centaur (rate est.)", "Non-NEO · Distant")
+    } else if speed_arcsec_hr <= 20.0 {
+        ("Outer Main-Belt / Trojan (rate est.)", "Non-NEO · Safe")
+    } else if speed_arcsec_hr <= 55.0 {
+        ("Main-Belt Asteroid (rate est.)", "Non-NEO · Safe")
+    } else if speed_arcsec_hr <= 110.0 {
+        (
+            "Inner Main-Belt / Mars-Crosser (rate est.)",
+            "Low · Follow-up",
+        )
+    } else {
+        ("Fast NEO Candidate (rate est.)", "Watch · Needs Follow-up")
+    }
+}
+
 /// Links constant-velocity moving Solar System objects directly from archived `transients/*.rctd1.lz4`
 /// files with ZERO raw `.asdf` downloads, writes `analysis/movers.json` & `analysis/movers.ades.psv`
 /// (Roman MPC code `289`), and returns the report + `MoverCrossingMask`.
@@ -1614,7 +1637,17 @@ pub fn link_movers_from_archive(
         }
         pts.sort_by_key(|p| p.frame_index);
         let disp_px = (pts.last().unwrap().x - pts[0].x).hypot(pts.last().unwrap().y - pts[0].y);
-        if disp_px < 4.0 {
+        // Reject tiny dither-wobble tracks and detector-border artifacts (`gbtds_f2_wfi18` x~20px
+        // dither jitter had disp=4.2px, rms=0.99px -> ratio 4.2, vs real asteroids > 100-2400!).
+        let disp_to_rms = disp_px / rms.max(0.05);
+        if disp_px < 6.0 || disp_to_rms < 12.0 {
+            continue;
+        }
+        let is_full_wfi = epochs_data
+            .iter()
+            .flat_map(|e| e.detections.iter())
+            .any(|d| d.x_ref > 512.0 || d.y_ref > 512.0);
+        if is_full_wfi && (mx < 28.0 || mx > 4088.0 - 28.0 || my < 28.0 || my > 4088.0 - 28.0) {
             continue;
         }
         for &k in &matched {
@@ -1727,6 +1760,72 @@ pub struct NewSourceSearchReport {
     pub filter: String,
     pub frames_scanned: usize,
     pub transients: Vec<NewSourceTransient>,
+}
+
+/// Rejects 1-pixel detector-column / diffraction-spike artifacts in stationary `stamp_9x9`
+/// cutouts (e.g., `gbtds_f1_wfi12` vertical spike: 72.2 vertical flux vs 8.3 horizontal flux)
+/// while preserving round point-source supernovae/novae (`FWHM ~ 1.9 px`).
+pub fn stamp_is_column_or_spike_artifact(stamp: &[f32]) -> bool {
+    if stamp.len() != 81 {
+        return false;
+    }
+    let at = |r: usize, c: usize| -> f64 {
+        let v = stamp[r * 9 + c] as f64;
+        if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    };
+    let center = at(4, 4);
+    if center <= 0.0 {
+        return true;
+    }
+    let v_nbrs = at(3, 4).max(0.0) + at(5, 4).max(0.0);
+    let h_nbrs = at(4, 3).max(0.0) + at(4, 5).max(0.0);
+    let major_nbr = v_nbrs.max(h_nbrs);
+    let minor_nbr = v_nbrs.min(h_nbrs).max(0.05 * center);
+    if major_nbr > 4.5 * minor_nbr {
+        return true;
+    }
+    let thresh = 0.10 * center;
+    let (mut sw, mut sx, mut sy) = (0.0, 0.0, 0.0);
+    for r in 1..=7 {
+        for c in 1..=7 {
+            let w = at(r, c);
+            if w > thresh {
+                sw += w;
+                sx += w * (c as f64 - 4.0);
+                sy += w * (r as f64 - 4.0);
+            }
+        }
+    }
+    if sw <= 0.0 {
+        return false;
+    }
+    let mx = sx / sw;
+    let my = sy / sw;
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for r in 1..=7 {
+        for c in 1..=7 {
+            let w = at(r, c);
+            if w > thresh {
+                let dx = (c as f64 - 4.0) - mx;
+                let dy = (r as f64 - 4.0) - my;
+                sxx += w * dx * dx;
+                syy += w * dy * dy;
+                sxy += w * dx * dy;
+            }
+        }
+    }
+    let ixx = sxx / sw + 0.08;
+    let iyy = syy / sw + 0.08;
+    let ixy = sxy / sw;
+    let tr = ixx + iyy;
+    let disc = ((ixx - iyy).powi(2) + 4.0 * ixy * ixy).sqrt();
+    let lam_max = 0.5 * (tr + disc);
+    let lam_min = (0.5 * (tr - disc)).max(1e-6);
+    (lam_max / lam_min).sqrt() > 2.8
 }
 
 /// Clusters stationary (`< 0.5 px`, `std_xy < 0.35 px`) blank-sky or host-galaxy new sources
@@ -1893,6 +1992,9 @@ pub fn find_new_source_transients(
             / n;
         let pos_std = var.sqrt();
         if pos_std >= 0.35 {
+            continue;
+        }
+        if stamp_is_column_or_spike_artifact(&cl.best_stamp) {
             continue;
         }
         cl.fluxes.sort_by(|a, b| a.total_cmp(b));

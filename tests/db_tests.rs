@@ -136,6 +136,8 @@ fn rci1_tiled_image_store_seeks_only_overlapping_tiles_and_builds_side_by_side()
         detector: Some("WFI01".into()),
         ra_v1: Some(268.5),
         dec_v1: Some(-28.6),
+        spacecraft_xyz_km: None,
+        spacecraft_vxyz_kms: None,
         start_time: None,
         mid_time: None,
         end_time: None,

@@ -1173,4 +1173,39 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_fred_stellar_flare(&h10, &saw6, &e10, &v10).is_none(),
         "6h periodic sawtooth on 5.4h span (phase 0.75) must NOT pass as a stellar flare"
     );
+
+    //    (f) Astra e57d24f 4 remaining sawtooth edge cases (m=10/11/12/15, P=5..6h, ph=0.75..0.85)
+    //        MUST all be rejected by the explicit periodic sawtooth competitor!
+    for &(m_s, p_s, ph_s, span_s) in &[
+        (10usize, 6.0f64, 0.80f64, 8.1f64),
+        (11, 6.0, 0.75, 9.0),
+        (12, 5.0, 0.75, 7.2),
+        (15, 5.0, 0.85, 8.4),
+        (10, 6.0, 0.80, 5.4),
+        (11, 6.0, 0.75, 6.0),
+        (12, 5.0, 0.75, 6.6),
+        (15, 5.0, 0.85, 7.0),
+    ] {
+        let hs: Vec<f64> = (0..m_s)
+            .map(|i| i as f64 * (span_s / (m_s - 1) as f64))
+            .collect();
+        let vs = vec![true; m_s];
+        let es = vec![0.003f32; m_s];
+        let ys: Vec<f32> = hs
+            .iter()
+            .map(|&h| {
+                let ph = ((h / p_s) + ph_s) % 1.0;
+                let w = if ph < 0.15 {
+                    ph / 0.15
+                } else {
+                    1.0 - (ph - 0.15) / 0.85
+                };
+                (0.95 + 0.10 * w) as f32
+            })
+            .collect();
+        assert!(
+            fit_fred_stellar_flare(&hs, &ys, &es, &vs).is_none(),
+            "Sawtooth m={m_s} P={p_s} ph={ph_s} span={span_s} must NOT pass as a flare!"
+        );
+    }
 }

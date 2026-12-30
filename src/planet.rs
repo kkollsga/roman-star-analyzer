@@ -2071,9 +2071,15 @@ pub fn fit_fred_stellar_flare(
             }
         }
         // Asymmetric periodic sawtooth variables (e.g., RR Lyrae repeating within `P <= 0.90*span`)
-        // have strong 2nd-harmonic power that beats even a continuously refined isolated FRED flare!
+        // have strong 2nd-harmonic & triangular-wave power that beats even a continuously refined
+        // isolated FRED flare!
         if let Some(chi2_f2) = fit_fourier2_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
             if chi2_f2 <= refined_c2 + 6.0 {
+                return None;
+            }
+        }
+        if let Some(chi2_saw) = fit_periodic_sawtooth_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
+            if chi2_saw <= refined_c2 + 6.0 {
                 return None;
             }
         }
@@ -2715,6 +2721,136 @@ fn fit_fourier2_chi2(
             }
             if !improved {
                 step *= 0.5;
+            }
+        }
+    }
+    best_c2.is_finite().then_some(best_c2)
+}
+
+/// Explicit 2-parameter periodic asymmetric sawtooth competitor (`base + amp * saw(freq*t + phi)`)
+/// over repeating periods (`P <= 0.90 * span`, >= 1.11 cycles in window) to defeat sharp-cornered
+/// RR Lyrae sawtooths that leave small Gibbs residuals in 2-harmonic Fourier fits, without ever
+/// overfitting genuine isolated FRED flares.
+fn fit_periodic_sawtooth_chi2(
+    vt: &[f64],
+    vf: &[f64],
+    vsig: &[f64],
+    vw: &[f64],
+    span: f64,
+    med_cadence: f64,
+) -> Option<f64> {
+    let m = vt.len();
+    if m < 10 || span <= 0.0 {
+        return None;
+    }
+    let p_min = (med_cadence * 4.0).max(0.25);
+    let p_max = (span * 1.35).max(p_min * 1.5);
+    if p_max <= p_min {
+        return None;
+    }
+    let f_min = 1.0 / p_max;
+    let f_max = (1.0 / p_min).min(14.0 / span.max(0.5));
+    if f_max <= f_min {
+        return None;
+    }
+    let df_target = 0.22 / span.max(0.5);
+    let n_freq = (((f_max - f_min) / df_target).ceil() as usize).clamp(32, 96);
+    let t_ref = vt[0];
+    let rise_fracs = [0.10f64, 0.15, 0.22, 0.30];
+
+    let eval_saw = |freq: f64, ph0: f64, rf: f64| -> Option<f64> {
+        let inv_rf = 1.0 / rf;
+        let inv_fall = 1.0 / (1.0 - rf);
+        let (mut s_gg, mut s_g1, mut s_11, mut s_gf, mut s_1f) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..m {
+            let mut ph = (freq * (vt[i] - t_ref) + ph0).fract();
+            if ph < 0.0 {
+                ph += 1.0;
+            }
+            let g = if ph < rf {
+                ph * inv_rf
+            } else {
+                1.0 - (ph - rf) * inv_fall
+            };
+            let w = vw[i];
+            s_gg += w * g * g;
+            s_g1 += w * g;
+            s_11 += w;
+            s_gf += w * g * vf[i];
+            s_1f += w * vf[i];
+        }
+        let det = s_gg * s_11 - s_g1 * s_g1;
+        if det <= 1e-12 {
+            return None;
+        }
+        let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
+        let base = (s_gg * s_1f - s_g1 * s_gf) / det;
+        if amp <= 0.0 {
+            return None;
+        }
+        let mut c2 = 0.0;
+        for i in 0..m {
+            let mut ph = (freq * (vt[i] - t_ref) + ph0).fract();
+            if ph < 0.0 {
+                ph += 1.0;
+            }
+            let g = if ph < rf {
+                ph * inv_rf
+            } else {
+                1.0 - (ph - rf) * inv_fall
+            };
+            let r = (vf[i] - (base + amp * g)) / vsig[i];
+            c2 += r * r;
+        }
+        c2.is_finite().then_some(c2)
+    };
+
+    let mut best_c2 = f64::INFINITY;
+    let mut best_f = f_min;
+    let mut best_ph = 0.0;
+    let mut best_rf = 0.15;
+    for fi in 0..=n_freq {
+        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+        for pi in 0..16 {
+            let ph0 = pi as f64 / 16.0;
+            for &rf in &rise_fracs {
+                if let Some(c2) = eval_saw(freq, ph0, rf) {
+                    if c2 < best_c2 {
+                        best_c2 = c2;
+                        best_f = freq;
+                        best_ph = ph0;
+                        best_rf = rf;
+                    }
+                }
+            }
+        }
+    }
+    if best_c2.is_finite() {
+        let mut df = (f_max - f_min) / n_freq as f64;
+        let mut dph = 1.0 / 16.0;
+        for _ in 0..7 {
+            let mut improved = false;
+            for &dir in &[-1.0f64, 1.0] {
+                let cf = (best_f + dir * df).clamp(f_min, f_max);
+                if let Some(c2) = eval_saw(cf, best_ph, best_rf) {
+                    if c2 + 1e-6 < best_c2 {
+                        best_c2 = c2;
+                        best_f = cf;
+                        improved = true;
+                    }
+                }
+                let cph = (best_ph + dir * dph).rem_euclid(1.0);
+                if let Some(c2) = eval_saw(best_f, cph, best_rf) {
+                    if c2 + 1e-6 < best_c2 {
+                        best_c2 = c2;
+                        best_ph = cph;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                df *= 0.5;
+                dph *= 0.5;
             }
         }
     }

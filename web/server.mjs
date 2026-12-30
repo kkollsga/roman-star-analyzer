@@ -531,6 +531,40 @@ function deriveSevenGroupMeta({
 
 const DISCOVERY_CONFIDENCE_MIN_EPOCHS = 16;
 
+function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThreat) {
+  if (existingRegime && existingThreat) {
+    return { orbitalRegime: String(existingRegime), threatClass: String(existingThreat) };
+  }
+  const s = Number(speedArcsecHr);
+  if (!Number.isFinite(s) || s <= 0) {
+    return {
+      orbitalRegime: existingRegime || 'Unknown Orbit (rate est.)',
+      threatClass: existingThreat || 'Unassessed',
+    };
+  }
+  let regime, threat;
+  if (s < 8.0) {
+    regime = 'Distant TNO / Centaur (rate est.)';
+    threat = 'Non-NEO · Distant';
+  } else if (s <= 20.0) {
+    regime = 'Outer Main-Belt / Trojan (rate est.)';
+    threat = 'Non-NEO · Safe';
+  } else if (s <= 55.0) {
+    regime = 'Main-Belt Asteroid (rate est.)';
+    threat = 'Non-NEO · Safe';
+  } else if (s <= 110.0) {
+    regime = 'Inner Main-Belt / Mars-Crosser (rate est.)';
+    threat = 'Low · Follow-up';
+  } else {
+    regime = 'Fast NEO Candidate (rate est.)';
+    threat = 'Watch · Needs Follow-up';
+  }
+  return {
+    orbitalRegime: existingRegime || regime,
+    threatClass: existingThreat || threat,
+  };
+}
+
 function deriveConfidenceTier({ confidence, epochCount, tier }) {
   if (
     tier === 'confirmed_planet' ||
@@ -776,6 +810,11 @@ function loadOrInitDiscoveriesDb() {
     }
     for (const m of invLocal.movers || []) {
       if (!m?.id || existingById.has(m.id)) continue;
+      const moverClass = classifyMoverRegimeAndThreat(
+        m.speedArcsecHr,
+        m.orbitalRegime,
+        m.threatClass
+      );
       const seededMover = {
         id: m.id,
         starId: m.trackId,
@@ -785,7 +824,11 @@ function loadOrInitDiscoveriesDb() {
         classification: 'solar_system_mover',
         discoveryGroup: m.discoveryGroup || 'solar_system_mover',
         evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
-        noveltyStatus: m.noveltyStatus || 'NOVEL_CANDIDATE',
+        noveltyStatus: m.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
+        confidence: 'HIGH',
+        speedArcsecHr: Number(m.speedArcsecHr || 0),
+        orbitalRegime: moverClass.orbitalRegime,
+        threatClass: moverClass.threatClass,
         signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
         regionId: m.regionId,
         regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -883,6 +926,15 @@ function loadOrInitDiscoveriesDb() {
       epochCount: d.epochCount,
       tier: d.tier,
     });
+    if (d.tier === 'solar_system_mover' || d.discoveryGroup === 'solar_system_mover') {
+      const parsedSpd =
+        Number.isFinite(Number(d.speedArcsecHr)) && Number(d.speedArcsecHr) > 0
+          ? Number(d.speedArcsecHr)
+          : Number(String(d.signalBadge || '').match(/([\d.]+)"\/hr/)?.[1] || 0);
+      const mc = classifyMoverRegimeAndThreat(parsedSpd, d.orbitalRegime, d.threatClass);
+      d.orbitalRegime = mc.orbitalRegime;
+      d.threatClass = mc.threatClass;
+    }
   }
 
   // Sort: confirmed planets first, then planet candidates, explosions/movers/flares, then known re-detected
@@ -2984,6 +3036,11 @@ function mergeCommunityInventoryIntoDb(inv) {
     if (!m?.id) continue;
     activeCommunityIds.add(m.id);
     const prev = existingById.get(m.id);
+    const moverClass = classifyMoverRegimeAndThreat(
+      m.speedArcsecHr,
+      m.orbitalRegime,
+      m.threatClass
+    );
     const updated = {
       id: m.id,
       starId: m.trackId,
@@ -2993,7 +3050,11 @@ function mergeCommunityInventoryIntoDb(inv) {
       classification: 'solar_system_mover',
       discoveryGroup: m.discoveryGroup || 'solar_system_mover',
       evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
-      noveltyStatus: m.noveltyStatus || 'NOVEL_CANDIDATE',
+      noveltyStatus: m.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
+      confidence: 'HIGH',
+      speedArcsecHr: Number(m.speedArcsecHr || 0),
+      orbitalRegime: moverClass.orbitalRegime,
+      threatClass: moverClass.threatClass,
       signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
       regionId: m.regionId,
       regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',

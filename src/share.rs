@@ -343,6 +343,10 @@ pub struct InventoryMover {
     pub discovery_group: String,
     pub evidence_badge: String,
     pub novelty_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbital_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threat_class: Option<String>,
     pub contributor: String,
 }
 
@@ -2317,6 +2321,9 @@ fn build_community_inventory_inner(
                             .last()
                             .map(|p| p.dec_deg)
                             .unwrap_or(tr.mid_dec_deg);
+                        let (regime, threat) = crate::transients::classify_mover_regime_and_threat(
+                            tr.speed_arcsec_per_hour,
+                        );
                         movers_by_id.insert(
                             mid.clone(),
                             InventoryMover {
@@ -2341,11 +2348,13 @@ fn build_community_inventory_inner(
                                 evidence_badge: crate::planet::EvidenceBadge::MovingTrackAdes
                                     .as_str()
                                     .to_string(),
-                                // Honest novelty: movers have not yet been queried against JPL SBIdent offline!
+                                // Honest novelty: movers have not yet been queried against JPL Horizons (-211) offline!
                                 novelty_status:
                                     crate::planet::NoveltyStatus::UnverifiedCatalogSkipped
                                         .as_str()
                                         .to_string(),
+                                orbital_regime: Some(regime.to_string()),
+                                threat_class: Some(threat.to_string()),
                                 contributor: contributor.clone(),
                             },
                         );

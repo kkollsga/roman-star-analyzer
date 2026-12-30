@@ -300,6 +300,12 @@ pub struct AsdfMetadata {
     pub end_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
+    /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft position `[x, y, z]` in km from `meta.ephemeris`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacecraft_xyz_km: Option<[f64; 3]>,
+    /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft velocity `[vx, vy, vz]` in km/s from `meta.ephemeris`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacecraft_vxyz_kms: Option<[f64; 3]>,
     pub wcs: Option<AsdfWcs>,
     pub arrays: Vec<AsdfNdarrayMeta>,
     pub blocks: Vec<AsdfBlockInfo>,
@@ -321,6 +327,10 @@ pub struct AsdfScienceImage {
     pub end_time: Option<String>,
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
+    /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft position `[x, y, z]` in km from `meta.ephemeris`.
+    pub spacecraft_xyz_km: Option<[f64; 3]>,
+    /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft velocity `[vx, vy, vz]` in km/s from `meta.ephemeris`.
+    pub spacecraft_vxyz_kms: Option<[f64; 3]>,
     pub wcs: Option<AsdfWcs>,
     pub data: Vec<f32>,
     /// Optional Roman L2 `dumo` plane (uniform-weight minus optimal-weight jump-corrected ramp,
@@ -464,6 +474,8 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
         end_time: parsed.end_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
+        spacecraft_xyz_km: parsed.spacecraft_xyz_km,
+        spacecraft_vxyz_kms: parsed.spacecraft_vxyz_kms,
         wcs,
         arrays: parsed.arrays,
         blocks,
@@ -600,6 +612,8 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         end_time: parsed.end_time,
         ra_v1: parsed.ra_v1,
         dec_v1: parsed.dec_v1,
+        spacecraft_xyz_km: parsed.spacecraft_xyz_km,
+        spacecraft_vxyz_kms: parsed.spacecraft_vxyz_kms,
         wcs,
         data,
         dumo,
@@ -971,6 +985,8 @@ struct ParsedYaml {
     end_time: Option<String>,
     ra_v1: Option<f64>,
     dec_v1: Option<f64>,
+    spacecraft_xyz_km: Option<[f64; 3]>,
+    spacecraft_vxyz_kms: Option<[f64; 3]>,
     wcs: Option<AsdfWcs>,
     arrays: Vec<AsdfNdarrayMeta>,
 }
@@ -991,6 +1007,12 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut exposure_end_time = None;
     let mut ra_v1 = None;
     let mut dec_v1 = None;
+    let mut sp_x = None;
+    let mut sp_y = None;
+    let mut sp_z = None;
+    let mut vel_x = None;
+    let mut vel_y = None;
+    let mut vel_z = None;
     let mut wcs = None;
     let mut arrays = Vec::new();
     let mut in_exposure_block: Option<usize> = None;
@@ -1097,6 +1119,24 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if dec_v1.is_none() && trimmed.starts_with("dec_v1:") {
             dec_v1 = trimmed["dec_v1:".len()..].trim().parse::<f64>().ok();
         }
+        if sp_x.is_none() {
+            sp_x = extract_yaml_f64(trimmed, "spatial_x:");
+        }
+        if sp_y.is_none() {
+            sp_y = extract_yaml_f64(trimmed, "spatial_y:");
+        }
+        if sp_z.is_none() {
+            sp_z = extract_yaml_f64(trimmed, "spatial_z:");
+        }
+        if vel_x.is_none() {
+            vel_x = extract_yaml_f64(trimmed, "velocity_x:");
+        }
+        if vel_y.is_none() {
+            vel_y = extract_yaml_f64(trimmed, "velocity_y:");
+        }
+        if vel_z.is_none() {
+            vel_z = extract_yaml_f64(trimmed, "velocity_z:");
+        }
         if filter.is_none() {
             if let Some(idx) = trimmed.find("optical_element:") {
                 let after = trimmed[idx + "optical_element:".len()..].trim();
@@ -1184,6 +1224,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         end_time: exposure_end_time.or(end_time),
         ra_v1,
         dec_v1,
+        spacecraft_xyz_km: match (sp_x, sp_y, sp_z) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            _ => None,
+        },
+        spacecraft_vxyz_kms: match (vel_x, vel_y, vel_z) {
+            (Some(vx), Some(vy), Some(vz)) => Some([vx, vy, vz]),
+            _ => None,
+        },
         wcs,
         arrays,
     }

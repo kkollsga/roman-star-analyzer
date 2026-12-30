@@ -1341,5 +1341,44 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     );
     let _ = TRANSIENT_FLAG_HAS_WCS;
 
+    // 14. Column-spike artifact veto on 9x9 transient stamps (reproducing gbtds_f1_wfi12 vertical spike)
+    //     MUST reject 1-px vertical spikes while preserving round Gaussian point-source supernovae!
+    let mut v_spike = vec![0.3f32; 81];
+    for r in 0..9 {
+        v_spike[r * 9 + 4] = match r {
+            4 => 75.6,
+            5 => 48.2,
+            3 => 24.1,
+            6 => 15.7,
+            2 => 8.5,
+            _ => 4.5,
+        };
+    }
+    v_spike[4 * 9 + 3] = 8.2;
+    v_spike[4 * 9 + 5] = -2.7;
+    assert!(
+        roman_star_analyzer::transients::stamp_is_column_or_spike_artifact(&v_spike),
+        "1-pixel vertical column/diffraction spike MUST be rejected!"
+    );
+    let mut round_sn = vec![0.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let d2 = ((r as f32 - 4.0).powi(2) + (c as f32 - 4.0).powi(2)) / (2.0 * 0.95 * 0.95);
+            round_sn[r * 9 + c] = 80.0 * (-d2).exp();
+        }
+    }
+    assert!(
+        !roman_star_analyzer::transients::stamp_is_column_or_spike_artifact(&round_sn),
+        "Round point-source supernova PSF MUST pass!"
+    );
+    let (reg_mba, thr_mba) =
+        roman_star_analyzer::transients::classify_mover_regime_and_threat(28.0);
+    assert!(reg_mba.contains("Main-Belt"));
+    assert!(thr_mba.contains("Safe"));
+    let (reg_neo, thr_neo) =
+        roman_star_analyzer::transients::classify_mover_regime_and_threat(180.0);
+    assert!(reg_neo.contains("NEO"));
+    assert!(thr_neo.contains("Watch"));
+
     let _ = fs::remove_dir_all(&root);
 }
