@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "gbtds_f2_wfi01",
+  "regionId": "milky-way-heart",
+  "tileGx": 10,
+  "tileGy": 17,
+  "contributor": "kkollsga",
+  "exportedDateUtc": "2026-12-30",
+  "profileVersion": "roman-l2-v4-mjy-rce3",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "cf73aacd8d708741d2c20e56c758f59ef0caf2e25907abbb92e3c2451da779fb",
+  "snapshotDigest": "f7deebff2e611a8abad499cccead1bd1a90cc57eec7bf1c598575c6e4e5aacdb",
+  "filter": "F146",
+  "detector": "WFI01",
+  "epochsCount": 7,
+  "masterStarsCount": 10000,
+  "timeSpanHours": 5.2945,
+  "claimsPlanetCandidate": true,
+  "totalBytes": 5245306
+}
