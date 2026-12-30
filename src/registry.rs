@@ -3,14 +3,22 @@ use crate::timeseries::ProofPacket;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 const ESA_GAIA_TAP_URL: &str = "https://gea.esac.esa.int/tap-server/tap/sync";
-const VIZIER_TSV_URL: &str = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv";
+const VIZIER_MIRROR_URLS: &[&str] = &[
+    "https://vizier.cds.unistra.fr/viz-bin/asu-tsv",
+    "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv",
+    "https://vizier.china-vo.org/viz-bin/asu-tsv",
+    "https://vizier.nao.ac.jp/viz-bin/asu-tsv",
+];
 const NASA_EXOPLANET_TAP_URL: &str = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync";
+
+static VIZIER_PREFERRED_MIRROR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Configuration for cross-matching Proof Packet candidates against Gaia DR3, 2MASS, AAVSO VSX, and NASA Exoplanet Archive.
 #[derive(Debug, Clone)]
@@ -23,6 +31,10 @@ pub struct CrossmatchConfig {
     pub query_2mass: bool,
     /// Query NASA Exoplanet Archive (`pscomppars`) to flag independently re-detected confirmed exoplanets as wins.
     pub query_nasa_exoplanets: bool,
+    /// Optional path to persistent local coordinate cache (`out/catalog_cache.json`) so previously
+    /// resolved Gaia/VSX/2MASS/Exoplanet lookups resolve in 0 ms and rate-limited stars can be
+    /// lazily backfilled later without refetching verified stars.
+    pub cache_path: Option<PathBuf>,
 }
 
 impl Default for CrossmatchConfig {
@@ -34,6 +46,256 @@ impl Default for CrossmatchConfig {
             query_vsx: true,
             query_2mass: true,
             query_nasa_exoplanets: true,
+            cache_path: Some(PathBuf::from("out/catalog_cache.json")),
+        }
+    }
+}
+
+/// One sky-position record in the persistent local catalog lookup cache (`out/catalog_cache.json`).
+/// Stores ONLY definitively verified catalog responses (never transient network/rate-limit errors!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCacheRecord {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    #[serde(default)]
+    pub obs_epoch_yr: f64,
+    #[serde(default)]
+    pub gaia_radius_arcsec: f64,
+    #[serde(default)]
+    pub gaia_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaia: Option<GaiaMatch>,
+    #[serde(default)]
+    pub vsx_radius_arcsec: f64,
+    #[serde(default)]
+    pub vsx_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsx: Option<VsxMatch>,
+    #[serde(default)]
+    pub two_mass_radius_arcsec: f64,
+    #[serde(default)]
+    pub two_mass_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_mass: Option<TwoMassMatch>,
+    #[serde(default)]
+    pub exo_radius_arcsec: f64,
+    #[serde(default)]
+    pub exo_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exoplanet: Option<ConfirmedExoplanetMatch>,
+}
+
+/// Persistent local catalog lookup cache avoiding repeated Gaia DR3 / VSX / 2MASS / Exoplanet
+/// network queries across rescans, infills, and lazy backfills.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogLookupCache {
+    pub schema_version: u32,
+    pub records: Vec<CatalogCacheRecord>,
+}
+
+impl CatalogLookupCache {
+    const MATCH_TOL_ARCSEC: f64 = 0.15;
+
+    pub fn load_or_empty(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CatalogLookupCache>(&b).ok())
+            .filter(|c| c.schema_version == 1)
+            .unwrap_or(CatalogLookupCache {
+                schema_version: 1,
+                records: Vec::new(),
+            })
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("catalog_cache.json"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, path)
+    }
+
+    fn find_idx(&self, ra: f64, dec: f64) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, r) in self.records.iter().enumerate() {
+            if (r.dec_deg - dec).abs() > 0.001 {
+                continue;
+            }
+            let sep = angular_sep_arcsec(ra, dec, r.ra_deg, r.dec_deg);
+            if sep <= Self::MATCH_TOL_ARCSEC && best.is_none_or(|(_, d)| sep < d) {
+                best = Some((i, sep));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    fn get_or_insert_mut(&mut self, ra: f64, dec: f64) -> &mut CatalogCacheRecord {
+        if let Some(idx) = self.find_idx(ra, dec) {
+            return &mut self.records[idx];
+        }
+        self.records.push(CatalogCacheRecord {
+            ra_deg: ra,
+            dec_deg: dec,
+            obs_epoch_yr: 0.0,
+            gaia_radius_arcsec: 0.0,
+            gaia_checked: false,
+            gaia: None,
+            vsx_radius_arcsec: 0.0,
+            vsx_checked: false,
+            vsx: None,
+            two_mass_radius_arcsec: 0.0,
+            two_mass_checked: false,
+            two_mass: None,
+            exo_radius_arcsec: 0.0,
+            exo_checked: false,
+            exoplanet: None,
+        });
+        let last = self.records.len() - 1;
+        &mut self.records[last]
+    }
+
+    pub fn lookup_gaia(
+        &self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+        obs_epoch_yr: f64,
+    ) -> Option<Option<GaiaMatch>> {
+        let rec = &self.records[self.find_idx(ra, dec)?];
+        if !rec.gaia_checked
+            || rec.gaia_radius_arcsec + 1e-6 < radius_arcsec
+            || (rec.obs_epoch_yr - obs_epoch_yr).abs() > 0.5
+        {
+            return None;
+        }
+        Some(rec.gaia.clone())
+    }
+
+    pub fn lookup_vsx(&self, ra: f64, dec: f64, radius_arcsec: f64) -> Option<Option<VsxMatch>> {
+        let rec = &self.records[self.find_idx(ra, dec)?];
+        if !rec.vsx_checked || rec.vsx_radius_arcsec + 1e-6 < radius_arcsec {
+            return None;
+        }
+        Some(rec.vsx.clone())
+    }
+
+    pub fn lookup_2mass(
+        &self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+    ) -> Option<Option<TwoMassMatch>> {
+        let rec = &self.records[self.find_idx(ra, dec)?];
+        if !rec.two_mass_checked || rec.two_mass_radius_arcsec + 1e-6 < radius_arcsec {
+            return None;
+        }
+        Some(rec.two_mass.clone())
+    }
+
+    pub fn lookup_exoplanet(
+        &self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+    ) -> Option<Option<ConfirmedExoplanetMatch>> {
+        let rec = &self.records[self.find_idx(ra, dec)?];
+        if !rec.exo_checked || rec.exo_radius_arcsec + 1e-6 < radius_arcsec {
+            return None;
+        }
+        Some(rec.exoplanet.clone())
+    }
+
+    pub fn record_gaia(
+        &mut self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+        obs_epoch_yr: f64,
+        val: Option<GaiaMatch>,
+    ) {
+        let rec = self.get_or_insert_mut(ra, dec);
+        if !rec.gaia_checked || radius_arcsec >= rec.gaia_radius_arcsec {
+            rec.gaia_checked = true;
+            rec.gaia_radius_arcsec = radius_arcsec;
+            rec.obs_epoch_yr = obs_epoch_yr;
+            rec.gaia = val;
+        }
+    }
+
+    pub fn record_vsx(&mut self, ra: f64, dec: f64, radius_arcsec: f64, val: Option<VsxMatch>) {
+        let rec = self.get_or_insert_mut(ra, dec);
+        if !rec.vsx_checked || radius_arcsec >= rec.vsx_radius_arcsec {
+            rec.vsx_checked = true;
+            rec.vsx_radius_arcsec = radius_arcsec;
+            rec.vsx = val;
+        }
+    }
+
+    pub fn record_2mass(
+        &mut self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+        val: Option<TwoMassMatch>,
+    ) {
+        let rec = self.get_or_insert_mut(ra, dec);
+        if !rec.two_mass_checked || radius_arcsec >= rec.two_mass_radius_arcsec {
+            rec.two_mass_checked = true;
+            rec.two_mass_radius_arcsec = radius_arcsec;
+            rec.two_mass = val;
+        }
+    }
+
+    pub fn record_exoplanet(
+        &mut self,
+        ra: f64,
+        dec: f64,
+        radius_arcsec: f64,
+        val: Option<ConfirmedExoplanetMatch>,
+    ) {
+        let rec = self.get_or_insert_mut(ra, dec);
+        if !rec.exo_checked || radius_arcsec >= rec.exo_radius_arcsec {
+            rec.exo_checked = true;
+            rec.exo_radius_arcsec = radius_arcsec;
+            rec.exoplanet = val;
+        }
+    }
+
+    /// Seeds the in-memory cache with definitively verified entries from a previously saved
+    /// `CandidateRegistry` (never trusting entries with unavailable/skipped catalog status).
+    pub fn seed_from_registry(&mut self, reg: &CandidateRegistry, obs_epoch_yr: f64) {
+        let r = reg.search_radius_arcsec.max(0.1);
+        for e in &reg.entries {
+            let gaia_ok = reg.gaia_checked
+                || (e.host_classification != "gaia_lookup_unavailable"
+                    && e.host_classification != "gaia_skipped");
+            if gaia_ok {
+                self.record_gaia(e.ra_deg, e.dec_deg, r, obs_epoch_yr, e.gaia_dr3.clone());
+            }
+            if reg.vsx_checked {
+                self.record_vsx(e.ra_deg, e.dec_deg, r.max(2.5), e.vsx.clone());
+            }
+            if reg.nasa_exoplanet_checked {
+                self.record_exoplanet(
+                    e.ra_deg,
+                    e.dec_deg,
+                    r.max(3.0),
+                    e.confirmed_exoplanet.clone(),
+                );
+            }
         }
     }
 }
@@ -261,20 +523,54 @@ pub fn crossmatch_archive(
         .and_then(|e| parse_epoch_year(&e.start_time))
         .unwrap_or(2026.75);
 
-    // 1. Batch-query ESA Gaia DR3 TAP in chunks of 15 coordinates per ADQL request.
-    //    If ESA Gaia TAP is temporarily unavailable (e.g. HTTP 503 maintenance), automatically
-    //    fall back to Harvard CfA VizieR (`I/355/gaiadr3`).
-    let mut gaia_pool: Vec<GaiaMatch> = Vec::new();
-    let mut gaia_provider = if cfg.query_gaia {
-        "esa_gaia_tap".to_string()
+    // Load persistent local coordinate cache (and seed from any prior candidate_registry.json
+    // in this archive) so previously resolved stars resolve in 0 ms with 0 network traffic!
+    let mut cache = cfg
+        .cache_path
+        .as_deref()
+        .map(CatalogLookupCache::load_or_empty)
+        .unwrap_or_else(|| CatalogLookupCache {
+            schema_version: 1,
+            records: Vec::new(),
+        });
+    let existing_reg_path = archive.analysis_dir().join("candidate_registry.json");
+    if let Ok(bytes) = fs::read(&existing_reg_path) {
+        if let Ok(prev_reg) = serde_json::from_slice::<CandidateRegistry>(&bytes) {
+            cache.seed_from_registry(&prev_reg, obs_epoch_yr);
+        }
+    }
+    let mut cache_dirty = false;
+
+    // 1. Batch-query ESA Gaia DR3 TAP ONLY for targets not already in the local cache!
+    //    If ESA Gaia TAP is temporarily unavailable (e.g. HTTP 503 maintenance / rate limit),
+    //    automatically fall back to Harvard CfA VizieR (`I/355/gaiadr3`) with a fast circuit breaker.
+    let uncached_gaia_coords: Vec<(f64, f64)> = if cfg.query_gaia {
+        coords
+            .iter()
+            .copied()
+            .filter(|&(ra, dec)| {
+                cache
+                    .lookup_gaia(ra, dec, cfg.radius_arcsec, obs_epoch_yr)
+                    .is_none()
+            })
+            .collect()
     } else {
+        Vec::new()
+    };
+
+    let mut gaia_pool: Vec<GaiaMatch> = Vec::new();
+    let mut gaia_provider = if !cfg.query_gaia {
         "skipped".to_string()
+    } else if uncached_gaia_coords.is_empty() {
+        "local_catalog_cache".to_string()
+    } else {
+        "esa_gaia_tap".to_string()
     };
     let mut use_vizier_gaia_fallback = false;
-    if cfg.query_gaia {
+    if cfg.query_gaia && !uncached_gaia_coords.is_empty() {
         // Expand TAP cone (+2.5") to catch fast high-proper-motion stars displaced over ~10.75 yr!
         let tap_radius = cfg.radius_arcsec + 2.5;
-        for chunk in coords.chunks(15) {
+        for chunk in uncached_gaia_coords.chunks(15) {
             match query_gaia_dr3_batch(chunk, tap_radius) {
                 Ok(mut rows) => gaia_pool.append(&mut rows),
                 Err(e) => {
@@ -289,14 +585,22 @@ pub fn crossmatch_archive(
         }
     }
 
-    // 1b. Batch-query NASA Exoplanet Archive (`pscomppars`) to flag any real pre-discovered exoplanet
-    //     that our Roman multi-epoch pipeline independently re-detected!
-    let mut exoplanet_pool: Vec<ConfirmedExoplanetMatch> = Vec::new();
-    let mut nasa_exoplanet_checked = false;
+    // 1b. Batch-query NASA Exoplanet Archive (`pscomppars`) ONLY for uncached coordinates!
     let exo_radius = cfg.radius_arcsec.max(3.0);
-    if cfg.query_nasa_exoplanets {
+    let uncached_exo_coords: Vec<(f64, f64)> = if cfg.query_nasa_exoplanets {
+        coords
+            .iter()
+            .copied()
+            .filter(|&(ra, dec)| cache.lookup_exoplanet(ra, dec, exo_radius).is_none())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut exoplanet_pool: Vec<ConfirmedExoplanetMatch> = Vec::new();
+    let mut nasa_exoplanet_checked = cfg.query_nasa_exoplanets && uncached_exo_coords.is_empty();
+    if cfg.query_nasa_exoplanets && !uncached_exo_coords.is_empty() {
         let mut all_ok = true;
-        for chunk in coords.chunks(15) {
+        for chunk in uncached_exo_coords.chunks(15) {
             match query_nasa_exoplanets_batch(chunk, exo_radius) {
                 Ok(mut rows) => exoplanet_pool.append(&mut rows),
                 Err(e) => {
@@ -309,7 +613,7 @@ pub fn crossmatch_archive(
         nasa_exoplanet_checked = all_ok;
     }
 
-    // 2. Match each candidate to its closest Gaia DR3 source, NASA Exoplanet Archive, and AAVSO VSX.
+    // 2. Match each candidate using local cache first + fast circuit-breaker on rate-limited catalogs.
     let mut entries = Vec::with_capacity(targets.len());
     let mut gaia_matched = 0usize;
     let mut confirmed_exoplanets = 0usize;
@@ -318,6 +622,9 @@ pub fn crossmatch_archive(
     let mut catalog_errors = 0usize;
     let mut gaia_all_ok = cfg.query_gaia;
     let mut vsx_all_ok = cfg.query_vsx;
+    let mut vizier_gaia_fails = 0usize;
+    let mut vsx_fails = 0usize;
+    let mut two_mass_fails = 0usize;
 
     for (idx, p) in targets.iter().enumerate() {
         let ra = p.ra_deg.unwrap();
@@ -325,64 +632,112 @@ pub fn crossmatch_archive(
 
         let (gaia_match, gaia_ok) = if !cfg.query_gaia {
             (None, true)
+        } else if let Some(cached) = cache.lookup_gaia(ra, dec, cfg.radius_arcsec, obs_epoch_yr) {
+            (cached, true)
         } else if use_vizier_gaia_fallback {
-            if idx > 0 {
-                thread::sleep(Duration::from_millis(120));
-            }
-            match query_vizier_gaia_cone(ra, dec, cfg.radius_arcsec + 2.5) {
-                Ok(rows) => (
-                    closest_gaia_match_at_epoch(&rows, ra, dec, cfg.radius_arcsec, obs_epoch_yr),
-                    true,
-                ),
-                Err(e) => {
-                    eprintln!(
-                        "Warning: VizieR Gaia DR3 query failed for Star #{}: {e}",
-                        p.star_id
-                    );
-                    (None, false)
+            if vizier_gaia_fails >= 2 {
+                (None, false)
+            } else {
+                if idx > 0 {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                match query_vizier_gaia_cone(ra, dec, cfg.radius_arcsec + 2.5) {
+                    Ok(rows) => {
+                        vizier_gaia_fails = 0;
+                        let hit = closest_gaia_match_at_epoch(
+                            &rows,
+                            ra,
+                            dec,
+                            cfg.radius_arcsec,
+                            obs_epoch_yr,
+                        );
+                        cache.record_gaia(ra, dec, cfg.radius_arcsec, obs_epoch_yr, hit.clone());
+                        cache_dirty = true;
+                        (hit, true)
+                    }
+                    Err(e) => {
+                        vizier_gaia_fails += 1;
+                        eprintln!(
+                            "Warning: VizieR Gaia DR3 query failed for Star #{}: {e}",
+                            p.star_id
+                        );
+                        (None, false)
+                    }
                 }
             }
         } else {
-            (
-                closest_gaia_match_at_epoch(&gaia_pool, ra, dec, cfg.radius_arcsec, obs_epoch_yr),
-                true,
-            )
+            let hit =
+                closest_gaia_match_at_epoch(&gaia_pool, ra, dec, cfg.radius_arcsec, obs_epoch_yr);
+            cache.record_gaia(ra, dec, cfg.radius_arcsec, obs_epoch_yr, hit.clone());
+            cache_dirty = true;
+            (hit, true)
         };
         if gaia_match.is_some() {
             gaia_matched += 1;
         }
 
+        let two_mass_rad = cfg.radius_arcsec.max(2.0);
         let two_mass_match =
             if cfg.query_2mass && gaia_match.as_ref().is_none_or(|g| g.sep_arcsec > 0.5) {
-                thread::sleep(Duration::from_millis(180));
-                match query_2mass_cone(ra, dec, cfg.radius_arcsec.max(2.0)) {
-                    Ok(tm) => tm,
-                    Err(e) => {
-                        eprintln!("Warning: 2MASS query failed for Star #{}: {e}", p.star_id);
-                        None
+                if let Some(cached) = cache.lookup_2mass(ra, dec, two_mass_rad) {
+                    cached
+                } else if two_mass_fails >= 2 {
+                    None
+                } else {
+                    thread::sleep(Duration::from_millis(120));
+                    match query_2mass_cone(ra, dec, two_mass_rad) {
+                        Ok(tm) => {
+                            two_mass_fails = 0;
+                            cache.record_2mass(ra, dec, two_mass_rad, tm.clone());
+                            cache_dirty = true;
+                            tm
+                        }
+                        Err(e) => {
+                            two_mass_fails += 1;
+                            eprintln!("Warning: 2MASS query failed for Star #{}: {e}", p.star_id);
+                            None
+                        }
                     }
                 }
             } else {
                 None
             };
 
-        let (vsx_match, vsx_ok) = if cfg.query_vsx {
+        let vsx_rad = cfg.radius_arcsec.max(2.5);
+        let (vsx_match, vsx_ok) = if !cfg.query_vsx {
+            (None, true)
+        } else if let Some(cached) = cache.lookup_vsx(ra, dec, vsx_rad) {
+            (cached, true)
+        } else if vsx_fails >= 2 {
+            (None, false)
+        } else {
             if idx > 0 {
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(150));
             }
-            match query_vsx_cone(ra, dec, cfg.radius_arcsec.max(2.5)) {
-                Ok(v) => (v, true),
+            match query_vsx_cone(ra, dec, vsx_rad) {
+                Ok(v) => {
+                    vsx_fails = 0;
+                    cache.record_vsx(ra, dec, vsx_rad, v.clone());
+                    cache_dirty = true;
+                    (v, true)
+                }
                 Err(e) => {
+                    vsx_fails += 1;
                     eprintln!("Warning: VSX query failed for Star #{}: {e}", p.star_id);
                     (None, false)
                 }
             }
-        } else {
-            (None, true)
         };
 
-        let exo_match = if cfg.query_nasa_exoplanets {
-            closest_exoplanet_match(&exoplanet_pool, ra, dec, exo_radius)
+        let exo_match = if !cfg.query_nasa_exoplanets {
+            None
+        } else if let Some(cached) = cache.lookup_exoplanet(ra, dec, exo_radius) {
+            cached
+        } else if nasa_exoplanet_checked {
+            let hit = closest_exoplanet_match(&exoplanet_pool, ra, dec, exo_radius);
+            cache.record_exoplanet(ra, dec, exo_radius, hit.clone());
+            cache_dirty = true;
+            hit
         } else {
             None
         };
@@ -484,6 +839,12 @@ pub fn crossmatch_archive(
         catalog_errors,
         entries,
     };
+
+    if cache_dirty {
+        if let Some(ref cache_path) = cfg.cache_path {
+            let _ = cache.save_atomic(cache_path);
+        }
+    }
 
     fs::write(
         archive.analysis_dir().join("candidate_registry.json"),
@@ -951,15 +1312,17 @@ pub fn query_nasa_exoplanets_batch(
     );
 
     let mut last_err = io::Error::other("NASA Exoplanet Archive TAP request failed");
-    for attempt in 0..3 {
+    for attempt in 0..2 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(800 * attempt as u64));
+            thread::sleep(Duration::from_millis(600));
         }
         let out = Command::new("curl")
             .args([
                 "-fsSL",
+                "--connect-timeout",
+                "5",
                 "--max-time",
-                "20",
+                "12",
                 "--data-urlencode",
                 "format=json",
                 "--data-urlencode",
@@ -1063,15 +1426,17 @@ fn query_gaia_dr3_batch(coords: &[(f64, f64)], radius_arcsec: f64) -> io::Result
     );
 
     let mut last_err = io::Error::other("ESA Gaia DR3 TAP request failed");
-    for attempt in 0..3 {
+    for attempt in 0..2 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(1000 * attempt as u64));
+            thread::sleep(Duration::from_millis(800));
         }
         let out = Command::new("curl")
             .args([
                 "-fsSL",
+                "--connect-timeout",
+                "5",
                 "--max-time",
-                "25",
+                "12",
                 "--data-urlencode",
                 "REQUEST=doQuery",
                 "--data-urlencode",
@@ -1181,24 +1546,34 @@ pub fn is_vizier_backend_error(text: &str) -> bool {
         || !(text.contains("#Table") || text.contains("#Column") || text.contains("DocumentRef:"))
 }
 
-fn query_vizier_with_retry(args: &[String]) -> io::Result<String> {
-    let mut last_err = io::Error::other("VizieR request failed");
-    for attempt in 0..4 {
-        if attempt > 0 {
-            thread::sleep(Duration::from_millis(700 * (1u64 << (attempt - 1))));
-        }
-        let out = Command::new("curl").args(args).output()?;
+fn query_vizier_with_retry(args_without_url: &[String]) -> io::Result<String> {
+    use std::sync::atomic::Ordering;
+    let start_idx = VIZIER_PREFERRED_MIRROR.load(Ordering::Relaxed) % VIZIER_MIRROR_URLS.len();
+    let mut last_err = io::Error::other("VizieR request failed across all mirrors");
+    for offset in 0..VIZIER_MIRROR_URLS.len() {
+        let idx = (start_idx + offset) % VIZIER_MIRROR_URLS.len();
+        let url = VIZIER_MIRROR_URLS[idx];
+        let mut full_args = Vec::with_capacity(args_without_url.len() + 3);
+        full_args.push("--max-redirs".to_string());
+        full_args.push("3".to_string());
+        full_args.extend_from_slice(args_without_url);
+        full_args.push(url.to_string());
+        let out = Command::new("curl").args(&full_args).output()?;
         if !out.status.success() {
-            last_err = io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            last_err = io::Error::other(format!(
+                "{url}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
             continue;
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         if !is_vizier_backend_error(&text) {
+            VIZIER_PREFERRED_MIRROR.store(idx, Ordering::Relaxed);
             return Ok(text);
         }
         last_err = io::Error::new(
             io::ErrorKind::InvalidData,
-            "VizieR backend transiently unavailable (STDB_ERR / rate limit)",
+            format!("{url}: VizieR backend transiently unavailable (STDB_ERR / rate limit)"),
         );
     }
     Err(last_err)
@@ -1207,8 +1582,10 @@ fn query_vizier_with_retry(args: &[String]) -> io::Result<String> {
 fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Vec<GaiaMatch>> {
     let args = vec![
         "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
         "--max-time".to_string(),
-        "20".to_string(),
+        "10".to_string(),
         "-G".to_string(),
         "--data-urlencode".to_string(),
         "-source=I/355/gaiadr3".to_string(),
@@ -1221,7 +1598,6 @@ fn query_vizier_gaia_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<V
             .to_string(),
         "--data-urlencode".to_string(),
         "-out.max=5".to_string(),
-        VIZIER_TSV_URL.to_string(),
     ];
     let text = query_vizier_with_retry(&args)?;
     Ok(parse_vizier_gaia_tsv(&text))
@@ -1306,8 +1682,10 @@ pub fn parse_vizier_gaia_tsv(text: &str) -> Vec<GaiaMatch> {
 fn query_vsx_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Option<VsxMatch>> {
     let args = vec![
         "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
         "--max-time".to_string(),
-        "15".to_string(),
+        "10".to_string(),
         "-G".to_string(),
         "--data-urlencode".to_string(),
         "-source=B/vsx/vsx".to_string(),
@@ -1319,7 +1697,6 @@ fn query_vsx_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Option<Vs
         "-out=Name,Type,Period,max,min,_r".to_string(),
         "--data-urlencode".to_string(),
         "-out.max=5".to_string(),
-        VIZIER_TSV_URL.to_string(),
     ];
     let text = query_vizier_with_retry(&args)?;
     Ok(parse_vizier_vsx_tsv(&text))
@@ -1377,8 +1754,10 @@ pub fn parse_vizier_vsx_tsv(text: &str) -> Option<VsxMatch> {
 fn query_2mass_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Option<TwoMassMatch>> {
     let args = vec![
         "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
         "--max-time".to_string(),
-        "15".to_string(),
+        "10".to_string(),
         "-G".to_string(),
         "--data-urlencode".to_string(),
         "-source=II/246/out".to_string(),
@@ -1390,7 +1769,6 @@ fn query_2mass_cone(ra: f64, dec: f64, radius_arcsec: f64) -> io::Result<Option<
         "-out=2MASS,RAJ2000,DEJ2000,Jmag,Hmag,Kmag,_r".to_string(),
         "--data-urlencode".to_string(),
         "-out.max=5".to_string(),
-        VIZIER_TSV_URL.to_string(),
     ];
     let text = query_vizier_with_retry(&args)?;
     Ok(parse_vizier_2mass_tsv(&text))
@@ -1579,8 +1957,10 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
             // Fallback to VizieR I/355/gaiadr3 by exact Source ID (with pmRA, pmDE).
             let args = vec![
                 "-fsSL".to_string(),
+                "--connect-timeout".to_string(),
+                "5".to_string(),
                 "--max-time".to_string(),
-                "20".to_string(),
+                "10".to_string(),
                 "-G".to_string(),
                 "--data-urlencode".to_string(),
                 "-source=I/355/gaiadr3".to_string(),
@@ -1591,7 +1971,6 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
                     .to_string(),
                 "--data-urlencode".to_string(),
                 "-out.max=1".to_string(),
-                VIZIER_TSV_URL.to_string(),
             ];
             if let Ok(text) = query_vizier_with_retry(&args) {
                 if let Some(g) = parse_vizier_gaia_tsv(&text).into_iter().next() {
@@ -1611,8 +1990,10 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
     // 2. AAVSO VSX / OGLE / GCVS variable star name lookup via VizieR B/vsx/vsx.
     let args = vec![
         "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
         "--max-time".to_string(),
-        "15".to_string(),
+        "10".to_string(),
         "-G".to_string(),
         "--data-urlencode".to_string(),
         "-source=B/vsx/vsx".to_string(),
@@ -1622,7 +2003,6 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
         "-out=Name,RAJ2000,DEJ2000,Type,Period,max,min".to_string(),
         "--data-urlencode".to_string(),
         "-out.max=1".to_string(),
-        VIZIER_TSV_URL.to_string(),
     ];
     if let Ok(text) = query_vizier_with_retry(&args) {
         let mut header_seen = false;

@@ -429,3 +429,59 @@ Source\tRA_ICRS\tDE_ICRS\tpmRA\tpmDE\tGmag\tBP-RP\tPlx\te_Plx\tTeff\tlogg\tDist\
     assert_eq!(exact_rows[0].pmra_mas_yr, Some(1.85));
     assert_eq!(exact_rows[0].pmdec_mas_yr, Some(0.24));
 }
+
+#[test]
+fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
+    use roman_star_analyzer::registry::{CatalogLookupCache, VsxMatch};
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "roman_catalog_cache_test_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut cache = CatalogLookupCache::load_or_empty(&tmp_path);
+    assert!(cache.lookup_gaia(80.80, -69.40, 2.0, 2026.9).is_none());
+
+    // Record definitive Gaia miss at 2.0" (never records transient errors unless explicitly called)
+    cache.record_gaia(80.80, -69.40, 2.0, 2026.9, None);
+    // Hit within 0.15" and radius <= 2.0" and epoch within 0.5 yr
+    assert!(matches!(
+        cache.lookup_gaia(80.80001, -69.40001, 2.0, 2026.9),
+        Some(None)
+    ));
+    // Larger requested radius (2.5" > cached 2.0") MUST miss cache!
+    assert!(cache.lookup_gaia(80.80, -69.40, 2.5, 2026.9).is_none());
+    // Distant epoch (> 0.5 yr) MUST miss cache (proper motion)!
+    assert!(cache.lookup_gaia(80.80, -69.40, 2.0, 2028.0).is_none());
+    // VSX not yet checked -> returns None (lazy backfill can fill it later!)
+    assert!(cache.lookup_vsx(80.80, -69.40, 2.5).is_none());
+
+    // Lazy backfill fills VSX without wiping Gaia!
+    cache.record_vsx(
+        80.80,
+        -69.40,
+        2.5,
+        Some(VsxMatch {
+            name: "OGLE-LMC-RRLYR-00001".into(),
+            var_type: "RRAB".into(),
+            period_days: Some(0.55),
+            max_mag: Some("18.9".into()),
+            min_mag: Some("19.7".into()),
+            sep_arcsec: 0.08,
+        }),
+    );
+    cache.save_atomic(&tmp_path).expect("save atomic cache");
+
+    let reloaded = CatalogLookupCache::load_or_empty(&tmp_path);
+    assert!(matches!(
+        reloaded.lookup_gaia(80.80, -69.40, 2.0, 2026.9),
+        Some(None)
+    ));
+    let vsx = reloaded
+        .lookup_vsx(80.80, -69.40, 2.5)
+        .expect("VSX cache hit")
+        .expect("VSX match present");
+    assert_eq!(vsx.name, "OGLE-LMC-RRLYR-00001");
+    let _ = std::fs::remove_file(&tmp_path);
+}

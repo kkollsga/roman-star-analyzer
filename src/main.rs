@@ -2118,6 +2118,7 @@ fn main() {
                 query_vsx: !skip_vsx,
                 query_2mass: !skip_2mass,
                 query_nasa_exoplanets: !skip_exoplanets,
+                ..CrossmatchConfig::default()
             };
             let reg = crossmatch_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Crossmatch failed: {e}");
