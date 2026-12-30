@@ -98,8 +98,6 @@ pub struct CatalogLookupCache {
 }
 
 impl CatalogLookupCache {
-    /// Strict 2 mas coordinate match tolerance so neighboring stars (e.g. 0.12" apart) NEVER alias!
-    const MATCH_TOL_ARCSEC: f64 = 0.002;
     /// Strict 0.01 yr (~3.6 day) epoch match tolerance so high-proper-motion stars NEVER stale-hit!
     const EPOCH_TOL_YR: f64 = 0.01;
     const SCHEMA_VERSION: u32 = 2;
@@ -174,6 +172,13 @@ impl CatalogLookupCache {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+        struct LockGuard(PathBuf);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
         // Reject symlinked destination file or symlinked target directory (without tripping on
         // OS-level root symlinks like macOS `/var -> /private/var` or `/tmp -> /private/tmp`).
         if let Ok(meta) = fs::symlink_metadata(path) {
@@ -210,17 +215,78 @@ impl CatalogLookupCache {
             }
         }
 
-        // Read-merge-write: merge any concurrent process's verified records before atomic replace!
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("catalog_cache.json");
+
+        // Cross-process exclusive lock file (`O_CREAT | O_EXCL`) serializing the entire
+        // read -> merge -> temp-write -> rename critical section across simultaneous processes!
+        let lock_path = path.with_file_name(format!(".{base_name}.lock"));
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to use symlinked catalog cache lock {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+        let mut _lock_guard = None;
+        for _attempt in 0..500 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut lf) => {
+                    let _ = writeln!(lf, "{}", std::process::id());
+                    _lock_guard = Some(LockGuard(lock_path.clone()));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // Break abandoned stale lock files (> 30s old) only if non-symlink
+                    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "Refusing to use symlinked catalog cache lock",
+                            ));
+                        }
+                        if let Ok(modified) = meta.modified() {
+                            if modified
+                                .elapsed()
+                                .is_ok_and(|age| age > Duration::from_secs(30))
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if _lock_guard.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Timed out acquiring catalog cache lock {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+
+        // Inside exclusive lock: read-merge-write so concurrent processes NEVER lose records!
         let mut merged = Self::load_or_empty(path);
         merged.merge_from(self);
         merged.schema_version = Self::SCHEMA_VERSION;
         merged.records_sha256 = Self::compute_records_sha256(&merged.records);
         let bytes = serde_json::to_vec(&merged).map_err(io::Error::other)?;
 
-        let base_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("catalog_cache.json");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -266,22 +332,18 @@ impl CatalogLookupCache {
         write_res
     }
 
-    fn find_idx(&self, ra: f64, dec: f64) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, r) in self.records.iter().enumerate() {
-            if (r.dec_deg - dec).abs() > 0.0001 {
-                continue;
-            }
-            let sep = angular_sep_arcsec(ra, dec, r.ra_deg, r.dec_deg);
-            if sep <= Self::MATCH_TOL_ARCSEC && best.is_none_or(|(_, d)| sep < d) {
-                best = Some((i, sep));
-            }
-        }
-        best.map(|(i, _)| i)
+    /// Exact coordinate-center lookup (`to_bits()` equality) so shifted queries (even 1 mas!)
+    /// NEVER overwrite or alias another query center's cached search cone!
+    fn find_exact_idx(&self, ra: f64, dec: f64) -> Option<usize> {
+        let ra_bits = ra.to_bits();
+        let dec_bits = dec.to_bits();
+        self.records
+            .iter()
+            .position(|r| r.ra_deg.to_bits() == ra_bits && r.dec_deg.to_bits() == dec_bits)
     }
 
     fn get_or_insert_mut(&mut self, ra: f64, dec: f64) -> &mut CatalogCacheRecord {
-        if let Some(idx) = self.find_idx(ra, dec) {
+        if let Some(idx) = self.find_exact_idx(ra, dec) {
             return &mut self.records[idx];
         }
         self.records.push(CatalogCacheRecord {
@@ -312,10 +374,9 @@ impl CatalogLookupCache {
         radius_arcsec: f64,
         obs_epoch_yr: f64,
     ) -> Option<Option<GaiaMatch>> {
-        let rec = &self.records[self.find_idx(ra, dec)?];
-        let coord_sep = angular_sep_arcsec(ra, dec, rec.ra_deg, rec.dec_deg);
+        let rec = &self.records[self.find_exact_idx(ra, dec)?];
         if !rec.gaia_checked
-            || rec.gaia_radius_arcsec + 1e-6 < radius_arcsec + coord_sep
+            || rec.gaia_radius_arcsec + 1e-6 < radius_arcsec
             || (rec.obs_epoch_yr - obs_epoch_yr).abs() > Self::EPOCH_TOL_YR
         {
             return None;
@@ -330,8 +391,6 @@ impl CatalogLookupCache {
                     out.sep_arcsec = (sep * 1000.0).round() / 1000.0;
                     Some(Some(out))
                 } else {
-                    // Since `g` was the closest star in `gaia_radius_arcsec >= radius_arcsec`,
-                    // no closer Gaia source exists within `radius_arcsec`.
                     Some(None)
                 }
             }
@@ -339,20 +398,17 @@ impl CatalogLookupCache {
     }
 
     pub fn lookup_vsx(&self, ra: f64, dec: f64, radius_arcsec: f64) -> Option<Option<VsxMatch>> {
-        let rec = &self.records[self.find_idx(ra, dec)?];
-        let coord_sep = angular_sep_arcsec(ra, dec, rec.ra_deg, rec.dec_deg);
-        if !rec.vsx_checked || rec.vsx_radius_arcsec + 1e-6 < radius_arcsec + coord_sep {
+        let rec = &self.records[self.find_exact_idx(ra, dec)?];
+        if !rec.vsx_checked || rec.vsx_radius_arcsec + 1e-6 < radius_arcsec {
             return None;
         }
         match &rec.vsx {
             None => Some(None),
             Some(v) => {
-                if v.sep_arcsec + coord_sep <= radius_arcsec {
+                if v.sep_arcsec <= radius_arcsec {
                     Some(Some(v.clone()))
-                } else if v.sep_arcsec > radius_arcsec + coord_sep {
-                    Some(None)
                 } else {
-                    None
+                    Some(None)
                 }
             }
         }
@@ -364,9 +420,8 @@ impl CatalogLookupCache {
         dec: f64,
         radius_arcsec: f64,
     ) -> Option<Option<TwoMassMatch>> {
-        let rec = &self.records[self.find_idx(ra, dec)?];
-        let coord_sep = angular_sep_arcsec(ra, dec, rec.ra_deg, rec.dec_deg);
-        if !rec.two_mass_checked || rec.two_mass_radius_arcsec + 1e-6 < radius_arcsec + coord_sep {
+        let rec = &self.records[self.find_exact_idx(ra, dec)?];
+        if !rec.two_mass_checked || rec.two_mass_radius_arcsec + 1e-6 < radius_arcsec {
             return None;
         }
         match &rec.two_mass {
@@ -390,9 +445,8 @@ impl CatalogLookupCache {
         dec: f64,
         radius_arcsec: f64,
     ) -> Option<Option<ConfirmedExoplanetMatch>> {
-        let rec = &self.records[self.find_idx(ra, dec)?];
-        let coord_sep = angular_sep_arcsec(ra, dec, rec.ra_deg, rec.dec_deg);
-        if !rec.exo_checked || rec.exo_radius_arcsec + 1e-6 < radius_arcsec + coord_sep {
+        let rec = &self.records[self.find_exact_idx(ra, dec)?];
+        if !rec.exo_checked || rec.exo_radius_arcsec + 1e-6 < radius_arcsec {
             return None;
         }
         match &rec.exoplanet {
@@ -469,9 +523,9 @@ impl CatalogLookupCache {
         }
     }
 
-    /// Seeds the in-memory cache strictly from a verified, snapshot-matched schema-v2
-    /// `CandidateRegistry` belonging to the EXACT same archive & epoch (rejecting legacy,
-    /// stale, skipped, or contradictory registries so unverified entries can NEVER become cached!).
+    /// Validates full internal consistency of a `CandidateRegistry` before seeding any entry:
+    /// rejects legacy, stale, skipped, or tampered/inconsistent registries (e.g. removed `gaiaDr3`
+    /// while `gaiaMatched` or `hostClassification`/`noveltyStatus` disagrees!).
     pub fn seed_from_registry(
         &mut self,
         reg: &CandidateRegistry,
@@ -487,9 +541,34 @@ impl CatalogLookupCache {
             || !reg.search_radius_arcsec.is_finite()
             || reg.search_radius_arcsec < 0.1
             || reg.catalog_errors > 0
+            || reg.total_checked != reg.entries.len()
         {
             return;
         }
+        let actual_gaia_matched = reg.entries.iter().filter(|e| e.gaia_dr3.is_some()).count();
+        let actual_known_vars = reg
+            .entries
+            .iter()
+            .filter(|e| e.novelty_status == "KNOWN_VARIABLE")
+            .count();
+        let actual_confirmed_exo = reg
+            .entries
+            .iter()
+            .filter(|e| e.novelty_status == "CONFIRMED_EXOPLANET_REDETECTED")
+            .count();
+        let actual_novel = reg
+            .entries
+            .iter()
+            .filter(|e| e.novelty_status == "NOVEL_CANDIDATE")
+            .count();
+        if actual_gaia_matched != reg.gaia_matched
+            || actual_known_vars != reg.known_variables
+            || actual_confirmed_exo != reg.confirmed_exoplanets
+            || actual_novel != reg.novel_candidates
+        {
+            return;
+        }
+
         let r = reg.search_radius_arcsec;
         let gaia_reg_trusted =
             reg.gaia_checked && !reg.gaia_provider.is_empty() && reg.gaia_provider != "skipped";
@@ -502,17 +581,32 @@ impl CatalogLookupCache {
             }
             let entry_unverified = e.novelty_status == "UNVERIFIED_CATALOG_ERROR"
                 || e.novelty_status == "UNVERIFIED_CATALOG_SKIPPED";
-            if gaia_reg_trusted
-                && !entry_unverified
-                && e.host_classification != "gaia_lookup_unavailable"
-                && e.host_classification != "gaia_skipped"
+            if entry_unverified {
+                continue;
+            }
+            // Verify entry-level host classification & novelty status agree with its stored matches
+            if gaia_reg_trusted && e.host_classification != classify_host_star(e.gaia_dr3.as_ref())
             {
+                continue;
+            }
+            if gaia_reg_trusted && vsx_reg_trusted {
+                let expected_nov = classify_novelty_with_exoplanet(
+                    &e.vetting_status,
+                    e.gaia_dr3.as_ref(),
+                    e.vsx.as_ref(),
+                    e.confirmed_exoplanet.as_ref(),
+                );
+                if e.novelty_status != expected_nov {
+                    continue;
+                }
+            }
+            if gaia_reg_trusted {
                 self.record_gaia(e.ra_deg, e.dec_deg, r, obs_epoch_yr, e.gaia_dr3.clone());
             }
-            if vsx_reg_trusted && !entry_unverified {
+            if vsx_reg_trusted {
                 self.record_vsx(e.ra_deg, e.dec_deg, r.max(2.5), e.vsx.clone());
             }
-            if exo_reg_trusted && !entry_unverified {
+            if exo_reg_trusted {
                 self.record_exoplanet(
                     e.ra_deg,
                     e.dec_deg,
@@ -747,8 +841,8 @@ pub fn crossmatch_archive(
         .and_then(|e| parse_epoch_year(&e.start_time))
         .unwrap_or(2026.75);
 
-    // Load persistent local coordinate cache (and seed strictly from a verified, snapshot-matched
-    // candidate_registry.json in this exact archive) so previously resolved stars resolve in 0 ms!
+    // Load strictly from the SHA-256-verified persistent local coordinate cache (never trusting
+    // unsigned/tamperable `candidate_registry.json` files on disk!).
     let mut cache = cfg
         .cache_path
         .as_deref()
@@ -758,17 +852,6 @@ pub fn crossmatch_archive(
             records_sha256: String::new(),
             records: Vec::new(),
         });
-    let existing_reg_path = archive.analysis_dir().join("candidate_registry.json");
-    if let Ok(bytes) = fs::read(&existing_reg_path) {
-        if let Ok(prev_reg) = serde_json::from_slice::<CandidateRegistry>(&bytes) {
-            cache.seed_from_registry(
-                &prev_reg,
-                &manifest.catalog_digest,
-                &manifest.snapshot_digest,
-                obs_epoch_yr,
-            );
-        }
-    }
     let mut cache_dirty = false;
 
     // 1. Batch-query ESA Gaia DR3 TAP ONLY for targets not already in the local cache!

@@ -592,7 +592,66 @@ fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
         "UNVERIFIED_CATALOG_SKIPPED entry must NEVER seed VSX cache"
     );
 
-    // 6. Symlinked cache destination MUST be rejected with PermissionDenied (Astra P1 #4)
+    // 6. Exact center isolation (Astra P0 #2): a 1 mas shifted query MUST NOT overwrite the
+    //    original center's cached match!
+    let mut shift_cache = CatalogLookupCache::default();
+    let g_close = GaiaMatch {
+        sep_arcsec: 0.20,
+        dec_deg: -69.40 + 0.1995 / 3600.0,
+        ..g_hit.clone()
+    };
+    shift_cache.record_gaia(80.80, -69.40, 0.20, 2026.9, Some(g_close));
+    // Recording a miss at a 1 mas shifted center creates a separate entry, leaving (80.80, -69.40) intact!
+    shift_cache.record_gaia(80.80, -69.40 - 0.001 / 3600.0, 0.20, 2026.9, None);
+    assert!(
+        shift_cache
+            .lookup_gaia(80.80, -69.40, 0.20, 2026.9)
+            .and_then(|o| o)
+            .is_some(),
+        "1 mas shifted query must NEVER overwrite original center's cached Gaia match"
+    );
+
+    // 7. Tampered registry with `gaiaDr3` removed while `gaiaMatched=1` MUST be rejected (Astra P0 #1)
+    let mut tampered_reg = skipped_reg.clone();
+    tampered_reg.gaia_provider = "esa_gaia_tap".into();
+    tampered_reg.gaia_checked = true;
+    tampered_reg.gaia_matched = 1;
+    tampered_reg.entries[0].novelty_status = "KNOWN_VARIABLE".into();
+    tampered_reg.known_variables = 1;
+    seed_cache.seed_from_registry(&tampered_reg, "cat_ok", "snap_ok", 2026.9);
+    assert!(
+        seed_cache.lookup_gaia(80.80, -69.40, 2.0, 2026.9).is_none(),
+        "Inconsistent registry with missing gaiaDr3 vs gaiaMatched=1 must NEVER seed cache"
+    );
+
+    // 8. Concurrent locked saves from 2 threads writing 15 distinct records each MUST preserve all 30! (Astra P2)
+    let conc_path = tmp_dir.join("concurrent_cache.json");
+    let p_a = conc_path.clone();
+    let p_b = conc_path.clone();
+    let t_a = std::thread::spawn(move || {
+        let mut c = CatalogLookupCache::default();
+        for i in 0..15 {
+            c.record_gaia(80.0 + i as f64 * 0.01, -69.0, 2.0, 2026.9, None);
+        }
+        c.save_atomic(&p_a).expect("thread A save");
+    });
+    let t_b = std::thread::spawn(move || {
+        let mut c = CatalogLookupCache::default();
+        for i in 0..15 {
+            c.record_gaia(81.0 + i as f64 * 0.01, -69.0, 2.0, 2026.9, None);
+        }
+        c.save_atomic(&p_b).expect("thread B save");
+    });
+    t_a.join().unwrap();
+    t_b.join().unwrap();
+    let conc_loaded = CatalogLookupCache::load_or_empty(&conc_path);
+    assert_eq!(
+        conc_loaded.records.len(),
+        30,
+        "Locked concurrent read-merge-write saves must retain all 30 distinct records"
+    );
+
+    // 9. Symlinked cache destination MUST be rejected with PermissionDenied (Astra P1 #4)
     #[cfg(unix)]
     {
         let victim = tmp_dir.join("victim.txt");
