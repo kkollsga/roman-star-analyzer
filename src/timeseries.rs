@@ -3159,11 +3159,15 @@ pub fn reanalyze_archive(
                 best_vs.max(0.0).sqrt()
             });
             let tr_s = p.planet_analysis.transit.as_ref().map(|t| t.bls_snr);
-            match (ml_s, tr_s) {
-                (Some(m), None) => m,
-                (Some(m), Some(t)) => m.max(t),
-                (None, Some(t)) => t,
-                (None, None) => p.max_dip_sigma.max(p.max_spike_sigma) as f64,
+            match p.classification.as_str() {
+                "microlensing_planet_candidate" | "microlensing_candidate" => ml_s.unwrap_or(0.0),
+                "transit_candidate" => tr_s.unwrap_or(0.0),
+                _ => match (ml_s, tr_s) {
+                    (Some(m), Some(t)) => m.max(t),
+                    (Some(m), None) => m,
+                    (None, Some(t)) => t,
+                    (None, None) => p.max_dip_sigma.max(p.max_spike_sigma) as f64,
+                },
             }
         };
         let mut order: Vec<usize> = (0..packets.len()).collect();

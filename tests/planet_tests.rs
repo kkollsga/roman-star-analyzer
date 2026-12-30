@@ -1000,4 +1000,32 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_fred_stellar_flare(&hours, &rr_lyrae, &err, &valid).is_none(),
         "Periodic RR Lyrae sawtooth (1.8 cycles) must NOT be misclassified as a stellar flare"
     );
+
+    // 6. Astra P1 regressions on exact 0.16h cadence (131 epochs, err = 0.005):
+    //    (a) Double spike + 1 noise neighbor (`[1.019, 1.030, 1.030]` at indices 57..=59) must NOT
+    //        pass microlensing via sub-cadence `t_E` + large `rho`!
+    //    (b) Sub-exposure-peaked FRED flare at indices 39..=47 must be defeated by the continuously
+    //        refined FRED competitor and rejected by `fit_paczynski_microlensing`!
+    let hours_16: Vec<f64> = (0..n).map(|i| i as f64 * 0.16).collect();
+    let err_05 = vec![0.005f32; n];
+    let mut spike3 = vec![1.0f32; n];
+    spike3[57] = 1.019;
+    spike3[58] = 1.030;
+    spike3[59] = 1.030;
+    assert!(
+        fit_paczynski_microlensing(&hours_16, &spike3, &err_05, &valid, 0.5).is_none(),
+        "Double spike + single 3.8σ neighbor must NOT pass microlensing via sub-cadence t_E"
+    );
+
+    let mut sub_flare = vec![1.0f32; n];
+    let flare_seg = [
+        1.0004f32, 0.9951, 0.9976, 1.0585, 1.0740, 1.0547, 1.0258, 1.0160, 1.0102,
+    ];
+    for (k, &v) in flare_seg.iter().enumerate() {
+        sub_flare[39 + k] = v;
+    }
+    assert!(
+        fit_paczynski_microlensing(&hours_16, &sub_flare, &err_05, &valid, 0.5).is_none(),
+        "Asymmetric sub-exposure-peaked FRED flare must be defeated by refined FRED competitor"
+    );
 }

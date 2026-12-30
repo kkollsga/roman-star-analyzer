@@ -1552,9 +1552,17 @@ pub fn fit_paczynski_microlensing(
         }
     }
     // For finite-source events (rho > 0, e.g. Earth/lunar-mass FFP crossing a giant star),
-    // the physical resolved duration is `t_eff = t_E * (1 + rho)` rather than `t_E` alone!
+    // the physical resolved duration is `t_eff = t_E * (1 + rho)` rather than `t_E` alone.
+    // Sub-cadence `t_E < med_cadence` solutions rely entirely on finite-source plateau width,
+    // so they must prove genuine multi-epoch finite-source support (`rho >= 1.5`, `>= 4` event
+    // points, `fwhm >= 3 * med_cadence`, stronger L2O + red-noise significance) so 2-spike +
+    // 1-noise-neighbor glitches and AR(1) bumps can never masquerade as large-rho FSPL lenses!
+    let subcadence_te = best_te < med_cadence;
     let te_eff_res = best_te * (1.0 + best_rho);
     if event_sigs.len() < 3 || te_eff_res < med_cadence {
+        return None;
+    }
+    if subcadence_te && (best_rho < 1.5 || event_sigs.len() < 4) {
         return None;
     }
 
@@ -1581,7 +1589,8 @@ pub fn fit_paczynski_microlensing(
     };
     let beta_red = pont_red_noise_beta(red_pool, event_sigs.len().max(3));
     let delta_chi2 = delta_chi2 / (beta_red * beta_red);
-    if delta_chi2 < 15.0 {
+    let min_dchi2 = if subcadence_te { 25.0 } else { 15.0 };
+    if delta_chi2 < min_dchi2 {
         return None;
     }
 
@@ -1594,8 +1603,15 @@ pub fn fit_paczynski_microlensing(
     } else {
         (rem_sigs.iter().sum::<f64>() / (rem_sigs.len() as f64).sqrt()) / beta_red
     };
-    if l2o_snr < 3.5 {
+    let min_l2o = if subcadence_te { 4.5 } else { 3.5 };
+    if l2o_snr < min_l2o {
         return None;
+    }
+    if subcadence_te {
+        let strong_rem = rem_sigs.iter().filter(|&&s| s / beta_red >= 2.0).count();
+        if strong_rem < 2 {
+            return None;
+        }
     }
 
     // Compute exact full-width at half-maximum (FWHM) of the fitted FSPL flux excess `A(t) - 1`
@@ -1626,6 +1642,12 @@ pub fn fit_paczynski_microlensing(
     } else {
         0.0
     };
+
+    // Sub-cadence `t_E` finite-source solutions must span at least 3 full cadences in FWHM
+    // (blocking 2.5-cadence 3-point spike mimics while passing genuine 4-6 cadence FSPL plateaus!).
+    if subcadence_te && fwhm_hr < 3.0 * med_cadence {
+        return None;
+    }
 
     // Baseline-confinement gate on multi-hour visits: reject visit-wide humps (`fwhm > 0.65*span`),
     // one-sided edge plateaus lacking rising or falling baseline, and slow monotonic trends!
@@ -2656,62 +2678,126 @@ fn fit_fred_flare_chi2(
         (span * 0.06).max(0.15),
         (span * 0.15).max(0.35),
     ];
-    let rise_fracs = [0.015f64, 0.07, 0.18];
+    let rise_fracs = [0.015f64, 0.07, 0.15, 0.28];
 
+    let eval_fred = |tp: f64, tau_r: f64, tau_d: f64| -> Option<f64> {
+        if tau_r < 0.002 || tau_d < 0.02 || tau_r > 0.35 * tau_d {
+            return None;
+        }
+        let mut s_gg = 0.0;
+        let mut s_g1 = 0.0;
+        let mut s_11 = 0.0;
+        let mut s_gf = 0.0;
+        let mut s_1f = 0.0;
+        for i in 0..m {
+            let dt = vt[i] - tp;
+            let g = if dt < 0.0 {
+                (dt / tau_r).exp()
+            } else {
+                (-dt / tau_d).exp()
+            };
+            let w = vw[i];
+            s_gg += w * g * g;
+            s_g1 += w * g;
+            s_11 += w;
+            s_gf += w * g * vf[i];
+            s_1f += w * vf[i];
+        }
+        let det = s_gg * s_11 - s_g1 * s_g1;
+        if det <= 1e-12 {
+            return None;
+        }
+        let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
+        let base = (s_gg * s_1f - s_g1 * s_gf) / det;
+        if amp <= 0.0 || base <= 0.0 {
+            return None;
+        }
+        let mut c2 = 0.0;
+        for i in 0..m {
+            let dt = vt[i] - tp;
+            let g = if dt < 0.0 {
+                (dt / tau_r).exp()
+            } else {
+                (-dt / tau_d).exp()
+            };
+            let r = (vf[i] - (base + amp * g)) / vsig[i];
+            c2 += r * r;
+        }
+        c2.is_finite().then_some(c2)
+    };
+
+    let mut best_tp = t_peak_obs;
+    let mut best_tr = 0.02;
+    let mut best_td = 0.25;
     for &tp in &tp_candidates {
         for &tau_d in &tau_grid {
             for &rf in &rise_fracs {
                 let tau_r = (tau_d * rf).max(0.005);
-                let mut s_gg = 0.0;
-                let mut s_g1 = 0.0;
-                let mut s_11 = 0.0;
-                let mut s_gf = 0.0;
-                let mut s_1f = 0.0;
-                for i in 0..m {
-                    let dt = vt[i] - tp;
-                    let g = if dt < 0.0 {
-                        (dt / tau_r).exp()
-                    } else {
-                        (-dt / tau_d).exp()
-                    };
-                    let w = vw[i];
-                    s_gg += w * g * g;
-                    s_g1 += w * g;
-                    s_11 += w;
-                    s_gf += w * g * vf[i];
-                    s_1f += w * vf[i];
-                }
-                let det = s_gg * s_11 - s_g1 * s_g1;
-                if det <= 1e-12 {
-                    continue;
-                }
-                let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
-                let base = (s_gg * s_1f - s_g1 * s_gf) / det;
-                if amp <= 0.0 || base <= 0.0 {
-                    continue;
-                }
-                let mut c2 = 0.0;
-                for i in 0..m {
-                    let dt = vt[i] - tp;
-                    let g = if dt < 0.0 {
-                        (dt / tau_r).exp()
-                    } else {
-                        (-dt / tau_d).exp()
-                    };
-                    let r = (vf[i] - (base + amp * g)) / vsig[i];
-                    c2 += r * r;
-                }
-                if c2 < best_c2 {
-                    best_c2 = c2;
+                if let Some(c2) = eval_fred(tp, tau_r, tau_d) {
+                    if c2 < best_c2 {
+                        best_c2 = c2;
+                        best_tp = tp;
+                        best_tr = tau_r;
+                        best_td = tau_d;
+                    }
                 }
             }
         }
     }
+
+    // Continuous local coordinate refinement on `(t_peak, log(tau_rise), log(tau_decay))`
+    // so flares peaking between two discrete exposures reach their true continuous chi2 minimum!
     if best_c2.is_finite() {
-        Some(best_c2)
-    } else {
-        None
+        let mut step_tp = (te_hint * 0.25).clamp(0.04, 0.4);
+        let mut step_log_tr = 0.45f64;
+        let mut step_log_td = 0.45f64;
+        let max_td = (span * 1.5).max(1.0);
+        for _ in 0..16 {
+            let mut improved = false;
+            for &dir in &[-1.0f64, 1.0] {
+                let cand_tp = (best_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
+                if let Some(c2) = eval_fred(cand_tp, best_tr, best_td) {
+                    if c2 + 1e-9 < best_c2 {
+                        best_c2 = c2;
+                        best_tp = cand_tp;
+                        improved = true;
+                    }
+                }
+            }
+            for &dir in &[-1.0f64, 1.0] {
+                let cand_td = (best_td * (dir * step_log_td).exp()).clamp(0.02, max_td);
+                let cand_tr = best_tr.min(0.35 * cand_td).max(0.002);
+                if let Some(c2) = eval_fred(best_tp, cand_tr, cand_td) {
+                    if c2 + 1e-9 < best_c2 {
+                        best_c2 = c2;
+                        best_td = cand_td;
+                        best_tr = cand_tr;
+                        improved = true;
+                    }
+                }
+            }
+            for &dir in &[-1.0f64, 1.0] {
+                let cand_tr =
+                    (best_tr * (dir * step_log_tr).exp()).clamp(0.002, (0.35 * best_td).max(0.002));
+                if let Some(c2) = eval_fred(best_tp, cand_tr, best_td) {
+                    if c2 + 1e-9 < best_c2 {
+                        best_c2 = c2;
+                        best_tr = cand_tr;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                step_tp *= 0.5;
+                step_log_tr *= 0.5;
+                step_log_td *= 0.5;
+                if step_tp < 1e-4 && step_log_td < 5e-3 {
+                    break;
+                }
+            }
+        }
     }
+    best_c2.is_finite().then_some(best_c2)
 }
 
 /// Summary of the self-contained synthetic recovery & adversarial false-positive benchmark suite.
