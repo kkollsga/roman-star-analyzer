@@ -2197,7 +2197,7 @@ function initPixelTimelineLoop() {{
   pts.forEach((pt, ei) => {{
     const h = Number(pt.hours || 0);
     const prev = visits[visits.length - 1];
-    if (prev && Math.abs(h - prev.firstH) <= 0.085) {{
+    if (prev && Math.abs(h - prev.firstH) <= 0.12) {{
       prev.indices.push(ei);
       prev.pts.push(pt);
       if (rawFrames[ei].real) prev.realArrs.push(rawFrames[ei].arr);

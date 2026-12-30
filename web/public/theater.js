@@ -979,9 +979,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
-  // Group dithered bursts taken within ~5 min (0.085h) into clean Visits so dithered
-  // self-calibration frames boost SNR and check for glitches without cluttering visuals
-  // or flashing "NO STAMP" when Pass 2 captured real pixels for that visit!
+  // Group dithered bursts taken within ~7.2 min (0.12h, covers full 5-dither Roman bursts)
+  // into clean Visits so dithered self-calibration frames boost SNR without splitting 5-dither visits!
   function buildDetailVisits(item) {
     const pts = item?.lightCurve || [];
     const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
@@ -993,7 +992,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const h = Number(pt.hours || 0);
       const fr = Array.isArray(stamps[i]) && stamps[i].length === nPix ? stamps[i] : null;
       const prev = visits[visits.length - 1];
-      if (prev && Math.abs(h - prev.firstHours) <= 0.085) {
+      if (prev && Math.abs(h - prev.firstHours) <= 0.12) {
         prev.indices.push(i);
         prev.points.push(pt);
         if (fr) prev.realFrames.push(fr);
