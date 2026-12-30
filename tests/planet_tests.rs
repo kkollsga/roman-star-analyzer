@@ -908,3 +908,96 @@ fn midpoint_utc_formatter_handles_exact_midpoint_and_rollover() {
     let leap = format_iso_utc_from_seconds(1835395200.0); // 2028-02-29T00:00:00.000Z
     assert_eq!(leap, "2028-02-29T00:00:00.000Z");
 }
+
+#[test]
+fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence_te_fspl() {
+    use roman_star_analyzer::planet::{fit_fred_stellar_flare, paczynski_amp_fs};
+
+    // 131 epochs over 21.2 hours (~0.163h cadence, matching real NASA WFI04 Program 1018!)
+    let n = 131usize;
+    let span = 21.2f64;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * (span / (n - 1) as f64)).collect();
+    let valid = vec![true; n];
+    let err = vec![0.012f32; n];
+
+    // 1. Rubin & Szapudi Rank #1 regime: t_E = 0.095h (< 0.163h cadence!), rho = 5.4, u0 = 4.2
+    //    Physical FWHM ~ 1.0 hour (6 resolved exposures!). Must be RECOVERED with positive margins!
+    let rank1_flux: Vec<f32> = hours
+        .iter()
+        .map(|&h| paczynski_amp_fs(h, 11.74, 0.095, 4.2, 5.4) as f32)
+        .collect();
+    let ml = fit_paczynski_microlensing(&hours, &rank1_flux, &err, &valid, 0.5).expect(
+        "Sub-cadence t_E large-rho FSPL (FWHM ~ 1h) must pass resolution and competitor gates",
+    );
+    // Chord across disk of radius rho=5.4 at impact parameter u0=4.2 has true width:
+    // 2 * sqrt(5.4^2 - 4.2^2) * 0.095h = 0.645h!
+    assert!(
+        ml.fwhm_hr > 0.55 && ml.fwhm_hr < 0.78,
+        "Expected ~0.645h chord FWHM for Rank #1 FSPL (u0=4.2, rho=5.4, tE=0.095h), got {:.3}h",
+        ml.fwhm_hr
+    );
+    assert!(
+        ml.delta_chi2_vs_harmonic.unwrap_or(0.0) > 50.0,
+        "Isolated FSPL must strongly beat 1-harmonic variable: {:?}",
+        ml.delta_chi2_vs_harmonic
+    );
+    assert!(
+        ml.delta_chi2_vs_drift.unwrap_or(0.0) > 50.0,
+        "Isolated FSPL must strongly beat quadratic baseline drift: {:?}",
+        ml.delta_chi2_vs_drift
+    );
+
+    // 2. Broad visit-wide hump (`FWHM > 0.65 * span`) must be REJECTED
+    let broad_hump: Vec<f32> = hours
+        .iter()
+        .map(|&h| {
+            let u = (h - 10.6) / 10.6;
+            (1.0 + 0.06 * (1.0 - u * u)) as f32
+        })
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&hours, &broad_hump, &err, &valid, 0.5).is_none(),
+        "Broad visit-wide quadratic hump must NOT be classified as microlensing"
+    );
+
+    // 3. Monotonic slow quadratic rise/decline must be REJECTED
+    let mono_drift: Vec<f32> = hours
+        .iter()
+        .map(|&h| (1.0 + 0.07 * (h / span).powi(2)) as f32)
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&hours, &mono_drift, &err, &valid, 0.5).is_none(),
+        "Smooth monotonic quadratic drift must NOT be classified as microlensing"
+    );
+
+    // 4. One-sided edge plateau starting high with zero pre-event baseline must be REJECTED
+    let edge_plateau: Vec<f32> = hours
+        .iter()
+        .map(|&h| {
+            let exc = 0.045 / (1.0 + ((h - 6.0) / 0.8).exp());
+            (0.995 + exc) as f32
+        })
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&hours, &edge_plateau, &err, &valid, 0.5).is_none(),
+        "One-sided edge plateau lacking pre-event baseline must NOT pass microlensing"
+    );
+
+    // 5. Sawtooth RR Lyrae-like periodic variable (P = 11.8h, 1.8 cycles) must NOT masquerade as FRED flare
+    let rr_lyrae: Vec<f32> = hours
+        .iter()
+        .map(|&h| {
+            let ph = (h / 11.83) % 1.0;
+            let wave = if ph < 0.2 {
+                -0.12 + 1.3 * ph
+            } else {
+                0.14 - 0.325 * (ph - 0.2)
+            };
+            (1.0 + wave) as f32
+        })
+        .collect();
+    assert!(
+        fit_fred_stellar_flare(&hours, &rr_lyrae, &err, &valid).is_none(),
+        "Periodic RR Lyrae sawtooth (1.8 cycles) must NOT be misclassified as a stellar flare"
+    );
+}

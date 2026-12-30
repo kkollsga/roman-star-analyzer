@@ -1889,3 +1889,205 @@ fn reanalyze_detrend_pass3_removes_spatial_zp_tilt_with_low_depth_bias() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blind_reanalyze_ranks_faint_isolated_fspl_first_ahead_of_40_bright_smooth_variables() {
+    use roman_star_analyzer::planet::paczynski_amp_fs;
+
+    let dir = std::env::temp_dir().join(format!("roman_blind_ml_rank_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+
+    // 40 bright smooth/periodic/drifting variables (IDs 0..40) + 1 faint isolated Rank #1 FSPL
+    // event (ID 40, t_E = 0.11h < 0.163h cadence, rho = 4.8, FWHM ~ 1.0h) + 159 quiet stars!
+    let n_stars = 200usize;
+    let n_epochs = 131usize;
+    let span = 21.2f64;
+
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| {
+            let base_flux = if id < 40 {
+                2000.0 // bright smooth/periodic variables
+            } else if id == 40 {
+                160.0 // faint Rank #1 FSPL target
+            } else {
+                2000.0 // bright quiet field stars for clean zeropoint anchoring
+            };
+            ArchiveStar {
+                id,
+                x_ref: 60.0 + (id % 10) as f64 * 80.0,
+                y_ref: 60.0 + (id / 10) as f64 * 80.0,
+                ra_deg: Some(80.80 + (id % 10) as f64 * 0.002),
+                dec_deg: Some(-69.40 + (id / 10) as f64 * 0.002),
+                ref_flux_r15: base_flux * 0.85,
+                ref_flux_r25: base_flux,
+                ref_flux_r35: base_flux * 1.05,
+                ref_snr: if id == 40 { 70.0 } else { 220.0 },
+                fwhm_px: 2.0,
+                sharpness: 0.72,
+                roundness: 0.02,
+                psf_chi2: 1.0,
+                is_extended: false,
+            }
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI04".into()),
+        ra_v1: Some(80.80),
+        dec_v1: Some(-69.40),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        raw_bytes_ingested_total: 10000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let obs_id = format!("ep_{ei:03}");
+        let hr = ei as f64 * (span / (n_epochs - 1) as f64);
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| {
+                let base = catalog[id].ref_flux_r25 as f64;
+                let rel = if id < 20 {
+                    // Bright smooth sinusoids (periods 8..28h)
+                    let per = 8.0 + (id as f64) * 1.0;
+                    1.0 + 0.08 * (2.0 * std::f64::consts::PI * hr / per + id as f64).sin()
+                } else if id < 30 {
+                    // Bright visit-wide broad quadratic humps
+                    let u = (hr - 0.5 * span) / (0.5 * span);
+                    1.0 + 0.06 * (1.0 - u * u)
+                } else if id < 40 {
+                    // Bright monotonic slow rises/declines
+                    let sgn = if id % 2 == 0 { 1.0 } else { -1.0 };
+                    1.0 + sgn * 0.05 * (hr / span)
+                } else if id == 40 {
+                    // Faint isolated sub-cadence t_E FSPL microlensing event!
+                    paczynski_amp_fs(hr, 11.74, 0.11, 3.4, 4.8)
+                } else {
+                    1.0
+                };
+                let f25 = (base * rel) as f32;
+                let e25 = (base * if id == 40 { 0.011 } else { 0.005 }) as f32;
+                RawStarEpoch {
+                    flux_r15: f25 * 0.85,
+                    flux_r25: f25,
+                    flux_r35: f25 * 1.05,
+                    err_r15: e25,
+                    err_r25: e25,
+                    err_r35: e25,
+                    sky_bg: 1.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35,
+                    flux_psf: 0.0,
+                    err_psf: 0.0,
+                    flux_dia: 0.0,
+                    err_dia: 0.0,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("local://ep_{ei:03}.asdf"),
+            start_time: roman_star_analyzer::cutout::format_iso_utc_from_seconds(
+                1_796_000_000.0 + hr * 3600.0,
+            ),
+            mid_time: None,
+            exp_time_s: Some(70.0),
+            hours_since_start: hr,
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 1.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    // Completely BLIND reanalyze (force_include_star_id: None, default top_candidates: 25)
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 25,
+        write_outputs: false,
+        ..Default::default()
+    };
+    let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
+    assert!(!pkts.is_empty());
+    let summary_top: Vec<String> = pkts
+        .iter()
+        .take(5)
+        .map(|p| {
+            format!(
+                "id={} cls={} grp={:?} vet={} ml={} fl={}",
+                p.star_id,
+                p.classification,
+                p.discovery_group,
+                p.vetting_status,
+                p.planet_analysis.microlensing.is_some(),
+                p.planet_analysis.flare.is_some()
+            )
+        })
+        .collect();
+    assert_eq!(
+        pkts[0].star_id, 40,
+        "Faint isolated FSPL event (#40) must rank #1 blind ahead of 40 bright smooth/periodic/drifting variables, got top5={summary_top:?}"
+    );
+    assert_eq!(pkts[0].classification, "microlensing_candidate");
+    assert_eq!(pkts[0].vetting_status, "PASS");
+    let ml_fps: Vec<usize> = pkts
+        .iter()
+        .filter(|p| p.classification == "microlensing_candidate" && p.star_id < 40)
+        .map(|p| p.star_id)
+        .collect();
+    assert!(
+        ml_fps.is_empty(),
+        "Zero smooth/periodic/drifting variables may be classified as microlensing_candidate, got {ml_fps:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

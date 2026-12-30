@@ -164,6 +164,9 @@ pub struct MicrolensingFit {
     /// Finite-source angular radius `rho` in Einstein radii (`0.0` for point-source Paczyński).
     #[serde(default)]
     pub rho: f64,
+    /// Full-width at half-maximum of the fitted flux excess `A(t) - 1` (hours).
+    #[serde(default)]
+    pub fwhm_hr: f64,
     /// Peak source magnification `A_max`.
     pub a_max: f64,
     /// Observed fractional peak flux excess `(F_peak - F_base) / F_base` (accounts for blending).
@@ -187,6 +190,14 @@ pub struct MicrolensingFit {
     /// stellar flare model (`chi2_flare - chi2_lens`; positive favors true microlensing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_chi2_vs_flare: Option<f64>,
+    /// Improvement of Paczyński lens over the best 1-harmonic periodic variable model
+    /// (`chi2_sinusoid - chi2_lens`; positive favors an isolated lens over smooth pulsation/rotation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_chi2_vs_harmonic: Option<f64>,
+    /// Improvement of Paczyński lens over a smooth quadratic baseline drift
+    /// (`chi2_poly_drift - chi2_lens`; positive rejects slow monotonic trends & visit-wide humps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_chi2_vs_drift: Option<f64>,
     /// Peak localized contiguous residual significance (sigma).
     pub anomaly_snr: f64,
     /// Estimated duration of a localized contiguous planetary caustic anomaly (hours).
@@ -1540,7 +1551,10 @@ pub fn fit_paczynski_microlensing(
             baseline_resids.push(res_i);
         }
     }
-    if event_sigs.len() < 3 || best_te < med_cadence {
+    // For finite-source events (rho > 0, e.g. Earth/lunar-mass FFP crossing a giant star),
+    // the physical resolved duration is `t_eff = t_E * (1 + rho)` rather than `t_E` alone!
+    let te_eff_res = best_te * (1.0 + best_rho);
+    if event_sigs.len() < 3 || te_eff_res < med_cadence {
         return None;
     }
 
@@ -1584,6 +1598,50 @@ pub fn fit_paczynski_microlensing(
         return None;
     }
 
+    // Compute exact full-width at half-maximum (FWHM) of the fitted FSPL flux excess `A(t) - 1`
+    // via bisection on `dt > 0`.
+    let peak_exc_model = (a_max - 1.0).max(0.0);
+    let fwhm_hr = if peak_exc_model > 1e-6 {
+        let half_target = 1.0 + 0.5 * peak_exc_model;
+        let mut lo = 0.0f64;
+        let mut hi = (best_te * (1.0 + best_rho).max(1.0) * 2.0).max(med_cadence);
+        for _ in 0..20 {
+            if paczynski_amp_fs(best_t0 + hi, best_t0, best_te, best_u0, best_rho) <= half_target {
+                break;
+            }
+            hi *= 2.0;
+            if hi > span.max(10.0) * 4.0 {
+                break;
+            }
+        }
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if paczynski_amp_fs(best_t0 + mid, best_t0, best_te, best_u0, best_rho) > half_target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        2.0 * 0.5 * (lo + hi)
+    } else {
+        0.0
+    };
+
+    // Baseline-confinement gate on multi-hour visits: reject visit-wide humps (`fwhm > 0.65*span`),
+    // one-sided edge plateaus lacking rising or falling baseline, and slow monotonic trends!
+    if span >= 4.0 && m >= 16 {
+        if fwhm_hr > 0.65 * span || one_sided_edge_step {
+            return None;
+        }
+        let off_event_pts = vt
+            .iter()
+            .filter(|&&t| (t - best_t0).abs() > 1.15 * fwhm_hr)
+            .count();
+        if off_event_pts < 6 || off_event_pts * 4 < m {
+            return None;
+        }
+    }
+
     // Explicit astrophysical model competition (all evaluated on the same unmasked curve):
     // 1. Fast-rise exponential-decay (FRED) stellar flare competitor using effective FSPL
     //    duration `te_eff = best_te * (1.0 + best_rho)` so large-rho FSPL fits cannot undercut
@@ -1604,9 +1662,23 @@ pub fn fit_paczynski_microlensing(
             return None;
         }
     }
-    // 3. Periodic sinusoidal variable competitor (rejects smooth pulsating/rotational stars!).
-    if let Some(chi2_sin) = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cadence) {
-        if chi2_sin + 4.0 < chi2_lens_all {
+    // 3. Smooth quadratic baseline drift competitor (`c0 + c1*u + c2*u^2`, 3 params):
+    //    rejects monotonic declines, gradual rises, and broad visit-wide humps!
+    let chi2_drift = fit_poly_drift_chi2(&vt, &vf, &vsig, &vw, span);
+    let delta_chi2_vs_drift = chi2_drift.map(|cd| ((cd - chi2_lens_all) * 10.0).round() / 10.0);
+    if let Some(d_dr) = delta_chi2_vs_drift {
+        let min_drift_margin = if m >= 16 { 8.0 } else { 4.0 };
+        if d_dr < min_drift_margin {
+            return None;
+        }
+    }
+    // 4. Periodic sinusoidal variable competitor (`c0 + c1*cos + c2*sin`, 3 params):
+    //    microlensing MUST genuinely beat ordinary smooth pulsation/rotation!
+    let chi2_sin = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cadence);
+    let delta_chi2_vs_harmonic = chi2_sin.map(|cs| ((cs - chi2_lens_all) * 10.0).round() / 10.0);
+    if let Some(d_hm) = delta_chi2_vs_harmonic {
+        let min_harm_margin = if m >= 16 { 8.0 } else { 3.0 };
+        if d_hm < min_harm_margin {
             return None;
         }
     }
@@ -1703,6 +1775,7 @@ pub fn fit_paczynski_microlensing(
         t_e_hr: (best_te * 1000.0).round() / 1000.0,
         u0: (best_u0 * 1000.0).round() / 1000.0,
         rho: (best_rho * 1000.0).round() / 1000.0,
+        fwhm_hr: (fwhm_hr * 1000.0).round() / 1000.0,
         a_max: (a_max * 1000.0).round() / 1000.0,
         obs_peak_excess: (obs_peak_excess * 10000.0).round() / 10000.0,
         l2o_snr: (l2o_snr * 100.0).round() / 100.0,
@@ -1712,6 +1785,8 @@ pub fn fit_paczynski_microlensing(
         delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
         outside_chi2_red: (outside_chi2_red * 1000.0).round() / 1000.0,
         delta_chi2_vs_flare,
+        delta_chi2_vs_harmonic,
+        delta_chi2_vs_drift,
         anomaly_snr: (best_run_peak * 100.0).round() / 100.0,
         anomaly_duration_hr: anom_dur,
         est_mass_ratio_q: est_q,
@@ -1863,6 +1938,26 @@ pub fn fit_fred_stellar_flare(
     if let Some(chi2_step) = fit_step_jump_chi2(&vt, &vf, &vsig, &vw) {
         if chi2_step <= best_c2 + 6.0 {
             return None;
+        }
+    }
+    // On multi-hour visits, reject periodic pulsating stars (e.g. sawtooth RR Lyrae) and smooth
+    // quadratic trends masquerading as long-decay flares!
+    if span >= 4.0 && m >= 16 {
+        if let Some(chi2_drift) = fit_poly_drift_chi2(&vt, &vf, &vsig, &vw, span) {
+            if chi2_drift <= best_c2 + 6.0 {
+                return None;
+            }
+        }
+        let mut dts_fl: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
+        dts_fl.sort_by(|a, b| a.total_cmp(b));
+        let med_cad_fl = dts_fl
+            .get(dts_fl.len() / 2)
+            .copied()
+            .unwrap_or(span / (m - 1).max(1) as f64);
+        if let Some(chi2_sin) = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cad_fl) {
+            if chi2_sin <= best_c2 + 6.0 {
+                return None;
+            }
         }
     }
 
@@ -2276,8 +2371,46 @@ fn fit_step_jump_chi2(vt: &[f64], vf: &[f64], vsig: &[f64], vw: &[f64]) -> Optio
     }
 }
 
+/// Weighted quadratic polynomial baseline drift competitor (`c0 + c1*u + c2*u^2`, 3 params).
+/// Cleanly explains monotonic declines, gradual rises, and broad visit-wide humps so smooth
+/// long-timescale stellar trends are never misclassified as isolated microlensing events.
+fn fit_poly_drift_chi2(vt: &[f64], vf: &[f64], vsig: &[f64], vw: &[f64], span: f64) -> Option<f64> {
+    let m = vt.len();
+    if m < 8 || span <= 0.0 {
+        return None;
+    }
+    let t_mid = 0.5 * (vt[0] + vt[m - 1]);
+    let half_span = (0.5 * span).max(1e-6);
+    let mut a = [[0.0f64; 3]; 3];
+    let mut b = [0.0f64; 3];
+    for i in 0..m {
+        let u = (vt[i] - t_mid) / half_span;
+        let basis = [1.0, u, u * u];
+        let w = vw[i];
+        let f = vf[i];
+        for r in 0..3 {
+            b[r] += w * basis[r] * f;
+            for col in 0..3 {
+                a[r][col] += w * basis[r] * basis[col];
+            }
+        }
+    }
+    for (r, row) in a.iter_mut().enumerate() {
+        row[r] += 1e-10;
+    }
+    let coef = solve_3x3(a, b)?;
+    let mut c2 = 0.0f64;
+    for i in 0..m {
+        let u = (vt[i] - t_mid) / half_span;
+        let pred = coef[0] + coef[1] * u + coef[2] * u * u;
+        let r = (vf[i] - pred) / vsig[i];
+        c2 += r * r;
+    }
+    c2.is_finite().then_some(c2)
+}
+
 /// Periodic sinusoidal competitor (`c0 + c1*cos(2pi f t) + c2*sin(2pi f t)`) via weighted 3x3
-/// normal equations across periods from `4 * med_cadence` up to `2.0 * span`.
+/// normal equations across periods from `4 * med_cadence` up to `2.5 * span`.
 fn fit_sinusoid_chi2(
     vt: &[f64],
     vf: &[f64],
@@ -2291,17 +2424,16 @@ fn fit_sinusoid_chi2(
         return None;
     }
     let p_min = (med_cadence * 4.0).max(0.2);
-    let p_max = (span * 2.0).max(p_min * 1.5);
+    let p_max = (span * 2.5).max(p_min * 1.5);
     let f_min = 1.0 / p_max;
     let f_max = (1.0 / p_min).min(24.0 / span.max(0.5));
     if f_max <= f_min {
         return None;
     }
-    let n_freq = 48usize;
-    let mut best_c2 = f64::INFINITY;
+    let df_target = 0.20 / span.max(0.5);
+    let n_freq = (((f_max - f_min) / df_target).ceil() as usize).clamp(64, 192);
     let t_ref = vt[0];
-    for fi in 0..=n_freq {
-        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+    let eval_freq = |freq: f64| -> Option<f64> {
         let omega = 2.0 * std::f64::consts::PI * freq;
         let mut a = [[0.0f64; 3]; 3];
         let mut b = [0.0f64; 3];
@@ -2322,24 +2454,47 @@ fn fit_sinusoid_chi2(
         for (r, row) in a.iter_mut().enumerate() {
             row[r] += 1e-10;
         }
-        if let Some(coef) = solve_3x3(a, b) {
-            let mut c2 = 0.0f64;
-            for i in 0..m {
-                let ph = omega * (vt[i] - t_ref);
-                let pred = coef[0] + coef[1] * ph.cos() + coef[2] * ph.sin();
-                let r = (vf[i] - pred) / vsig[i];
-                c2 += r * r;
-            }
+        let coef = solve_3x3(a, b)?;
+        let mut c2 = 0.0f64;
+        for i in 0..m {
+            let ph = omega * (vt[i] - t_ref);
+            let pred = coef[0] + coef[1] * ph.cos() + coef[2] * ph.sin();
+            let r = (vf[i] - pred) / vsig[i];
+            c2 += r * r;
+        }
+        c2.is_finite().then_some(c2)
+    };
+    let mut best_c2 = f64::INFINITY;
+    let mut best_freq = f_min;
+    for fi in 0..=n_freq {
+        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+        if let Some(c2) = eval_freq(freq) {
             if c2 < best_c2 {
                 best_c2 = c2;
+                best_freq = freq;
             }
         }
     }
     if best_c2.is_finite() {
-        Some(best_c2)
-    } else {
-        None
+        let mut step = (f_max - f_min) / n_freq as f64;
+        for _ in 0..8 {
+            let mut improved = false;
+            for &dir in &[-1.0f64, 1.0] {
+                let cand = (best_freq + dir * step).clamp(f_min, f_max);
+                if let Some(c2) = eval_freq(cand) {
+                    if c2 + 1e-9 < best_c2 {
+                        best_c2 = c2;
+                        best_freq = cand;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                step *= 0.5;
+            }
+        }
     }
+    best_c2.is_finite().then_some(best_c2)
 }
 
 fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {

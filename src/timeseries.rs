@@ -2369,13 +2369,12 @@ pub fn reanalyze_archive(
         })
         .collect();
 
-    // P0.2 FIX: Fit-before-truncate shortlist!
-    // Build a generous shortlist (`max(cfg.top_candidates, 48)`) with dedicated asymmetric
-    // microlensing & shallow-transit queues so periodic variables (low `eta`, equal dips/spikes)
-    // NEVER starve genuine shallow transits or faint Rubin & Szapudi-scale microlensing events
-    // before full model fitting! After fitting, rank confirmed science detections first and trim
-    // to `cfg.top_candidates`.
-    let shortlist_limit = cfg.top_candidates.max(48);
+    // P0.2 + Blind Microlensing Upgrade: Fit-before-truncate shortlist!
+    // Build a generous shortlist (`max(cfg.top_candidates, 72)`) with dedicated shallow-transit
+    // AND isolated-brightening (`S_bright - S_dip`) queues so symmetric periodic variables and
+    // bright slow trends NEVER starve faint isolated Rubin & Szapudi-scale FSPL microlensing
+    // events before full model competition!
+    let shortlist_limit = cfg.top_candidates.max(72);
     let mut picked = HashSet::<usize>::new();
     let mut top_scores: Vec<StarScore> = Vec::with_capacity(shortlist_limit + 1);
 
@@ -2389,7 +2388,7 @@ pub fn reanalyze_archive(
         }
     }
 
-    let shallow_quota = (shortlist_limit / 3).max(16).min(shortlist_limit);
+    let shallow_quota = (shortlist_limit / 4).max(16).min(shortlist_limit);
     let mut shallow_idx: Vec<usize> = (0..star_scores.len())
         .filter(|&i| {
             let s = &star_scores[i];
@@ -2413,8 +2412,11 @@ pub fn reanalyze_archive(
         }
     }
 
-    let micro_quota = (shortlist_limit / 3)
-        .max(16)
+    // Dedicated isolated-brightening queue (`S_isolated = S_bright - S_dip`):
+    // Strongly prioritizes positive finite-duration brightenings over symmetric periodic variables
+    // that dip as strongly as they peak!
+    let micro_quota = (shortlist_limit / 2)
+        .max(32)
         .min(shortlist_limit.saturating_sub(top_scores.len()));
     let mut micro_idx: Vec<usize> = (0..star_scores.len())
         .filter(|&i| {
@@ -2429,23 +2431,16 @@ pub fn reanalyze_archive(
     micro_idx.sort_by(|&a, &b| {
         let sa = &star_scores[a];
         let sb = &star_scores[b];
-        // Strongly prefer brightening-asymmetric stars (lenses rise from a flat baseline,
-        // whereas sinusoidal variables dip just as deeply as they peak!).
-        let asym_a = sa.bright_screen_snr > sa.bls_screen_snr * 1.15
-            || sa.max_spike_sig > sa.max_dip_sig * 1.15;
-        let asym_b = sb.bright_screen_snr > sb.bls_screen_snr * 1.15
-            || sb.max_spike_sig > sb.max_dip_sig * 1.15;
-        let score_a = sa.bright_screen_snr.max(sa.max_spike_sig)
-            * (sa.bright_screen_snr.max(sa.max_spike_sig)
-                / (sa.bright_screen_snr.max(sa.max_spike_sig)
-                    + sa.bls_screen_snr.max(sa.max_dip_sig).max(1.0)));
-        let score_b = sb.bright_screen_snr.max(sb.max_spike_sig)
-            * (sb.bright_screen_snr.max(sb.max_spike_sig)
-                / (sb.bright_screen_snr.max(sb.max_spike_sig)
-                    + sb.bls_screen_snr.max(sb.max_dip_sig).max(1.0)));
-        asym_b
-            .cmp(&asym_a)
+        let iso_a = sa.bright_screen_snr > sa.bls_screen_snr * 1.25
+            && sa.max_spike_sig > sa.max_dip_sig * 1.15;
+        let iso_b = sb.bright_screen_snr > sb.bls_screen_snr * 1.25
+            && sb.max_spike_sig > sb.max_dip_sig * 1.15;
+        let score_a = sa.bright_screen_snr - sa.bls_screen_snr;
+        let score_b = sb.bright_screen_snr - sb.bls_screen_snr;
+        iso_b
+            .cmp(&iso_a)
             .then_with(|| score_b.total_cmp(&score_a))
+            .then_with(|| sb.bright_screen_snr.total_cmp(&sa.bright_screen_snr))
             .then(sa.si.cmp(&sb.si))
     });
     for i in micro_idx.into_iter().take(micro_quota) {
@@ -3122,7 +3117,7 @@ pub fn reanalyze_archive(
     let keep_n = cfg
         .top_candidates
         .max(usize::from(cfg.force_include_star_id.is_some()));
-    if packets.len() > keep_n {
+    if packets.len() > 1 || packets.len() > keep_n {
         let packet_tier = |p: &ProofPacket| -> u8 {
             if cfg.force_include_star_id == Some(p.star_id) {
                 return 0;
@@ -3148,20 +3143,28 @@ pub fn reanalyze_archive(
             }
         };
         let packet_sig = |p: &ProofPacket| -> f64 {
-            let ml_s = p
-                .planet_analysis
-                .microlensing
-                .as_ref()
-                .map(|m| m.delta_chi2.max(0.0).sqrt())
-                .unwrap_or(0.0);
-            let tr_s = p
-                .planet_analysis
-                .transit
-                .as_ref()
-                .map(|t| t.bls_snr)
-                .unwrap_or(0.0);
-            ml_s.max(tr_s)
-                .max(p.max_dip_sigma.max(p.max_spike_sigma) as f64)
+            let ml_s = p.planet_analysis.microlensing.as_ref().map(|m| {
+                // Rank microlensing by improvement over its STRONGEST credible astrophysical
+                // competitor (flare, periodic sinusoid, or quadratic baseline drift)!
+                let mut best_vs = m.delta_chi2;
+                if let Some(df) = m.delta_chi2_vs_flare {
+                    best_vs = best_vs.min(df);
+                }
+                if let Some(dh) = m.delta_chi2_vs_harmonic {
+                    best_vs = best_vs.min(dh);
+                }
+                if let Some(dd) = m.delta_chi2_vs_drift {
+                    best_vs = best_vs.min(dd);
+                }
+                best_vs.max(0.0).sqrt()
+            });
+            let tr_s = p.planet_analysis.transit.as_ref().map(|t| t.bls_snr);
+            match (ml_s, tr_s) {
+                (Some(m), None) => m,
+                (Some(m), Some(t)) => m.max(t),
+                (None, Some(t)) => t,
+                (None, None) => p.max_dip_sigma.max(p.max_spike_sigma) as f64,
+            }
         };
         let mut order: Vec<usize> = (0..packets.len()).collect();
         order.sort_by(|&a, &b| {
