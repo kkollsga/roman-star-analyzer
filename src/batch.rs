@@ -159,6 +159,69 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
     specs
 }
 
+/// Resolves the active community inventory path when the user did not specify `--inventory`
+/// explicitly: automatically prefers the gitignored `out/community_inventory_cache.json`
+/// written by `sync-inventory` whenever it is newer than the committed `inventory/community_inventory.json`.
+pub fn resolve_default_inventory_path() -> PathBuf {
+    let committed = PathBuf::from("inventory/community_inventory.json");
+    let cached = PathBuf::from("out/community_inventory_cache.json");
+    if !cached.exists() {
+        return committed;
+    }
+    if !committed.exists() {
+        return cached;
+    }
+    let read_ts = |p: &Path| -> String {
+        fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("updatedAt")?.as_str().map(|s| s.to_string()))
+            .unwrap_or_default()
+    };
+    let ts_cached = read_ts(&cached);
+    let ts_committed = read_ts(&committed);
+    if !ts_cached.is_empty() && ts_cached >= ts_committed {
+        return cached;
+    }
+    let m_cached = fs::metadata(&cached).and_then(|m| m.modified()).ok();
+    let m_committed = fs::metadata(&committed).and_then(|m| m.modified()).ok();
+    if m_cached >= m_committed {
+        cached
+    } else {
+        committed
+    }
+}
+
+/// Returns true ONLY if `s3_key` belongs to the exact stared multi-epoch pointing for `spec`
+/// (filtering out Group 01 mosaic slews AND non-Field-1 sub-pointings in Program 1054!).
+pub fn matches_sector_pointing(spec: &SurveySectorSpec, s3_key: &str) -> bool {
+    if !s3_key.starts_with(&spec.s3_prefix) {
+        return false;
+    }
+    let low = s3_key.to_ascii_lowercase();
+    let det_pat = format!("_{}_", spec.detector.to_ascii_lowercase());
+    let filt_pat = format!("_{}_", spec.filter.to_ascii_lowercase());
+    if !(low.contains(&det_pat) && low.contains(&filt_pat) && low.ends_with("_cal.asdf")) {
+        return false;
+    }
+    if spec.program_id == "1054" {
+        // Program 1054 Group 02 contains 6 distinct Galactic Bulge fields interleaved in 6-visit
+        // cycles; Field 1 (`gbtds_f1_*`) uses visits 001, 007, 013, 019, 025 in passes 002 & 003
+        // (all within ~0.40" of the exact same sky pointing).
+        let fname = s3_key.rsplit('/').next().unwrap_or("");
+        let stem = fname.split('_').next().unwrap_or("");
+        if stem.len() != 20 || !stem.starts_with("r0105402002001") {
+            return false;
+        }
+        let pass = &stem[14..17];
+        let visit = &stem[17..20];
+        let valid_pass = matches!(pass, "002" | "003");
+        let valid_visit = matches!(visit, "001" | "007" | "013" | "019" | "025");
+        return valid_pass && valid_visit;
+    }
+    true
+}
+
 /// Lists canonical survey sectors and cross-references against `inventory_path` to identify
 /// which sectors are already verified vs. still open for community scanning.
 pub fn list_survey_sectors(
@@ -392,19 +455,16 @@ pub fn plan_contributor_batch(
             continue;
         };
         if !keys_cache.contains_key(&spec.s3_prefix) {
-            let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 16)?;
+            // Paginate until S3 exhaustion (20 pages for 1054, 47 pages for 1018) so full
+            // temporal baselines (e.g., all 648 LMC exposures across 21.2h) are never truncated!
+            let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 100)?;
             keys_cache.insert(spec.s3_prefix.clone(), fetched);
         }
-        let det_pat = format!("_{}_", spec.detector.to_ascii_lowercase());
-        let filt_pat = format!("_{}_", spec.filter.to_ascii_lowercase());
         let matching: Vec<String> = keys_cache
             .get(&spec.s3_prefix)
             .into_iter()
             .flatten()
-            .filter(|k| {
-                let low = k.to_ascii_lowercase();
-                low.contains(&det_pat) && low.contains(&filt_pat) && low.ends_with("_cal.asdf")
-            })
+            .filter(|k| matches_sector_pointing(spec, k))
             .cloned()
             .collect();
         if matching.len() < DEFAULT_MIN_EPOCHS_PER_SECTOR {
@@ -478,21 +538,44 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
         let sector_id = plan.tasks[idx].sector_id.clone();
         let urls = plan.tasks[idx].urls.clone();
         let arc_dir = work_root.join(&sector_id);
-        if resume && plan.tasks[idx].status == "completed" {
-            let valid_on_disk = RomanArchive::open_existing(&arc_dir)
+        let planned_obs_ids: BTreeSet<String> = urls
+            .iter()
+            .map(|u| {
+                u.rsplit('/')
+                    .next()
+                    .unwrap_or(u)
+                    .trim_end_matches(".asdf")
+                    .to_string()
+            })
+            .collect();
+        let existing_matches_plan = |dir: &Path| -> bool {
+            RomanArchive::open_existing(dir)
                 .and_then(|a| {
-                    let v = a.validate()?;
                     let m = a.load_manifest()?;
-                    let aligned = m.epochs.iter().filter(|e| e.alignment_accepted).count();
-                    Ok(v.valid && aligned >= DEFAULT_MIN_EPOCHS_PER_SECTOR)
+                    let master_ok =
+                        !m.master_obs_id.is_empty() && planned_obs_ids.contains(&m.master_obs_id);
+                    let all_in_plan = !m.epochs.is_empty()
+                        && m.epochs.iter().all(|e| planned_obs_ids.contains(&e.obs_id));
+                    Ok(master_ok && all_in_plan)
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+        };
+        if resume && plan.tasks[idx].status == "completed" {
+            let valid_on_disk = existing_matches_plan(&arc_dir)
+                && RomanArchive::open_existing(&arc_dir)
+                    .and_then(|a| {
+                        let v = a.validate()?;
+                        let m = a.load_manifest()?;
+                        let aligned = m.epochs.iter().filter(|e| e.alignment_accepted).count();
+                        Ok(v.valid && aligned >= DEFAULT_MIN_EPOCHS_PER_SECTOR)
+                    })
+                    .unwrap_or(false);
             if valid_on_disk {
                 skipped_already_done += 1;
                 continue;
             }
             eprintln!(
-                "[batch {}/{}] Sector {} was marked completed but archive '{}' is missing, invalid, or has < {} aligned epochs; re-running",
+                "[batch {}/{}] Sector {} was marked completed but archive '{}' is missing, mismatched, or has < {} aligned epochs; re-running",
                 idx + 1,
                 total_tasks,
                 sector_id,
@@ -500,6 +583,17 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
                 DEFAULT_MIN_EPOCHS_PER_SECTOR
             );
             plan.tasks[idx].status = "pending".to_string();
+        }
+        // If a stale or mismatched local work archive already exists (e.g., from an earlier
+        // wrong pointing or different plan), reset it cleanly before ingesting the new plan!
+        if arc_dir.join("manifest.json").exists() && !existing_matches_plan(&arc_dir) {
+            eprintln!(
+                "[batch {}/{}] Existing work archive '{}' does not match current plan URLs; resetting clean work directory",
+                idx + 1,
+                total_tasks,
+                arc_dir.display()
+            );
+            let _ = fs::remove_dir_all(&arc_dir);
         }
         eprintln!(
             "[batch {}/{}] Scanning sector {} ({} exposures) -> {}",
@@ -574,7 +668,9 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
 }
 
 /// Exports all completed sectors from a `BatchPlan` into `<out_root>/<sector>/<contributor>/`
-/// and runs offline zero-trust batch policy verification.
+/// atomically: stages the full batch first, validates zero-trust batch policy on the staged
+/// shards, and publishes into `out_root` ONLY if the entire batch passes policy (preventing
+/// failed exports from leaving partial directories behind!).
 pub fn export_contributor_batch(
     plan_path: &Path,
     contributor: &str,
@@ -595,12 +691,74 @@ pub fn export_contributor_batch(
     })?;
 
     let work_root = PathBuf::from(&plan.work_dir);
-    let mut exported_paths = Vec::new();
+    let completed_tasks: Vec<&BatchSectorTask> = plan
+        .tasks
+        .iter()
+        .filter(|t| t.status == "completed")
+        .collect();
+    if completed_tasks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No completed sectors in batch plan to export (run `batch run --plan ...` first)",
+        ));
+    }
 
-    for task in &plan.tasks {
-        if task.status != "completed" {
-            continue;
+    fs::create_dir_all(out_root)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let stage_root = out_root.join(format!(
+        ".batch_export_stage_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = fs::remove_dir_all(&stage_root);
+    fs::create_dir_all(&stage_root)?;
+    struct BatchStageGuard(PathBuf);
+    impl Drop for BatchStageGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    let _stage_guard = BatchStageGuard(stage_root.clone());
+
+    let mut staged_paths = Vec::with_capacity(completed_tasks.len());
+    for task in &completed_tasks {
+        let src_dir = work_root.join(&task.sector_id);
+        let stage_dst = stage_root.join(&task.sector_id).join(contributor);
+        export_contribution_shard_with_options(
+            &src_dir,
+            &stage_dst,
+            contributor,
+            &task.sector_id,
+            &task.region_id,
+            Some(task.tile_gx),
+            Some(task.tile_gy),
+            true,
+        )?;
+        staged_paths.push(stage_dst);
+    }
+
+    let policy = BatchPolicy {
+        open_sectors: Some(plan.open_sectors_at_plan_time),
+        ..Default::default()
+    };
+    let offline_policy_report = verify_contribution_batch(&staged_paths, 0, &policy)?;
+
+    if !offline_policy_report.passed {
+        // Leave `out_root` completely untouched when batch policy fails!
+        return Ok(BatchExportReport {
+            contributor: contributor.to_string(),
+            out_root: out_root.display().to_string(),
+            exported_shards: Vec::new(),
+            offline_policy_report,
+        });
+    }
+
+    // Batch policy passed! Publish every shard into `out_root/<sector>/<contributor>/`.
+    let mut final_paths = Vec::with_capacity(completed_tasks.len());
+    for task in &completed_tasks {
         let src_dir = work_root.join(&task.sector_id);
         let dst_dir = out_root.join(&task.sector_id).join(contributor);
         export_contribution_shard_with_options(
@@ -613,26 +771,13 @@ pub fn export_contributor_batch(
             Some(task.tile_gy),
             force,
         )?;
-        exported_paths.push(dst_dir);
+        final_paths.push(dst_dir);
     }
-
-    if exported_paths.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "No completed sectors in batch plan to export (run `batch run --plan ...` first)",
-        ));
-    }
-
-    let policy = BatchPolicy {
-        open_sectors: Some(plan.open_sectors_at_plan_time),
-        ..Default::default()
-    };
-    let offline_policy_report = verify_contribution_batch(&exported_paths, 0, &policy)?;
 
     Ok(BatchExportReport {
         contributor: contributor.to_string(),
         out_root: out_root.display().to_string(),
-        exported_shards: exported_paths
+        exported_shards: final_paths
             .iter()
             .map(|p| p.display().to_string())
             .collect(),

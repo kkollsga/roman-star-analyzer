@@ -1173,6 +1173,12 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       g.addColorStop(1, 'rgba(6, 8, 13, 0)');
       c.fillStyle = g;
       c.fillRect(cx - coreClipR, cy - coreClipR, coreClipR * 2, coreClipR * 2);
+      c.save();
+      c.font = '600 9px -apple-system, BlinkMacSystemFont, sans-serif';
+      c.fillStyle = 'rgba(180, 196, 224, 0.72)';
+      c.textAlign = 'center';
+      c.fillText('VISUALIZATION', cx, cy + coreClipR - 6);
+      c.restore();
     }
 
     const mask = c.createRadialGradient(cx, cy, coreClipR * 0.45, cx, cy, coreClipR);
@@ -1475,8 +1481,17 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
         await loadAndStartRomanScan(t.activeRegionId);
       });
-      syncSse.addEventListener('error', () => {
+      syncSse.addEventListener('error', (ev) => {
         syncSse?.close(); syncSse = null;
+        let msg = 'Sync unavailable (check local Rust binary or network).';
+        if (ev && typeof ev.data === 'string' && ev.data.trim()) {
+          try {
+            const d = JSON.parse(ev.data);
+            if (d?.message) msg = d.message;
+          } catch {}
+        }
+        skyHudTextEl.textContent = msg;
+        singleBarStatusEl.textContent = msg;
         if (scanSyncBtn) scanSyncBtn.textContent = '↓ Check new data';
         t.scanPaused = false;
         syncScanControls();

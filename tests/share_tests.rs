@@ -591,19 +591,26 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert!(!fast_rep.passed);
     assert_eq!(fast_rep.shard_reports[0].epochs_replayed, 0);
 
-    // 5. Offline batch sector discovery & planning with preloaded S3 keys (0 network!)
-    //    Program-filtered report & plan MUST still enforce the GLOBAL open sector threshold (36 -> 4)!
+    // 5. Offline batch sector discovery & planning with realistic multi-pointing 1054 S3 keys!
+    //    Program 1054 Group 02 interleaves 6 distinct Bulge fields; Field 1 MUST select ONLY
+    //    visits 001, 007, 013, 019, 025 in passes 002 & 003 (rejecting 002, 008, 014, 021, 028)!
     let list_rep = list_survey_sectors(&root.join("missing_inv.json"), true, Some("1054")).unwrap();
     assert_eq!(list_rep.open_sectors, 18);
     assert_eq!(list_rep.recommended_min_batch, 4);
 
-    let keys: Vec<String> = (1..=14)
-        .map(|i| format!("roman/public/1054/L2/r0105402002001002001_{i:04}_wfi01_f146_cal.asdf"))
-        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    for pass in ["002", "003"] {
+        for visit in 1..=30u32 {
+            for exp in 1..=2u32 {
+                keys.push(format!(
+                    "roman/public/1054/L2/r0105402002001{pass}{visit:03}_{exp:04}_wfi01_f146_cal.asdf"
+                ));
+            }
+        }
+    }
+    keys.sort();
     let spaced = select_spaced_urls(&keys, 7);
     assert_eq!(spaced.len(), 7);
-    assert!(spaced[0].ends_with("_0001_wfi01_f146_cal.asdf"));
-    assert!(spaced[6].ends_with("_0014_wfi01_f146_cal.asdf"));
 
     let mut preloaded = BTreeMap::new();
     preloaded.insert("roman/public/1054/L2/r0105402002001".to_string(), keys);
@@ -620,11 +627,25 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].sector_id, "gbtds_f1_wfi01");
     assert_eq!(plan.tasks[0].urls.len(), 7);
-    assert!(plan.tasks[0]
-        .urls
-        .iter()
-        .all(|u| u.contains("/r0105402002001")));
+    for u in &plan.tasks[0].urls {
+        let fname = u.rsplit('/').next().unwrap();
+        let stem = fname.split('_').next().unwrap();
+        let visit = &stem[17..20];
+        assert!(
+            matches!(visit, "001" | "007" | "013" | "019" | "025"),
+            "Planned 1054 Field 1 URL '{u}' leaked non-Field-1 visit '{visit}'!"
+        );
+    }
     assert_eq!(plan.open_sectors_at_plan_time, 36);
+
+    // 5b. Verify `verify_contribution_shard` is strictly read-only (does NOT leak local path in run_summary.json!)
+    let rs_path = shard_out.join("analysis").join("run_summary.json");
+    let _ = fs::remove_file(&rs_path);
+    let _ = roman_star_analyzer::share::verify_contribution_shard(&shard_out, 0).unwrap();
+    assert!(
+        !rs_path.exists(),
+        "verify_contribution_shard must be read-only and never write run_summary.json with local paths!"
+    );
 
     // 6. Forced export MUST refuse a directory containing only manifest.json + unrelated file,
     //    AND refuse an existing shard containing a foreign file!
@@ -795,6 +816,45 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         .errors
         .iter()
         .any(|e| e.contains("Missing required detector metadata")));
+
+    // 13. Failed `export_contributor_batch` (below minimum policy) MUST leave zero directories behind!
+    let staged_out_root = root.join("atomic_batch_out");
+    let fail_plan_path = root.join("fail_batch_plan.json");
+    let mut one_task_plan = plan.clone();
+    let src_sector_name = src_dir.file_name().unwrap().to_string_lossy().to_string();
+    one_task_plan.work_dir = src_dir.parent().unwrap().display().to_string();
+    one_task_plan.tasks[0].sector_id = src_sector_name.clone();
+    one_task_plan.tasks[0].status = "completed".to_string();
+    one_task_plan.open_sectors_at_plan_time = 36; // requires min_batch = 5
+    fs::write(
+        &fail_plan_path,
+        serde_json::to_vec_pretty(&one_task_plan).unwrap(),
+    )
+    .unwrap();
+    let failed_export = roman_star_analyzer::batch::export_contributor_batch(
+        &fail_plan_path,
+        "alice",
+        &staged_out_root,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !failed_export.offline_policy_report.passed,
+        "Undersized 1-sector batch export must fail policy"
+    );
+    assert!(
+        failed_export.exported_shards.is_empty(),
+        "Failed batch export must report zero exported shards"
+    );
+    assert!(
+        !staged_out_root.join(&src_sector_name).exists(),
+        "Failed batch export must NEVER leave behind a populated sector directory!"
+    );
+    assert_eq!(
+        fs::read_dir(&staged_out_root).unwrap().count(),
+        0,
+        "Failed batch export must clean up its staging directory completely!"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -295,27 +295,45 @@ pub struct InventorySyncReport {
     pub updated_at: String,
 }
 
-fn utc_date_only() -> String {
-    // Use `date -u +%Y-%m-%d` so zero extra crates are needed; fallback cleanly if unavailable.
-    Command::new("date")
-        .args(["-u", "+%Y-%m-%d"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| s.len() == 10)
-        .unwrap_or_else(|| "2026-01-01".to_string())
+/// Pure-Rust UTC calendar conversion (Howard Hinnant's civil-from-days algorithm, zero external crates).
+/// Works identically on macOS, Linux, and Windows without calling `date`.
+fn civil_from_unix_secs(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32, hour, min, sec)
 }
 
-fn utc_iso_now() -> String {
-    Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| s.ends_with('Z'))
-        .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_string())
+fn utc_date_only() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, _, _, _) = civil_from_unix_secs(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Returns current UTC timestamp in ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`) without invoking external tools.
+pub fn utc_iso_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = civil_from_unix_secs(secs);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 fn check_shard_size_limits(root: &Path) -> io::Result<(u64, Vec<String>)> {
@@ -388,6 +406,23 @@ fn packets_claim_planet(packets: &[ProofPacket], reg: Option<&CandidateRegistry>
     })
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn canonicalize_maybe_missing(path: &Path) -> io::Result<PathBuf> {
     if path.exists() {
         return fs::canonicalize(path);
@@ -397,8 +432,12 @@ fn canonicalize_maybe_missing(path: &Path) -> io::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
+    let norm = normalize_lexical(&abs);
+    if norm.exists() {
+        return fs::canonicalize(&norm);
+    }
     let mut missing_suffix = Vec::new();
-    let mut cur = abs.as_path();
+    let mut cur = norm.as_path();
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
             missing_suffix.push(name.to_os_string());
@@ -996,6 +1035,7 @@ fn verify_contribution_shard_inner(
     if structural_valid {
         let re_cfg = ReanalyzeConfig {
             aperture: ApertureChoice::R25,
+            write_outputs: false,
             ..Default::default()
         };
         match reanalyze_archive(&archive, &re_cfg) {

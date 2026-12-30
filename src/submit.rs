@@ -4,9 +4,11 @@
 //! guardrails so early single-window dips, unvetted artifacts, blended binaries, and known
 //! stellar variables can NEVER be accidentally exported as observatory submission packets.
 
-use crate::archive::{ExtractionProfile, RomanArchive};
+use crate::archive::{ApertureChoice, ExtractionProfile, RomanArchive};
 use crate::lookup::{lookup_object, render_dossier_html, LookupConfig, ObjectDossier};
+use crate::registry::{query_catalogs_for_coord_checked, CandidateRegistry};
 use crate::share::{is_official_stsci_uri, VerificationReceipt};
+use crate::timeseries::{reanalyze_archive, ReanalyzeConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -148,6 +150,7 @@ pub struct SubmissionEphemeris {
 pub struct SubmissionPacket {
     pub schema_version: u32,
     pub track: String,
+    pub unverified_draft: bool,
     pub recommended_portal: String,
     pub candidate_id: String,
     pub j2000_coord: String,
@@ -232,24 +235,58 @@ pub fn count_distinct_transit_events(
     cycles.len()
 }
 
-/// Evaluates all scientific, astrometric, and provenance guardrails on a looked-up `ObjectDossier`
-/// and its backing `RomanArchive` without writing any files.
+pub struct GuardrailEvaluation {
+    pub checks: Vec<GuardrailCheck>,
+    pub ephemeris: Option<SubmissionEphemeris>,
+    pub accepted_uris: Vec<String>,
+    pub effective_vetting: String,
+    pub receipt_ok: bool,
+}
+
+/// Evaluates all scientific, astrometric, archive-wide veto (`BLENDED_BINARY`, `EPOCH_SYSTEMATIC`),
+/// catalog-novelty, and provenance guardrails on a looked-up `ObjectDossier` without writing files.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_submission_guardrails(
     dossier: &ObjectDossier,
     archive_dir: &Path,
     track: SubmissionTrack,
     require_verified_receipt: bool,
-) -> io::Result<(
-    Vec<GuardrailCheck>,
-    Option<SubmissionEphemeris>,
-    Vec<String>,
-)> {
+    aperture: ApertureChoice,
+    catalog_checked_clean: bool,
+    catalog_check_errors: &[String],
+) -> io::Result<GuardrailEvaluation> {
     let mut checks = Vec::new();
     let archive = RomanArchive::open_existing(archive_dir)?;
     let val = archive.validate()?;
     let manifest = archive.load_manifest()?;
     let canonical_profile = ExtractionProfile::default();
     let canonical_digest = canonical_profile.digest();
+
+    // Run read-only archive-wide reanalysis in memory so `BLENDED_BINARY` and `EPOCH_SYSTEMATIC`
+    // vetoes can NEVER be bypassed when `analysis/proof_packets.json` is missing!
+    let mut effective_vetting = dossier.vetting_status.clone();
+    if val.valid
+        && manifest
+            .epochs
+            .iter()
+            .filter(|e| e.alignment_accepted)
+            .count()
+            >= 2
+    {
+        let re_cfg = ReanalyzeConfig {
+            aperture,
+            top_candidates: 200,
+            write_outputs: false,
+            ..Default::default()
+        };
+        if let Ok((_sum, packets)) = reanalyze_archive(&archive, &re_cfg) {
+            if let Some(pkt) = packets.iter().find(|p| p.star_id == dossier.star_id) {
+                if pkt.vetting_status != "PASS" {
+                    effective_vetting = pkt.vetting_status.clone();
+                }
+            }
+        }
+    }
 
     // 1. Archive cryptographic integrity & canonical profile
     let archive_ok = val.valid && manifest.profile_digest == canonical_digest;
@@ -292,7 +329,7 @@ pub fn evaluate_submission_guardrails(
         },
     });
 
-    // 3. Snapshot-bound STScI S3 verification receipt (required by default for submission!)
+    // 3. Snapshot-bound STScI S3 verification receipt (always reported transparently!)
     let receipt_ok = fs::read(archive_dir.join("verification.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<VerificationReceipt>(&b).ok())
@@ -305,23 +342,25 @@ pub fn evaluate_submission_guardrails(
                 && !r.snapshot_digest.is_empty()
                 && r.snapshot_digest == manifest.snapshot_digest
         });
-    if require_verified_receipt {
-        checks.push(GuardrailCheck {
-            name: "stsci_replay_receipt".into(),
-            passed: receipt_ok,
-            measured: if receipt_ok {
-                "valid snapshot-bound receipt".into()
-            } else {
-                "missing or stale verification.json".into()
-            },
-            threshold: "valid verification.json matching snapshot_digest".into(),
-            detail: if receipt_ok {
-                "Archive carries a valid snapshot-bound STScI S3 replay receipt".into()
-            } else {
-                "Run `verify --archive <dir> --replay 1 --write-receipt` (or pass --allow-unverified for local dry-run)".into()
-            },
-        });
-    }
+    checks.push(GuardrailCheck {
+        name: "stsci_replay_receipt".into(),
+        passed: receipt_ok || !require_verified_receipt,
+        measured: if receipt_ok {
+            "valid snapshot-bound receipt".into()
+        } else if !require_verified_receipt {
+            "UNVERIFIED DRY-RUN (--allow-unverified)".into()
+        } else {
+            "missing or stale verification.json".into()
+        },
+        threshold: "valid verification.json matching snapshot_digest".into(),
+        detail: if receipt_ok {
+            "Archive carries a valid snapshot-bound STScI S3 replay receipt".into()
+        } else if !require_verified_receipt {
+            "WARNING: Exported as UNVERIFIED LOCAL DRY-RUN ONLY; run `verify --archive <dir> --replay 1 --write-receipt` before submitting to NASA/ExoFOP".into()
+        } else {
+            "Run `verify --archive <dir> --replay 1 --write-receipt` (or pass --allow-unverified for a marked dry-run draft)".into()
+        },
+    });
 
     // 4. Valid celestial coordinates
     let coords_ok = dossier.ra_deg.is_finite()
@@ -342,20 +381,17 @@ pub fn evaluate_submission_guardrails(
         },
     });
 
-    // 5. Vetting status == PASS
-    let vetting_ok = dossier.vetting_status == "PASS";
+    // 5. Vetting status == PASS (including archive-wide BLENDED_BINARY & EPOCH_SYSTEMATIC vetoes!)
+    let vetting_ok = effective_vetting == "PASS";
     checks.push(GuardrailCheck {
         name: "vetting_pass".into(),
         passed: vetting_ok,
-        measured: dossier.vetting_status.clone(),
+        measured: effective_vetting.clone(),
         threshold: "PASS".into(),
         detail: if vetting_ok {
-            "Passed centroid, blend, and epoch-systematic vetoes".into()
+            "Passed centroid, archive-wide blend, and epoch-systematic vetoes".into()
         } else {
-            format!(
-                "Signal rejected by automated vetting ({})",
-                dossier.vetting_status
-            )
+            format!("Signal rejected by automated vetting ({effective_vetting})")
         },
     });
 
@@ -375,7 +411,7 @@ pub fn evaluate_submission_guardrails(
         },
     });
 
-    // 7. Not already a known variable/eclipsing star (VSX <= 1.5" or Gaia DR3 VARIABLE <= 0.5")
+    // 7. Verified NOT already a known variable/eclipsing star (distinguishes failed/unchecked catalogs!)
     let known_vsx = dossier
         .vsx
         .as_ref()
@@ -391,16 +427,33 @@ pub fn evaluate_submission_guardrails(
                     .is_some_and(|f| f.eq_ignore_ascii_case("VARIABLE"))
         })
         .map(|g| format!("Gaia DR3 {} VARIABLE", g.source_id));
-    let not_known_var = known_vsx.is_none() && known_gaia_var.is_none();
+    let has_catalog_errors = !catalog_check_errors.is_empty();
+    let not_known_var = known_vsx.is_none()
+        && known_gaia_var.is_none()
+        && !has_catalog_errors
+        && catalog_checked_clean;
     checks.push(GuardrailCheck {
         name: "not_known_variable_star".into(),
         passed: not_known_var,
-        measured: known_vsx
-            .or(known_gaia_var)
-            .unwrap_or_else(|| "no known variable match".into()),
-        threshold: "no VSX (<=1.5\") or Gaia DR3 VARIABLE (<=0.5\") match".into(),
+        measured: if let Some(m) = known_vsx.or(known_gaia_var) {
+            m
+        } else if has_catalog_errors {
+            format!("catalog error ({})", catalog_check_errors.join("; "))
+        } else if !catalog_checked_clean {
+            "unchecked (no clean crossmatch registry)".into()
+        } else {
+            "verified no known variable match".into()
+        },
+        threshold: "clean Gaia DR3 + VSX crossmatch with no variable match".into(),
         detail: if not_known_var {
-            "Target is not flagged as a previously cataloged variable star".into()
+            "Verified against Gaia DR3 & AAVSO VSX: target is not a known variable star".into()
+        } else if has_catalog_errors {
+            format!(
+                "External catalog lookup failed ({}); refusing to treat failed lookup as novel",
+                catalog_check_errors.join("; ")
+            )
+        } else if !catalog_checked_clean {
+            "Target has not been cleanly cross-matched against Gaia DR3 & AAVSO VSX yet; run `crossmatch --archive <dir>` or pass `--enrich`".into()
         } else {
             "Target matches an already-cataloged stellar variable; do not submit as novel candidate"
                 .into()
@@ -697,7 +750,30 @@ pub fn evaluate_submission_guardrails(
         }
     }
 
-    Ok((checks, ephemeris, accepted_uris))
+    Ok(GuardrailEvaluation {
+        checks,
+        ephemeris,
+        accepted_uris,
+        effective_vetting,
+        receipt_ok,
+    })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn canonicalize_maybe_missing(path: &Path) -> io::Result<PathBuf> {
@@ -709,8 +785,12 @@ fn canonicalize_maybe_missing(path: &Path) -> io::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
+    let norm = normalize_lexical(&abs);
+    if norm.exists() {
+        return fs::canonicalize(&norm);
+    }
     let mut missing_suffix = Vec::new();
-    let mut cur = abs.as_path();
+    let mut cur = norm.as_path();
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
             missing_suffix.push(name.to_os_string());
@@ -755,7 +835,7 @@ fn render_light_curve_csv(dossier: &ObjectDossier) -> String {
             pt.hours,
             pt.rel_flux_primary,
             pt.rel_err_primary,
-            pt.ab_mag_r25,
+            pt.ab_mag_primary,
             pt.dx_px,
             pt.dy_px,
             pt.dq_clean_primary,
@@ -767,6 +847,12 @@ fn render_light_curve_csv(dossier: &ObjectDossier) -> String {
 
 fn render_submission_markdown(pkt: &SubmissionPacket) -> String {
     let mut md = String::new();
+    if pkt.unverified_draft {
+        md.push_str(
+            "> **WARNING: UNVERIFIED LOCAL DRY-RUN DRAFT — DO NOT SUBMIT TO NASA/EXOFOP.**\n",
+        );
+        md.push_str("> Exported with `--allow-unverified` without a snapshot-bound STScI S3 replay receipt.\n\n");
+    }
     md.push_str(&format!(
         "# Roman Space Telescope Candidate Submission Report: {}\n\n",
         pkt.candidate_id
@@ -876,14 +962,64 @@ pub fn export_submission_bundle(
     out_dir: Option<&Path>,
     cfg: &SubmissionConfig,
 ) -> io::Result<SubmissionExportReport> {
-    let mut dossier = lookup_object(archive_paths, query, &cfg.lookup)?;
+    // Run lookup offline first, then explicitly run checked catalog enrichment when requested
+    // so catalog errors are NEVER silently swallowed as "no variable match"!
+    let mut lookup_cfg = cfg.lookup.clone();
+    lookup_cfg.enrich_online = false;
+    let mut dossier = lookup_object(archive_paths, query, &lookup_cfg)?;
     let archive_dir = PathBuf::from(&dossier.archive_dir);
-    let (guardrails, ephemeris, source_uris) = evaluate_submission_guardrails(
+
+    let mut catalog_errors = Vec::new();
+    let mut catalog_checked_clean =
+        fs::read(archive_dir.join("analysis").join("candidate_registry.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CandidateRegistry>(&b).ok())
+            .is_some_and(|r| {
+                r.catalog_errors == 0
+                    && !r.catalog_digest.is_empty()
+                    && r.catalog_digest == dossier.catalog_digest
+                    && r.entries.iter().any(|e| e.star_id == dossier.star_id)
+            });
+
+    if cfg.lookup.enrich_online && (dossier.ra_deg.abs() > 1e-6 || dossier.dec_deg.abs() > 1e-6) {
+        let (g, tm, v, errs) = query_catalogs_for_coord_checked(
+            dossier.ra_deg,
+            dossier.dec_deg,
+            cfg.lookup.radius_arcsec,
+        );
+        if dossier.gaia_dr3.is_none() {
+            dossier.gaia_dr3 = g;
+        }
+        if dossier.two_mass.is_none() {
+            dossier.two_mass = tm;
+        }
+        if dossier.vsx.is_none() {
+            dossier.vsx = v;
+        }
+        if errs.is_empty() {
+            catalog_checked_clean = true;
+        } else {
+            catalog_errors = errs;
+            catalog_checked_clean = false;
+        }
+    }
+
+    let GuardrailEvaluation {
+        checks: guardrails,
+        ephemeris,
+        accepted_uris: source_uris,
+        effective_vetting,
+        receipt_ok,
+    } = evaluate_submission_guardrails(
         &dossier,
         &archive_dir,
         cfg.track,
         cfg.require_verified_receipt,
+        cfg.lookup.aperture,
+        catalog_checked_clean,
+        &catalog_errors,
     )?;
+    dossier.vetting_status = effective_vetting;
 
     let passed_checks = guardrails.iter().filter(|g| g.passed).count();
     let total_checks = guardrails.len();
@@ -996,17 +1132,23 @@ pub fn export_submission_bundle(
         .count();
     let profile = ExtractionProfile::default();
     let profile_digest = profile.digest();
-    let recommended_portal = match cfg.track {
-        SubmissionTrack::Exoplanet => {
-            "NASA ExoFOP (https://exofop.ipac.caltech.edu/) / Research Notes of the AAS (RNAAS)"
+    let unverified_draft = !receipt_ok;
+    let recommended_portal = if unverified_draft {
+        "UNVERIFIED LOCAL DRY-RUN ONLY (run `verify --archive <dir> --replay 1 --write-receipt` before submitting)"
+    } else {
+        match cfg.track {
+            SubmissionTrack::Exoplanet => {
+                "NASA ExoFOP (https://exofop.ipac.caltech.edu/) / Research Notes of the AAS (RNAAS)"
+            }
+            SubmissionTrack::Variable => "AAVSO VSX (https://www.aavso.org/vsx/) / TNS",
         }
-        SubmissionTrack::Variable => "AAVSO VSX (https://www.aavso.org/vsx/) / TNS",
     }
     .to_string();
 
     let packet = SubmissionPacket {
         schema_version: 1,
         track: cfg.track.as_str().to_string(),
+        unverified_draft,
         recommended_portal,
         candidate_id: dossier.candidate_id.clone(),
         j2000_coord: dossier.j2000_coord.clone(),

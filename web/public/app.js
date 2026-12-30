@@ -771,13 +771,15 @@ function renderDiscoveriesLedger() {
     const raStr = Number.isFinite(entry.raDeg) ? entry.raDeg.toFixed(4) : '—';
     const decStr = Number.isFinite(entry.decDeg) ? entry.decDeg.toFixed(4) : '—';
     const isMine = Boolean(entry.discoveredBy?.isLocalSystem);
+    const fluxStr = Number.isFinite(entry.fluxChangePct) ? `${dir}${entry.fluxChangePct}% · ` : '';
+    const spanStr = Number.isFinite(entry.spanHours) ? ` (${entry.spanHours}h)` : '';
     btn.innerHTML = `
       <div class="ledger-entry-top">
         <span class="ledger-entry-name">${escapeHtml(entry.name)}</span>
         <span class="ledger-badge ${isWin ? 'win' : 'cand'}">${badgeLabel}</span>
       </div>
       <div class="ledger-entry-meta">
-        ${dir}${entry.fluxChangePct}% · ${entry.epochCount} epochs (${entry.spanHours}h) · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName)}
+        ${fluxStr}${entry.epochCount || 0} epochs${spanStr} · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName || '')}
       </div>
       <div class="ledger-entry-prov">
         <span>${isMine ? '<span class="ledger-local-tag">● Discovered by this system</span>' : `Found by ${escapeHtml(entry.discoveredBy?.host || 'contributor')}`}</span>

@@ -65,7 +65,8 @@ Use the built-in `sectors` and `batch` workflow — no manual S3 URL hunting or 
   --out out/batch_plan.json
 
 # 3. Stream, extract RCE3, run offline planet/variability analysis, & auto-delete raw .asdf frames
-#    (safe to interrupt and continue with --resume!)
+#    (a 5-sector x 7-epoch batch streams ~7.5 GB transiently; peak disk usage stays ~1 frame,
+#     and it is safe to interrupt and continue anytime with --resume!)
 ./target/release/roman-star-analyzer batch run --plan out/batch_plan.json --resume
 
 # 4. Export sanitized, privacy-stripped shards into contributions/<sector>/<handle>/
@@ -100,7 +101,7 @@ Because all raw Roman `.asdf` exposures live on NASA/STScI's public, immutable S
 3. **Minimum Batch Policy & Fail-Fast CI:** PRs must include at least **`5` distinct sectors** (or **`≥ 10%`** of remaining open sectors near the end of a survey, whichever is smaller) and **`≥ 6` aligned exposures** per sector, and must NOT include `verification.json` or touch `inventory/community_inventory.json`. `verify-batch` validates all policy, digest, allowlist, size (`≤ 25 MiB` total / `≤ 5 MiB` per file), and offline reanalysis checks **before** touching STScI S3.
 4. **Deterministic NASA S3 Replay & Trusted Receipt Minting:** GitHub Actions builds our pinned `main`-branch Rust binary, checks `profile_digest` (`roman-l2-v4-mjy-rce3`), and replays real exposures directly from STScI S3 (**100% bit-exact full-epoch replay** whenever any planet candidate or confirmed exoplanet is claimed). After merge, trusted post-merge CI (`.github/workflows/mint-inventory.yml`) mints snapshot-bound `verification.json` receipts and updates [`inventory/community_inventory.json`](inventory/community_inventory.json).
 5. **Zero-Redownload Algorithm Upgrades:** Whenever detection/vetting algorithms advance (`DETECTION_ALGORITHM_VERSION = "det-v4-ofir128-veto"`), trusted CI automatically runs `reanalyze-inventory` completely offline across all verified `RCE3` shards (~22 ms/sector, **0 bytes downloaded from NASA**).
-6. **Automatic Storage Cleanup:** Every downloaded `~207 MB` raw `.asdf` frame is protected by RAII `Drop` guards and immediately deleted once its epoch is extracted into `RCE3`. Any interrupted runs can be swept recursively with `cleanup --roots out/ contributions/`.
+6. **Automatic Storage Cleanup:** Every downloaded `~207 MB` raw `.asdf` frame is protected by RAII `Drop` guards and immediately deleted once its epoch is extracted into `RCE3`. Any interrupted runs can be swept recursively with `cleanup --roots out/ --roots contributions/`.
 
 ---
 

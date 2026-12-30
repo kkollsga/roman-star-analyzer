@@ -52,9 +52,10 @@ const TILES_DIR = DEFAULT_TILES_CANDIDATES.find((p) => {
   }
 }) || null;
 
+const BIN_NAME = process.platform === 'win32' ? 'roman-star-analyzer.exe' : 'roman-star-analyzer';
 const RUST_BIN_CANDIDATES = [
-  path.join(REPO_ROOT, 'target', 'release', 'roman-star-analyzer'),
-  path.join(REPO_ROOT, 'target', 'debug', 'roman-star-analyzer'),
+  path.join(REPO_ROOT, 'target', 'release', BIN_NAME),
+  path.join(REPO_ROOT, 'target', 'debug', BIN_NAME),
 ];
 const RUST_BIN = RUST_BIN_CANDIDATES.find((p) => fs.existsSync(p)) || null;
 
@@ -98,14 +99,33 @@ function listStsciS3Keys(prefix, maxPages = 3) {
   });
 }
 
-async function checkNewStsciExposures(region) {
+function matchesPointingFilter(prefix, s3Key, det, filt) {
+  const low = s3Key.toLowerCase();
+  if (!low.endsWith(`_${det}_${filt}_cal.asdf`)) return false;
+  if (prefix.includes('/1054/L2/r0105402002001')) {
+    const fname = s3Key.split('/').pop() || '';
+    const stem = fname.split('_')[0] || '';
+    if (stem.length !== 20 || !stem.startsWith('r0105402002001')) return false;
+    const pass = stem.slice(14, 17);
+    const visit = stem.slice(17, 20);
+    return (pass === '002' || pass === '003') && ['001', '007', '013', '019', '025'].includes(visit);
+  }
+  return true;
+}
+
+async function checkNewStsciExposures(region, { onlyWritable = false } = {}) {
   const perArchive = [];
   let alreadyProcessed = 0;
   let totalOnStsci = 0;
   let newAvailableCount = 0;
+  let skippedReadOnlyCount = 0;
   const s3PrefixCache = new Map();
 
   for (const dir of region.archives) {
+    if (onlyWritable && isTrackedContributionDir(dir)) {
+      skippedReadOnlyCount += 1;
+      continue;
+    }
     const manifest = safeReadJson(path.join(dir, 'manifest.json'));
     if (!manifest || !Array.isArray(manifest.epochs) || manifest.epochs.length === 0) continue;
 
@@ -124,12 +144,11 @@ async function checkNewStsciExposures(region) {
 
     let keys = s3PrefixCache.get(prefix);
     if (!keys) {
-      keys = await listStsciS3Keys(prefix, 5);
+      keys = await listStsciS3Keys(prefix, 60);
       s3PrefixCache.set(prefix, keys);
     }
 
-    const suffix = `_${det}_${filt}_cal.asdf`;
-    const matching = keys.filter((k) => k.toLowerCase().endsWith(suffix));
+    const matching = keys.filter((k) => matchesPointingFilter(prefix, k, det, filt));
     const unseen = matching.filter((k) => {
       const fname = k.split('/').pop() || '';
       const obsId = fname.replace(/\.asdf$/i, '');
@@ -141,7 +160,7 @@ async function checkNewStsciExposures(region) {
     newAvailableCount += unseen.length;
     perArchive.push({
       archiveDir: dir,
-      archiveName: path.basename(dir),
+      archiveName: getArchiveSectorName(dir),
       detector: det.toUpperCase(),
       filter: filt.toUpperCase(),
       prefix,
@@ -158,6 +177,7 @@ async function checkNewStsciExposures(region) {
     alreadyProcessed,
     totalOnStsci,
     newAvailableCount,
+    skippedReadOnlyCount,
     checkedAt: new Date().toISOString(),
     perArchive,
   };
@@ -286,6 +306,7 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
   const searchRoots = [
     path.join(repoRoot, 'contributions'),
     path.join(repoRoot, 'out', 'v3_sectors'),
+    path.join(repoRoot, 'out', 'batch_work'),
     process.env.ROMAN_ARCHIVES_DIR || null,
   ].filter(Boolean);
 
@@ -463,13 +484,19 @@ function loadOrInitDiscoveriesDb() {
       const prev = existingById.get(ledgerId);
       // Preserve original discovery timestamp when updating an existing entry!
       let discoveredAt = prev?.discoveredAt || new Date().toISOString();
-      if (!prev) {
-        const dirForArchive = findArchiveDirByName(c.archiveName);
-        if (dirForArchive) {
+      const dirForArchive = findArchiveDirByName(c.archiveName);
+      const isContribArchive = isTrackedContributionDir(dirForArchive);
+      let contribHandle = null;
+      if (dirForArchive) {
+        if (!prev) {
           try {
             const pktPath = path.join(dirForArchive, 'analysis', 'proof_packets.json');
             discoveredAt = fs.statSync(pktPath).mtime.toISOString();
           } catch {}
+        }
+        if (isContribArchive) {
+          const cm = safeReadJson(path.join(dirForArchive, 'contribution.json'));
+          contribHandle = cm?.contributor || path.basename(dirForArchive);
         }
       }
 
@@ -478,6 +505,18 @@ function loadOrInitDiscoveriesDb() {
         : c.isPlanetCandidate
           ? 'planet_candidate'
           : 'known_system_redetected';
+
+      const provenance = isContribArchive
+        ? {
+            host: contribHandle || 'community',
+            platform: 'github-verified',
+            isLocalSystem: false,
+          }
+        : prev?.discoveredBy || {
+            host: machine.host,
+            platform: `${machine.platform}/${machine.arch}`,
+            isLocalSystem: true,
+          };
 
       const fresh = {
         id: ledgerId,
@@ -500,11 +539,7 @@ function loadOrInitDiscoveriesDb() {
         spanHours: c.spanHours,
         centroidShiftPx: c.algoMetrics?.centroidShiftPx ?? null,
         catalogLabel: c.catalogLabel,
-        discoveredBy: prev?.discoveredBy || {
-          host: machine.host,
-          platform: `${machine.platform}/${machine.arch}`,
-          isLocalSystem: true,
-        },
+        discoveredBy: provenance,
         discoveredAt,
       };
       if (prev) {
@@ -519,6 +554,48 @@ function loadOrInitDiscoveriesDb() {
       }
     }
   }
+  // Also seed verified community discoveries from local committed/cached inventory on startup
+  // so fresh clones immediately display the full community ledger even offline!
+  const invLocal = readCurrentCommunityInventory();
+  if (invLocal && Array.isArray(invLocal.discoveries)) {
+    const sectorSpan = new Map(
+      (invLocal.sectors || []).map((s) => [s.sectorId, Number(s.timeSpanHours || 0)])
+    );
+    for (const d of invLocal.discoveries) {
+      if (!d?.id || existingById.has(d.id)) continue;
+      const seeded = {
+        id: d.id,
+        starId: d.starId,
+        name: d.name,
+        candidateId: d.candidateId,
+        tier: d.tier,
+        classification: d.classification,
+        signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
+        regionId: d.regionId,
+        regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+        archiveName: d.sectorId,
+        tile: d.regionId === 'lmc' ? { gx: 15, gy: 16 } : { gx: 10, gy: 17 },
+        raDeg: d.raDeg,
+        decDeg: d.decDeg,
+        medianAbMag: d.medianAbMag,
+        fluxChangePct: null,
+        isDip: d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary',
+        epochCount: d.epochCount,
+        spanHours: sectorSpan.get(d.sectorId) ?? null,
+        trustTier: d.trustTier || 'verified_community',
+        discoveredBy: {
+          host: d.contributor || 'community',
+          platform: 'github-verified',
+          isLocalSystem: false,
+        },
+        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+      };
+      db.discoveries.push(seeded);
+      existingById.set(d.id, seeded);
+      dirty = true;
+    }
+  }
+
   // Prune stale LOCAL entries from active regions that are no longer planet candidates or known systems,
   // while ALWAYS preserving synced community discoveries (`isLocalSystem === false`)!
   const beforePrune = db.discoveries.length;
@@ -1659,21 +1736,30 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/planets/coverage') {
-    const gx = Number(parsed.searchParams.get('gx'));
-    const gy = Number(parsed.searchParams.get('gy'));
-    // Strictly match the exact Galactic Bulge Roman footprint shown in Planet Discovery Mode
-    const inBulgeRegion = Number.isFinite(gx) && Number.isFinite(gy)
-      ? (gx >= 8 && gx <= 12 && gy >= 15 && gy <= 18)
-      : true;
+    const gxParam = parsed.searchParams.get('gx');
+    const gyParam = parsed.searchParams.get('gy');
+    const gx = gxParam !== null ? Number(gxParam) : NaN;
+    const gy = gyParam !== null ? Number(gyParam) : NaN;
     const regions = getPlanetRegions();
-    const bulgeInfo = getRegionInfo(regions[0]);
-    const lmcInfo = getRegionInfo(regions[1]);
+    const availableRegions = regions.map(getRegionInfo).filter((r) => r.available);
+
+    // Strictly match the exact tile coordinates (tileGx, tileGy) backed by real Roman archives
+    // so `/api/planets/coverage` and `/api/planets/scan-tile` ALWAYS agree!
+    let matchedRegion = null;
+    if (Number.isInteger(gx) && Number.isInteger(gy)) {
+      const hitRegion = regions.find((r) =>
+        (r.archiveMeta || []).some((m) => m.tileGx === gx && m.tileGy === gy)
+      );
+      if (hitRegion) matchedRegion = getRegionInfo(hitRegion);
+    } else if (availableRegions.length > 0) {
+      matchedRegion = availableRegions[0];
+    }
 
     sendJson(res, 200, {
-      coverage: inBulgeRegion && bulgeInfo.available ? 'surveyed' : 'single_epoch_only',
-      regionId: inBulgeRegion && bulgeInfo.available ? 'milky-way-heart' : null,
-      regionInfo: inBulgeRegion && bulgeInfo.available ? bulgeInfo : null,
-      availableRegions: [bulgeInfo, lmcInfo].filter((r) => r.available),
+      coverage: matchedRegion?.available ? 'surveyed' : 'single_epoch_only',
+      regionId: matchedRegion?.available ? matchedRegion.id : null,
+      regionInfo: matchedRegion?.available ? matchedRegion : null,
+      availableRegions,
     });
     return;
   }
@@ -1735,9 +1821,17 @@ const server = http.createServer((req, res) => {
 
     (async () => {
       try {
-        sendEvt('status', { message: 'Checking STScI Roman S3 archive for unseen exposures…' });
-        const check = await checkNewStsciExposures(region);
+        sendEvt('status', { message: 'Checking STScI Roman S3 archive for unseen exposures (local writable archives only)…' });
+        const check = await checkNewStsciExposures(region, { onlyWritable: true });
         if (closed) return;
+
+        if (check.perArchive.length === 0 && check.skippedReadOnlyCount > 0) {
+          sendEvt('error', {
+            message: `Committed contributions/ shards (${check.skippedReadOnlyCount}) are read-only so your git checkout stays clean. Run 'roman-star-analyzer batch plan && batch run' to create writable local archives under out/batch_work/.`,
+          });
+          res.end();
+          return;
+        }
 
         if (check.newAvailableCount === 0) {
           sendEvt('upToDate', {

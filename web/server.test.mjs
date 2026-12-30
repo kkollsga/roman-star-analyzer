@@ -173,6 +173,23 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   for (const c of candJson.candidates) {
     assert.equal('archiveDir' in c, false, 'Candidate payload must not expose local archiveDir');
   }
+
+  // Coverage endpoint MUST agree with scan-tile: (8,15) is single_epoch_only, (15,16) is surveyed LMC!
+  const covNeighbor = await (await fetch(`${baseUrl}/api/planets/coverage?gx=8&gy=15`)).json();
+  assert.equal(covNeighbor.coverage, 'single_epoch_only');
+  const covLmc = await (await fetch(`${baseUrl}/api/planets/coverage?gx=15&gy=16`)).json();
+  assert.equal(covLmc.coverage, 'surveyed');
+  assert.equal(covLmc.regionId, 'lmc');
+
+  // Discovery ledger MUST include all committed community discoveries and NOT mislabel them as local!
+  const discRes = await (await fetch(`${baseUrl}/api/discoveries`)).json();
+  assert.ok(discRes.discoveries.length >= 90, `Expected >=90 discoveries, got ${discRes.discoveries.length}`);
+  const contribEntries = discRes.discoveries.filter((d) =>
+    String(d.archiveName || '').startsWith('gbtds_f1_wfi03')
+  );
+  for (const e of contribEntries) {
+    assert.equal(e.discoveredBy?.isLocalSystem, false, 'Committed contribution must not be labeled local');
+  }
 });
 
 test('committed contributions/ proof packets match inventory/community_inventory.json candidate parity', () => {

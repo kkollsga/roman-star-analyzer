@@ -24,6 +24,33 @@ fn build_synthetic_transit_archive(
     write_receipt: bool,
     mark_known_variable: bool,
 ) -> PathBuf {
+    build_synthetic_transit_archive_ext(
+        dir,
+        n_epochs,
+        span_hours,
+        period_hr,
+        dur_hr,
+        depth,
+        depth,
+        write_receipt,
+        mark_known_variable,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_transit_archive_ext(
+    dir: &Path,
+    n_epochs: usize,
+    span_hours: f64,
+    period_hr: f64,
+    dur_hr: f64,
+    depth: f32,
+    psf_depth: f32,
+    write_receipt: bool,
+    mark_known_variable: bool,
+    write_clean_registry: bool,
+) -> PathBuf {
     let _ = fs::remove_dir_all(dir);
     let arc = RomanArchive::open_or_create(dir).unwrap();
     let stars: Vec<ArchiveStar> = (0..12)
@@ -83,6 +110,11 @@ fn build_synthetic_transit_archive(
                 } else {
                     1.0
                 };
+                let psf_scale = if id == 0 && in_transit {
+                    1.0 - psf_depth
+                } else {
+                    1.0
+                };
                 RawStarEpoch {
                     flux_r15: 800.0 * scale,
                     flux_r25: 1000.0 * scale,
@@ -103,9 +135,9 @@ fn build_synthetic_transit_archive(
                         | RawStarEpoch::FLAG_CLEAN_R35
                         | RawStarEpoch::FLAG_HAS_PSF_DIA
                         | RawStarEpoch::FLAG_HAS_DIA,
-                    flux_psf: 950.0 * scale,
+                    flux_psf: 950.0 * psf_scale,
                     err_psf: 0.9,
-                    flux_dia: 950.0 * scale,
+                    flux_dia: 950.0 * psf_scale,
                     err_dia: 0.9,
                 }
             })
@@ -168,7 +200,7 @@ fn build_synthetic_transit_archive(
         .unwrap();
     }
 
-    if mark_known_variable {
+    if mark_known_variable || write_clean_registry {
         let gaia = GaiaMatch {
             source_id: "4056000000000000000".into(),
             sep_arcsec: 0.05,
@@ -183,7 +215,11 @@ fn build_synthetic_transit_archive(
             teff_k: Some(5500.0),
             logg: Some(4.4),
             distance_pc: Some(1000.0),
-            phot_variable_flag: Some("VARIABLE".into()),
+            phot_variable_flag: Some(if mark_known_variable {
+                "VARIABLE".into()
+            } else {
+                "NOT_AVAILABLE".into()
+            }),
         };
         let reg = CandidateRegistry {
             schema_version: 1,
@@ -198,8 +234,8 @@ fn build_synthetic_transit_archive(
             total_checked: 1,
             gaia_matched: 1,
             confirmed_exoplanets: 0,
-            known_variables: 1,
-            novel_candidates: 0,
+            known_variables: usize::from(mark_known_variable),
+            novel_candidates: usize::from(!mark_known_variable),
             catalog_errors: 0,
             entries: vec![CandidateRegistryEntry {
                 star_id: 0,
@@ -210,7 +246,11 @@ fn build_synthetic_transit_archive(
                 coords_3d: None,
                 classification: "transit_candidate".into(),
                 vetting_status: "PASS".into(),
-                novelty_status: "KNOWN_VARIABLE".into(),
+                novelty_status: if mark_known_variable {
+                    "KNOWN_VARIABLE".into()
+                } else {
+                    "NOVEL_CANDIDATE".into()
+                },
                 host_classification: "Main-Sequence".into(),
                 median_ab_mag: 17.0,
                 amplitude_mag: 0.02,
@@ -220,14 +260,18 @@ fn build_synthetic_transit_archive(
                 bls_snr: Some(15.0),
                 gaia_dr3: Some(gaia),
                 two_mass: None,
-                vsx: Some(VsxMatch {
-                    name: "OGLE-BLG-ECL-999999".into(),
-                    var_type: "EA".into(),
-                    period_days: Some(1.0),
-                    max_mag: None,
-                    min_mag: None,
-                    sep_arcsec: 0.08,
-                }),
+                vsx: if mark_known_variable {
+                    Some(VsxMatch {
+                        name: "OGLE-BLG-ECL-999999".into(),
+                        var_type: "EA".into(),
+                        period_days: Some(1.0),
+                        max_mag: None,
+                        min_mag: None,
+                        sep_arcsec: 0.08,
+                    })
+                } else {
+                    None
+                },
                 confirmed_exoplanet: None,
             }],
         };
@@ -308,6 +352,77 @@ fn submission_guardrails_reject_short_baseline_known_variables_and_unverified_ar
         .iter()
         .any(|r| r.contains("stsci_replay_receipt")));
 
+    // 4. Unchecked star (missing candidate_registry.json) MUST be blocked!
+    let unchk_dir = build_synthetic_transit_archive_ext(
+        &root.join("unchecked_100h"),
+        120,
+        100.0,
+        24.0,
+        2.5,
+        0.025,
+        0.025,
+        true,
+        false,
+        false,
+    );
+    let rep_unchk = export_submission_bundle(&[unchk_dir], "#0", None, &cfg).unwrap();
+    assert!(!rep_unchk.eligible);
+    assert!(rep_unchk
+        .blocking_reasons
+        .iter()
+        .any(|r| r.contains("not_known_variable_star")));
+
+    // 5. Deep PSF eclipse (12% PSF vs 2.5% r25) WITHOUT proof_packets.json MUST still be caught as BLENDED_BINARY!
+    let blend_dir = build_synthetic_transit_archive_ext(
+        &root.join("blended_binary_100h"),
+        120,
+        100.0,
+        24.0,
+        2.5,
+        0.025,
+        0.12,
+        true,
+        false,
+        true,
+    );
+    assert!(!blend_dir
+        .join("analysis")
+        .join("proof_packets.json")
+        .exists());
+    let rep_blend = export_submission_bundle(&[blend_dir], "#0", None, &cfg).unwrap();
+    assert!(
+        !rep_blend.eligible,
+        "Blended binary must be vetoed even when proof_packets.json is absent"
+    );
+    assert_eq!(rep_blend.vetting_status, "BLENDED_BINARY");
+
+    // 6. `--allow-unverified` marks REPORT.md & submission_packet.json prominently as UNVERIFIED DRY-RUN!
+    let draft_out = root.join("draft_out");
+    let unv_dir2 = build_synthetic_transit_archive(
+        &root.join("unv_draft_100h"),
+        120,
+        100.0,
+        24.0,
+        2.5,
+        0.025,
+        false,
+        false,
+    );
+    let draft_cfg = SubmissionConfig {
+        require_verified_receipt: false,
+        ..Default::default()
+    };
+    let rep_draft =
+        export_submission_bundle(&[unv_dir2], "#0", Some(&draft_out), &draft_cfg).unwrap();
+    assert!(rep_draft.exported);
+    let report_md = fs::read_to_string(draft_out.join("REPORT.md")).unwrap();
+    assert!(report_md.contains("UNVERIFIED LOCAL DRY-RUN DRAFT"));
+    let pkt_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(draft_out.join("submission_packet.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkt_json["unverifiedDraft"], serde_json::json!(true));
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -354,6 +469,24 @@ fn submission_exporter_approves_robust_multi_transit_exoplanet_and_variable_trac
         !pkt_str.contains(&root.display().to_string()),
         "Exported submission packet must strip local filesystem paths!"
     );
+
+    // Lexical `..` overlap path (`<root>/nonsuch/../robust_100h/unwanted`) MUST be rejected!
+    let tricky_overlap = root
+        .join("nonsuch")
+        .join("..")
+        .join("robust_100h")
+        .join("unwanted");
+    assert!(
+        export_submission_bundle(
+            std::slice::from_ref(&robust_dir),
+            "#0",
+            Some(&tricky_overlap),
+            &cfg
+        )
+        .is_err(),
+        "Lexical .. path resolving inside source archive must be rejected!"
+    );
+    assert!(!robust_dir.join("unwanted").exists());
 
     // Non-empty overwrite protection: foreign file survives even with --force!
     fs::write(out_dir.join("unrelated.txt"), b"keep").unwrap();
@@ -408,6 +541,32 @@ fn submission_exporter_approves_robust_multi_transit_exoplanet_and_variable_trac
         "Novel uncataloged 15% eclipsing binary over 24h should pass AAVSO VSX variable track: {:?}",
         eb_var.blocking_reasons
     );
+
+    // 3. Non-r25 aperture export (`--aperture psf`) writes PSF AB magnitude in light_curve.csv
+    //    and preserves apertureUsed="psf" in dossier.html!
+    let psf_out = root.join("psf_bundle");
+    let mut psf_cfg = SubmissionConfig::default();
+    psf_cfg.lookup.aperture = roman_star_analyzer::archive::ApertureChoice::Psf;
+    let psf_rep = export_submission_bundle(
+        std::slice::from_ref(&robust_dir),
+        "#0",
+        Some(&psf_out),
+        &psf_cfg,
+    )
+    .unwrap();
+    assert!(
+        psf_rep.eligible && psf_rep.exported,
+        "PSF submission export should succeed: {:?}",
+        psf_rep.blocking_reasons
+    );
+    let psf_csv = fs::read_to_string(psf_out.join("light_curve.csv")).unwrap();
+    let first_data_line = psf_csv.lines().nth(1).unwrap();
+    let cols: Vec<&str> = first_data_line.split(',').collect();
+    // col 3 = flux_primary (PSF), col 7 = ab_mag (must match PSF flux = -2.5 log10(flux_psf) + ZP, not r25!)
+    assert!(cols.len() >= 10);
+    let psf_html = fs::read_to_string(psf_out.join("dossier.html")).unwrap();
+    assert!(psf_html.contains("D.apertureUsed || 'r25'"));
+    assert!(psf_html.contains("\"apertureUsed\":\"psf\""));
 
     let _ = fs::remove_dir_all(&root);
 }

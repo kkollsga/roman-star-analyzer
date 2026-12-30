@@ -620,9 +620,9 @@ enum Commands {
 
     /// List canonical Roman public survey sectors and show which are verified vs. open to scan
     Sectors {
-        /// Path to `community_inventory.json`
-        #[arg(long, default_value = "inventory/community_inventory.json")]
-        inventory: PathBuf,
+        /// Path to community inventory JSON (defaults to the newer of `out/community_inventory_cache.json` and `inventory/community_inventory.json`)
+        #[arg(long)]
+        inventory: Option<PathBuf>,
 
         /// Show only open (unverified) sectors ready for community scanning
         #[arg(long, default_value_t = false)]
@@ -684,9 +684,9 @@ enum Commands {
 enum BatchAction {
     /// Discover open survey sectors, resolve STScI S3 exposure URLs, and save a resumable batch plan
     Plan {
-        /// Path to `community_inventory.json`
-        #[arg(long, default_value = "inventory/community_inventory.json")]
-        inventory: PathBuf,
+        /// Path to community inventory JSON (defaults to the newer of `out/community_inventory_cache.json` and `inventory/community_inventory.json`)
+        #[arg(long)]
+        inventory: Option<PathBuf>,
 
         /// Number of open sectors to include in the batch (default: 5)
         #[arg(long, default_value_t = roman_star_analyzer::share::DEFAULT_MIN_BATCH_SECTORS)]
@@ -1805,7 +1805,7 @@ fn main() {
                     epochs_replayed: report.epochs_replayed,
                     all_exact_payload_match: all_exact,
                     replay_passed: true,
-                    verified_at: "2026-12-29T15:35:00Z".to_string(),
+                    verified_at: roman_star_analyzer::share::utc_iso_now(),
                 };
                 if let Err(e) = std::fs::write(
                     archive.join("verification.json"),
@@ -1858,6 +1858,7 @@ fn main() {
                 min_chi2_red: min_chi2,
                 sys_floor_frac: (sys_floor_pct / 100.0).max(0.0005),
                 export_csv,
+                write_outputs: true,
             };
             let (summary, _packets) = reanalyze_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Reanalysis failed: {e}");
@@ -2190,8 +2191,10 @@ fn main() {
             program,
             table,
         } => {
+            let inv_path = inventory
+                .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
             let rep = roman_star_analyzer::batch::list_survey_sectors(
-                &inventory,
+                &inv_path,
                 open,
                 program.as_deref(),
             )
@@ -2241,8 +2244,10 @@ fn main() {
                 work_dir,
                 out,
             } => {
+                let inv_path = inventory
+                    .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
                 let plan = roman_star_analyzer::batch::plan_contributor_batch(
-                    &inventory,
+                    &inv_path,
                     &out,
                     &work_dir,
                     count,

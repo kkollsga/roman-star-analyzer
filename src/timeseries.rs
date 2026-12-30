@@ -198,7 +198,11 @@ pub struct ReanalyzeConfig {
     pub top_candidates: usize,
     pub min_chi2_red: f32,
     pub sys_floor_frac: f32,
+    /// Whether to write derived CSV lightcurves.
     pub export_csv: bool,
+    /// Whether to write `proof_packets.json` and `run_summary.json` into `<archive>/analysis/`
+    /// (set `false` for strictly read-only verification and submission audits!).
+    pub write_outputs: bool,
 }
 
 impl Default for ReanalyzeConfig {
@@ -209,6 +213,7 @@ impl Default for ReanalyzeConfig {
             min_chi2_red: 4.0,
             sys_floor_frac: 0.006,
             export_csv: false,
+            write_outputs: true,
         }
     }
 }
@@ -1887,11 +1892,13 @@ pub fn reanalyze_archive(
         w.flush()?;
     }
 
-    let packets_path = analysis_dir.join("proof_packets.json");
-    fs::write(
-        &packets_path,
-        serde_json::to_string_pretty(&packets).unwrap(),
-    )?;
+    if cfg.write_outputs {
+        let packets_path = analysis_dir.join("proof_packets.json");
+        fs::write(
+            &packets_path,
+            serde_json::to_string_pretty(&packets).unwrap(),
+        )?;
+    }
 
     let archive_bytes_total = archive.compute_archive_bytes();
     let compression_ratio = if archive_bytes_total > 0 {
@@ -1902,7 +1909,12 @@ pub fn reanalyze_archive(
     };
 
     let summary = TimeSeriesSummary {
-        archive_dir: archive.root().display().to_string(),
+        archive_dir: archive
+            .root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("roman_archive")
+            .to_string(),
         aperture_used: cfg.aperture.as_str().to_string(),
         catalog_digest: manifest.catalog_digest.clone(),
         snapshot_digest: manifest.snapshot_digest.clone(),
@@ -1924,10 +1936,12 @@ pub fn reanalyze_archive(
         elapsed_sec: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
         epochs: epoch_metas,
     };
-    fs::write(
-        analysis_dir.join("run_summary.json"),
-        serde_json::to_string_pretty(&summary).unwrap(),
-    )?;
+    if cfg.write_outputs {
+        fs::write(
+            analysis_dir.join("run_summary.json"),
+            serde_json::to_string_pretty(&summary).unwrap(),
+        )?;
+    }
 
     Ok((summary, packets))
 }
@@ -2402,7 +2416,20 @@ fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<Mater
         let out_path = tmp_dir.join(format!("epoch_{idx:04}.asdf"));
         let hdr_path = tmp_dir.join(format!("epoch_{idx:04}.hdr"));
         let status = Command::new("curl")
-            .args(["-fL", "-s", "-S", "-D"])
+            .args([
+                "-fL",
+                "-s",
+                "-S",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "-D",
+            ])
             .arg(&hdr_path)
             .arg("-o")
             .arg(&out_path)

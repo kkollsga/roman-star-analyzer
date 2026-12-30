@@ -1440,14 +1440,33 @@ pub fn query_catalogs_for_coord(
     dec: f64,
     radius_arcsec: f64,
 ) -> (Option<GaiaMatch>, Option<TwoMassMatch>, Option<VsxMatch>) {
+    let (g, tm, v, _errs) = query_catalogs_for_coord_checked(ra, dec, radius_arcsec);
+    (g, tm, v)
+}
+
+/// Live single-coordinate enrichment that also reports any catalog query failures explicitly
+/// so guardrailed workflows never confuse a network/tool error with "no variable match found".
+pub fn query_catalogs_for_coord_checked(
+    ra: f64,
+    dec: f64,
+    radius_arcsec: f64,
+) -> (
+    Option<GaiaMatch>,
+    Option<TwoMassMatch>,
+    Option<VsxMatch>,
+    Vec<String>,
+) {
     let obs_epoch_yr = 2026.75;
+    let mut errors = Vec::new();
     let gaia = match query_gaia_dr3_batch(&[(ra, dec)], radius_arcsec + 2.5) {
         Ok(rows) => closest_gaia_match_at_epoch(&rows, ra, dec, radius_arcsec, obs_epoch_yr),
-        Err(_) => query_vizier_gaia_cone(ra, dec, radius_arcsec + 2.5)
-            .ok()
-            .and_then(|rows| {
-                closest_gaia_match_at_epoch(&rows, ra, dec, radius_arcsec, obs_epoch_yr)
-            }),
+        Err(e1) => match query_vizier_gaia_cone(ra, dec, radius_arcsec + 2.5) {
+            Ok(rows) => closest_gaia_match_at_epoch(&rows, ra, dec, radius_arcsec, obs_epoch_yr),
+            Err(e2) => {
+                errors.push(format!("Gaia DR3 lookup failed (ESA: {e1}; VizieR: {e2})"));
+                None
+            }
+        },
     };
     let two_mass = if gaia.as_ref().is_none_or(|g| g.sep_arcsec > 0.5) {
         query_2mass_cone(ra, dec, radius_arcsec.max(2.0))
@@ -1456,10 +1475,14 @@ pub fn query_catalogs_for_coord(
     } else {
         None
     };
-    let vsx = query_vsx_cone(ra, dec, radius_arcsec.max(2.5))
-        .ok()
-        .flatten();
-    (gaia, two_mass, vsx)
+    let vsx = match query_vsx_cone(ra, dec, radius_arcsec.max(2.5)) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("AAVSO VSX lookup failed: {e}"));
+            None
+        }
+    };
+    (gaia, two_mass, vsx, errors)
 }
 
 /// Result of resolving an external official identifier (Gaia DR3 ID or VSX/OGLE name) to ICRS coordinates.

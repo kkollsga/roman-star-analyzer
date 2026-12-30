@@ -88,9 +88,11 @@ pub struct LookupEpochPoint {
     pub dq_clean_r15: bool,
     pub dq_clean_r25: bool,
     pub dq_clean_r35: bool,
-    /// Primary requested aperture's normalized flux, uncertainty, and DQ cleanliness (always populated, including PSF/DIA!).
+    /// Primary requested aperture's normalized flux, uncertainty, AB magnitude, and DQ cleanliness (always populated, including PSF/DIA!).
     pub rel_flux_primary: f32,
     pub rel_err_primary: f32,
+    #[serde(default)]
+    pub ab_mag_primary: f32,
     pub dq_clean_primary: bool,
 }
 
@@ -392,6 +394,7 @@ pub fn lookup_object(
                     mags_clean.push(ab_mag);
                 }
             }
+            let ab_mag_pri = to_ab_mag(p_rel * med_r25);
             light_curve.push(LookupEpochPoint {
                 epoch_idx: ei,
                 obs_id: ep_meta.map(|e| e.obs_id.clone()).unwrap_or_default(),
@@ -412,6 +415,7 @@ pub fn lookup_object(
                 dq_clean_r35: pt.dq_clean_r35,
                 rel_flux_primary: (p_rel * 10000.0).round() / 10000.0,
                 rel_err_primary: (p_err * 10000.0).round() / 10000.0,
+                ab_mag_primary: ab_mag_pri,
                 dq_clean_primary: p_clean,
             });
         }
@@ -505,6 +509,7 @@ pub fn lookup_object(
             let rel35 = (raw_r35[ei] / med_r35).clamp(0.0, 100.0);
             let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(1e-6);
             let ab_mag = to_ab_mag(raw_r25[ei]);
+            let ab_mag_pri = to_ab_mag(raw_primary[ei]);
 
             let c15 = clean_r15_v[ei];
             let c25 = clean_r25_v[ei];
@@ -550,6 +555,7 @@ pub fn lookup_object(
                 dq_clean_r35: c35,
                 rel_flux_primary: (p_rel * 10000.0).round() / 10000.0,
                 rel_err_primary: (p_err * 10000.0).round() / 10000.0,
+                ab_mag_primary: ab_mag_pri,
                 dq_clean_primary: p_clean,
             });
         }
@@ -1788,7 +1794,7 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
 <script>
 const D = {safe_json};
 
-let activeApMode = 'r25';
+let activeApMode = D.apertureUsed || 'r25';
 let activeLoopIdx = 0;
 
 function drawLightCurve(mode, highlightIdx = activeLoopIdx) {{
@@ -1804,12 +1810,16 @@ function drawLightCurve(mode, highlightIdx = activeLoopIdx) {{
   const xs = pts.map(p => p.hours);
   const xMin = Math.min(...xs), xMax = Math.max(...xs) || 1;
   const series = [];
-  if (mode === 'r25' || mode === 'all') series.push({{key:'relFluxR25', color:'#38bdf8', label:'r=2.5px'}});
-  if (mode === 'r15' || mode === 'all') series.push({{key:'relFluxR15', color:'#4ade80', label:'r=1.5px'}});
-  if (mode === 'r35' || mode === 'all') series.push({{key:'relFluxR35', color:'#fbbf24', label:'r=3.5px'}});
+  if (mode === 'psf' || mode === 'dia') {{
+    series.push({{key:'relFluxPrimary', errKey:'relErrPrimary', cleanKey:'dqCleanPrimary', color:'#38bdf8', label:mode.toUpperCase()}});
+  }} else {{
+    if (mode === 'r25' || mode === 'all') series.push({{key:'relFluxR25', errKey:'relErrR25', cleanKey:'dqCleanR25', color:'#38bdf8', label:'r=2.5px'}});
+    if (mode === 'r15' || mode === 'all') series.push({{key:'relFluxR15', errKey:null, cleanKey:'dqCleanR15', color:'#4ade80', label:'r=1.5px'}});
+    if (mode === 'r35' || mode === 'all') series.push({{key:'relFluxR35', errKey:null, cleanKey:'dqCleanR35', color:'#fbbf24', label:'r=3.5px'}});
+  }}
 
   let ys = [];
-  for (const s of series) for (const p of pts) if (p.dqCleanR25) ys.push(p[s.key]);
+  for (const s of series) for (const p of pts) if (p[s.cleanKey]) ys.push(p[s.key]);
   for (const cs of (D.comparisonStars || []).slice(0, 2)) for (const v of cs.relFluxes) if (v > 0.2 && v < 3) ys.push(v);
   if (!ys.length) ys = [0.9, 1.1];
   let yMin = Math.min(...ys) - 0.03, yMax = Math.max(...ys) + 0.03;
@@ -1859,22 +1869,23 @@ function drawLightCurve(mode, highlightIdx = activeLoopIdx) {{
     ctx.beginPath();
     let started = false;
     for (const p of pts) {{
-      if (!p.dqCleanR25) continue;
+      if (!p[s.cleanKey]) continue;
       const x = px(p.hours), y = py(p[s.key]);
       if (!started) {{ ctx.moveTo(x, y); started = true; }} else ctx.lineTo(x, y);
     }}
     ctx.stroke();
     for (const p of pts) {{
+      const isClean = Boolean(p[s.cleanKey]);
       const x = px(p.hours), y = py(p[s.key]);
-      if (s.key === 'relFluxR25' && p.dqCleanR25) {{
+      if (s.errKey && isClean) {{
         ctx.strokeStyle = 'rgba(56,189,248,0.45)'; ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(x, py(p[s.key] - p.relErrR25));
-        ctx.lineTo(x, py(p[s.key] + p.relErrR25));
+        ctx.moveTo(x, py(p[s.key] - p[s.errKey]));
+        ctx.lineTo(x, py(p[s.key] + p[s.errKey]));
         ctx.stroke();
       }}
-      ctx.fillStyle = p.dqCleanR25 ? s.color : '#fb7185';
-      ctx.beginPath(); ctx.arc(x, y, p.dqCleanR25 ? 3.5 : 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = isClean ? s.color : '#fb7185';
+      ctx.beginPath(); ctx.arc(x, y, isClean ? 3.5 : 4, 0, Math.PI * 2); ctx.fill();
     }}
   }}
 
@@ -2227,7 +2238,7 @@ document.getElementById('apBtns').addEventListener('click', e => {{
   drawLightCurve(btn.dataset.ap, activeLoopIdx);
 }});
 
-drawLightCurve('r25', 0);
+drawLightCurve(activeApMode, 0);
 drawGalactic3D();
 drawRgbCutouts();
 drawCentroids(0);
