@@ -1081,6 +1081,158 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         query_tns_cache(80.6, -69.3, 2.0, &bad_tns).is_err(),
         "Invalid TNS CSV MUST return Err"
     );
+    let bad_ra_tns = root.join("bad_ra_tns.csv");
+    fs::write(&bad_ra_tns, "name,ra,declination,type\nSN,999,0,SN Ia\n").unwrap();
+    assert!(
+        query_tns_cache(80.6, -69.3, 2.0, &bad_ra_tns).is_err(),
+        "Out-of-range RA=999 TNS row MUST return Err"
+    );
+    let mixed_tns = root.join("mixed_tns.csv");
+    fs::write(
+        &mixed_tns,
+        "name,ra,declination,type\nSN1,10.0,20.0,SN Ia\nSN_BAD,999,0,SN Ia\n",
+    )
+    .unwrap();
+    assert!(
+        query_tns_cache(80.6, -69.3, 2.0, &mixed_tns).is_err(),
+        "Partially malformed TNS cache MUST NOT certify Ok(None)"
+    );
+
+    //    c2) 4-point mover inside an 8-epoch archive MUST be rejected even when min_frames=4 is passed!
+    //        And no-WCS stationary cluster MUST set has_wcs=false!
+    let four_dir = root.join("four_pt_8ep");
+    let four_arc = RomanArchive::open_or_create(&four_dir).unwrap();
+    let cd_f = four_arc.save_catalog(&stars).unwrap();
+    let mut cp_f = [0u8; 16];
+    cp_f.copy_from_slice(&cd_f.as_bytes()[..16]);
+    let mut man_f = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "roman-l2-v4-mjy-rce3".into(),
+        profile_digest: prof.digest(),
+        extraction_profile: prof.clone(),
+        catalog_digest: cd_f.clone(),
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.7),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: stars.len(),
+        total_detected_ref_stars: stars.len(),
+        stamps_archived: false,
+        transients_archived: true,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        raw_bytes_ingested_total: 8000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..8usize {
+        let obs_id = format!("ep_{ei:03}");
+        let recs: Vec<RawStarEpoch> = (0..stars.len()).map(|_| make_quiet_rec(1000.0)).collect();
+        let (ef, psha, asha) = four_arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let mut dets = Vec::new();
+        // 4-point mover on epochs 0..4 only (must NOT form a track since MIN_MOVER_LINK_EPOCHS == 5!)
+        if ei < 4 {
+            dets.push(Rctd1Detection {
+                x_ref: 400.0 + ei as f32 * 40.0,
+                y_ref: 400.0 + ei as f32 * 10.0,
+                ra_deg: 268.5,
+                dec_deg: -28.7,
+                flux: 200.0,
+                snr: 18.0,
+                ref_flux: 0.0,
+                peak_conc: 0.3,
+                roundness: 0.02,
+                neg_dipole_ratio: 0.04,
+                nearest_star_sep_px: 20.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: Vec::new(),
+            });
+        }
+        // 4-epoch stationary no-WCS transient on epochs 4..8 (must report has_wcs == false!)
+        if ei >= 4 {
+            dets.push(Rctd1Detection {
+                x_ref: 1200.0,
+                y_ref: 1200.0,
+                ra_deg: 0.0,
+                dec_deg: 0.0,
+                flux: 250.0,
+                snr: 16.0,
+                ref_flux: 0.0,
+                peak_conc: 0.3,
+                roundness: 0.02,
+                neg_dipole_ratio: 0.04,
+                nearest_star_sep_px: 30.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY,
+                stamp_9x9: Vec::new(),
+            });
+        }
+        let min_tot = (ei * 15) as u32;
+        let mid_iso = format!(
+            "2026-09-29T{:02}:{:02}:28Z",
+            20 + min_tot / 60,
+            min_tot % 60
+        );
+        let mjd_mid =
+            roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap() / 86400.0 + 40587.0;
+        let rctd = Rctd1Epoch {
+            mjd_mid,
+            sky_sigma: 1.0,
+            p_t: 6.0,
+            catalog_digest_prefix: cp_f,
+            detections: dets,
+        };
+        let (tf, tsha) = four_arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+        man_f.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"),
+            start_time: format!("2026-09-29T{:02}:{:02}:00Z", 20 + min_tot / 60, min_tot % 60),
+            mid_time: Some(mid_iso),
+            exp_time_s: Some(56.0),
+            hours_since_start: ei as f64 * 0.25,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: Some(tf),
+            transient_sha256: Some(tsha),
+            transient_count: Some(rctd.detections.len()),
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.05,
+            matched_align_stars: 30,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            alignment_accepted: true,
+        });
+    }
+    four_arc.save_manifest(&mut man_f).unwrap();
+    let (rep4, _) = link_movers_from_archive(&four_arc, 4, 0.5, 1600.0, false).unwrap();
+    assert!(
+        rep4.tracks.is_empty(),
+        "4-point mover MUST NOT be emitted even when min_frames=4 is requested"
+    );
+    let sn4 = find_new_source_transients(&four_arc, None, 3, false).unwrap();
+    assert_eq!(sn4.transients.len(), 1);
+    assert!(
+        !sn4.transients[0].has_wcs,
+        "No-WCS stationary cluster MUST set has_wcs=false so it never queries TNS at (0,0)"
+    );
 
     //    d) Four transient epochs (< MIN_MOVER_LINK_EPOCHS=5) MUST invalidate stale movers.json!
     let stale_dir = root.join("stale_4ep");

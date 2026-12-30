@@ -2339,7 +2339,7 @@ fn build_community_inventory_inner(
                     serde_json::from_slice::<crate::transients::NewSourceSearchReport>(&bytes)
                 {
                     for cand in rep.transients {
-                        let novelty = if tns_cache_available {
+                        let novelty = if cand.has_wcs && tns_cache_available {
                             match crate::registry::query_tns_cache(
                                 cand.ra_deg,
                                 cand.dec_deg,

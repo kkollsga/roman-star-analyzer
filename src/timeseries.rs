@@ -1736,15 +1736,29 @@ pub fn verify_archive_with_replay(
                                     }
                                 }
                                 // Match submitted detection against independently reconstructed
-                                // detection: verify position, flux, AND SNR!
+                                // detection: verify position, flux, SNR, ref_flux, morphology,
+                                // dipole ratio, AND all discovery-relevant flags!
+                                let disc_flag_mask = crate::transients::TRANSIENT_FLAG_BLANK_SKY
+                                    | crate::transients::TRANSIENT_FLAG_NEAR_EXTENDED
+                                    | crate::transients::TRANSIENT_FLAG_HAS_WCS;
                                 let matched = recon.detections.iter().any(|rdet| {
                                     let dist =
                                         (rdet.x_ref - det.x_ref).hypot(rdet.y_ref - det.y_ref);
                                     let flux_tol = (5.0f32).max(0.20 * rdet.flux.abs());
                                     let snr_tol = (1.5f32).max(0.20 * rdet.snr.abs());
+                                    let ref_tol = (5.0f32).max(0.25 * rdet.ref_flux.abs());
                                     dist <= 0.75
                                         && (det.flux - rdet.flux).abs() <= flux_tol
                                         && (det.snr - rdet.snr).abs() <= snr_tol
+                                        && (det.ref_flux - rdet.ref_flux).abs() <= ref_tol
+                                        && (det.flags & disc_flag_mask)
+                                            == (rdet.flags & disc_flag_mask)
+                                        && (det.neg_dipole_ratio - rdet.neg_dipole_ratio).abs()
+                                            <= 0.15
+                                        && (det.peak_conc - rdet.peak_conc).abs() <= 0.15
+                                        && (det.nearest_star_sep_px - rdet.nearest_star_sep_px)
+                                            .abs()
+                                            <= 1.0
                                 });
                                 if !matched {
                                     return false;

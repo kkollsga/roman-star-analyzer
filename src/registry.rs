@@ -1778,6 +1778,7 @@ pub fn query_tns_cache(
     let z_idx = find_col(&["redshift", "z"]);
 
     let mut valid_rows = 0usize;
+    let mut malformed_rows = 0usize;
     let mut best: Option<TnsMatch> = None;
     for line in lines {
         let trimmed = line.trim();
@@ -1791,18 +1792,26 @@ pub fn query_tns_cache(
         let (Some(&ra_s), Some(&dec_s), Some(&name_s)) =
             (cols.get(ra_idx), cols.get(dec_idx), cols.get(name_idx))
         else {
+            malformed_rows += 1;
             continue;
         };
         if name_s.is_empty() {
+            malformed_rows += 1;
             continue;
         }
         let (Some(ra), Some(dec)) = (
             parse_sexagesimal_deg(ra_s, true),
             parse_sexagesimal_deg(dec_s, false),
         ) else {
+            malformed_rows += 1;
             continue;
         };
-        if !ra.is_finite() || !dec.is_finite() || !(-90.0..=90.0).contains(&dec) {
+        if !ra.is_finite()
+            || !dec.is_finite()
+            || !(0.0..360.0).contains(&ra)
+            || !(-90.0..=90.0).contains(&dec)
+        {
+            malformed_rows += 1;
             continue;
         }
         valid_rows += 1;
@@ -1830,6 +1839,14 @@ pub fn query_tns_cache(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "TNS CSV cache contains zero valid transient rows",
+        ));
+    }
+    if malformed_rows > 0 && best.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "TNS CSV cache contains {malformed_rows} malformed row(s); refusing to certify negative match"
+            ),
         ));
     }
     Ok(best)

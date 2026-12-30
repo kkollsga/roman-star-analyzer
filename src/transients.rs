@@ -1455,7 +1455,6 @@ pub fn link_movers_from_archive(
         rms: f64,
     }
     let mut raw_tracks: Vec<RawTrack> = Vec::new();
-    let req_frames = min_frames.max(4);
 
     for &(fa, fb) in &seed_pairs {
         let dt_ab = hrs[fb] - hrs[fa];
@@ -1698,6 +1697,8 @@ pub struct NewSourceTransient {
     pub transient_id: usize,
     pub discovery_group: String,
     pub evidence_badge: String,
+    #[serde(default)]
+    pub has_wcs: bool,
     pub ra_deg: f64,
     pub dec_deg: f64,
     pub x_ref: f64,
@@ -1778,6 +1779,7 @@ pub fn find_new_source_transients(
         peak_snr: f64,
         near_ext: bool,
         blank_sky: bool,
+        all_wcs: bool,
         best_stamp: Vec<f32>,
     }
 
@@ -1802,6 +1804,9 @@ pub fn find_new_source_transients(
             }
             let is_blank = (d.flags & TRANSIENT_FLAG_BLANK_SKY) != 0;
             let near_ext = (d.flags & TRANSIENT_FLAG_NEAR_EXTENDED) != 0;
+            let det_has_wcs = (d.flags & TRANSIENT_FLAG_HAS_WCS) != 0
+                && d.ra_deg.is_finite()
+                && d.dec_deg.is_finite();
             if !is_blank && !near_ext {
                 continue;
             }
@@ -1843,6 +1848,7 @@ pub fn find_new_source_transients(
                 cl.ref_fluxes.push(d.ref_flux as f64);
                 cl.near_ext |= near_ext;
                 cl.blank_sky &= is_blank;
+                cl.all_wcs &= det_has_wcs;
                 if d.snr as f64 > cl.peak_snr {
                     cl.peak_snr = d.snr as f64;
                     if !d.stamp_9x9.is_empty() {
@@ -1863,6 +1869,7 @@ pub fn find_new_source_transients(
                     peak_snr: d.snr as f64,
                     near_ext,
                     blank_sky: is_blank,
+                    all_wcs: det_has_wcs,
                     best_stamp: d.stamp_9x9.clone(),
                 });
             }
@@ -1896,8 +1903,17 @@ pub fn find_new_source_transients(
             transient_id: transients.len() + 1,
             discovery_group: "explosion_transient".to_string(),
             evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
-            ra_deg: ((cl.sra / n) * 1e6).round() / 1e6,
-            dec_deg: ((cl.sdec / n) * 1e6).round() / 1e6,
+            has_wcs: cl.all_wcs,
+            ra_deg: if cl.all_wcs {
+                ((cl.sra / n) * 1e6).round() / 1e6
+            } else {
+                0.0
+            },
+            dec_deg: if cl.all_wcs {
+                ((cl.sdec / n) * 1e6).round() / 1e6
+            } else {
+                0.0
+            },
             x_ref: (mx * 100.0).round() / 100.0,
             y_ref: (my * 100.0).round() / 100.0,
             pos_std_px: (pos_std * 1000.0).round() / 1000.0,
