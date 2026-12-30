@@ -1017,6 +1017,7 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut arrays = Vec::new();
     let mut in_exposure_block: Option<usize> = None;
     let mut in_meta_block: Option<usize> = None;
+    let mut meta_child_indent: Option<usize> = None;
     let mut in_ephemeris_block: Option<usize> = None;
     let mut in_ephemeris_flow = false;
 
@@ -1032,8 +1033,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if let Some(meta_ind) = in_meta_block {
             if !trimmed.is_empty() && indent <= meta_ind {
                 in_meta_block = None;
+                meta_child_indent = None;
                 in_ephemeris_block = None;
                 in_ephemeris_flow = false;
+            } else if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && meta_child_indent.is_none()
+            {
+                meta_child_indent = Some(indent);
             }
         }
         if let Some(eph_ind) = in_ephemeris_block {
@@ -1043,11 +1050,13 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         }
         if trimmed == "meta:" {
             in_meta_block = Some(indent);
+            meta_child_indent = None;
         }
         if trimmed == "exposure:" {
             in_exposure_block = Some(indent);
         }
         if in_meta_block.is_some()
+            && meta_child_indent == Some(indent)
             && (trimmed == "ephemeris:" || trimmed.starts_with("ephemeris: {"))
         {
             in_ephemeris_block = Some(indent);
@@ -1686,7 +1695,8 @@ mod tests {
 other_section: {spatial_x: 99.0, velocity_z: 42.0}
 roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_mosaic-2.1.0>
   meta:
-    unrelated: {spatial_x: 123.0, spatial_y: 456.0, velocity_x: 7.0}
+    unrelated:
+      ephemeris: {spatial_x: 99.0, spatial_y: 88.0, velocity_z: 42.0}
     ephemeris: {ephemeris_reference_frame: ICRS/BCRS, spatial_x: 150022952.5,
       spatial_y: 14434266.25, spatial_z: 6057072.5, velocity_x: -3.5,
       velocity_y: 27.25, velocity_z: 11.75}

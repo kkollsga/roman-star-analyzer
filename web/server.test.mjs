@@ -346,6 +346,27 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
     mergedMover?.threatClass?.includes('Unassessed'),
     'Rate-only mover must keep neutral Unassessed threatClass until orbital evidence exists'
   );
+  // Legacy f41fff2 safety label without orbital proof MUST downgrade to neutral Unassessed on merge!
+  mergeCommunityInventoryIntoDb({
+    ...invV2,
+    movers: [
+      {
+        ...invV2.movers[0],
+        id: 'test:mover:legacy_safe',
+        trackId: 2,
+        orbitalRegime: 'Main-Belt Asteroid (rate est.)',
+        threatClass: 'Non-NEO · Safe',
+      },
+    ],
+  });
+  const dbAfterLegacy = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'out', 'discoveries_db.json'), 'utf8')
+  );
+  const legMover = dbAfterLegacy.discoveries.find((d) => d.id === 'test:mover:legacy_safe');
+  assert.ok(
+    legMover?.threatClass?.includes('Unassessed'),
+    `Legacy rate-only Safe label without orbit proof must downgrade to Unassessed, got ${legMover?.threatClass}`
+  );
   // Clean up test entries so discoveries_db.json stays clean
   const rClean = mergeCommunityInventoryIntoDb({
     schemaVersion: 2,

@@ -531,15 +531,18 @@ function deriveSevenGroupMeta({
 
 const DISCOVERY_CONFIDENCE_MIN_EPOCHS = 16;
 
-function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThreat) {
-  if (existingRegime && existingThreat) {
+function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThreat, hasOrbitProof = false) {
+  // Only honor an asserted Safe/Non-NEO/PHA classification when explicit orbital provenance exists;
+  // legacy rate-only records (e.g. `Non-NEO · Safe` without orbital elements) are always recomputed
+  // to honest neutral `Unassessed · Needs Orbit` status!
+  if (hasOrbitProof && existingRegime && existingThreat) {
     return { orbitalRegime: String(existingRegime), threatClass: String(existingThreat) };
   }
   const s = Number(speedArcsecHr);
   if (!Number.isFinite(s) || s <= 0) {
     return {
-      orbitalRegime: existingRegime || 'Unknown Rate',
-      threatClass: existingThreat || 'Unassessed · Needs Orbit',
+      orbitalRegime: 'Unknown Rate',
+      threatClass: 'Unassessed · Needs Orbit',
     };
   }
   let regime, threat;
@@ -557,8 +560,8 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
     threat = 'Watch · Needs Orbit';
   }
   return {
-    orbitalRegime: existingRegime || regime,
-    threatClass: existingThreat || threat,
+    orbitalRegime: regime,
+    threatClass: threat,
   };
 }
 
@@ -810,7 +813,8 @@ function loadOrInitDiscoveriesDb() {
       const moverClass = classifyMoverRegimeAndThreat(
         m.speedArcsecHr,
         m.orbitalRegime,
-        m.threatClass
+        m.threatClass,
+        Boolean(m.orbitVerified || m.knownObject || Number.isFinite(Number(m.earthMoidAu)))
       );
       const seededMover = {
         id: m.id,
@@ -928,7 +932,12 @@ function loadOrInitDiscoveriesDb() {
         Number.isFinite(Number(d.speedArcsecHr)) && Number(d.speedArcsecHr) > 0
           ? Number(d.speedArcsecHr)
           : Number(String(d.signalBadge || '').match(/([\d.]+)"\/hr/)?.[1] || 0);
-      const mc = classifyMoverRegimeAndThreat(parsedSpd, d.orbitalRegime, d.threatClass);
+      const mc = classifyMoverRegimeAndThreat(
+        parsedSpd,
+        d.orbitalRegime,
+        d.threatClass,
+        Boolean(d.orbitVerified || d.knownObject || Number.isFinite(Number(d.earthMoidAu)))
+      );
       d.orbitalRegime = mc.orbitalRegime;
       d.threatClass = mc.threatClass;
     }
@@ -3036,7 +3045,8 @@ function mergeCommunityInventoryIntoDb(inv) {
     const moverClass = classifyMoverRegimeAndThreat(
       m.speedArcsecHr,
       m.orbitalRegime,
-      m.threatClass
+      m.threatClass,
+      Boolean(m.orbitVerified || m.knownObject || Number.isFinite(Number(m.earthMoidAu)))
     );
     const updated = {
       id: m.id,

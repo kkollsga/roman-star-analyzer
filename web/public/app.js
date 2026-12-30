@@ -832,11 +832,13 @@ function renderDiscoveriesLedger() {
     const threatText = isMover && entry.threatClass ? String(entry.threatClass) : '';
     const threatCls = /pha|hazard/i.test(threatText)
       ? 'threat-hazard'
-      : /watch|follow/i.test(threatText)
-        ? 'threat-watch'
-        : !/unassessed|needs orbit/i.test(threatText) && /\b(non-neo|safe)\b/i.test(threatText)
-          ? 'threat-safe'
-          : 'threat-neutral';
+      : /unassessed/i.test(threatText)
+        ? 'threat-neutral'
+        : /watch|follow/i.test(threatText)
+          ? 'threat-watch'
+          : /\b(non-neo|safe)\b/i.test(threatText)
+            ? 'threat-safe'
+            : 'threat-neutral';
     const threatPill = threatText
       ? `<span class="ledger-pill ${threatCls}">${escapeHtml(threatText)}</span>`
       : '';
