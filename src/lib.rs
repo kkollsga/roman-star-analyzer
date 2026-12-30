@@ -16,6 +16,7 @@ pub mod share;
 pub mod stats;
 pub mod submit;
 pub mod timeseries;
+pub mod transients;
 pub mod tsdb;
 
 use config::{MosaicGeometry, Preset, TileBounds};

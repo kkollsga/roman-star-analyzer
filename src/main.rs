@@ -818,6 +818,60 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+
+    /// Link constant-velocity Solar System movers offline directly from archived `transients/*.rctd1.lz4`
+    LinkMovers {
+        /// Archive directory containing `manifest.json` and `transients/*.rctd1.lz4`
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Minimum distinct exposures required to confirm a track (default: 5)
+        #[arg(long, default_value_t = 5)]
+        min_frames: usize,
+
+        /// Minimum angular speed in px/hr (default: 0.5 px/hr)
+        #[arg(long, default_value_t = 0.5)]
+        min_speed_px_hr: f64,
+
+        /// Maximum angular speed in px/hr (default: 1600.0 px/hr)
+        #[arg(long, default_value_t = 1600.0)]
+        max_speed_px_hr: f64,
+
+        /// Write `analysis/movers.json` and `analysis/movers.ades.psv` inside the archive
+        #[arg(long, default_value_t = true)]
+        write_outputs: bool,
+    },
+
+    /// Detect stationary new-source explosions, novae, and extragalactic transients offline from `RCTD1`
+    FindTransients {
+        /// Archive directory containing `manifest.json` and `transients/*.rctd1.lz4`
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Minimum consecutive/multi-epoch detections at the same stationary position (default: 3)
+        #[arg(long, default_value_t = 3)]
+        min_detections: usize,
+
+        /// Write `analysis/new_sources.json` inside the archive
+        #[arg(long, default_value_t = true)]
+        write_outputs: bool,
+    },
+
+    /// Cross-match two visit archives on the sky (e.g., LMC Nov 17 vs Nov 29–30 across 12.76° roll)
+    /// to find multi-week supernovae, novae, and long-baseline brightness jumps
+    LinkVisits {
+        /// Earlier baseline visit archive directory
+        #[arg(long)]
+        archive_a: PathBuf,
+
+        /// Later visit archive directory
+        #[arg(long)]
+        archive_b: PathBuf,
+
+        /// Optional JSON output path (e.g. `out/sky_links/lmc_crossvisit.json`)
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2737,6 +2791,85 @@ fn main() {
         Commands::BenchmarkRecovery { trials, seed } => {
             let report =
                 roman_star_analyzer::planet::run_synthetic_recovery_suite(trials.max(1), seed);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+
+        Commands::LinkMovers {
+            archive,
+            min_frames,
+            min_speed_px_hr,
+            max_speed_px_hr,
+            write_outputs,
+        } => {
+            let arc = roman_star_analyzer::archive::RomanArchive::open_existing(&archive)
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to open archive {}: {e}", archive.display());
+                    std::process::exit(1);
+                });
+            let (report, _mask) = roman_star_analyzer::transients::link_movers_from_archive(
+                &arc,
+                min_frames,
+                min_speed_px_hr,
+                max_speed_px_hr,
+                write_outputs,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("link-movers failed: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+
+        Commands::FindTransients {
+            archive,
+            min_detections,
+            write_outputs,
+        } => {
+            let arc = roman_star_analyzer::archive::RomanArchive::open_existing(&archive)
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to open archive {}: {e}", archive.display());
+                    std::process::exit(1);
+                });
+            let mask = roman_star_analyzer::transients::link_movers_from_archive(
+                &arc, 5, 0.5, 1600.0, false,
+            )
+            .map(|(_, m)| m)
+            .unwrap_or_default();
+            let report = roman_star_analyzer::transients::find_new_source_transients(
+                &arc,
+                Some(&mask),
+                min_detections,
+                write_outputs,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("find-transients failed: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+        }
+
+        Commands::LinkVisits {
+            archive_a,
+            archive_b,
+            out_json,
+        } => {
+            let report = roman_star_analyzer::transients::link_visits_cross_match(
+                &[archive_a, archive_b],
+                out_json.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("link-visits failed: {e}");
+                std::process::exit(1);
+            });
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_default()

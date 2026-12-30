@@ -409,6 +409,58 @@ body.chrome-hidden.is-scanning #fs-mini-pill {
   color: #7CE2B2;
 }
 
+.ledger-badge.mover {
+  background: rgba(110, 198, 255, 0.20);
+  color: #8FD4FF;
+}
+
+.ledger-badge.transient {
+  background: rgba(255, 132, 118, 0.22);
+  color: #FFA094;
+}
+
+.ledger-badge.flare {
+  background: rgba(255, 178, 92, 0.22);
+  color: #FFCA85;
+}
+
+.ledger-badge.binary,
+.ledger-badge.variable {
+  background: rgba(186, 156, 255, 0.18);
+  color: #D2BDFF;
+}
+
+.ledger-badge.unexplained {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--secondary);
+}
+
+.ledger-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.ledger-pill {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--secondary);
+}
+
+.ledger-pill.evidence {
+  border-color: rgba(244, 217, 172, 0.24);
+  color: var(--primary);
+}
+
+.ledger-pill.novelty.win {
+  border-color: rgba(124, 226, 178, 0.30);
+  color: #7CE2B2;
+}
+
 .ledger-entry-meta {
   font-size: 12px;
   color: var(--secondary);

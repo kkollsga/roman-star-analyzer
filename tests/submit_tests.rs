@@ -91,6 +91,8 @@ fn build_synthetic_transit_archive_ext(
         master_stars_count: stars.len(),
         total_detected_ref_stars: stars.len(),
         stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
         raw_bytes_ingested_total: (n_epochs as u64) * 1000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -153,6 +155,10 @@ fn build_synthetic_transit_archive_ext(
                 "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"
             ),
             start_time: format!("2026-10-{day:02}T{hr_of_day:02}:{min_of_hr:02}:00Z"),
+
+            mid_time: None,
+
+            exp_time_s: None,
             hours_since_start: hrs,
             filter: Some("F146".into()),
             detector: Some("WFI01".into()),
@@ -166,6 +172,9 @@ fn build_synthetic_transit_archive_ext(
             artifact_sha256: asha,
             stamp_file: None,
             stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
             affine: Affine2D::identity(),
             shift_x: 0.0,
             shift_y: 0.0,
@@ -441,6 +450,8 @@ fn submission_guardrails_reject_short_baseline_known_variables_and_unverified_ar
         master_stars_count: c_stars.len(),
         total_detected_ref_stars: c_stars.len(),
         stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
         raw_bytes_ingested_total: 120 * 1000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -506,6 +517,10 @@ fn submission_guardrails_reject_short_baseline_known_variables_and_unverified_ar
                 "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}_wfi01_f146_cal.asdf"
             ),
             start_time: format!("2026-10-{day:02}T{hr_of_day:02}:{min_of_hr:02}:00Z"),
+
+            mid_time: None,
+
+            exp_time_s: None,
             hours_since_start: hrs,
             filter: Some("F146".into()),
             detector: Some("WFI01".into()),
@@ -519,6 +534,9 @@ fn submission_guardrails_reject_short_baseline_known_variables_and_unverified_ar
             artifact_sha256: asha,
             stamp_file: None,
             stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
             affine: Affine2D::identity(),
             shift_x: 0.0,
             shift_y: 0.0,

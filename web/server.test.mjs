@@ -292,3 +292,44 @@ test('theater.js avoids cross-module state ReferenceError and never labels missi
     'drawIsolatedSingleStar must NOT substitute stampRef for missing per-epoch frames'
   );
 });
+
+test('7-group Discovery Ledger supports movers, transients, evidence badges, and groupCounts', () => {
+  const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'app.js'), 'utf8');
+  for (const grp of [
+    'planet_or_lens',
+    'solar_system_mover',
+    'explosion_transient',
+    'stellar_flare',
+    'eclipsing_binary',
+    'pulsating_rotating_variable',
+    'unexplained_signal',
+  ]) {
+    assert.ok(appSrc.includes(grp), `app.js Discovery Ledger must include 7-group filter ${grp}`);
+  }
+  const invV2 = {
+    schemaVersion: 2,
+    updatedAt: '2026-12-30T16:30:00Z',
+    sectors: [
+      { sectorId: 'test_v2_sec', regionId: 'milky-way-heart', tileGx: 10, tileGy: 17, epochsCount: 8, masterStarsCount: 10000, contributors: ['a'], trustTier: 'ci_replay_verified' },
+    ],
+    discoveries: [],
+    movers: [
+      { id: 'test:mover:1', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', trackId: 1, detector: 'WFI14', detections: 6, speedArcsecHr: 44.2, startRaDeg: 268.5, startDecDeg: -28.7, discoveryGroup: 'solar_system_mover', evidenceBadge: 'MOVING_TRACK_ADES', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
+    ],
+    transients: [
+      { id: 'test:trans:1', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', transientId: 1, detector: 'WFI14', raDeg: 268.54, decDeg: -28.65, peakSnr: 16.5, medianFlux: 310, nDetections: 5, nearExtendedHost: false, isNewSource: true, discoveryGroup: 'explosion_transient', evidenceBadge: 'NEW_SOURCE_TRANSIENT', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
+    ],
+  };
+  const rAdd = mergeCommunityInventoryIntoDb(invV2);
+  assert.ok(rAdd.mergedDiscoveries >= 2, 'Movers and transients from inventory v2 must merge into ledger');
+  // Clean up test entries so discoveries_db.json stays clean
+  const rClean = mergeCommunityInventoryIntoDb({
+    schemaVersion: 2,
+    updatedAt: '2026-12-30T16:31:00Z',
+    sectors: invV2.sectors,
+    discoveries: [],
+    movers: [],
+    transients: [],
+  });
+  assert.ok(rClean.prunedDiscoveries >= 2, 'Withdrawn movers and transients must prune cleanly');
+});

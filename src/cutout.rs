@@ -850,7 +850,7 @@ fn tone_map_jwst_ir_rgb(blue: &[f32], green: &[f32], red: &[f32]) -> Vec<u8> {
     out
 }
 
-fn parse_iso_seconds(s: &str) -> Option<f64> {
+pub fn parse_iso_seconds(s: &str) -> Option<f64> {
     // Parse YYYY-MM-DDTHH:MM:SS(.fff) -> seconds since 2026-01-01T00:00:00Z
     let t = s.trim().trim_end_matches('Z');
     let (date_part, time_part) = t.split_once('T')?;

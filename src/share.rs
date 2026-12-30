@@ -265,9 +265,21 @@ pub fn classify_sector_priority_counts(
             continue;
         }
         let pass = p.vetting_status == "PASS";
-        let is_planet = p.classification == "transit_candidate"
-            || p.classification == "microlensing_planet_candidate";
-        let is_eb = p.classification == "eclipsing_binary";
+        let is_planet = matches!(
+            p.classification.as_str(),
+            "transit_candidate" | "microlensing_planet_candidate" | "microlensing_candidate"
+        ) || matches!(
+            p.discovery_group,
+            Some(
+                crate::planet::DiscoveryGroup::PlanetOrLens
+                    | crate::planet::DiscoveryGroup::ExplosionTransient
+            )
+        );
+        let is_eb = p.classification == "eclipsing_binary"
+            || matches!(
+                p.discovery_group,
+                Some(crate::planet::DiscoveryGroup::EclipsingBinary)
+            );
         if pass && is_planet {
             p1 += 1;
         } else if pass && !is_eb {
@@ -292,11 +304,63 @@ pub struct InventoryDiscovery {
     pub candidate_id: String,
     pub classification: String,
     pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novelty_status: Option<String>,
     pub ra_deg: f64,
     pub dec_deg: f64,
     pub median_ab_mag: f32,
     pub epoch_count: usize,
     pub trust_tier: String,
+    pub contributor: String,
+}
+
+/// One confirmed moving Solar System object (Group 2) linked offline from `transients/*.rctd1.lz4`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryMover {
+    pub id: String,
+    pub sector_id: String,
+    pub region_id: String,
+    pub track_id: usize,
+    pub detector: String,
+    pub detections: usize,
+    pub speed_arcsec_hr: f64,
+    pub total_disp_arcsec: f64,
+    pub linear_rms_arcsec: f64,
+    pub median_snr: f32,
+    pub start_ra_deg: f64,
+    pub start_dec_deg: f64,
+    pub end_ra_deg: f64,
+    pub end_dec_deg: f64,
+    pub discovery_group: String,
+    pub evidence_badge: String,
+    pub novelty_status: String,
+    pub contributor: String,
+}
+
+/// One new-source explosion / nova / extragalactic transient (Group 3) from `analysis/new_sources.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryTransient {
+    pub id: String,
+    pub sector_id: String,
+    pub region_id: String,
+    pub transient_id: usize,
+    pub detector: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub peak_snr: f32,
+    pub median_flux: f32,
+    pub n_detections: usize,
+    pub near_extended_host: bool,
+    pub is_new_source: bool,
+    pub discovery_group: String,
+    pub evidence_badge: String,
+    pub novelty_status: String,
     pub contributor: String,
 }
 
@@ -324,9 +388,15 @@ pub struct CommunityInventory {
     pub total_stars_tracked: usize,
     pub total_planet_candidates: usize,
     pub total_known_systems: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_counts: BTreeMap<String, usize>,
     pub contributors: Vec<String>,
     pub sectors: Vec<InventorySector>,
     pub discoveries: Vec<InventoryDiscovery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movers: Vec<InventoryMover>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transients: Vec<InventoryTransient>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_shards: Vec<SkippedShard>,
 }
@@ -743,9 +813,17 @@ pub fn export_contribution_shard_with_options(
             }
             fs::copy(&src_st, &dst_st)?;
         }
+        if let Some(ref tf) = ep.transient_file {
+            let src_tr = src.resolve_safe_rel(tf)?;
+            let dst_tr = stage_dir.join(tf);
+            if let Some(parent) = dst_tr.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_tr, &dst_tr)?;
+        }
     }
 
-    // Copy sanitized proof_packets.json and candidate_registry.json (stripping local absolute `archiveDir`!)
+    // Copy sanitized analysis artifacts (NEVER local `_ref_diff.rcr1.lz4` or `raw/`!)
     let mut packets: Vec<ProofPacket> = Vec::new();
     let pp_src = archive_dir.join("analysis").join("proof_packets.json");
     if pp_src.exists() {
@@ -753,12 +831,16 @@ pub fn export_contribution_shard_with_options(
         packets = serde_json::from_slice(&bytes).unwrap_or_default();
         fs::write(stage_dir.join("analysis").join("proof_packets.json"), bytes)?;
     }
-    let cs_src = archive_dir.join("analysis").join("candidate_stamps.json");
-    if cs_src.exists() {
-        fs::copy(
-            &cs_src,
-            stage_dir.join("analysis").join("candidate_stamps.json"),
-        )?;
+    for extra_analysis in [
+        "candidate_stamps.json",
+        "movers.json",
+        "movers.ades.psv",
+        "new_sources.json",
+    ] {
+        let p = archive_dir.join("analysis").join(extra_analysis);
+        if p.exists() {
+            fs::copy(&p, stage_dir.join("analysis").join(extra_analysis))?;
+        }
     }
     let mut reg_opt: Option<CandidateRegistry> = None;
     let reg_src = archive_dir.join("analysis").join("candidate_registry.json");
@@ -1718,6 +1800,8 @@ fn build_community_inventory_inner(
 
     let mut sectors_by_key: BTreeMap<String, InventorySector> = BTreeMap::new();
     let mut discoveries_by_id: BTreeMap<String, InventoryDiscovery> = BTreeMap::new();
+    let mut movers_by_id: BTreeMap<String, InventoryMover> = BTreeMap::new();
+    let mut transients_by_id: BTreeMap<String, InventoryTransient> = BTreeMap::new();
     let mut all_contributors: BTreeSet<String> = BTreeSet::new();
     let mut skipped_shards: Vec<SkippedShard> = Vec::new();
     let mut shards_reanalyzed = 0usize;
@@ -1858,13 +1942,18 @@ fn build_community_inventory_inner(
             Ok((_sum, pkts)) => {
                 shards_reanalyzed += 1;
                 if is_thin {
-                    // Persist refreshed `proof_packets.json` back into the thin shard in Git!
+                    // Persist refreshed analysis summaries back into the thin shard in Git!
                     let dst_ana = arc_dir.join("analysis");
                     let _ = fs::create_dir_all(&dst_ana);
-                    if let Ok(bytes) =
-                        fs::read(work_dir.join("analysis").join("proof_packets.json"))
-                    {
-                        let _ = fs::write(dst_ana.join("proof_packets.json"), bytes);
+                    for f in [
+                        "proof_packets.json",
+                        "movers.json",
+                        "movers.ades.psv",
+                        "new_sources.json",
+                    ] {
+                        if let Ok(bytes) = fs::read(work_dir.join("analysis").join(f)) {
+                            let _ = fs::write(dst_ana.join(f), bytes);
+                        }
                     }
                 }
                 pkts
@@ -1967,6 +2056,8 @@ fn build_community_inventory_inner(
             entry.p3_ruled_out_signals = 0;
             discoveries_by_id
                 .retain(|_, d| !(d.region_id == region_id && d.sector_id == sector_id));
+            movers_by_id.retain(|_, m| !(m.region_id == region_id && m.sector_id == sector_id));
+            transients_by_id.retain(|_, t| !(t.region_id == region_id && t.sector_id == sector_id));
             true
         } else if same_verified_snapshot {
             if !entry.contributors.contains(&contributor) {
@@ -2020,17 +2111,56 @@ fn build_community_inventory_inner(
                         .as_deref()
                         .is_some_and(|f| f.eq_ignore_ascii_case("VARIABLE"))
             });
+            let is_known_exo = re
+                .and_then(|e| e.confirmed_exoplanet.as_ref())
+                .is_some_and(|ex| ex.sep_arcsec <= 2.0);
             let is_known = vsx_name.is_some() || gaia_var;
+            let (grp, badge) = match (p.discovery_group, p.evidence_badge) {
+                (Some(g), Some(b)) => (g, b),
+                _ => crate::timeseries::classify_7group_signal(
+                    &p.planet_analysis,
+                    &p.classification,
+                    &p.vetting_status,
+                    p.amplitude_mag,
+                    p.max_dip_sigma,
+                    p.max_spike_sigma,
+                    p.von_neumann_eta,
+                    p.var_chi2_red,
+                ),
+            };
             let is_planet = !is_known
-                && (p.classification == "transit_candidate"
-                    || p.classification == "microlensing_planet_candidate");
-            if !is_known && !is_planet {
+                && matches!(
+                    p.classification.as_str(),
+                    "transit_candidate"
+                        | "microlensing_planet_candidate"
+                        | "microlensing_candidate"
+                );
+            let is_high_value_group = !is_known
+                && matches!(
+                    grp,
+                    crate::planet::DiscoveryGroup::ExplosionTransient
+                        | crate::planet::DiscoveryGroup::StellarFlare
+                );
+            if !is_known && !is_planet && !is_high_value_group {
                 continue;
             }
-            let tier = if is_planet {
+            let tier = if is_known_exo {
+                "confirmed_planet"
+            } else if is_planet {
                 "planet_candidate"
+            } else if grp == crate::planet::DiscoveryGroup::ExplosionTransient {
+                "explosion_transient"
+            } else if grp == crate::planet::DiscoveryGroup::StellarFlare {
+                "stellar_flare"
             } else {
                 "known_system_redetected"
+            };
+            let novelty = if is_known_exo {
+                crate::planet::NoveltyStatus::ConfirmedExoplanetRedetected
+            } else if is_known {
+                crate::planet::NoveltyStatus::KnownVariable
+            } else {
+                crate::planet::NoveltyStatus::NovelCandidate
             };
             let cand_id = re
                 .map(|e| e.candidate_id.clone())
@@ -2053,6 +2183,9 @@ fn build_community_inventory_inner(
                     candidate_id: cand_id,
                     classification: p.classification,
                     tier: tier.to_string(),
+                    discovery_group: Some(grp.as_str().to_string()),
+                    evidence_badge: Some(badge.as_str().to_string()),
+                    novelty_status: Some(novelty.as_str().to_string()),
                     ra_deg: p.ra_deg.unwrap_or(0.0),
                     dec_deg: p.dec_deg.unwrap_or(0.0),
                     median_ab_mag: p.median_ab_mag,
@@ -2062,10 +2195,136 @@ fn build_community_inventory_inner(
                 },
             );
         }
+
+        // Load Group 2 moving Solar System objects from `analysis/movers.json` if present
+        let movers_path = work_dir.join("analysis").join("movers.json");
+        let movers_src = if movers_path.exists() {
+            movers_path
+        } else {
+            arc_dir.join("analysis").join("movers.json")
+        };
+        if let Ok(bytes) = fs::read(&movers_src) {
+            if let Ok(rep) =
+                serde_json::from_slice::<crate::cutout::MovingObjectSearchReport>(&bytes)
+            {
+                for tr in rep.tracks {
+                    let mid = format!("{region_id}:{sector_id}:mover:{}", tr.track_id);
+                    let start_ra = tr.points.first().map(|p| p.ra_deg).unwrap_or(tr.mid_ra_deg);
+                    let start_dec = tr
+                        .points
+                        .first()
+                        .map(|p| p.dec_deg)
+                        .unwrap_or(tr.mid_dec_deg);
+                    let end_ra = tr.points.last().map(|p| p.ra_deg).unwrap_or(tr.mid_ra_deg);
+                    let end_dec = tr
+                        .points
+                        .last()
+                        .map(|p| p.dec_deg)
+                        .unwrap_or(tr.mid_dec_deg);
+                    movers_by_id.insert(
+                        mid.clone(),
+                        InventoryMover {
+                            id: mid,
+                            sector_id: sector_id.clone(),
+                            region_id: region_id.clone(),
+                            track_id: tr.track_id,
+                            detector: rep.detector.clone(),
+                            detections: tr.matched_frames,
+                            speed_arcsec_hr: tr.speed_arcsec_per_hour,
+                            total_disp_arcsec: tr.total_displacement_arcsec,
+                            linear_rms_arcsec: (tr.linear_rms_px * 0.11 * 1000.0).round() / 1000.0,
+                            median_snr: tr.median_snr as f32,
+                            start_ra_deg: start_ra,
+                            start_dec_deg: start_dec,
+                            end_ra_deg: end_ra,
+                            end_dec_deg: end_dec,
+                            discovery_group: crate::planet::DiscoveryGroup::SolarSystemMover
+                                .as_str()
+                                .to_string(),
+                            evidence_badge: crate::planet::EvidenceBadge::MovingTrackAdes
+                                .as_str()
+                                .to_string(),
+                            novelty_status: crate::planet::NoveltyStatus::NovelCandidate
+                                .as_str()
+                                .to_string(),
+                            contributor: contributor.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // Load Group 3 new-source transients from `analysis/new_sources.json` if present
+        let trans_path = work_dir.join("analysis").join("new_sources.json");
+        let trans_src = if trans_path.exists() {
+            trans_path
+        } else {
+            arc_dir.join("analysis").join("new_sources.json")
+        };
+        if let Ok(bytes) = fs::read(&trans_src) {
+            if let Ok(rep) =
+                serde_json::from_slice::<crate::transients::NewSourceSearchReport>(&bytes)
+            {
+                for cand in rep.transients {
+                    let tid = format!("{region_id}:{sector_id}:transient:{}", cand.transient_id);
+                    transients_by_id.insert(
+                        tid.clone(),
+                        InventoryTransient {
+                            id: tid,
+                            sector_id: sector_id.clone(),
+                            region_id: region_id.clone(),
+                            transient_id: cand.transient_id,
+                            detector: rep.detector.clone(),
+                            ra_deg: cand.ra_deg,
+                            dec_deg: cand.dec_deg,
+                            peak_snr: cand.peak_snr as f32,
+                            median_flux: cand.median_flux as f32,
+                            n_detections: cand.matched_epochs,
+                            near_extended_host: cand.near_extended_host,
+                            is_new_source: cand.blank_sky,
+                            discovery_group: cand.discovery_group,
+                            evidence_badge: cand.evidence_badge,
+                            novelty_status: crate::planet::NoveltyStatus::NovelCandidate
+                                .as_str()
+                                .to_string(),
+                            contributor: contributor.clone(),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     let sectors: Vec<InventorySector> = sectors_by_key.into_values().collect();
     let discoveries: Vec<InventoryDiscovery> = discoveries_by_id.into_values().collect();
+    let movers: Vec<InventoryMover> = movers_by_id.into_values().collect();
+    let transients: Vec<InventoryTransient> = transients_by_id.into_values().collect();
+    let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for d in &discoveries {
+        let g = d
+            .discovery_group
+            .clone()
+            .unwrap_or_else(|| "unexplained_signal".to_string());
+        *group_counts.entry(g).or_insert(0) += 1;
+    }
+    if !movers.is_empty() {
+        *group_counts
+            .entry(
+                crate::planet::DiscoveryGroup::SolarSystemMover
+                    .as_str()
+                    .to_string(),
+            )
+            .or_insert(0) += movers.len();
+    }
+    if !transients.is_empty() {
+        *group_counts
+            .entry(
+                crate::planet::DiscoveryGroup::ExplosionTransient
+                    .as_str()
+                    .to_string(),
+            )
+            .or_insert(0) += transients.len();
+    }
     let total_epochs: usize = sectors.iter().map(|s| s.epochs_count).sum();
     let total_stars_tracked: usize = sectors.iter().map(|s| s.master_stars_count).sum();
     let total_planet_candidates = discoveries
@@ -2090,7 +2349,7 @@ fn build_community_inventory_inner(
     }
 
     let inv = CommunityInventory {
-        schema_version: 1,
+        schema_version: 2,
         repo: "kkollsga/roman-star-analyzer".to_string(),
         profile_version: canonical_profile.algorithm_version,
         profile_digest: canonical_digest,
@@ -2101,9 +2360,12 @@ fn build_community_inventory_inner(
         total_stars_tracked,
         total_planet_candidates,
         total_known_systems,
+        group_counts,
         contributors: all_contributors.into_iter().collect(),
         sectors,
         discoveries,
+        movers,
+        transients,
         skipped_shards,
     };
 

@@ -102,7 +102,7 @@ impl ApertureChoice {
 /// Current offline planet/variability detection & vetting version stamped into inventories.
 /// Advancing this version triggers zero-redownload fleet reanalysis (`reanalyze-inventory`)
 /// across all verified `RCE3` shards without touching NASA STScI S3!
-pub const DETECTION_ALGORITHM_VERSION: &str = "det-v5-uncapped-shallow-ml";
+pub const DETECTION_ALGORITHM_VERSION: &str = "det-v6-7group-multichannel";
 
 /// Legacy per-chip star catalog cap retained for backwards verification of existing 10k shards.
 pub const CANONICAL_MAX_STARS: usize = 10_000;
@@ -385,6 +385,12 @@ pub struct ArchiveEpochEntry {
     pub obs_id: String,
     pub source_uri: String,
     pub start_time: String,
+    /// Exact exposure midpoint UTC (`YYYY-MM-DDTHH:MM:SS.fffZ`, critical for MPC code 289 ADES).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_time: Option<String>,
+    /// Exposure integration duration in seconds (`end_time - start_time`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp_time_s: Option<f64>,
     pub hours_since_start: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -413,6 +419,13 @@ pub struct ArchiveEpochEntry {
     pub stamp_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stamp_sha256: Option<String>,
+    /// Optional relative path to piggyback `RCTD1` difference-image transient catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_count: Option<usize>,
     pub affine: Affine2D,
     pub shift_x: f64,
     pub shift_y: f64,
@@ -460,6 +473,10 @@ pub struct ArchiveManifest {
     #[serde(default)]
     pub total_detected_ref_stars: usize,
     pub stamps_archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transients_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_frame_digest: Option<String>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -545,6 +562,10 @@ pub struct ArchiveStatusReport {
     pub time_span_hours: f64,
     pub time_span_days: f64,
     pub stamps_archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transients_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_frame_digest: Option<String>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -613,6 +634,37 @@ impl RomanArchive {
 
     pub fn analysis_dir(&self) -> PathBuf {
         self.root.join("analysis")
+    }
+
+    pub fn transients_dir(&self) -> PathBuf {
+        self.root.join("transients")
+    }
+
+    /// Atomically saves an LZ4-compressed `RCTD1` difference-image transient catalog for `obs_id`
+    /// and returns `(relative_path, artifact_sha256)`.
+    pub fn save_epoch_transients(
+        &self,
+        obs_id: &str,
+        ep: &crate::transients::Rctd1Epoch,
+    ) -> io::Result<(String, String)> {
+        let dir = self.transients_dir();
+        fs::create_dir_all(&dir)?;
+        let rel = format!("transients/{obs_id}.rctd1.lz4");
+        let full = self.resolve_safe_rel(&rel)?;
+        let bytes = crate::transients::encode_rctd1(ep);
+        let sha = sha256_hex(&bytes);
+        write_atomic(&full, &bytes)?;
+        Ok((rel, sha))
+    }
+
+    /// Loads and decodes an archived `RCTD1` transient catalog safely.
+    pub fn load_epoch_transients(
+        &self,
+        rel_path: &str,
+    ) -> io::Result<crate::transients::Rctd1Epoch> {
+        let full = self.resolve_safe_rel(rel_path)?;
+        let bytes = fs::read(&full)?;
+        crate::transients::decode_rctd1(&bytes)
     }
 
     pub fn has_manifest(&self) -> bool {
@@ -1121,6 +1173,29 @@ impl RomanArchive {
                     },
                 }
             }
+
+            if let Some(ref tf) = ep.transient_file {
+                match self.resolve_safe_rel(tf) {
+                    Err(e) => errors.push(format!("Transients {} path invalid: {e}", ep.obs_id)),
+                    Ok(full) => match fs::read(&full) {
+                        Err(e) => errors.push(format!("Transients {} unreadable: {e}", ep.obs_id)),
+                        Ok(bytes) => {
+                            if let Some(ref expected) = ep.transient_sha256 {
+                                let got = sha256_hex(&bytes);
+                                if &got != expected {
+                                    errors.push(format!(
+                                        "Transients {} sha256 mismatch: expected {expected}, got {got}",
+                                        ep.obs_id
+                                    ));
+                                }
+                            }
+                            if let Err(e) = crate::transients::decode_rctd1(&bytes) {
+                                errors.push(format!("Transients {} decode failed: {e}", ep.obs_id));
+                            }
+                        }
+                    },
+                }
+            }
         }
 
         Ok(ValidationReport {
@@ -1167,6 +1242,8 @@ impl RomanArchive {
             time_span_hours: span_hr,
             time_span_days: (span_hr / 24.0 * 1000.0).round() / 1000.0,
             stamps_archived: m.stamps_archived,
+            transients_archived: m.transients_archived,
+            ref_frame_digest: m.ref_frame_digest,
             raw_bytes_ingested_total: m.raw_bytes_ingested_total,
             archive_bytes_total: m.archive_bytes_total,
             compression_ratio,
@@ -1183,7 +1260,7 @@ impl RomanArchive {
                 total += md.len();
             }
         }
-        for sub in ["epochs", "stamps"] {
+        for sub in ["epochs", "stamps", "transients"] {
             if let Ok(rd) = fs::read_dir(self.root.join(sub)) {
                 for entry in rd.flatten() {
                     if let Ok(md) = entry.metadata() {

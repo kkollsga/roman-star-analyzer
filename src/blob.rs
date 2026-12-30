@@ -159,7 +159,8 @@ fn validate_rcab_rel_path(rel: &str) -> io::Result<()> {
     let ok = rel == "catalog.rcc1"
         || rel == "catalog.json"
         || (rel.starts_with("epochs/") && rel.matches('/').count() == 1)
-        || (rel.starts_with("stamps/") && rel.matches('/').count() == 1);
+        || (rel.starts_with("stamps/") && rel.matches('/').count() == 1)
+        || (rel.starts_with("transients/") && rel.matches('/').count() == 1);
     if !ok {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -202,6 +203,9 @@ pub fn pack_shard_blob(
         rel_files.push(ep.epoch_file.clone());
         if let Some(ref sf) = ep.stamp_file {
             rel_files.push(sf.clone());
+        }
+        if let Some(ref tf) = ep.transient_file {
+            rel_files.push(tf.clone());
         }
     }
     rel_files.sort();
@@ -404,7 +408,7 @@ pub fn write_blob_ref_and_strip_binaries(shard_dir: &Path, blob_ref: &BlobRef) -
             fs::remove_file(&p)?;
         }
     }
-    for sub in ["epochs", "stamps"] {
+    for sub in ["epochs", "stamps", "transients"] {
         let d = shard_dir.join(sub);
         if d.is_dir() {
             if let Ok(rd) = fs::read_dir(&d) {
@@ -736,6 +740,9 @@ fn sync_thin_metadata_into_cache(shard_dir: &Path, cache_dir: &Path) -> io::Resu
             "proof_packets.json",
             "candidate_registry.json",
             "candidate_stamps.json",
+            "movers.json",
+            "movers.ades.psv",
+            "new_sources.json",
         ] {
             safe_copy_file(&src_ana.join(f), &dst_ana_canon, f)?;
         }

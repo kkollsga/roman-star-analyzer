@@ -669,6 +669,44 @@ function formatIsoShort(iso) {
   }
 }
 
+const DISCOVERY_GROUP_META = {
+  planet_or_lens: { label: 'Planets & Lenses', short: 'Planet / Lens', cls: 'cand' },
+  solar_system_mover: { label: 'Asteroids', short: 'Mover', cls: 'mover' },
+  explosion_transient: { label: 'Supernovae & Transients', short: 'Explosion', cls: 'transient' },
+  stellar_flare: { label: 'Flares', short: 'Flare', cls: 'flare' },
+  eclipsing_binary: { label: 'Eclipsing Binaries', short: 'Binary', cls: 'binary' },
+  pulsating_rotating_variable: { label: 'Variables', short: 'Variable', cls: 'variable' },
+  unexplained_signal: { label: 'Unexplained', short: 'Unexplained', cls: 'unexplained' },
+};
+
+const EVIDENCE_BADGE_LABELS = {
+  TRANSIT_DIP: 'Transit Dip',
+  BINARY_CAUSTIC: 'Binary Caustic',
+  COMPACT_SINGLE_LENS: 'Compact Lens',
+  MOVING_TRACK_ADES: 'Moving Track · ADES',
+  NEW_SOURCE_TRANSIENT: 'New Source',
+  ERUPTIVE_OUTBURST: 'Eruptive Outburst',
+  FRED_STELLAR_FLARE: 'FRED Flare',
+  DEEP_ECLIPSE: 'Deep Eclipse',
+  PSF_BLENDED_ECLIPSE: 'PSF Blended Eclipse',
+  PERIODIC_WAVE: 'Periodic Wave',
+  SMOOTH_DRIFT_VARIABLE: 'Smooth Drift',
+  UNCLASSIFIED_DIMMING: 'Unexplained Dimming',
+  UNCLASSIFIED_BRIGHTENING: 'Unexplained Brightening',
+};
+
+const NOVELTY_LABELS = {
+  CONFIRMED_EXOPLANET_REDETECTED: '★ Confirmed Exoplanet',
+  KNOWN_PLANET_HOST_NEARBY: 'Nearby Planet Host',
+  KNOWN_MPC_MOVER: '✓ Known Asteroid',
+  KNOWN_TNS_TRANSIENT: '✓ Known TNS Transient',
+  KNOWN_VARIABLE: '✓ Known Variable',
+  NOVEL_CANDIDATE: '✦ Novel Candidate',
+  NEEDS_FOLLOWUP: 'Needs Follow-Up',
+  UNVERIFIED_CATALOG_ERROR: 'Catalog Unchecked',
+  UNVERIFIED_CATALOG_SKIPPED: 'Catalog Skipped',
+};
+
 function renderDiscoveriesLedger() {
   if (!discoveriesBody) return;
   const data = state.discoveriesData;
@@ -678,15 +716,17 @@ function renderDiscoveriesLedger() {
   }
 
   const s = data.summary || {};
+  const gc = s.groupCounts || {};
   const sys = data.localSystem || {};
   const t = data.timings || {};
   const list = Array.isArray(data.discoveries) ? data.discoveries : [];
 
   const filtered = list.filter((d) => {
+    if (state.discoveriesFilter === 'all') return true;
+    if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
     if (state.discoveriesFilter === 'planet_candidate') return d.tier === 'planet_candidate';
     if (state.discoveriesFilter === 'confirmed_planet') return d.tier === 'confirmed_planet';
-    if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
-    return true;
+    return (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
   });
 
   discoveriesBody.innerHTML = '';
@@ -728,13 +768,18 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(tilesNote);
 
-  // Filter tabs
+  // 7-Group Discovery Filter Chips + All + My system
   const tabs = document.createElement('div');
   tabs.className = 'ledger-tabs';
   const tabDefs = [
     { id: 'all', label: `All (${list.length})` },
-    { id: 'planet_candidate', label: `Candidates (${s.planetCandidates || 0})` },
-    { id: 'confirmed_planet', label: `Confirmed (${s.confirmedPlanets || 0})` },
+    { id: 'planet_or_lens', label: `Planets & Lenses (${gc.planet_or_lens || 0})` },
+    { id: 'solar_system_mover', label: `Asteroids (${gc.solar_system_mover || 0})` },
+    { id: 'explosion_transient', label: `Supernovae & Transients (${gc.explosion_transient || 0})` },
+    { id: 'stellar_flare', label: `Flares (${gc.stellar_flare || 0})` },
+    { id: 'eclipsing_binary', label: `Eclipsing Binaries (${gc.eclipsing_binary || 0})` },
+    { id: 'pulsating_rotating_variable', label: `Variables (${gc.pulsating_rotating_variable || 0})` },
+    { id: 'unexplained_signal', label: `Unexplained (${gc.unexplained_signal || 0})` },
     { id: 'local', label: `My system (${s.localDiscoveries || 0})` },
   ];
   for (const td of tabDefs) {
@@ -753,9 +798,11 @@ function renderDiscoveriesLedger() {
   if (filtered.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'sheet-intro';
-    empty.textContent = state.discoveriesFilter === 'confirmed_planet'
-      ? '0 confirmed exoplanets independently detected yet. Pull more multi-day Roman exposures to unlock repeat transits and full microlensing curves.'
-      : 'No matching entries in this filter.';
+    empty.textContent = state.discoveriesFilter === 'solar_system_mover'
+      ? 'No moving Solar System objects logged yet. Run the new one-pass scan to link asteroids automatically from Roman difference frames.'
+      : state.discoveriesFilter === 'explosion_transient'
+        ? 'No supernovae, novae, or new-source transients logged yet. Run the new one-pass scan or cross-visit linker to populate this group.'
+        : 'No matching entries in this discovery group yet.';
     discoveriesBody.appendChild(empty);
     return;
   }
@@ -763,13 +810,12 @@ function renderDiscoveriesLedger() {
   for (const entry of filtered) {
     const btn = document.createElement('button');
     btn.type = 'button';
+    const grpKey = entry.discoveryGroup || 'unexplained_signal';
+    const grpMeta = DISCOVERY_GROUP_META[grpKey] || DISCOVERY_GROUP_META.unexplained_signal;
     const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
-    btn.className = `ledger-entry ${isWin ? 'win' : 'cand'}`;
-    const badgeLabel = entry.tier === 'confirmed_planet'
-      ? '★ Confirmed Planet'
-      : entry.tier === 'planet_candidate'
-        ? '✦ Planet Candidate'
-        : '✓ Known Re-Detected';
+    btn.className = `ledger-entry ${isWin ? 'win' : grpMeta.cls}`;
+    const evidenceText = EVIDENCE_BADGE_LABELS[entry.evidenceBadge] || grpMeta.short;
+    const noveltyText = NOVELTY_LABELS[entry.noveltyStatus] || (isWin ? '✓ Known' : '✦ Candidate');
     const dir = entry.isDip ? '−' : '+';
     const raStr = Number.isFinite(entry.raDeg) ? entry.raDeg.toFixed(4) : '—';
     const decStr = Number.isFinite(entry.decDeg) ? entry.decDeg.toFixed(4) : '—';
@@ -779,7 +825,11 @@ function renderDiscoveriesLedger() {
     btn.innerHTML = `
       <div class="ledger-entry-top">
         <span class="ledger-entry-name">${escapeHtml(entry.name)}</span>
-        <span class="ledger-badge ${isWin ? 'win' : 'cand'}">${badgeLabel}</span>
+        <span class="ledger-badge ${isWin ? 'win' : grpMeta.cls}">${escapeHtml(grpMeta.short)}</span>
+      </div>
+      <div class="ledger-pills-row">
+        <span class="ledger-pill evidence">${escapeHtml(evidenceText)}</span>
+        <span class="ledger-pill novelty ${isWin ? 'win' : ''}">${escapeHtml(noveltyText)}</span>
       </div>
       <div class="ledger-entry-meta">
         ${fluxStr}${entry.epochCount || 0} epochs${spanStr} · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName || '')}

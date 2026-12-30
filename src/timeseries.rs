@@ -5,7 +5,8 @@ use crate::archive::{
 use crate::detect::{detect_stars_linear, LinearDetectConfig};
 use crate::io::asdf::{load_science_image, AsdfScienceImage};
 use crate::planet::{
-    analyze_light_curve, fast_bls_screen, fast_integrated_event_screen, PlanetAnalysis,
+    analyze_light_curve, fast_bls_screen, fast_integrated_event_screen, DiscoveryGroup,
+    EvidenceBadge, PlanetAnalysis,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -303,6 +304,14 @@ pub struct ComparisonStarCurve {
 pub struct ProofPacket {
     pub star_id: usize,
     pub classification: String,
+    /// Canonical 7-group discovery taxonomy (`planet_or_lens`, `solar_system_mover`,
+    /// `explosion_transient`, `stellar_flare`, `eclipsing_binary`, `pulsating_rotating_variable`,
+    /// `unexplained_signal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_group: Option<DiscoveryGroup>,
+    /// Physical mechanism / evidence badge explaining WHY this object was grouped there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_badge: Option<EvidenceBadge>,
     pub vetting_status: String,
     pub aperture_used: String,
     pub catalog_digest: String,
@@ -627,6 +636,8 @@ pub fn ingest_l2_series(
             master_stars_count: init_cat.len(),
             total_detected_ref_stars: init_cat.len(),
             stamps_archived: cfg.store_stamps,
+            transients_archived: false,
+            ref_frame_digest: None,
             raw_bytes_ingested_total: 0,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -650,44 +661,81 @@ pub fn ingest_l2_series(
     let mut skipped_dup = 0usize;
     let mut consecutive_align_failures = 0usize;
     // Retain ONLY the true master reference frame + its per-star local sky & PSF flux in RAM
-    // for self-consistent 2D local Difference Image Analysis (never substitute an arbitrary frame!).
+    // for self-consistent 2D local Difference Image Analysis AND piggyback RCTD1 transients!
     let mut ref_frame_cache: Option<RefFrameCache> = None;
+    let mut ref_diff_cache: Option<crate::transients::RefDiffFrame> = None;
     let mut master_obs_cache: Option<Vec<RawStarEpoch>> = None;
+    let mut bootstrap_aligned_frames: Vec<Vec<f32>> = Vec::new();
+    let mut bootstrap_aligned_valids: Vec<Vec<u8>> = Vec::new();
 
-    // If appending to an existing archive whose master raw exposure was retained under `raw/`,
-    // reload the master reference frame so DIA remains genuinely active across incremental runs!
+    // First try fast local `_ref_diff.rcr1.lz4` (~35 MB, ~80 ms load) so 100% genuine DIA and
+    // piggyback RCTD1 transient detection stay active across incremental infill runs without
+    // keeping 207 MB raw `.asdf` files! Fall back to `raw/<master>.asdf` if absent.
     if !manifest.master_obs_id.is_empty() && !catalog.is_empty() {
-        let raw_master = archive_dir
-            .join("raw")
-            .join(format!("{}.asdf", manifest.master_obs_id));
-        if raw_master.exists() {
-            if let Ok(m_img) = load_science_image(&raw_master) {
-                let (m_clean, m_valid, m_bg) =
-                    preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
-                let (m_obs, _) = extract_multi_aperture_epoch(
-                    &m_clean,
-                    &m_valid,
-                    m_img.err.as_deref(),
-                    m_img.dq.as_deref(),
-                    m_img.width,
-                    m_img.height,
-                    m_bg,
-                    &catalog,
-                    Affine2D::identity(),
-                    None,
-                    false,
-                );
-                let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
-                let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+        if let Ok(rdf) = crate::transients::RefDiffFrame::load(archive_dir) {
+            if rdf.ref_local_bgs.len() == catalog.len() && rdf.ref_flux_psf.len() == catalog.len() {
                 ref_frame_cache = Some((
-                    m_clean,
-                    m_valid,
-                    ref_local_bgs,
-                    ref_flux_psf,
-                    m_img.width,
-                    m_img.height,
+                    rdf.ref_med.clone(),
+                    rdf.valid.clone(),
+                    rdf.ref_local_bgs.clone(),
+                    rdf.ref_flux_psf.clone(),
+                    rdf.width,
+                    rdf.height,
                 ));
-                master_obs_cache = Some(m_obs);
+                ref_diff_cache = Some(rdf);
+            }
+        }
+        if ref_frame_cache.is_none() {
+            let raw_master = archive_dir
+                .join("raw")
+                .join(format!("{}.asdf", manifest.master_obs_id));
+            if raw_master.exists() {
+                if let Ok(m_img) = load_science_image(&raw_master) {
+                    let (m_clean, m_valid, m_bg) =
+                        preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
+                    let (m_obs, _) = extract_multi_aperture_epoch(
+                        &m_clean,
+                        &m_valid,
+                        m_img.err.as_deref(),
+                        m_img.dq.as_deref(),
+                        m_img.width,
+                        m_img.height,
+                        m_bg,
+                        &catalog,
+                        Affine2D::identity(),
+                        None,
+                        false,
+                    );
+                    let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
+                    let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+                    let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
+                    let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
+                        &dumo_clean,
+                        &dumo_valid,
+                        m_img.width,
+                        m_img.height,
+                        dumo_bg,
+                        Affine2D::identity(),
+                    );
+                    let rdf = crate::transients::build_median_ref_diff(
+                        m_img.width,
+                        m_img.height,
+                        &[aligned0],
+                        &[aligned_v0],
+                        ref_local_bgs.clone(),
+                        ref_flux_psf.clone(),
+                    );
+                    ref_diff_cache = Some(rdf);
+                    ref_frame_cache = Some((
+                        m_clean,
+                        m_valid,
+                        ref_local_bgs,
+                        ref_flux_psf,
+                        m_img.width,
+                        m_img.height,
+                    ));
+                    master_obs_cache = Some(m_obs);
+                }
             }
         }
     }
@@ -748,8 +796,41 @@ pub fn ingest_l2_series(
                 format!("Exposure {obs_id} is missing a valid ISO exposure start_time"),
             )
         })?;
+        // Compute exact exposure midpoint UTC & integration time for MPC code 289 ADES astrometry
+        let (mid_time_opt, exp_time_s, mjd_mid) = {
+            let t_s = crate::cutout::parse_iso_seconds(&start_str);
+            let t_e = img
+                .end_time
+                .as_deref()
+                .and_then(crate::cutout::parse_iso_seconds);
+            if let Some(ref mt) = img.mid_time {
+                let tm = crate::cutout::parse_iso_seconds(mt).or(t_s).unwrap_or(0.0);
+                let dur = match (t_s, t_e) {
+                    (Some(a), Some(b)) if b > a => Some(((b - a) * 1000.0).round() / 1000.0),
+                    _ => None,
+                };
+                (Some(mt.clone()), dur, tm / 86400.0 + 40587.0)
+            } else if let (Some(a), Some(b)) = (t_s, t_e) {
+                let mid = 0.5 * (a + b);
+                (
+                    Some(crate::cutout::format_iso_utc_from_seconds(mid)),
+                    Some(((b - a).max(0.0) * 1000.0).round() / 1000.0),
+                    mid / 86400.0 + 40587.0,
+                )
+            } else {
+                let ts = t_s.unwrap_or(0.0);
+                (None, None, ts / 86400.0 + 40587.0)
+            }
+        };
         let (clean, valid, bg_global) =
             preprocess_l2_frame(&img, manifest.extraction_profile.use_dumo);
+        // Always prepare a DATA+DUMO pixel buffer for piggyback difference-image transient &
+        // asteroid detection (fast movers are clipped without DUMO per Xu & Liu 2026!).
+        let dumo_pair = if manifest.extraction_profile.use_dumo {
+            None
+        } else {
+            Some(preprocess_l2_frame(&img, true))
+        };
         let eff_pixel_sr = img.effective_pixel_area_sr();
 
         let is_master_init = catalog.is_empty();
@@ -835,15 +916,79 @@ pub fn ingest_l2_series(
             manifest.stamps_archived = want_stamps;
             let ref_local_bgs: Vec<f32> = raw_obs.iter().map(|r| r.sky_bg).collect();
             let ref_flux_psf: Vec<f32> = raw_obs.iter().map(|r| r.flux_psf).collect();
+            let (dumo_c, dumo_v, dumo_bg) = match dumo_pair.as_ref() {
+                Some((dc, dv, dbg)) => (dc.as_slice(), dv.as_slice(), *dbg),
+                None => (clean.as_slice(), valid.as_slice(), bg_global),
+            };
+            let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
+                dumo_c,
+                dumo_v,
+                img.width,
+                img.height,
+                dumo_bg,
+                Affine2D::identity(),
+            );
+            bootstrap_aligned_frames.push(aligned0.clone());
+            bootstrap_aligned_valids.push(aligned_v0.clone());
+            let rdf = crate::transients::build_median_ref_diff(
+                img.width,
+                img.height,
+                &[aligned0],
+                &[aligned_v0],
+                ref_local_bgs.clone(),
+                ref_flux_psf.clone(),
+            );
+            if let Ok(rdig) = rdf.save(archive_dir) {
+                manifest.ref_frame_digest = Some(rdig);
+            }
+            ref_diff_cache = Some(rdf);
             ref_frame_cache = Some((
-                clean,
-                valid,
+                clean.clone(),
+                valid.clone(),
                 ref_local_bgs,
                 ref_flux_psf,
                 img.width,
                 img.height,
             ));
             master_obs_cache = Some(raw_obs.clone());
+        } else if alignment_accepted {
+            // Upgrade the local `_ref_diff.rcr1.lz4` from 1-frame master to a 5-frame aligned
+            // median+MAD reference as soon as 5 frames are seen (eliminates cosmic rays & movers
+            // from the difference reference while keeping peak RAM bounded to 5 frames briefly!).
+            let needs_bootstrap = ref_diff_cache.as_ref().is_some_and(|r| {
+                r.frames_combined < 5 && r.width == img.width && r.height == img.height
+            });
+            if needs_bootstrap && bootstrap_aligned_frames.len() < 5 {
+                let (dumo_c, dumo_v, dumo_bg) = match dumo_pair.as_ref() {
+                    Some((dc, dv, dbg)) => (dc.as_slice(), dv.as_slice(), *dbg),
+                    None => (clean.as_slice(), valid.as_slice(), bg_global),
+                };
+                let (al_f, al_v) = crate::transients::warp_frame_to_ref(
+                    dumo_c, dumo_v, img.width, img.height, dumo_bg, affine,
+                );
+                bootstrap_aligned_frames.push(al_f);
+                bootstrap_aligned_valids.push(al_v);
+                if bootstrap_aligned_frames.len() == 5 {
+                    if let Some(prev_rdf) = ref_diff_cache.take() {
+                        let med_rdf = crate::transients::build_median_ref_diff(
+                            img.width,
+                            img.height,
+                            &bootstrap_aligned_frames,
+                            &bootstrap_aligned_valids,
+                            prev_rdf.ref_local_bgs,
+                            prev_rdf.ref_flux_psf,
+                        );
+                        if let Ok(rdig) = med_rdf.save(archive_dir) {
+                            manifest.ref_frame_digest = Some(rdig);
+                        }
+                        ref_diff_cache = Some(med_rdf);
+                    }
+                    bootstrap_aligned_frames.clear();
+                    bootstrap_aligned_frames.shrink_to_fit();
+                    bootstrap_aligned_valids.clear();
+                    bootstrap_aligned_valids.shrink_to_fit();
+                }
+            }
         }
         if manifest.filter.is_none() {
             manifest.filter = img.filter.clone();
@@ -898,11 +1043,49 @@ pub fn ingest_l2_series(
             (None, None)
         };
 
+        let (transient_file, transient_sha256, transient_count) =
+            if !is_master_init && alignment_accepted {
+                if let Some(ref rdf) = ref_diff_cache {
+                    if rdf.width == img.width && rdf.height == img.height {
+                        let (dumo_c, dumo_v, dumo_bg) = match dumo_pair.as_ref() {
+                            Some((dc, dv, dbg)) => (dc.as_slice(), dv.as_slice(), *dbg),
+                            None => (clean.as_slice(), valid.as_slice(), bg_global),
+                        };
+                        let (al_f, al_v) = crate::transients::warp_frame_to_ref(
+                            dumo_c, dumo_v, img.width, img.height, dumo_bg, affine,
+                        );
+                        let rctd = crate::transients::extract_diff_transients(
+                            &al_f,
+                            &al_v,
+                            rdf,
+                            1.0 / zp_r25.max(0.5),
+                            mjd_mid,
+                            affine,
+                            img.wcs.as_ref(),
+                            &catalog,
+                            &manifest.catalog_digest,
+                        );
+                        let cnt = rctd.detections.len();
+                        let (tf, tsha) = archive.save_epoch_transients(&obs_id, &rctd)?;
+                        manifest.transients_archived = true;
+                        (Some(tf), Some(tsha), Some(cnt))
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+
         manifest.raw_bytes_ingested_total += dl.raw_bytes;
         manifest.epochs.push(ArchiveEpochEntry {
             obs_id: obs_id.clone(),
             source_uri: src.clone(),
             start_time: start_str,
+            mid_time: mid_time_opt,
+            exp_time_s,
             hours_since_start: 0.0,
             filter: img.filter.clone(),
             detector: img.detector.clone(),
@@ -916,6 +1099,9 @@ pub fn ingest_l2_series(
             artifact_sha256,
             stamp_file,
             stamp_sha256,
+            transient_file,
+            transient_sha256,
+            transient_count,
             affine,
             shift_x: (shift_x * 1000.0).round() / 1000.0,
             shift_y: (shift_y * 1000.0).round() / 1000.0,
@@ -1778,8 +1964,8 @@ pub fn reanalyze_archive(
             }
 
             let forced = cfg.force_include_star_id == Some(catalog[si].id);
-            let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
-            let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
+            let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=15.0).contains(&amp_mag);
+            let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 15.0;
             let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.012;
             if forced
                 || ((passes_var || passes_bls || passes_bright) && catalog[si].ref_snr >= 10.0)
@@ -2112,6 +2298,35 @@ pub fn reanalyze_archive(
         None
     };
 
+    // Offline multi-channel transient analysis (Channel B: Solar System movers + Channel C: new-source
+    // explosions/novae) directly from archived `transients/*.rctd1.lz4` with ZERO NASA re-downloads!
+    let transient_epochs_avail = accepted_entries
+        .iter()
+        .filter(|e| e.transient_file.is_some())
+        .count();
+    let mover_mask = if transient_epochs_avail >= 4 {
+        match crate::transients::link_movers_from_archive(
+            archive,
+            5,
+            0.5,
+            1600.0,
+            cfg.write_outputs,
+        ) {
+            Ok((_rep, mask)) => Some(mask),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if transient_epochs_avail >= 3 {
+        let _ = crate::transients::find_new_source_transients(
+            archive,
+            mover_mask.as_ref(),
+            3,
+            cfg.write_outputs,
+        );
+    }
+
     let mut packets: Vec<ProofPacket> = Vec::with_capacity(top_scores.len());
     for (ci, sc) in top_scores.into_iter().enumerate() {
         let si = sc.si;
@@ -2221,7 +2436,7 @@ pub fn reanalyze_archive(
             0.0
         };
         let event_shift = dx_table[pos][extreme_ep].hypot(dy_table[pos][extreme_ep]);
-        let vetting_status = if event_shift <= 0.25 && centroid_rms <= 0.25 {
+        let mut vetting_status = if event_shift <= 0.25 && centroid_rms <= 0.25 {
             "PASS"
         } else if event_shift <= 0.50 {
             "CHECK_CENTROID"
@@ -2229,6 +2444,30 @@ pub fn reanalyze_archive(
             "BLEND_WARNING"
         }
         .to_string();
+
+        // Cross-channel asteroid veto: if a confirmed moving Solar System object crossed within
+        // 3.5 px of this star during its peak brightening epoch, veto the false brightening!
+        if vetting_status == "PASS" && sc.max_spike_sig > sc.max_dip_sig {
+            if let (Some(ref mask), Some(ep)) = (&mover_mask, accepted_entries.get(extreme_ep)) {
+                if mask
+                    .crossing_track_obs(&ep.obs_id, ms.x_ref, ms.y_ref, 3.5)
+                    .is_some()
+                {
+                    vetting_status = "SOLAR_SYSTEM_CROSSING".to_string();
+                }
+            }
+        }
+
+        let (disc_group, ev_badge) = classify_7group_signal(
+            &planet_analysis,
+            &classification,
+            &vetting_status,
+            sc.amp_mag,
+            sc.max_dip_sig,
+            sc.max_spike_sig,
+            sc.eta,
+            sc.chi2_red,
+        );
 
         let comparison_stars: Vec<ComparisonStarCurve> = comp_lists[ci]
             .iter()
@@ -2307,6 +2546,8 @@ pub fn reanalyze_archive(
         packets.push(ProofPacket {
             star_id: ms.id,
             classification,
+            discovery_group: Some(disc_group),
+            evidence_badge: Some(ev_badge),
             vetting_status,
             aperture_used: cfg.aperture.as_str().to_string(),
             catalog_digest: manifest.catalog_digest.clone(),
@@ -2444,6 +2685,18 @@ pub fn reanalyze_archive(
     for (pi, &is_sys) in sys_vetoed.iter().enumerate() {
         if is_sys && packets[pi].vetting_status == "PASS" {
             packets[pi].vetting_status = "EPOCH_SYSTEMATIC".to_string();
+            let (grp, badge) = classify_7group_signal(
+                &packets[pi].planet_analysis,
+                &packets[pi].classification,
+                &packets[pi].vetting_status,
+                packets[pi].amplitude_mag,
+                packets[pi].max_dip_sigma,
+                packets[pi].max_spike_sigma,
+                packets[pi].von_neumann_eta,
+                packets[pi].var_chi2_red,
+            );
+            packets[pi].discovery_group = Some(grp);
+            packets[pi].evidence_badge = Some(badge);
         }
     }
 
@@ -2529,11 +2782,14 @@ pub fn reanalyze_archive(
         };
         if d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06 {
             pkt.vetting_status = "BLENDED_BINARY".to_string();
+            pkt.classification = "eclipsing_binary".to_string();
+            pkt.discovery_group = Some(DiscoveryGroup::EclipsingBinary);
+            pkt.evidence_badge = Some(EvidenceBadge::PsfBlendedEclipse);
         }
     }
 
     // Post-fit prioritization & truncation to `cfg.top_candidates`:
-    // Confirmed vetted microlensing & transit detections ALWAYS rank ahead of generic periodic/variable stars,
+    // Confirmed vetted planets/lenses, explosions, and flares rank ahead of generic variables,
     // and `force_include_star_id` is ALWAYS preserved.
     let keep_n = cfg
         .top_candidates
@@ -2547,14 +2803,20 @@ pub fn reanalyze_archive(
                 p.classification.as_str(),
                 "microlensing_planet_candidate" | "microlensing_candidate" | "transit_candidate"
             );
+            let is_transient_or_flare = matches!(
+                p.discovery_group,
+                Some(DiscoveryGroup::ExplosionTransient | DiscoveryGroup::StellarFlare)
+            );
             if is_planet_or_lens && p.vetting_status == "PASS" {
                 1
-            } else if is_planet_or_lens {
+            } else if is_transient_or_flare && p.vetting_status == "PASS" {
                 2
-            } else if p.classification == "brightening_or_lens" {
+            } else if is_planet_or_lens || p.vetting_status == "BLENDED_BINARY" {
                 3
-            } else {
+            } else if p.classification == "brightening_or_lens" {
                 4
+            } else {
+                5
             }
         };
         let packet_sig = |p: &ProofPacket| -> f64 {
@@ -3033,17 +3295,117 @@ pub fn classify_proof_signal(
         return "microlensing_candidate";
     }
 
+    if planet_analysis.flare.is_some() && max_spike_sig > max_dip_sig * 1.15 {
+        return "stellar_flare";
+    }
+
     if max_dip_sig >= 6.0 && max_dip_sig > max_spike_sig * 1.25 {
         "eclipsing_binary"
     } else if max_spike_sig >= 6.0 && max_spike_sig > max_dip_sig * 1.25 {
         "brightening_or_lens"
-    } else if eta < 1.1 && chi2_red >= 2.5 {
+    } else if planet_analysis.periodic.is_some() || (eta < 1.1 && chi2_red >= 2.5) {
         "pulsating_variable"
     } else if chi2_red >= 4.0 {
         "variable_star"
     } else {
         "quiet_star"
     }
+}
+
+/// Maps a fitted light curve (`PlanetAnalysis` + legacy classification + vetting status) into the
+/// canonical 7-group discovery taxonomy and orthogonal physical `EvidenceBadge`.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_7group_signal(
+    planet_analysis: &PlanetAnalysis,
+    classification: &str,
+    vetting_status: &str,
+    amp_mag: f32,
+    max_dip_sig: f32,
+    max_spike_sig: f32,
+    eta: f32,
+    chi2_red: f32,
+) -> (DiscoveryGroup, EvidenceBadge) {
+    // Hard vetting re-routes first:
+    if vetting_status == "BLENDED_BINARY" {
+        return (
+            DiscoveryGroup::EclipsingBinary,
+            EvidenceBadge::PsfBlendedEclipse,
+        );
+    }
+    if vetting_status == "SOLAR_SYSTEM_CROSSING" {
+        return (
+            DiscoveryGroup::SolarSystemMover,
+            EvidenceBadge::MovingTrackAdes,
+        );
+    }
+    if vetting_status != "PASS" {
+        let badge = if max_spike_sig > max_dip_sig {
+            EvidenceBadge::UnclassifiedBrightening
+        } else {
+            EvidenceBadge::UnclassifiedDimming
+        };
+        return (DiscoveryGroup::UnexplainedSignal, badge);
+    }
+
+    // Group 1: Planets & Lenses
+    match classification {
+        "microlensing_planet_candidate" => {
+            return (DiscoveryGroup::PlanetOrLens, EvidenceBadge::BinaryCaustic);
+        }
+        "microlensing_candidate" => {
+            return (
+                DiscoveryGroup::PlanetOrLens,
+                EvidenceBadge::CompactSingleLens,
+            );
+        }
+        "transit_candidate" => {
+            return (DiscoveryGroup::PlanetOrLens, EvidenceBadge::TransitDip);
+        }
+        _ => {}
+    }
+
+    // Group 4: Stellar Flares (explicit FRED rapid rise + exponential decay fit)
+    if classification == "stellar_flare" || planet_analysis.flare.is_some() {
+        return (
+            DiscoveryGroup::StellarFlare,
+            EvidenceBadge::FredStellarFlare,
+        );
+    }
+
+    // Group 3: Explosions & Eruptive Outbursts on cataloged hosts (classical novae, dwarf novae, CVs)
+    if (classification == "brightening_or_lens" || max_spike_sig >= 6.0)
+        && amp_mag >= 0.8
+        && max_spike_sig > max_dip_sig * 1.25
+    {
+        return (
+            DiscoveryGroup::ExplosionTransient,
+            EvidenceBadge::EruptiveOutburst,
+        );
+    }
+
+    // Group 5: Eclipsing Binaries
+    if classification == "eclipsing_binary" {
+        return (DiscoveryGroup::EclipsingBinary, EvidenceBadge::DeepEclipse);
+    }
+
+    // Group 6: Pulsating & Rotating Variables
+    if classification == "pulsating_variable"
+        || planet_analysis.periodic.is_some()
+        || (eta < 1.1 && chi2_red >= 2.5)
+    {
+        return (
+            DiscoveryGroup::PulsatingRotatingVariable,
+            EvidenceBadge::PeriodicWave,
+        );
+    }
+
+    // Group 7: Unexplained Signals (default bucket for significant uncategorized variability)
+    let badge = if max_spike_sig > max_dip_sig {
+        EvidenceBadge::UnclassifiedBrightening
+    } else {
+        EvidenceBadge::UnclassifiedDimming
+    };
+    (DiscoveryGroup::UnexplainedSignal, badge)
 }
 
 /// Computes identical-estimator differential zeropoint scale factors across epochs,

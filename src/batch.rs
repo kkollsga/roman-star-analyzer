@@ -242,6 +242,71 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
     specs
 }
 
+/// Opt-in extended public Roman survey sector catalogs outside the core 126 Milky Way + LMC
+/// community survey:
+/// - `"1018_nov17"`: Program 1018 LMC Nov 17 visit (`r0101801003001`, 216 epochs, 12.76° roll
+///   offset from Nov 29–30; processed as separate visit archives and linked by `link-visits`).
+/// - `"1055"`: Globular Cluster M13 (`roman/public/1055/L2/`).
+/// - `"1043"`: Open Cluster NGC 6811 (`roman/public/1043/L2/`).
+pub fn extended_program_sectors(program_id: &str) -> Vec<SurveySectorSpec> {
+    let mut specs = Vec::new();
+    match program_id {
+        "1018_nov17" => {
+            for det_num in 1..=18u32 {
+                let det = format!("wfi{det_num:02}");
+                specs.push(SurveySectorSpec {
+                    sector_id: format!("lmc_1018_nov17_{det}"),
+                    program_id: "1018".to_string(),
+                    region_id: "lmc".to_string(),
+                    region_name: "Large Magellanic Cloud (Nov 17)".to_string(),
+                    detector: det.to_ascii_uppercase(),
+                    filter: "F146".to_string(),
+                    tile_gx: 15,
+                    tile_gy: 16,
+                    s3_prefix: LMC_1018_NOV17_PREFIX.to_string(),
+                    available_epochs: LMC_1018_NOV17_EPOCHS,
+                });
+            }
+        }
+        "1055" => {
+            for det_num in 1..=18u32 {
+                let det = format!("wfi{det_num:02}");
+                specs.push(SurveySectorSpec {
+                    sector_id: format!("m13_1055_{det}"),
+                    program_id: "1055".to_string(),
+                    region_id: "m13-cluster".to_string(),
+                    region_name: "Globular Cluster M13".to_string(),
+                    detector: det.to_ascii_uppercase(),
+                    filter: "F146".to_string(),
+                    tile_gx: 6,
+                    tile_gy: 8,
+                    s3_prefix: "roman/public/1055/L2/".to_string(),
+                    available_epochs: 12,
+                });
+            }
+        }
+        "1043" => {
+            for det_num in 1..=18u32 {
+                let det = format!("wfi{det_num:02}");
+                specs.push(SurveySectorSpec {
+                    sector_id: format!("ngc6811_1043_{det}"),
+                    program_id: "1043".to_string(),
+                    region_id: "ngc6811-cluster".to_string(),
+                    region_name: "Open Cluster NGC 6811".to_string(),
+                    detector: det.to_ascii_uppercase(),
+                    filter: "F146".to_string(),
+                    tile_gx: 12,
+                    tile_gy: 6,
+                    s3_prefix: "roman/public/1043/L2/".to_string(),
+                    available_epochs: 12,
+                });
+            }
+        }
+        _ => {}
+    }
+    specs
+}
+
 /// Resolves the active community inventory path when the user did not specify `--inventory`
 /// explicitly: automatically prefers the gitignored `out/community_inventory_cache.json`
 /// written by `sync-inventory` whenever it is newer than the committed `inventory/community_inventory.json`.

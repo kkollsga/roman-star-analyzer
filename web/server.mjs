@@ -443,6 +443,92 @@ function saveDiscoveriesDb(db) {
   }
 }
 
+const SEVEN_GROUP_KEYS = [
+  'planet_or_lens',
+  'solar_system_mover',
+  'explosion_transient',
+  'stellar_flare',
+  'eclipsing_binary',
+  'pulsating_rotating_variable',
+  'unexplained_signal',
+];
+
+function deriveSevenGroupMeta({
+  discoveryGroup,
+  evidenceBadge,
+  noveltyStatus,
+  classification,
+  tier,
+  vettingStatus,
+  isDip,
+  hasPlanetaryMicrolensing,
+  isKnownVariable,
+  isConfirmedPlanet,
+}) {
+  let group = discoveryGroup || null;
+  let badge = evidenceBadge || null;
+  let novelty = noveltyStatus || null;
+  const cls = String(classification || '');
+  const vet = String(vettingStatus || 'PASS');
+
+  if (!group) {
+    if (vet === 'BLENDED_BINARY') {
+      group = 'eclipsing_binary';
+      badge = badge || 'PSF_BLENDED_ECLIPSE';
+    } else if (vet === 'SOLAR_SYSTEM_CROSSING' || cls === 'solar_system_mover') {
+      group = 'solar_system_mover';
+      badge = badge || 'MOVING_TRACK_ADES';
+    } else if (
+      cls === 'transit_candidate' ||
+      cls === 'microlensing_planet_candidate' ||
+      cls === 'microlensing_candidate' ||
+      tier === 'planet_candidate' ||
+      tier === 'confirmed_planet'
+    ) {
+      group = 'planet_or_lens';
+    } else if (cls === 'explosion_transient' || cls === 'eruptive_outburst' || tier === 'explosion_transient') {
+      group = 'explosion_transient';
+    } else if (cls === 'stellar_flare' || tier === 'stellar_flare') {
+      group = 'stellar_flare';
+    } else if (cls === 'eclipsing_binary' || cls === 'eclipse') {
+      group = 'eclipsing_binary';
+    } else if (cls === 'pulsating_variable' || cls === 'pulsing' || cls === 'variable_star') {
+      group = 'pulsating_rotating_variable';
+    } else {
+      group = 'unexplained_signal';
+    }
+  }
+
+  if (!badge) {
+    if (group === 'planet_or_lens') {
+      if (cls === 'microlensing_planet_candidate' || hasPlanetaryMicrolensing) badge = 'BINARY_CAUSTIC';
+      else if (cls === 'microlensing_candidate' || cls === 'microlensing') badge = 'COMPACT_SINGLE_LENS';
+      else badge = 'TRANSIT_DIP';
+    } else if (group === 'solar_system_mover') {
+      badge = 'MOVING_TRACK_ADES';
+    } else if (group === 'explosion_transient') {
+      badge = cls === 'eruptive_outburst' ? 'ERUPTIVE_OUTBURST' : 'NEW_SOURCE_TRANSIENT';
+    } else if (group === 'stellar_flare') {
+      badge = 'FRED_STELLAR_FLARE';
+    } else if (group === 'eclipsing_binary') {
+      badge = vet === 'BLENDED_BINARY' ? 'PSF_BLENDED_ECLIPSE' : 'DEEP_ECLIPSE';
+    } else if (group === 'pulsating_rotating_variable') {
+      badge = 'PERIODIC_WAVE';
+    } else {
+      badge = isDip ? 'UNCLASSIFIED_DIMMING' : 'UNCLASSIFIED_BRIGHTENING';
+    }
+  }
+
+  if (!novelty) {
+    if (isConfirmedPlanet || tier === 'confirmed_planet') novelty = 'CONFIRMED_EXOPLANET_REDETECTED';
+    else if (isKnownVariable || tier === 'known_system_redetected') novelty = 'KNOWN_VARIABLE';
+    else if (vet === 'PASS') novelty = 'NOVEL_CANDIDATE';
+    else novelty = 'NEEDS_FOLLOWUP';
+  }
+
+  return { discoveryGroup: group, evidenceBadge: badge, noveltyStatus: novelty };
+}
+
 function loadOrInitDiscoveriesDb() {
   const machine = getMachineIdentity();
   let db = safeReadJson(DISCOVERIES_DB_PATH);
@@ -490,8 +576,16 @@ function loadOrInitDiscoveriesDb() {
     activeRegionIds.add(region.id);
     const analyzed = loadRegionCandidates(region);
     for (const c of analyzed.candidates) {
-      // Record every confirmed planet, planet candidate, or known system re-detected in our Roman archives
-      if (!c.isPlanetCandidate && c.detectionTier !== 'known_system_redetected' && c.detectionTier !== 'confirmed_planet') {
+      // Record every confirmed planet, planet candidate, explosion/flare, or known system re-detected in our Roman archives
+      const isHighValueNonPlanet =
+        c.algoMetrics?.vettingStatus === 'PASS' &&
+        (c.discoveryGroup === 'explosion_transient' || c.discoveryGroup === 'stellar_flare');
+      if (
+        !c.isPlanetCandidate &&
+        !isHighValueNonPlanet &&
+        c.detectionTier !== 'known_system_redetected' &&
+        c.detectionTier !== 'confirmed_planet'
+      ) {
         continue;
       }
       const ledgerId = `${region.id}:${c.archiveName}:${c.starId}`;
@@ -519,7 +613,22 @@ function loadOrInitDiscoveriesDb() {
         ? 'confirmed_planet'
         : c.isPlanetCandidate
           ? 'planet_candidate'
-          : 'known_system_redetected';
+          : c.discoveryGroup === 'explosion_transient'
+            ? 'explosion_transient'
+            : c.discoveryGroup === 'stellar_flare'
+              ? 'stellar_flare'
+              : 'known_system_redetected';
+      const sevenMeta = deriveSevenGroupMeta({
+        discoveryGroup: c.discoveryGroup,
+        evidenceBadge: c.evidenceBadge,
+        noveltyStatus: c.noveltyStatus,
+        classification: c.rawClassification || c.kind,
+        tier,
+        vettingStatus: c.algoMetrics?.vettingStatus,
+        isDip: c.isDip,
+        isKnownVariable: tier === 'known_system_redetected',
+        isConfirmedPlanet: tier === 'confirmed_planet',
+      });
 
       const provenance = isContribArchive
         ? {
@@ -540,6 +649,9 @@ function loadOrInitDiscoveriesDb() {
         candidateId: c.candidateId,
         tier,
         classification: c.kind,
+        discoveryGroup: sevenMeta.discoveryGroup,
+        evidenceBadge: sevenMeta.evidenceBadge,
+        noveltyStatus: sevenMeta.noveltyStatus,
         signalBadge: c.signalBadge,
         regionId: region.id,
         regionName: region.name,
@@ -578,6 +690,17 @@ function loadOrInitDiscoveriesDb() {
     );
     for (const d of invLocal.discoveries) {
       if (!d?.id || existingById.has(d.id)) continue;
+      const isDipSeed = d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary';
+      const sevenMeta = deriveSevenGroupMeta({
+        discoveryGroup: d.discoveryGroup,
+        evidenceBadge: d.evidenceBadge,
+        noveltyStatus: d.noveltyStatus,
+        classification: d.classification,
+        tier: d.tier,
+        isDip: isDipSeed,
+        isKnownVariable: d.tier === 'known_system_redetected',
+        isConfirmedPlanet: d.tier === 'confirmed_planet',
+      });
       const seeded = {
         id: d.id,
         starId: d.starId,
@@ -585,6 +708,9 @@ function loadOrInitDiscoveriesDb() {
         candidateId: d.candidateId,
         tier: d.tier,
         classification: d.classification,
+        discoveryGroup: sevenMeta.discoveryGroup,
+        evidenceBadge: sevenMeta.evidenceBadge,
+        noveltyStatus: sevenMeta.noveltyStatus,
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
         regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -594,7 +720,7 @@ function loadOrInitDiscoveriesDb() {
         decDeg: d.decDeg,
         medianAbMag: d.medianAbMag,
         fluxChangePct: null,
-        isDip: d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary',
+        isDip: isDipSeed,
         epochCount: d.epochCount,
         spanHours: sectorSpan.get(d.sectorId) ?? null,
         trustTier: d.trustTier || 'verified_community',
@@ -607,6 +733,78 @@ function loadOrInitDiscoveriesDb() {
       };
       db.discoveries.push(seeded);
       existingById.set(d.id, seeded);
+      dirty = true;
+    }
+    for (const m of invLocal.movers || []) {
+      if (!m?.id || existingById.has(m.id)) continue;
+      const seededMover = {
+        id: m.id,
+        starId: m.trackId,
+        name: `Mover #${m.trackId} (${m.detector || 'WFI'})`,
+        candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
+        tier: 'solar_system_mover',
+        classification: 'solar_system_mover',
+        discoveryGroup: m.discoveryGroup || 'solar_system_mover',
+        evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
+        noveltyStatus: m.noveltyStatus || 'NOVEL_CANDIDATE',
+        signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
+        regionId: m.regionId,
+        regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+        archiveName: m.sectorId,
+        tile: m.regionId === 'lmc' ? { gx: 15, gy: 16 } : { gx: 10, gy: 17 },
+        raDeg: m.startRaDeg,
+        decDeg: m.startDecDeg,
+        medianAbMag: null,
+        fluxChangePct: null,
+        isDip: false,
+        epochCount: m.detections,
+        spanHours: sectorSpan.get(m.sectorId) ?? null,
+        trustTier: 'verified_community',
+        discoveredBy: {
+          host: m.contributor || 'community',
+          platform: 'github-verified',
+          isLocalSystem: false,
+        },
+        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+      };
+      db.discoveries.push(seededMover);
+      existingById.set(m.id, seededMover);
+      dirty = true;
+    }
+    for (const tr of invLocal.transients || []) {
+      if (!tr?.id || existingById.has(tr.id)) continue;
+      const seededTrans = {
+        id: tr.id,
+        starId: tr.transientId,
+        name: `New Source #${tr.transientId} (${tr.detector || 'WFI'})`,
+        candidateId: `TRANSIENT-${tr.sectorId}-${tr.transientId}`,
+        tier: 'explosion_transient',
+        classification: 'explosion_transient',
+        discoveryGroup: tr.discoveryGroup || 'explosion_transient',
+        evidenceBadge: tr.evidenceBadge || 'NEW_SOURCE_TRANSIENT',
+        noveltyStatus: tr.noveltyStatus || 'NOVEL_CANDIDATE',
+        signalBadge: `SNR ${Number(tr.peakSnr || 0).toFixed(1)} · ${tr.nDetections || 0} epochs`,
+        regionId: tr.regionId,
+        regionName: tr.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+        archiveName: tr.sectorId,
+        tile: tr.regionId === 'lmc' ? { gx: 15, gy: 16 } : { gx: 10, gy: 17 },
+        raDeg: tr.raDeg,
+        decDeg: tr.decDeg,
+        medianAbMag: null,
+        fluxChangePct: null,
+        isDip: false,
+        epochCount: tr.nDetections,
+        spanHours: sectorSpan.get(tr.sectorId) ?? null,
+        trustTier: 'verified_community',
+        discoveredBy: {
+          host: tr.contributor || 'community',
+          platform: 'github-verified',
+          isLocalSystem: false,
+        },
+        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+      };
+      db.discoveries.push(seededTrans);
+      existingById.set(tr.id, seededTrans);
       dirty = true;
     }
   }
@@ -624,8 +822,34 @@ function loadOrInitDiscoveriesDb() {
     dirty = true;
   }
 
-  // Sort: confirmed planets first, then planet candidates, then known re-detected, newest first within tier
-  const tierOrder = { confirmed_planet: 0, planet_candidate: 1, known_system_redetected: 2 };
+  // Ensure every persisted discovery entry carries canonical 7-group metadata
+  for (const d of db.discoveries) {
+    if (!d.discoveryGroup || !d.evidenceBadge || !d.noveltyStatus) {
+      const m = deriveSevenGroupMeta({
+        discoveryGroup: d.discoveryGroup,
+        evidenceBadge: d.evidenceBadge,
+        noveltyStatus: d.noveltyStatus,
+        classification: d.classification,
+        tier: d.tier,
+        isDip: d.isDip,
+        isKnownVariable: d.tier === 'known_system_redetected',
+        isConfirmedPlanet: d.tier === 'confirmed_planet',
+      });
+      d.discoveryGroup = m.discoveryGroup;
+      d.evidenceBadge = m.evidenceBadge;
+      d.noveltyStatus = m.noveltyStatus;
+    }
+  }
+
+  // Sort: confirmed planets first, then planet candidates, explosions/movers/flares, then known re-detected
+  const tierOrder = {
+    confirmed_planet: 0,
+    planet_candidate: 1,
+    explosion_transient: 2,
+    solar_system_mover: 3,
+    stellar_flare: 4,
+    known_system_redetected: 5,
+  };
   db.discoveries.sort((a, b) => {
     const td = (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9);
     if (td !== 0) return td;
@@ -644,6 +868,11 @@ function summarizeDiscoveriesDb(db) {
   const planetCandidates = db.discoveries.filter((d) => d.tier === 'planet_candidate').length;
   const knownSystemsRedetected = db.discoveries.filter((d) => d.tier === 'known_system_redetected').length;
   const localDiscoveries = db.discoveries.filter((d) => d.discoveredBy?.isLocalSystem).length;
+  const groupCounts = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
+  for (const d of db.discoveries) {
+    const g = d.discoveryGroup || deriveSevenGroupMeta(d).discoveryGroup;
+    groupCounts[g] = (groupCounts[g] || 0) + 1;
+  }
   const tiles = Object.values(db.scannedTiles || {});
   const romanTilesScanned = tiles.filter((t) => t.status === 'roman_multi_epoch').length;
   const singleEpochChecked = tiles.filter((t) => t.status === 'checked_single_epoch').length;
@@ -653,6 +882,7 @@ function summarizeDiscoveriesDb(db) {
     knownSystemsRedetected,
     totalDiscoveries: db.discoveries.length,
     localDiscoveries,
+    groupCounts,
     tilesScannedTotal: tiles.length,
     romanTilesScanned,
     singleEpochChecked,
@@ -1046,6 +1276,19 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     ? Math.max(0.10, Math.min(0.88, Number(pkt.yRef) / 4088))
     : Math.max(0.12, Math.min(0.86, ((pkt.starId * 40503) % 1000) / 1000));
 
+  const pktSeven = deriveSevenGroupMeta({
+    discoveryGroup: pkt.discoveryGroup,
+    evidenceBadge: pkt.evidenceBadge,
+    noveltyStatus: novelty,
+    classification: cls,
+    tier: detectionTier,
+    vettingStatus: pkt.vettingStatus,
+    isDip,
+    hasPlanetaryMicrolensing,
+    isKnownVariable,
+    isConfirmedPlanet: Boolean(confirmedPlanetName),
+  });
+
   return {
     id: `${pkt.starId}-${candidateId}`,
     starId: pkt.starId,
@@ -1055,6 +1298,10 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     friendlyName,
     detectionTier,
     isPlanetCandidate,
+    rawClassification: cls,
+    discoveryGroup: pktSeven.discoveryGroup,
+    evidenceBadge: pktSeven.evidenceBadge,
+    noveltyStatus: pktSeven.noveltyStatus,
     xNorm,
     yNorm,
     signalBadge,
@@ -2600,6 +2847,17 @@ function mergeCommunityInventoryIntoDb(inv) {
     if (!d?.id) continue;
     activeCommunityIds.add(d.id);
     const prev = existingById.get(d.id);
+    const isDipInv = d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary';
+    const sevenMeta = deriveSevenGroupMeta({
+      discoveryGroup: d.discoveryGroup,
+      evidenceBadge: d.evidenceBadge,
+      noveltyStatus: d.noveltyStatus,
+      classification: d.classification,
+      tier: d.tier,
+      isDip: isDipInv,
+      isKnownVariable: d.tier === 'known_system_redetected',
+      isConfirmedPlanet: d.tier === 'confirmed_planet',
+    });
     const updated = {
       id: d.id,
       starId: d.starId,
@@ -2607,6 +2865,9 @@ function mergeCommunityInventoryIntoDb(inv) {
       candidateId: d.candidateId,
       tier: d.tier,
       classification: d.classification,
+      discoveryGroup: sevenMeta.discoveryGroup,
+      evidenceBadge: sevenMeta.evidenceBadge,
+      noveltyStatus: sevenMeta.noveltyStatus,
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,
       regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -2632,6 +2893,92 @@ function mergeCommunityInventoryIntoDb(inv) {
     } else {
       db.discoveries.push(updated);
       existingById.set(d.id, updated);
+      mergedDiscoveries += 1;
+      dirty = true;
+    }
+  }
+  for (const m of inv.movers || []) {
+    if (!m?.id) continue;
+    activeCommunityIds.add(m.id);
+    const prev = existingById.get(m.id);
+    const updated = {
+      id: m.id,
+      starId: m.trackId,
+      name: `Mover #${m.trackId} (${m.detector || 'WFI'})`,
+      candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
+      tier: 'solar_system_mover',
+      classification: 'solar_system_mover',
+      discoveryGroup: m.discoveryGroup || 'solar_system_mover',
+      evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
+      noveltyStatus: m.noveltyStatus || 'NOVEL_CANDIDATE',
+      signalBadge: `${Number(m.speedArcsecHr || 0).toFixed(1)}"/hr · ${m.detections || 0} pts`,
+      regionId: m.regionId,
+      regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+      archiveName: m.sectorId,
+      raDeg: m.startRaDeg,
+      decDeg: m.startDecDeg,
+      medianAbMag: null,
+      epochCount: m.detections,
+      trustTier: 'verified_community',
+      discoveredBy: prev?.discoveredBy || {
+        host: m.contributor || 'community',
+        platform: 'github-verified',
+        isLocalSystem: false,
+      },
+      discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
+    };
+    if (prev) {
+      if (JSON.stringify(prev) !== JSON.stringify(updated)) {
+        Object.assign(prev, updated);
+        mergedDiscoveries += 1;
+        dirty = true;
+      }
+    } else {
+      db.discoveries.push(updated);
+      existingById.set(m.id, updated);
+      mergedDiscoveries += 1;
+      dirty = true;
+    }
+  }
+  for (const tr of inv.transients || []) {
+    if (!tr?.id) continue;
+    activeCommunityIds.add(tr.id);
+    const prev = existingById.get(tr.id);
+    const updated = {
+      id: tr.id,
+      starId: tr.transientId,
+      name: `New Source #${tr.transientId} (${tr.detector || 'WFI'})`,
+      candidateId: `TRANSIENT-${tr.sectorId}-${tr.transientId}`,
+      tier: 'explosion_transient',
+      classification: 'explosion_transient',
+      discoveryGroup: tr.discoveryGroup || 'explosion_transient',
+      evidenceBadge: tr.evidenceBadge || 'NEW_SOURCE_TRANSIENT',
+      noveltyStatus: tr.noveltyStatus || 'NOVEL_CANDIDATE',
+      signalBadge: `SNR ${Number(tr.peakSnr || 0).toFixed(1)} · ${tr.nDetections || 0} epochs`,
+      regionId: tr.regionId,
+      regionName: tr.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
+      archiveName: tr.sectorId,
+      raDeg: tr.raDeg,
+      decDeg: tr.decDeg,
+      medianAbMag: null,
+      epochCount: tr.nDetections,
+      trustTier: 'verified_community',
+      discoveredBy: prev?.discoveredBy || {
+        host: tr.contributor || 'community',
+        platform: 'github-verified',
+        isLocalSystem: false,
+      },
+      discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
+    };
+    if (prev) {
+      if (JSON.stringify(prev) !== JSON.stringify(updated)) {
+        Object.assign(prev, updated);
+        mergedDiscoveries += 1;
+        dirty = true;
+      }
+    } else {
+      db.discoveries.push(updated);
+      existingById.set(tr.id, updated);
       mergedDiscoveries += 1;
       dirty = true;
     }

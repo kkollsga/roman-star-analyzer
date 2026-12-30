@@ -1,6 +1,111 @@
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+/// Canonical 7-group discovery taxonomy shared identically across Rust (`ProofPacket`,
+/// `CommunityInventory`, `CandidateRegistry`) and Explorer UI (`discoveries_db.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryGroup {
+    /// Group 1: Transiting planet candidates & gravitational microlensing events.
+    PlanetOrLens,
+    /// Group 2: Moving Solar System objects (asteroids, Trojans, KBOs — MPC code 289).
+    SolarSystemMover,
+    /// Group 3: Supernovae, novae, TDEs, and eruptive cosmic transients.
+    ExplosionTransient,
+    /// Group 4: Fast-rise exponential-decay (FRED) stellar flares.
+    StellarFlare,
+    /// Group 5: Deep, alternating, or PSF-resolved blended eclipsing binaries.
+    EclipsingBinary,
+    /// Group 6: Periodic pulsating & rotating variable stars.
+    PulsatingRotatingVariable,
+    /// Group 7: Statistically real, vetted-PASS unexplained dimming/brightening (P2 follow-up).
+    UnexplainedSignal,
+}
+
+impl DiscoveryGroup {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DiscoveryGroup::PlanetOrLens => "planet_or_lens",
+            DiscoveryGroup::SolarSystemMover => "solar_system_mover",
+            DiscoveryGroup::ExplosionTransient => "explosion_transient",
+            DiscoveryGroup::StellarFlare => "stellar_flare",
+            DiscoveryGroup::EclipsingBinary => "eclipsing_binary",
+            DiscoveryGroup::PulsatingRotatingVariable => "pulsating_rotating_variable",
+            DiscoveryGroup::UnexplainedSignal => "unexplained_signal",
+        }
+    }
+}
+
+/// Orthogonal physical evidence badge explaining *how* a discovery was detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceBadge {
+    TransitDip,
+    BinaryCaustic,
+    CompactSingleLens,
+    MovingTrackAdes,
+    NewSourceTransient,
+    EruptiveOutburst,
+    FredStellarFlare,
+    DeepEclipse,
+    PsfBlendedEclipse,
+    PeriodicWave,
+    SmoothDriftVariable,
+    UnclassifiedDimming,
+    UnclassifiedBrightening,
+}
+
+impl EvidenceBadge {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvidenceBadge::TransitDip => "TRANSIT_DIP",
+            EvidenceBadge::BinaryCaustic => "BINARY_CAUSTIC",
+            EvidenceBadge::CompactSingleLens => "COMPACT_SINGLE_LENS",
+            EvidenceBadge::MovingTrackAdes => "MOVING_TRACK_ADES",
+            EvidenceBadge::NewSourceTransient => "NEW_SOURCE_TRANSIENT",
+            EvidenceBadge::EruptiveOutburst => "ERUPTIVE_OUTBURST",
+            EvidenceBadge::FredStellarFlare => "FRED_STELLAR_FLARE",
+            EvidenceBadge::DeepEclipse => "DEEP_ECLIPSE",
+            EvidenceBadge::PsfBlendedEclipse => "PSF_BLENDED_ECLIPSE",
+            EvidenceBadge::PeriodicWave => "PERIODIC_WAVE",
+            EvidenceBadge::SmoothDriftVariable => "SMOOTH_DRIFT_VARIABLE",
+            EvidenceBadge::UnclassifiedDimming => "UNCLASSIFIED_DIMMING",
+            EvidenceBadge::UnclassifiedBrightening => "UNCLASSIFIED_BRIGHTENING",
+        }
+    }
+}
+
+/// Orthogonal novelty status separating genuine new candidates from known catalog re-detections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NoveltyStatus {
+    ConfirmedExoplanetRedetected,
+    KnownPlanetHostNearby,
+    KnownMpcMover,
+    KnownTnsTransient,
+    KnownVariable,
+    NovelCandidate,
+    NeedsFollowup,
+    UnverifiedCatalogError,
+    UnverifiedCatalogSkipped,
+}
+
+impl NoveltyStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NoveltyStatus::ConfirmedExoplanetRedetected => "CONFIRMED_EXOPLANET_REDETECTED",
+            NoveltyStatus::KnownPlanetHostNearby => "KNOWN_PLANET_HOST_NEARBY",
+            NoveltyStatus::KnownMpcMover => "KNOWN_MPC_MOVER",
+            NoveltyStatus::KnownTnsTransient => "KNOWN_TNS_TRANSIENT",
+            NoveltyStatus::KnownVariable => "KNOWN_VARIABLE",
+            NoveltyStatus::NovelCandidate => "NOVEL_CANDIDATE",
+            NoveltyStatus::NeedsFollowup => "NEEDS_FOLLOWUP",
+            NoveltyStatus::UnverifiedCatalogError => "UNVERIFIED_CATALOG_ERROR",
+            NoveltyStatus::UnverifiedCatalogSkipped => "UNVERIFIED_CATALOG_SKIPPED",
+        }
+    }
+}
+
 /// Transit fit & exploratory planet-size estimate from a strictly masked light curve.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +126,12 @@ pub struct TransitFit {
     /// Odd vs. even transit depth ratio (periodic fits only; ~1.0 for real planets).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub odd_even_ratio: Option<f64>,
+    /// Secondary eclipse significance at phase 0.5 (sigma; >= 4.0 indicates eclipsing binary).
+    #[serde(default)]
+    pub sec_eclipse_snr: f64,
+    /// Pont et al. (2006) correlated red-noise beta factor applied to `bls_snr`.
+    #[serde(default)]
+    pub beta_red: f64,
     /// Direct radius ratio `sqrt(depth)` (assuming negligible blend dilution).
     pub rp_over_rs: f64,
     /// Exploratory planet radius in Earth radii (assuming `assumed_host_r_sun`).
@@ -50,8 +161,20 @@ pub struct MicrolensingFit {
     pub t_e_hr: f64,
     /// Impact parameter `u0` (smaller = higher peak magnification).
     pub u0: f64,
+    /// Finite-source angular radius `rho` in Einstein radii (`0.0` for point-source Paczyński).
+    #[serde(default)]
+    pub rho: f64,
     /// Peak source magnification `A_max`.
     pub a_max: f64,
+    /// Observed fractional peak flux excess `(F_peak - F_base) / F_base` (accounts for blending).
+    #[serde(default)]
+    pub obs_peak_excess: f64,
+    /// Unconditional leave-top-2-points-out integrated significance (sigma, red-noise scaled).
+    #[serde(default)]
+    pub l2o_snr: f64,
+    /// True when timescale/finite-source regime probes planetary/free-floating masses (`tE < 12h` or `rho >= 0.5`).
+    #[serde(default)]
+    pub is_ffp_regime: bool,
     /// Fitted source baseline flux `F_s` (relative units).
     pub f_source: f64,
     /// Fitted unmagnified blend flux `F_b` (relative units).
@@ -83,6 +206,30 @@ pub struct MicrolensingFit {
     pub model_rel_flux: Vec<f32>,
 }
 
+/// First-class Fast-Rise Exponential-Decay (FRED) stellar flare model fit (Group 4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlareFit {
+    pub t_peak_hr: f64,
+    pub tau_rise_hr: f64,
+    pub tau_decay_hr: f64,
+    pub amp_rel: f64,
+    pub delta_chi2: f64,
+    pub l1o_snr: f64,
+    pub model_rel_flux: Vec<f32>,
+}
+
+/// First-class periodic sinusoidal variable star model fit (Group 6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodicFit {
+    pub period_hr: f64,
+    pub amplitude_rel: f64,
+    pub delta_chi2: f64,
+    pub cycles_covered: f64,
+    pub model_rel_flux: Vec<f32>,
+}
+
 /// Combined planetary & astrophysical model evaluation attached to a Proof Packet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +238,10 @@ pub struct PlanetAnalysis {
     pub transit: Option<TransitFit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microlensing: Option<MicrolensingFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flare: Option<FlareFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<PeriodicFit>,
     pub valid_epochs_used: usize,
     pub summary_note: String,
     pub model_caveat: String,
@@ -112,6 +263,8 @@ pub fn analyze_light_curve(
         return PlanetAnalysis {
             transit: None,
             microlensing: None,
+            flare: None,
+            periodic: None,
             valid_epochs_used: 0,
             summary_note: "Too few epochs for planetary model fitting.".to_string(),
             model_caveat: "No model evaluated.".to_string(),
@@ -133,6 +286,8 @@ pub fn analyze_light_curve(
         return PlanetAnalysis {
             transit: None,
             microlensing: None,
+            flare: None,
+            periodic: None,
             valid_epochs_used,
             summary_note: "Too few clean valid epochs for planetary model fitting.".to_string(),
             model_caveat: "Masked invalid/DQ-flagged epochs excluded.".to_string(),
@@ -142,9 +297,15 @@ pub fn analyze_light_curve(
     let transit = fit_transit_bls(hours, rel_flux, rel_err, &valid_mask, assumed_host_r_sun);
     let microlensing =
         fit_paczynski_microlensing(hours, rel_flux, rel_err, &valid_mask, assumed_host_m_sun);
+    let flare = if microlensing.is_none() {
+        fit_fred_stellar_flare(hours, rel_flux, rel_err, &valid_mask)
+    } else {
+        None
+    };
+    let periodic = fit_periodic_wave(hours, rel_flux, rel_err, &valid_mask);
 
-    let summary_note = match (&transit, &microlensing) {
-        (Some(tr), _) if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" => format!(
+    let summary_note = match (&transit, &microlensing, &flare, &periodic) {
+        (Some(tr), _, _, _) if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" => format!(
             "Transit-like dip ({:.2}% depth, {:.1}σ, {} clean pts): exploratory ~{:.1} R⊕ ({}).",
             tr.depth * 100.0,
             tr.bls_snr,
@@ -152,14 +313,14 @@ pub fn analyze_light_curve(
             tr.est_radius_earth,
             tr.regime
         ),
-        (Some(tr), _) if tr.bls_snr >= 6.0 => format!(
+        (Some(tr), _, _, _) if tr.bls_snr >= 6.0 => format!(
             "Deep eclipse ({:.1}% depth, {:.1}σ, {} clean pts): likely eclipsing binary (~{:.1} R_J).",
             tr.depth * 100.0,
             tr.bls_snr,
             tr.valid_in_transit,
             tr.est_radius_jupiter
         ),
-        (_, Some(ml)) if ml.delta_chi2 >= 25.0 => {
+        (_, Some(ml), _, _) if ml.delta_chi2 >= 25.0 => {
             if let (Some(q), Some(me)) = (ml.est_mass_ratio_q, ml.est_mass_earth) {
                 format!(
                     "Blended Paczyński brightening (A_max={:.2}×, Δχ²={:.0}) with localized {:.1}σ anomaly (exploratory q≈{:.2e}, ~{:.1} M⊕).",
@@ -167,11 +328,23 @@ pub fn analyze_light_curve(
                 )
             } else {
                 format!(
-                    "Smooth blended Paczyński brightening (A_max={:.2}×, tE={:.1}h, Δχ²={:.0}, χ²_red={:.2}).",
-                    ml.a_max, ml.t_e_hr, ml.delta_chi2, ml.outside_chi2_red
+                    "Smooth blended FSPL/Paczyński brightening (A_max={:.2}×, tE={:.2}h, ρ={:.2}, Δχ²={:.0}, χ²_red={:.2}).",
+                    ml.a_max, ml.t_e_hr, ml.rho, ml.delta_chi2, ml.outside_chi2_red
                 )
             }
         }
+        (_, _, Some(fl), _) if fl.delta_chi2 >= 25.0 => format!(
+            "Fast-rise stellar flare (+{:.1}% peak, τ_decay={:.2}h, Δχ²={:.0}).",
+            fl.amp_rel * 100.0,
+            fl.tau_decay_hr,
+            fl.delta_chi2
+        ),
+        (_, _, _, Some(pw)) if pw.delta_chi2 >= 25.0 => format!(
+            "Periodic stellar wave (P={:.2}h, ±{:.1}%, Δχ²={:.0}).",
+            pw.period_hr,
+            pw.amplitude_rel * 100.0,
+            pw.delta_chi2
+        ),
         _ => "Stellar variability / baseline scatter (no high-significance planet model fit)."
             .to_string(),
     };
@@ -179,6 +352,8 @@ pub fn analyze_light_curve(
     PlanetAnalysis {
         transit,
         microlensing,
+        flare,
+        periodic,
         valid_epochs_used,
         summary_note,
         model_caveat: format!(
@@ -749,6 +924,7 @@ fn fit_transit_bls_impl(
     // Also check phase 0.5 (half-period secondary eclipse) to catch alternating eclipsing binaries
     // that alias to 2*P (e.g., 2% primary / 0.4% secondary doubling period)!
     let mut secondary_eclipse_binary = false;
+    let mut sec_eclipse_snr = 0.0f64;
     if let Some(p) = best_period {
         let mut w_sec = 0.0f64;
         let mut wf_sec = 0.0f64;
@@ -768,6 +944,7 @@ fn fit_transit_bls_impl(
             let diff_sec = best_f_out - f_sec;
             let depth_sec = diff_sec / best_f_out;
             let snr_sec = diff_sec * w_sec.sqrt();
+            sec_eclipse_snr = snr_sec.max(0.0);
             if depth_sec >= 0.002 && snr_sec >= 4.0 {
                 let ratio = depth_sec / best_depth.max(1e-6);
                 if !(0.5..=2.0).contains(&ratio) || depth_sec >= 0.003 {
@@ -835,6 +1012,8 @@ fn fit_transit_bls_impl(
         bls_snr: (best_snr * 100.0).round() / 100.0,
         valid_in_transit: best_n_in,
         odd_even_ratio: best_odd_even.map(|v| (v * 1000.0).round() / 1000.0),
+        sec_eclipse_snr: (sec_eclipse_snr * 100.0).round() / 100.0,
+        beta_red: (beta_red * 1000.0).round() / 1000.0,
         rp_over_rs: (rp_over_rs * 10000.0).round() / 10000.0,
         est_radius_earth: (est_radius_earth * 100.0).round() / 100.0,
         est_radius_jupiter: (est_radius_jupiter * 1000.0).round() / 1000.0,
@@ -1523,7 +1702,11 @@ pub fn fit_paczynski_microlensing(
         t0_hr: (best_t0 * 1000.0).round() / 1000.0,
         t_e_hr: (best_te * 1000.0).round() / 1000.0,
         u0: (best_u0 * 1000.0).round() / 1000.0,
+        rho: (best_rho * 1000.0).round() / 1000.0,
         a_max: (a_max * 1000.0).round() / 1000.0,
+        obs_peak_excess: (obs_peak_excess * 10000.0).round() / 10000.0,
+        l2o_snr: (l2o_snr * 100.0).round() / 100.0,
+        is_ffp_regime: best_te < 12.0 || best_rho >= 0.5,
         f_source: (best_fs * 10000.0).round() / 10000.0,
         f_blend: (best_fb * 10000.0).round() / 10000.0,
         delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
@@ -1534,6 +1717,364 @@ pub fn fit_paczynski_microlensing(
         est_mass_ratio_q: est_q,
         est_mass_earth: est_me,
         est_mass_jupiter: est_mj,
+        model_rel_flux,
+    })
+}
+
+/// First-class Fast-Rise Exponential-Decay (FRED) stellar flare fitter (Group 4).
+/// Requires `>= 3%` peak amplitude, `tau_rise <= 0.35 * tau_decay`, `tau_decay <= 12h`,
+/// leave-1-out significance `>= 4.0σ` (rejecting single-point cosmic rays!), and red-noise
+/// corrected `Δχ² >= 25.0`, while beating permanent step jumps!
+pub fn fit_fred_stellar_flare(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+) -> Option<FlareFit> {
+    let n = hours.len();
+    if n < 6 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
+        return None;
+    }
+    let mut vt = Vec::with_capacity(n);
+    let mut vf = Vec::with_capacity(n);
+    let mut vsig = Vec::with_capacity(n);
+    let mut vw = Vec::with_capacity(n);
+    for i in 0..n {
+        if valid[i]
+            && hours[i].is_finite()
+            && rel_flux[i].is_finite()
+            && rel_flux[i] > 0.0
+            && rel_err[i].is_finite()
+            && rel_err[i] > 0.0
+        {
+            let sig = (rel_err[i] as f64).max(0.003);
+            vt.push(hours[i]);
+            vf.push(rel_flux[i] as f64);
+            vsig.push(sig);
+            vw.push(1.0 / (sig * sig));
+        }
+    }
+    let m = vt.len();
+    if m < 8 {
+        return None;
+    }
+    let span = vt[m - 1] - vt[0];
+    if span <= 0.0 {
+        return None;
+    }
+
+    let sum_w: f64 = vw.iter().sum();
+    let f_const = vw.iter().zip(vf.iter()).map(|(&w, &f)| w * f).sum::<f64>() / sum_w;
+    let mut chi2_flat = 0.0;
+    let mut peak_idx = 0usize;
+    let mut peak_val = f64::NEG_INFINITY;
+    for i in 0..m {
+        let r = (vf[i] - f_const) / vsig[i];
+        chi2_flat += r * r;
+        if vf[i] > peak_val {
+            peak_val = vf[i];
+            peak_idx = i;
+        }
+    }
+    let mut sorted = vf.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let f_med = sorted[m / 2].max(1e-4);
+    if (peak_val - f_med) / f_med < 0.03 {
+        return None;
+    }
+
+    let t_pk = vt[peak_idx];
+    let mut tp_cands = vec![t_pk];
+    if peak_idx > 0 {
+        tp_cands.push(vt[peak_idx - 1]);
+        tp_cands.push(0.5 * (vt[peak_idx - 1] + t_pk));
+    }
+    if peak_idx + 1 < m {
+        tp_cands.push(0.5 * (t_pk + vt[peak_idx + 1]));
+    }
+    let tau_grid = [0.08, 0.18, 0.40, 0.90, 1.8, 3.6, 7.2, 12.0];
+    let rise_fracs = [0.02, 0.08, 0.20, 0.32];
+
+    let mut best_c2 = f64::INFINITY;
+    let mut best_tp = t_pk;
+    let mut best_tr = 0.05;
+    let mut best_td = 0.5;
+    let mut best_base = f_med;
+    let mut best_amp = 0.0;
+
+    for &tp in &tp_cands {
+        for &td in &tau_grid {
+            if td > (span * 1.5).max(0.5) {
+                continue;
+            }
+            for &rf in &rise_fracs {
+                let tr = (td * rf).max(0.005);
+                let (mut s_gg, mut s_g1, mut s_11, mut s_gf, mut s_1f) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for i in 0..m {
+                    let dt = vt[i] - tp;
+                    let g = if dt < 0.0 {
+                        (dt / tr).exp()
+                    } else {
+                        (-dt / td).exp()
+                    };
+                    let w = vw[i];
+                    s_gg += w * g * g;
+                    s_g1 += w * g;
+                    s_11 += w;
+                    s_gf += w * g * vf[i];
+                    s_1f += w * vf[i];
+                }
+                let det = s_gg * s_11 - s_g1 * s_g1;
+                if det <= 1e-12 {
+                    continue;
+                }
+                let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
+                let base = (s_gg * s_1f - s_g1 * s_gf) / det;
+                if amp <= 0.0 || base <= 0.0 || amp / base < 0.03 {
+                    continue;
+                }
+                let mut c2 = 0.0;
+                for i in 0..m {
+                    let dt = vt[i] - tp;
+                    let g = if dt < 0.0 {
+                        (dt / tr).exp()
+                    } else {
+                        (-dt / td).exp()
+                    };
+                    let r = (vf[i] - (base + amp * g)) / vsig[i];
+                    c2 += r * r;
+                }
+                if c2 < best_c2 {
+                    best_c2 = c2;
+                    best_tp = tp;
+                    best_tr = tr;
+                    best_td = td;
+                    best_base = base;
+                    best_amp = amp;
+                }
+            }
+        }
+    }
+    if !best_c2.is_finite() {
+        return None;
+    }
+
+    // Must beat permanent step jump cleanly so calibration jumps never masquerade as flares!
+    if let Some(chi2_step) = fit_step_jump_chi2(&vt, &vf, &vsig, &vw) {
+        if chi2_step <= best_c2 + 6.0 {
+            return None;
+        }
+    }
+
+    // Compute event vs baseline points and require leave-1-out >= 4.0σ (no 1-point cosmic rays!)
+    let mut ev_sigs = Vec::new();
+    let mut base_resids = Vec::new();
+    let mut all_resids = Vec::with_capacity(m);
+    for i in 0..m {
+        let dt = vt[i] - best_tp;
+        let g = if dt < 0.0 {
+            (dt / best_tr).exp()
+        } else {
+            (-dt / best_td).exp()
+        };
+        let pred = best_base + best_amp * g;
+        let res = (vf[i] - pred) / vsig[i];
+        all_resids.push(res);
+        if g >= 0.15 {
+            ev_sigs.push((vf[i] - best_base) / vsig[i]);
+        } else {
+            base_resids.push(res);
+        }
+    }
+    if ev_sigs.len() < 2 {
+        return None;
+    }
+    let red_pool = if base_resids.len() >= 8 {
+        &base_resids
+    } else {
+        &all_resids
+    };
+    let beta = pont_red_noise_beta(red_pool, ev_sigs.len().max(2));
+    let delta_chi2 = (chi2_flat - best_c2) / (beta * beta);
+    if delta_chi2 < 25.0 {
+        return None;
+    }
+    ev_sigs.sort_by(|a, b| b.total_cmp(a));
+    let rem = &ev_sigs[1..];
+    let l1o_snr = if rem.is_empty() {
+        0.0
+    } else {
+        (rem.iter().sum::<f64>() / (rem.len() as f64).sqrt()) / beta
+    };
+    if l1o_snr < 4.0 {
+        return None;
+    }
+
+    let model_rel_flux: Vec<f32> = hours
+        .iter()
+        .map(|&h| {
+            let dt = h - best_tp;
+            let g = if dt < 0.0 {
+                (dt / best_tr).exp()
+            } else {
+                (-dt / best_td).exp()
+            };
+            ((best_base + best_amp * g) as f32 * 10000.0).round() / 10000.0
+        })
+        .collect();
+
+    Some(FlareFit {
+        t_peak_hr: (best_tp * 1000.0).round() / 1000.0,
+        tau_rise_hr: (best_tr * 1000.0).round() / 1000.0,
+        tau_decay_hr: (best_td * 1000.0).round() / 1000.0,
+        amp_rel: ((best_amp / best_base) * 10000.0).round() / 10000.0,
+        delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
+        l1o_snr: (l1o_snr * 100.0).round() / 100.0,
+        model_rel_flux,
+    })
+}
+
+/// First-class weighted sinusoidal periodic variable star fitter (Group 6: RR Lyrae, Cepheids,
+/// Delta Scuti, rotating spotted stars). Requires `>= 0.7` cycles covered and `Δχ²_red >= 25.0`.
+pub fn fit_periodic_wave(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+) -> Option<PeriodicFit> {
+    let n = hours.len();
+    if n < 10 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
+        return None;
+    }
+    let mut vt = Vec::with_capacity(n);
+    let mut vf = Vec::with_capacity(n);
+    let mut vsig = Vec::with_capacity(n);
+    let mut vw = Vec::with_capacity(n);
+    for i in 0..n {
+        if valid[i]
+            && hours[i].is_finite()
+            && rel_flux[i].is_finite()
+            && rel_flux[i] > 0.0
+            && rel_err[i].is_finite()
+            && rel_err[i] > 0.0
+        {
+            let sig = (rel_err[i] as f64).max(0.002);
+            vt.push(hours[i]);
+            vf.push(rel_flux[i] as f64);
+            vsig.push(sig);
+            vw.push(1.0 / (sig * sig));
+        }
+    }
+    let m = vt.len();
+    if m < 10 {
+        return None;
+    }
+    let span = vt[m - 1] - vt[0];
+    if span <= 0.0 {
+        return None;
+    }
+    let mut dts: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
+    dts.sort_by(|a, b| a.total_cmp(b));
+    let med_cad = dts[dts.len() / 2];
+
+    let sum_w: f64 = vw.iter().sum();
+    let f_const = vw.iter().zip(vf.iter()).map(|(&w, &f)| w * f).sum::<f64>() / sum_w;
+    let mut chi2_flat = 0.0;
+    for i in 0..m {
+        let r = (vf[i] - f_const) / vsig[i];
+        chi2_flat += r * r;
+    }
+
+    let p_min = (med_cad * 4.0).max(0.25);
+    let p_max = (span / 0.7).max(p_min * 1.5);
+    let f_min = 1.0 / p_max;
+    let f_max = (1.0 / p_min).min(24.0 / span.max(0.5));
+    if f_max <= f_min {
+        return None;
+    }
+
+    let n_freq = 64usize;
+    let t_ref = vt[0];
+    let mut best_c2 = f64::INFINITY;
+    let mut best_freq = f_min;
+    let mut best_coef = [f_const, 0.0, 0.0];
+
+    for fi in 0..=n_freq {
+        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+        let omega = std::f64::consts::TAU * freq;
+        let mut a = [[0.0f64; 3]; 3];
+        let mut b = [0.0f64; 3];
+        for i in 0..m {
+            let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
+            let w = vw[i];
+            let f = vf[i];
+            let basis = [1.0, c, s];
+            for r in 0..3 {
+                b[r] += w * basis[r] * f;
+                for col in 0..3 {
+                    a[r][col] += w * basis[r] * basis[col];
+                }
+            }
+        }
+        for (r, row) in a.iter_mut().enumerate() {
+            row[r] += 1e-10;
+        }
+        if let Some(coef) = solve_3x3(a, b) {
+            let mut c2 = 0.0;
+            for i in 0..m {
+                let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
+                let pred = coef[0] + coef[1] * c + coef[2] * s;
+                let r = (vf[i] - pred) / vsig[i];
+                c2 += r * r;
+            }
+            if c2 < best_c2 {
+                best_c2 = c2;
+                best_freq = freq;
+                best_coef = coef;
+            }
+        }
+    }
+    if !best_c2.is_finite() || best_coef[0] <= 1e-4 {
+        return None;
+    }
+
+    // Must beat permanent step jump so a step discontinuity never becomes a periodic wave!
+    if let Some(chi2_step) = fit_step_jump_chi2(&vt, &vf, &vsig, &vw) {
+        if chi2_step <= best_c2 + 4.0 {
+            return None;
+        }
+    }
+
+    let omega = std::f64::consts::TAU * best_freq;
+    let resids: Vec<f64> = (0..m)
+        .map(|i| {
+            let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
+            (vf[i] - (best_coef[0] + best_coef[1] * c + best_coef[2] * s)) / vsig[i]
+        })
+        .collect();
+    let beta = pont_red_noise_beta(&resids, (m / 6).max(3));
+    let delta_chi2 = (chi2_flat - best_c2) / (beta * beta);
+    let amp_rel = best_coef[1].hypot(best_coef[2]) / best_coef[0];
+    let period_hr = 1.0 / best_freq;
+    let cycles_covered = span / period_hr;
+    if delta_chi2 < 25.0 || amp_rel < 0.004 || cycles_covered < 0.7 {
+        return None;
+    }
+
+    let model_rel_flux: Vec<f32> = hours
+        .iter()
+        .map(|&h| {
+            let (s, c) = (omega * (h - t_ref)).sin_cos();
+            ((best_coef[0] + best_coef[1] * c + best_coef[2] * s) as f32 * 10000.0).round()
+                / 10000.0
+        })
+        .collect();
+
+    Some(PeriodicFit {
+        period_hr: (period_hr * 1000.0).round() / 1000.0,
+        amplitude_rel: (amp_rel * 10000.0).round() / 10000.0,
+        delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
+        cycles_covered: (cycles_covered * 100.0).round() / 100.0,
         model_rel_flux,
     })
 }

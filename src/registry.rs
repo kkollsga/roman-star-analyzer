@@ -1669,3 +1669,280 @@ pub fn resolve_external_id(query: &str) -> io::Result<Option<ResolvedExternalObj
 
     Ok(None)
 }
+
+/// Closest match from a local Transient Name Server (TNS) public CSV cache (`out/tns_public.csv`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TnsMatch {
+    pub name: String,
+    pub obj_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redshift: Option<f64>,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub sep_arcsec: f64,
+}
+
+/// Closest known Solar System body returned by NASA JPL Small-Body Identification (`sb_ident.api`)
+/// from Roman's L2 vantage point (`mpc-code=289` / Horizons `-211`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JplMoverMatch {
+    pub name: String,
+    pub designation: String,
+    pub sep_arcsec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v_mag: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_arcsec_hr: Option<f64>,
+}
+
+fn parse_sexagesimal_deg(s: &str, is_ra: bool) -> Option<f64> {
+    let t = s.trim().trim_matches('"');
+    if let Ok(v) = t.parse::<f64>() {
+        return Some(v);
+    }
+    let sign = if t.starts_with('-') { -1.0 } else { 1.0 };
+    let clean = t.trim_start_matches(['+', '-']);
+    let parts: Vec<f64> = clean
+        .split([':', ' '])
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<f64>().ok())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let h_or_d = parts[0];
+    let m = parts[1];
+    let sec = parts.get(2).copied().unwrap_or(0.0);
+    let val = h_or_d + m / 60.0 + sec / 3600.0;
+    if is_ra {
+        Some(val * 15.0)
+    } else {
+        Some(sign * val)
+    }
+}
+
+/// Searches a local Transient Name Server (TNS) public CSV cache (`out/tns_public.csv`) for any
+/// cataloged supernova, nova, TDE, or kilonova within `radius_arcsec` of `(ra_deg, dec_deg)`.
+pub fn query_tns_cache(
+    ra_deg: f64,
+    dec_deg: f64,
+    radius_arcsec: f64,
+    csv_path: &Path,
+) -> io::Result<Option<TnsMatch>> {
+    if !csv_path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(csv_path)?;
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return Ok(None);
+    };
+    let headers: Vec<String> = header_line
+        .split(',')
+        .map(|h| h.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let find_col = |names: &[&str]| -> Option<usize> {
+        headers.iter().position(|h| names.contains(&h.as_str()))
+    };
+    let name_idx = find_col(&["name", "objname", "tns_name"]).unwrap_or(0);
+    let ra_idx = find_col(&["ra", "ra_deg", "radeg"]).unwrap_or(1);
+    let dec_idx = find_col(&["declination", "dec", "dec_deg", "decdeg"]).unwrap_or(2);
+    let type_idx = find_col(&["type", "objtype", "object_type"]);
+    let date_idx = find_col(&["discoverydate", "discovery_date", "disc_date"]);
+    let z_idx = find_col(&["redshift", "z"]);
+
+    let mut best: Option<TnsMatch> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .split(',')
+            .map(|c| c.trim().trim_matches('"'))
+            .collect();
+        let (Some(&ra_s), Some(&dec_s), Some(&name_s)) =
+            (cols.get(ra_idx), cols.get(dec_idx), cols.get(name_idx))
+        else {
+            continue;
+        };
+        let (Some(ra), Some(dec)) = (
+            parse_sexagesimal_deg(ra_s, true),
+            parse_sexagesimal_deg(dec_s, false),
+        ) else {
+            continue;
+        };
+        let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
+        if sep <= radius_arcsec && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
+            best = Some(TnsMatch {
+                name: name_s.to_string(),
+                obj_type: type_idx
+                    .and_then(|i| cols.get(i))
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Transient".to_string()),
+                discovery_date: date_idx
+                    .and_then(|i| cols.get(i))
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty()),
+                redshift: z_idx.and_then(|i| cols.get(i)).and_then(|s| s.parse().ok()),
+                ra_deg: ra,
+                dec_deg: dec,
+                sep_arcsec: (sep * 1000.0).round() / 1000.0,
+            });
+        }
+    }
+    Ok(best)
+}
+
+/// Queries NASA JPL Small-Body Identification (`sb_ident.api`) from Roman L2 (`mpc-code=289`)
+/// to test whether a detected moving track matches a known asteroid, Trojan, or TNO.
+pub fn query_jpl_sbident_l2(
+    ra_deg: f64,
+    dec_deg: f64,
+    obs_time_utc: &str,
+    fov_arcmin: f64,
+) -> io::Result<Option<JplMoverMatch>> {
+    let half_deg = (fov_arcmin.clamp(0.5, 30.0) / 120.0).max(0.01);
+    let ra_min = (ra_deg - half_deg).rem_euclid(360.0);
+    let ra_max = (ra_deg + half_deg).rem_euclid(360.0);
+    let dec_min = (dec_deg - half_deg).clamp(-90.0, 90.0);
+    let dec_max = (dec_deg + half_deg).clamp(-90.0, 90.0);
+    let obs_clean = obs_time_utc
+        .replace('T', " ")
+        .trim_end_matches('Z')
+        .to_string();
+
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-G",
+            "--data-urlencode",
+            "mpc-code=289",
+            "--data-urlencode",
+            &format!("obs-time={obs_clean}"),
+            "--data-urlencode",
+            &format!("fov-ra-lim={ra_min:.5},{ra_max:.5}"),
+            "--data-urlencode",
+            &format!("fov-dec-lim={dec_min:.5},{dec_max:.5}"),
+            "--data-urlencode",
+            "mag-required=false",
+            "https://ssd-api.jpl.nasa.gov/sb_ident.api",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "JPL sb_ident.api exited with status {}",
+            out.status
+        )));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Some(rows) = val
+        .get("data_first_pass")
+        .or_else(|| val.get("data"))
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(None);
+    };
+    let fields: Vec<&str> = val
+        .get("fields_first")
+        .or_else(|| val.get("fields"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let idx_name = fields.iter().position(|&f| f == "Object name").unwrap_or(0);
+    let idx_ra = fields.iter().position(|&f| f.contains("RA")).unwrap_or(1);
+    let idx_dec = fields.iter().position(|&f| f.contains("Dec")).unwrap_or(2);
+    let idx_vmag = fields.iter().position(|&f| f == "Vmag");
+    let idx_dra = fields.iter().position(|&f| f.contains("dRA"));
+    let idx_ddec = fields.iter().position(|&f| f.contains("dDec"));
+
+    let mut best: Option<JplMoverMatch> = None;
+    for row in rows {
+        let Some(arr) = row.as_array() else {
+            continue;
+        };
+        let name = arr
+            .get(idx_name)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ra_s = arr.get(idx_ra).and_then(|v| v.as_str()).unwrap_or("");
+        let dec_s = arr.get(idx_dec).and_then(|v| v.as_str()).unwrap_or("");
+        let (Some(ra), Some(dec)) = (
+            parse_sexagesimal_deg(ra_s, true),
+            parse_sexagesimal_deg(dec_s, false),
+        ) else {
+            continue;
+        };
+        let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
+        if sep <= fov_arcmin * 60.0 && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
+            let v_mag = idx_vmag.and_then(|i| arr.get(i)).and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            });
+            let dra = idx_dra.and_then(|i| arr.get(i)).and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            });
+            let ddec = idx_ddec.and_then(|i| arr.get(i)).and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            });
+            let rate = match (dra, ddec) {
+                (Some(a), Some(b)) => Some((a.hypot(b) * 100.0).round() / 100.0),
+                _ => None,
+            };
+            best = Some(JplMoverMatch {
+                designation: name.clone(),
+                name,
+                sep_arcsec: (sep * 100.0).round() / 100.0,
+                v_mag,
+                rate_arcsec_hr: rate,
+            });
+        }
+    }
+    Ok(best)
+}
+
+/// Maps catalog cross-match outcomes into the canonical orthogonal `NoveltyStatus`.
+#[allow(clippy::too_many_arguments)]
+pub fn map_entry_novelty_status(
+    is_known_exoplanet: bool,
+    is_known_mover: bool,
+    is_known_tns: bool,
+    is_known_variable: bool,
+    catalog_error: bool,
+    catalog_skipped: bool,
+    is_vetted_pass: bool,
+) -> crate::planet::NoveltyStatus {
+    use crate::planet::NoveltyStatus;
+    if is_known_exoplanet {
+        NoveltyStatus::ConfirmedExoplanetRedetected
+    } else if is_known_mover {
+        NoveltyStatus::KnownMpcMover
+    } else if is_known_tns {
+        NoveltyStatus::KnownTnsTransient
+    } else if is_known_variable {
+        NoveltyStatus::KnownVariable
+    } else if catalog_error {
+        NoveltyStatus::UnverifiedCatalogError
+    } else if catalog_skipped {
+        NoveltyStatus::UnverifiedCatalogSkipped
+    } else if is_vetted_pass {
+        NoveltyStatus::NovelCandidate
+    } else {
+        NoveltyStatus::NeedsFollowup
+    }
+}
