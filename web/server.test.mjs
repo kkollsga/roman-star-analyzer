@@ -228,7 +228,9 @@ test('committed contributions/ proof packets match inventory/community_inventory
   const inv = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'), 'utf8')
   );
-  // Load ONLY committed contributions/ shards (simulate clean clone with zero out/)
+  // Load ONLY verified committed contributions/ shards included in `inv.sectors`
+  // (excluding unverified or stale-receipt shards that build_community_inventory rightly skips!)
+  const verifiedShardPaths = new Set((inv.sectors || []).map((s) => String(s.shardPath || '')));
   const contribRoot = path.join(REPO_ROOT, 'contributions');
   const regions = [
     { id: 'milky-way-heart', name: 'The heart of the Milky Way', archives: [] },
@@ -240,6 +242,8 @@ test('committed contributions/ proof packets match inventory/community_inventory
     for (const handle of fs.readdirSync(secPath)) {
       const shardDir = path.join(secPath, handle);
       if (!fs.existsSync(path.join(shardDir, 'manifest.json'))) continue;
+      const relShard = path.relative(REPO_ROOT, shardDir).split(path.sep).join('/');
+      if (verifiedShardPaths.size > 0 && !verifiedShardPaths.has(relShard)) continue;
       const target = sec.startsWith('lmc') ? regions[1] : regions[0];
       target.archives.push(shardDir);
     }

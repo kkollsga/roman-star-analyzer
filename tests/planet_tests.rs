@@ -1134,4 +1134,24 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_fred_stellar_flare(&h12, &saw12, &e12, &v12).is_none(),
         "Periodic asymmetric sawtooth RR Lyrae (P=12h on 14.4h span) must NOT pass as a flare"
     );
+
+    //    (d) Astra a54f121 inter-exposure isolated 10-epoch FRED flare (10 samples over 5.4h,
+    //        tp=1.95h, amp=20%, tr=0.18h, td=0.9h, sig=0.003) MUST survive Fourier2 competition
+    //        via continuous local `(tp, td, tr)` refinement!
+    let flare10_inter: Vec<f32> = h10
+        .iter()
+        .map(|&h| {
+            let dt = h - 1.95;
+            let g = if dt < 0.0 {
+                (dt / 0.18).exp()
+            } else {
+                (-dt / 0.9).exp()
+            };
+            (1.0 + 0.20 * g) as f32
+        })
+        .collect();
+    assert!(
+        fit_fred_stellar_flare(&h10, &flare10_inter, &e10, &v10).is_some(),
+        "Genuine 10-epoch isolated inter-exposure FRED flare (tp=1.95h) must NOT be rejected by Fourier2"
+    );
 }

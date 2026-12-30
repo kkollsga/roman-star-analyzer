@@ -1670,9 +1670,10 @@ pub fn fit_paczynski_microlensing(
         if fwhm_hr > 0.65 * span || one_sided_edge_step {
             return None;
         }
+        let off_mult = if m >= 16 { 1.15 } else { 0.80 };
         let off_event_pts = vt
             .iter()
-            .filter(|&&t| (t - best_t0).abs() > 1.15 * fwhm_hr)
+            .filter(|&&t| (t - best_t0).abs() > off_mult * fwhm_hr)
             .count();
         let too_few_off = if m >= 16 {
             off_event_pts < 6 || off_event_pts * 4 < m
@@ -1920,61 +1921,123 @@ pub fn fit_fred_stellar_flare(
     let mut best_base = f_med;
     let mut best_amp = 0.0;
 
+    let td_max = (span * 1.5).max(0.5);
+    let eval_fred = |tp: f64, tr: f64, td: f64| -> Option<(f64, f64, f64)> {
+        if !(tr >= 0.005 && td >= 0.02 && td <= td_max && tr <= td * 0.45) {
+            return None;
+        }
+        let (mut s_gg, mut s_g1, mut s_11, mut s_gf, mut s_1f) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in 0..m {
+            let dt = vt[i] - tp;
+            let g = if dt < 0.0 {
+                (dt / tr).exp()
+            } else {
+                (-dt / td).exp()
+            };
+            let w = vw[i];
+            s_gg += w * g * g;
+            s_g1 += w * g;
+            s_11 += w;
+            s_gf += w * g * vf[i];
+            s_1f += w * vf[i];
+        }
+        let det = s_gg * s_11 - s_g1 * s_g1;
+        if det <= 1e-12 {
+            return None;
+        }
+        let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
+        let base = (s_gg * s_1f - s_g1 * s_gf) / det;
+        if amp <= 0.0 || base <= 0.0 || amp / base < 0.03 {
+            return None;
+        }
+        let mut c2 = 0.0;
+        for i in 0..m {
+            let dt = vt[i] - tp;
+            let g = if dt < 0.0 {
+                (dt / tr).exp()
+            } else {
+                (-dt / td).exp()
+            };
+            let r = (vf[i] - (base + amp * g)) / vsig[i];
+            c2 += r * r;
+        }
+        c2.is_finite().then_some((c2, base, amp))
+    };
+
     for &tp in &tp_cands {
         for &td in &tau_grid {
-            if td > (span * 1.5).max(0.5) {
+            if td > td_max {
                 continue;
             }
             for &rf in &rise_fracs {
                 let tr = (td * rf).max(0.005);
-                let (mut s_gg, mut s_g1, mut s_11, mut s_gf, mut s_1f) = (0.0, 0.0, 0.0, 0.0, 0.0);
-                for i in 0..m {
-                    let dt = vt[i] - tp;
-                    let g = if dt < 0.0 {
-                        (dt / tr).exp()
-                    } else {
-                        (-dt / td).exp()
-                    };
-                    let w = vw[i];
-                    s_gg += w * g * g;
-                    s_g1 += w * g;
-                    s_11 += w;
-                    s_gf += w * g * vf[i];
-                    s_1f += w * vf[i];
-                }
-                let det = s_gg * s_11 - s_g1 * s_g1;
-                if det <= 1e-12 {
-                    continue;
-                }
-                let amp = (s_11 * s_gf - s_g1 * s_1f) / det;
-                let base = (s_gg * s_1f - s_g1 * s_gf) / det;
-                if amp <= 0.0 || base <= 0.0 || amp / base < 0.03 {
-                    continue;
-                }
-                let mut c2 = 0.0;
-                for i in 0..m {
-                    let dt = vt[i] - tp;
-                    let g = if dt < 0.0 {
-                        (dt / tr).exp()
-                    } else {
-                        (-dt / td).exp()
-                    };
-                    let r = (vf[i] - (base + amp * g)) / vsig[i];
-                    c2 += r * r;
-                }
-                if c2 < best_c2 {
-                    best_c2 = c2;
-                    best_tp = tp;
-                    best_tr = tr;
-                    best_td = td;
-                    best_base = base;
-                    best_amp = amp;
+                if let Some((c2, base, amp)) = eval_fred(tp, tr, td) {
+                    if c2 < best_c2 {
+                        best_c2 = c2;
+                        best_tp = tp;
+                        best_tr = tr;
+                        best_td = td;
+                        best_base = base;
+                        best_amp = amp;
+                    }
                 }
             }
         }
     }
     if !best_c2.is_finite() {
         return None;
+    }
+
+    // Continuous local refinement of `(tp, td, tr)` so inter-exposure flare peaks achieve exact
+    // chi2 when competing against the continuously refined periodic Fourier competitors!
+    let mut step_tp = (span / (m - 1).max(1) as f64) * 0.45;
+    let mut step_log_td = 0.35f64;
+    let mut step_log_tr = 0.40f64;
+    for _ in 0..10 {
+        let mut improved = false;
+        for &dir in &[-1.0f64, 1.0] {
+            let cand_tp = (best_tp + dir * step_tp).clamp(vt[0], vt[m - 1]);
+            if let Some((c2, base, amp)) = eval_fred(cand_tp, best_tr, best_td) {
+                if c2 + 1e-6 < best_c2 {
+                    best_c2 = c2;
+                    best_tp = cand_tp;
+                    best_base = base;
+                    best_amp = amp;
+                    improved = true;
+                }
+            }
+        }
+        for &dir in &[-1.0f64, 1.0] {
+            let cand_td = (best_td * (dir * step_log_td).exp()).clamp(0.02, td_max);
+            let cand_tr = best_tr.min(cand_td * 0.45).max(0.005);
+            if let Some((c2, base, amp)) = eval_fred(best_tp, cand_tr, cand_td) {
+                if c2 + 1e-6 < best_c2 {
+                    best_c2 = c2;
+                    best_td = cand_td;
+                    best_tr = cand_tr;
+                    best_base = base;
+                    best_amp = amp;
+                    improved = true;
+                }
+            }
+        }
+        for &dir in &[-1.0f64, 1.0] {
+            let cand_tr = (best_tr * (dir * step_log_tr).exp()).clamp(0.005, best_td * 0.45);
+            if let Some((c2, base, amp)) = eval_fred(best_tp, cand_tr, best_td) {
+                if c2 + 1e-6 < best_c2 {
+                    best_c2 = c2;
+                    best_tr = cand_tr;
+                    best_base = base;
+                    best_amp = amp;
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            step_tp *= 0.5;
+            step_log_td *= 0.5;
+            step_log_tr *= 0.5;
+        }
     }
 
     // Must beat permanent step jump cleanly so calibration jumps never masquerade as flares!
