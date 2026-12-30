@@ -226,6 +226,58 @@ pub struct InventorySector {
     pub trust_tier: String,
     pub contributors: Vec<String>,
     pub shard_path: String,
+    /// Priority Level 1: active planet candidates still in the running (PASS, no catalog veto).
+    #[serde(default)]
+    pub p1_active_candidates: usize,
+    /// Priority Level 2: unexplained dimming / variability signals (PASS, uncataloged, not yet classified as planet/EB).
+    #[serde(default)]
+    pub p2_unexplained_signals: usize,
+    /// Priority Level 3: dimming effects actively ruled out as a planet (EB / BLENDED_BINARY / CHECK_CENTROID / etc.,
+    /// kept on P3 so additional epochs can catch false rejections and rediscover real planets).
+    #[serde(default)]
+    pub p3_ruled_out_signals: usize,
+}
+
+/// Counts `(p1_active_candidates, p2_unexplained_signals, p3_ruled_out_signals)` for a sector's
+/// `ProofPacket` list and optional matching `CandidateRegistry`.
+pub fn classify_sector_priority_counts(
+    packets: &[crate::timeseries::ProofPacket],
+    reg: Option<&CandidateRegistry>,
+) -> (usize, usize, usize) {
+    let reg_map: BTreeMap<usize, &_> = reg
+        .map(|r| r.entries.iter().map(|e| (e.star_id, e)).collect())
+        .unwrap_or_default();
+    let mut p1 = 0usize;
+    let mut p2 = 0usize;
+    let mut p3 = 0usize;
+    for p in packets {
+        let re = reg_map.get(&p.star_id).copied();
+        let vsx_known = re
+            .and_then(|e| e.vsx.as_ref())
+            .is_some_and(|v| v.sep_arcsec <= 1.5);
+        let gaia_var = re.and_then(|e| e.gaia_dr3.as_ref()).is_some_and(|g| {
+            g.sep_arcsec <= 0.5
+                && g.phot_variable_flag
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("VARIABLE"))
+        });
+        if vsx_known || gaia_var {
+            continue;
+        }
+        let pass = p.vetting_status == "PASS";
+        let is_planet = p.classification == "transit_candidate"
+            || p.classification == "microlensing_planet_candidate";
+        let is_eb = p.classification == "eclipsing_binary";
+        if pass && is_planet {
+            p1 += 1;
+        } else if pass && !is_eb {
+            p2 += 1;
+        } else {
+            // Actively ruled out (eclipsing_binary, BLENDED_BINARY, CHECK_CENTROID, EPOCH_SYSTEMATIC, etc.)
+            p3 += 1;
+        }
+    }
+    (p1, p2, p3)
 }
 
 /// One verified discovery/known-system record inside `inventory/community_inventory.json`.
@@ -1845,6 +1897,9 @@ fn build_community_inventory_inner(
                 trust_tier: receipt.trust_tier.clone(),
                 contributors: Vec::new(),
                 shard_path: rel_display.clone(),
+                p1_active_candidates: 0,
+                p2_unexplained_signals: 0,
+                p3_ruled_out_signals: 0,
             });
         let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
         if !entry.contributors.contains(&contributor) {
@@ -1866,6 +1921,10 @@ fn build_community_inventory_inner(
                 .filter(|r: &CandidateRegistry| {
                     !r.catalog_digest.is_empty() && r.catalog_digest == manifest.catalog_digest
                 });
+        let (p1_cnt, p2_cnt, p3_cnt) = classify_sector_priority_counts(&packets, reg.as_ref());
+        entry.p1_active_candidates = entry.p1_active_candidates.max(p1_cnt);
+        entry.p2_unexplained_signals = entry.p2_unexplained_signals.max(p2_cnt);
+        entry.p3_ruled_out_signals = entry.p3_ruled_out_signals.max(p3_cnt);
         let reg_map: BTreeMap<usize, &_> = reg
             .as_ref()
             .map(|r| r.entries.iter().map(|e| (e.star_id, e)).collect())

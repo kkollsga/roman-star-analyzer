@@ -1646,7 +1646,8 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         .iter()
         .find(|s| s.sector_id == "gbtds_f1_wfi02")
         .unwrap();
-    assert_eq!(f1_wfi02_row.priority, "candidate_followup");
+    assert_eq!(f1_wfi02_row.priority, "p1_active_candidate");
+    assert_eq!(f1_wfi02_row.priority_level, 1);
     assert_eq!(f1_wfi02_row.planet_candidates, 1);
     let f1_wfi01_row = prio_rep
         .sectors
@@ -1654,6 +1655,54 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         .find(|s| s.sector_id == "gbtds_f1_wfi01")
         .unwrap();
     assert_eq!(f1_wfi01_row.priority, "infill");
+    assert_eq!(f1_wfi01_row.priority_level, 5);
+
+    // Also test P2 (unexplained dimming) and P3 (ruled-out review) ordering strictly P1 -> P2 -> P3!
+    let mut prio3_inv = prio_inv.clone();
+    prio3_inv["sectors"].as_array_mut().unwrap().push(serde_json::json!({
+        "sectorId": "gbtds_f1_wfi03", "regionId": "milky-way-heart", "regionName": "The heart of the Milky Way",
+        "detector": "WFI03", "filter": "F146", "epochsCount": 7, "masterStarsCount": 10000,
+        "timeSpanHours": 5.3, "profileDigest": "test_prof", "catalogDigest": "cat3", "snapshotDigest": "snap3",
+        "detectionVersion": "v3", "trustTier": "ci_replay_verified", "contributors": ["alice"], "shardPath": "none",
+        "p1ActiveCandidates": 0, "p2UnexplainedSignals": 2, "p3RuledOutSignals": 1
+    }));
+    prio3_inv["sectors"].as_array_mut().unwrap().push(serde_json::json!({
+        "sectorId": "gbtds_f1_wfi04", "regionId": "milky-way-heart", "regionName": "The heart of the Milky Way",
+        "detector": "WFI04", "filter": "F146", "epochsCount": 7, "masterStarsCount": 10000,
+        "timeSpanHours": 5.3, "profileDigest": "test_prof", "catalogDigest": "cat4", "snapshotDigest": "snap4",
+        "detectionVersion": "v3", "trustTier": "ci_replay_verified", "contributors": ["alice"], "shardPath": "none",
+        "p1ActiveCandidates": 0, "p2UnexplainedSignals": 0, "p3RuledOutSignals": 3
+    }));
+    let prio3_inv_path = root.join("priority3_inv.json");
+    fs::write(
+        &prio3_inv_path,
+        serde_json::to_vec_pretty(&prio3_inv).unwrap(),
+    )
+    .unwrap();
+    let prio3_rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
+        &prio3_inv_path,
+        false,
+        true,
+        Some("1054"),
+    )
+    .unwrap();
+    assert_eq!(prio3_rep.priority_followup_sectors, 1);
+    assert_eq!(prio3_rep.priority_p2_unexplained_sectors, 1);
+    assert_eq!(prio3_rep.priority_p3_ruled_out_sectors, 1);
+    let r_p2 = prio3_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi03")
+        .unwrap();
+    assert_eq!(r_p2.priority_level, 2);
+    assert_eq!(r_p2.priority, "p2_unexplained_dimming");
+    let r_p3 = prio3_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi04")
+        .unwrap();
+    assert_eq!(r_p3.priority_level, 3);
+    assert_eq!(r_p3.priority, "p3_ruled_out_review");
 
     let mut prio_keys = BTreeMap::new();
     let wfi02_f1_keys: Vec<String> = (1..=14)

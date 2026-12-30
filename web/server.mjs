@@ -2282,12 +2282,22 @@ function getCommunityInventoryStatus() {
     const remPasses = Math.ceil(rem / 7);
     startedRemainingPasses += remPasses;
     const canonSid = String(s.sectorId || '').replace(/_21h$/i, '');
-    const nCand = candCountBySector.get(canonSid) || 0;
-    if (nCand > 0 && rem > 0) {
+    const p1 = Math.max(Number(s.p1ActiveCandidates || 0), candCountBySector.get(canonSid) || 0);
+    const p2 = Number(s.p2UnexplainedSignals || 0);
+    const p3 = Number(s.p3RuledOutSignals || 0);
+    if (rem > 0 && (p1 > 0 || p2 > 0 || p3 > 0)) {
+      const priorityLevel = p1 > 0 ? 1 : (p2 > 0 ? 2 : 3);
+      const priority = p1 > 0
+        ? 'p1_active_candidate'
+        : (p2 > 0 ? 'p2_unexplained_dimming' : 'p3_ruled_out_review');
       priorityFollowupSectors.push({
         sectorId: canonSid,
         regionId: s.regionId || (canonSid.startsWith('lmc') ? 'lmc' : 'milky-way-heart'),
-        planetCandidates: nCand,
+        priorityLevel,
+        priority,
+        planetCandidates: p1,
+        unexplainedSignals: p2,
+        ruledOutSignals: p3,
         epochsCount: ep,
         availableEpochs: targetEp,
         remainingEpochs: rem,
@@ -2296,7 +2306,10 @@ function getCommunityInventoryStatus() {
     }
   }
   priorityFollowupSectors.sort((a, b) =>
+    a.priorityLevel - b.priorityLevel ||
     b.planetCandidates - a.planetCandidates ||
+    b.unexplainedSignals - a.unexplainedSignals ||
+    b.ruledOutSignals - a.ruledOutSignals ||
     a.epochsCount - b.epochsCount ||
     a.sectorId.localeCompare(b.sectorId)
   );

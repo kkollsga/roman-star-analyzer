@@ -632,9 +632,13 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         incomplete: bool,
 
-        /// Show ONLY high-priority follow-up sectors hosting planet candidates with unprocessed NASA exposures
+        /// Show priority follow-up sectors (P1 active candidates, P2 unexplained dimming, P3 ruled-out review)
         #[arg(long, default_value_t = false)]
         priority: bool,
+
+        /// Filter `--priority` to a specific max tier: 1 (active candidates), 2 (+ unexplained), or 3 (+ ruled-out review)
+        #[arg(long)]
+        priority_level: Option<u8>,
 
         /// Optional NASA Roman program filter (`1054` for Galactic Bulge, `1018` for LMC)
         #[arg(long)]
@@ -743,9 +747,13 @@ enum BatchAction {
         #[arg(long, default_value_t = false)]
         deepen: bool,
 
-        /// Plan ONLY high-value follow-up passes for sectors that already host planet candidates and have unprocessed exposures
+        /// Plan ONLY Priority 1 follow-up passes (active planet candidates still in the running)
         #[arg(long, default_value_t = false)]
         candidates_only: bool,
+
+        /// Restrict planning to priority tiers <= N (1 = active candidates, 2 = + unexplained dimming, 3 = + ruled-out review)
+        #[arg(long)]
+        max_priority: Option<u8>,
 
         /// Local working directory where temporary sector archives will be ingested
         #[arg(long, default_value = "out/batch_work")]
@@ -2238,39 +2246,48 @@ fn main() {
             open,
             incomplete,
             priority,
+            priority_level,
             program,
             table,
         } => {
             let inv_path = inventory
                 .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
+            let want_prio = priority || priority_level.is_some();
             let mut rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
                 &inv_path,
-                open && !priority,
-                incomplete || priority,
+                open && !want_prio,
+                incomplete || want_prio,
                 program.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("Sectors listing failed: {e}");
                 std::process::exit(1);
             });
-            if priority {
-                rep.sectors.retain(|s| s.priority == "candidate_followup");
+            if want_prio {
+                let max_lvl = priority_level.unwrap_or(3).clamp(1, 3);
+                rep.sectors
+                    .retain(|s| s.priority_level >= 1 && s.priority_level <= max_lvl);
                 rep.sectors.sort_by(|a, b| {
-                    b.planet_candidates
-                        .cmp(&a.planet_candidates)
+                    a.priority_level
+                        .cmp(&b.priority_level)
+                        .then(b.planet_candidates.cmp(&a.planet_candidates))
+                        .then(b.unexplained_signals.cmp(&a.unexplained_signals))
+                        .then(b.ruled_out_signals.cmp(&a.ruled_out_signals))
                         .then(a.verified_epochs.cmp(&b.verified_epochs))
                         .then(a.sector_id.cmp(&b.sector_id))
                 });
             }
             if table {
                 println!(
-                    "Roman Public Survey Progress: {}/{} sectors started ({} complete, {} partial, {} open, {} candidate follow-ups; min PR batch: {})",
+                    "Roman Public Survey Progress: {}/{} sectors started ({} complete, {} partial, {} open · Priority Queue: P1={} active, P2={} unexplained, P3={} ruled-out review; min PR batch: {})",
                     rep.verified_sectors,
                     rep.total_sectors,
                     rep.complete_sectors,
                     rep.partial_sectors,
                     rep.open_sectors,
                     rep.priority_followup_sectors,
+                    rep.priority_p2_unexplained_sectors,
+                    rep.priority_p3_ruled_out_sectors,
                     rep.recommended_min_batch
                 );
                 println!(
@@ -2282,20 +2299,21 @@ fn main() {
                     rep.remaining_passes_7ep_total
                 );
                 println!(
-                    "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>5} {:<18}  CONTRIBUTORS",
-                    "SECTOR", "PROG", "REGION", "DET", "STATUS", "EPOCHS", "CANDS", "PRIORITY"
+                    "{:<18} {:<6} {:<15} {:<5} {:>8} {:>3} {:>3} {:>3}  {:<22} CONTRIBUTORS",
+                    "SECTOR", "PROG", "REGION", "DET", "EPOCHS", "P1", "P2", "P3", "PRIORITY"
                 );
                 for s in &rep.sectors {
                     let ep_str = format!("{}/{}", s.verified_epochs, s.available_epochs);
                     println!(
-                        "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>5} {:<18}  {}",
+                        "{:<18} {:<6} {:<15} {:<5} {:>8} {:>3} {:>3} {:>3}  {:<22} {}",
                         s.sector_id,
                         s.program_id,
                         s.region_id,
                         s.detector,
-                        s.status,
                         ep_str,
                         s.planet_candidates,
+                        s.unexplained_signals,
+                        s.ruled_out_signals,
                         s.priority,
                         if s.contributors.is_empty() {
                             "-".to_string()
@@ -2317,20 +2335,22 @@ fn main() {
                 program,
                 deepen,
                 candidates_only,
+                max_priority,
                 work_dir,
                 out,
             } => {
                 let inv_path = inventory
                     .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
-                let plan = roman_star_analyzer::batch::plan_contributor_batch_prioritized(
+                let eff_max_p = max_priority.or(if candidates_only { Some(1) } else { None });
+                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_priority(
                     &inv_path,
                     &out,
                     &work_dir,
                     count,
                     epochs,
                     program.as_deref(),
-                    deepen || candidates_only,
-                    candidates_only,
+                    deepen || eff_max_p.is_some(),
+                    eff_max_p,
                     None,
                 )
                 .unwrap_or_else(|e| {

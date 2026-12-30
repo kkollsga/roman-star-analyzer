@@ -67,10 +67,21 @@ pub struct SurveySectorStatus {
     pub available_epochs: usize,
     pub remaining_epochs: usize,
     pub remaining_passes_7ep: usize,
-    /// Number of unconfirmed/confirmed planet candidates hosted in this sector.
+    /// Priority Level 1: active planet candidates still in the running (no evidence against them yet).
     #[serde(default)]
     pub planet_candidates: usize,
-    /// `"candidate_followup"` (highest value!), `"open_discovery"`, `"infill"`, or `"complete"`.
+    /// Priority Level 2: unexplained dimming / variability signals not yet cataloged or understood.
+    #[serde(default)]
+    pub unexplained_signals: usize,
+    /// Priority Level 3: dimming effects actively ruled out as a planet (kept for re-checking with more data).
+    #[serde(default)]
+    pub ruled_out_signals: usize,
+    /// Numeric priority tier: `1` (active candidate), `2` (unexplained dimming), `3` (ruled-out review),
+    /// `4` (open discovery), `5` (quiet infill), `9` (complete).
+    #[serde(default)]
+    pub priority_level: u8,
+    /// `"p1_active_candidate"`, `"p2_unexplained_dimming"`, `"p3_ruled_out_review"`,
+    /// `"open_discovery"`, `"infill"`, or `"complete"`.
     #[serde(default)]
     pub priority: String,
     pub contributors: Vec<String>,
@@ -88,9 +99,15 @@ pub struct SectorsListReport {
     pub complete_sectors: usize,
     pub open_sectors: usize,
     pub sectors_needing_work: usize,
-    /// Number of incomplete sectors hosting ≥1 planet candidate (highest priority for follow-up!).
+    /// Number of incomplete Priority 1 sectors (active planet candidates still in the running).
     #[serde(default)]
     pub priority_followup_sectors: usize,
+    /// Number of incomplete Priority 2 sectors (unexplained dimming / variability signals).
+    #[serde(default)]
+    pub priority_p2_unexplained_sectors: usize,
+    /// Number of incomplete Priority 3 sectors (actively ruled-out dimming effects queued for verification).
+    #[serde(default)]
+    pub priority_p3_ruled_out_sectors: usize,
     pub verified_epochs_total: usize,
     pub available_epochs_total: usize,
     pub remaining_epochs_total: usize,
@@ -363,10 +380,30 @@ pub fn list_survey_sectors_filtered(
     let mut complete_count = 0usize;
     let mut open_count = 0usize;
     let mut priority_followup_sectors = 0usize;
+    let mut priority_p2_unexplained_sectors = 0usize;
+    let mut priority_p3_ruled_out_sectors = 0usize;
     let mut verified_epochs_total = 0usize;
     let mut available_epochs_total = 0usize;
     let mut remaining_epochs_total = 0usize;
     let mut remaining_passes_7ep_total = 0usize;
+
+    // Optional live P1/P2/P3 inspection from local `shard_path` proof packets when inventory lacks
+    // explicit P2/P3 counts (backward-compatible with older community_inventory.json!).
+    let read_local_p123 =
+        |shard_path: &str, catalog_digest: &str| -> Option<(usize, usize, usize)> {
+            let dir = Path::new(shard_path);
+            let pp_bytes = fs::read(dir.join("analysis").join("proof_packets.json")).ok()?;
+            let packets: Vec<crate::timeseries::ProofPacket> =
+                serde_json::from_slice(&pp_bytes).ok()?;
+            let reg = fs::read(dir.join("analysis").join("candidate_registry.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<crate::registry::CandidateRegistry>(&b).ok())
+                .filter(|r| catalog_digest.is_empty() || r.catalog_digest == catalog_digest);
+            Some(crate::share::classify_sector_priority_counts(
+                &packets,
+                reg.as_ref(),
+            ))
+        };
 
     for spec in all_specs {
         // Only fall back to `(region, detector)` for Program 1018 (LMC legacy `*_21h` names);
@@ -380,7 +417,7 @@ pub fn list_survey_sectors_filtered(
         });
         let avail = spec.available_epochs;
         available_epochs_total += avail;
-        let planet_candidates = candidates_by_sector_id
+        let disc_p1 = candidates_by_sector_id
             .get(&spec.sector_id)
             .copied()
             .unwrap_or(0);
@@ -392,6 +429,22 @@ pub fn list_survey_sectors_filtered(
             verified_epochs_total += v_ep;
             remaining_epochs_total += rem;
             remaining_passes_7ep_total += rem_passes;
+            let (p1, p2, p3) = if sec.p1_active_candidates > 0
+                || sec.p2_unexplained_signals > 0
+                || sec.p3_ruled_out_signals > 0
+            {
+                (
+                    sec.p1_active_candidates.max(disc_p1),
+                    sec.p2_unexplained_signals,
+                    sec.p3_ruled_out_signals,
+                )
+            } else if let Some((lp1, lp2, lp3)) =
+                read_local_p123(&sec.shard_path, &sec.catalog_digest)
+            {
+                (lp1.max(disc_p1), lp2, lp3)
+            } else {
+                (disc_p1, 0, 0)
+            };
             let status = if rem == 0 {
                 complete_count += 1;
                 "complete"
@@ -399,13 +452,19 @@ pub fn list_survey_sectors_filtered(
                 partial_count += 1;
                 "partial"
             };
-            let priority = if rem == 0 {
-                "complete"
-            } else if planet_candidates > 0 {
+            let (priority_level, priority) = if rem == 0 {
+                (9u8, "complete")
+            } else if p1 > 0 {
                 priority_followup_sectors += 1;
-                "candidate_followup"
+                (1u8, "p1_active_candidate")
+            } else if p2 > 0 {
+                priority_p2_unexplained_sectors += 1;
+                (2u8, "p2_unexplained_dimming")
+            } else if p3 > 0 {
+                priority_p3_ruled_out_sectors += 1;
+                (3u8, "p3_ruled_out_review")
             } else {
-                "infill"
+                (5u8, "infill")
             };
             let include = !only_open && (!only_incomplete || rem > 0);
             if include {
@@ -423,7 +482,10 @@ pub fn list_survey_sectors_filtered(
                     available_epochs: avail,
                     remaining_epochs: rem,
                     remaining_passes_7ep: rem_passes,
-                    planet_candidates,
+                    planet_candidates: p1,
+                    unexplained_signals: p2,
+                    ruled_out_signals: p3,
+                    priority_level,
                     priority: priority.to_string(),
                     contributors: sec.contributors.clone(),
                     trust_tier: Some(sec.trust_tier.clone()),
@@ -448,7 +510,10 @@ pub fn list_survey_sectors_filtered(
                 available_epochs: avail,
                 remaining_epochs: avail,
                 remaining_passes_7ep: rem_passes,
-                planet_candidates,
+                planet_candidates: disc_p1,
+                unexplained_signals: 0,
+                ruled_out_signals: 0,
+                priority_level: 4,
                 priority: "open_discovery".to_string(),
                 contributors: Vec::new(),
                 trust_tier: None,
@@ -491,6 +556,8 @@ pub fn list_survey_sectors_filtered(
         open_sectors: open_count,
         sectors_needing_work: open_count + partial_count,
         priority_followup_sectors,
+        priority_p2_unexplained_sectors,
+        priority_p3_ruled_out_sectors,
         verified_epochs_total,
         available_epochs_total,
         remaining_epochs_total,
@@ -806,6 +873,36 @@ pub fn plan_contributor_batch_prioritized(
     candidates_only: bool,
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
+    plan_contributor_batch_with_priority(
+        inventory_path,
+        out_plan_path,
+        work_dir,
+        count,
+        epochs_per_sector,
+        program_filter,
+        deepen,
+        if candidates_only { Some(1) } else { None },
+        preloaded_keys,
+    )
+}
+
+/// 3-Level Priority batch planner:
+/// - `max_priority = Some(1)`: P1 only (active planet candidates still in the running)
+/// - `max_priority = Some(2)`: P1 + P2 (+ unexplained dimming / variability signals)
+/// - `max_priority = Some(3)`: P1 + P2 + P3 (+ actively ruled-out dimming effects for re-verification)
+/// - `max_priority = None` with `deepen = true`: orders strictly `P1 -> P2 -> P3 -> open -> infill`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_contributor_batch_with_priority(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    deepen: bool,
+    max_priority: Option<u8>,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
     let report = list_survey_sectors_filtered(inventory_path, false, true, program_filter)?;
     let global_open_sectors = if program_filter.is_some() {
         list_survey_sectors(inventory_path, true, None)?.open_sectors
@@ -820,15 +917,30 @@ pub fn plan_contributor_batch_prioritized(
         .map(|s| (s.sector_id.clone(), s))
         .collect();
 
-    // Priority ordering:
-    //   1. `candidate_followup`: sectors hosting >=1 planet candidate with unprocessed NASA exposures!
-    //   2. `open_discovery`: unstarted 0-epoch sectors
-    //   3. `infill`: remaining partial sectors with 0 candidates so far
-    let mut ordered: Vec<SurveySectorStatus> = if candidates_only {
+    // 3-Level Stochastic Priority Scheduling:
+    //   1. Level 1 (`p1_active_candidate`): ALWAYS picked first (100% deterministic!)
+    //   2. For remaining slots (when not strictly capped to P1):
+    //      - 50% chance -> Level 2 (`p2_unexplained_dimming`) if any exist
+    //      - 20% chance -> Level 3 (`p3_ruled_out_review`) if any exist
+    //      - 30% chance -> Open discovery (`open_discovery`) / quiet `infill`
+    //      (If the rolled bucket is empty, falls back cleanly: P2 -> P3 -> Open -> Infill.)
+    let sort_bucket = |v: &mut Vec<SurveySectorStatus>| {
+        v.sort_by(|a, b| {
+            b.planet_candidates
+                .cmp(&a.planet_candidates)
+                .then(b.unexplained_signals.cmp(&a.unexplained_signals))
+                .then(b.ruled_out_signals.cmp(&a.ruled_out_signals))
+                .then(a.verified_epochs.cmp(&b.verified_epochs))
+                .then(a.available_epochs.cmp(&b.available_epochs))
+                .then(a.sector_id.cmp(&b.sector_id))
+        });
+    };
+
+    let filtered: Vec<SurveySectorStatus> = if let Some(max_p) = max_priority {
         report
             .sectors
             .into_iter()
-            .filter(|s| s.priority == "candidate_followup")
+            .filter(|s| s.priority_level >= 1 && s.priority_level <= max_p)
             .collect()
     } else if deepen || report.open_sectors < target_count {
         report.sectors
@@ -839,22 +951,91 @@ pub fn plan_contributor_batch_prioritized(
             .filter(|s| s.status == "open")
             .collect()
     };
-    let tier_rank = |s: &SurveySectorStatus| -> u8 {
-        match s.priority.as_str() {
-            "candidate_followup" => 0,
-            "open_discovery" => 1,
-            "infill" => 2,
-            _ => 3,
+
+    let mut b_p1 = Vec::new();
+    let mut b_p2 = Vec::new();
+    let mut b_p3 = Vec::new();
+    let mut b_open = Vec::new();
+    let mut b_infill = Vec::new();
+    for s in filtered {
+        match s.priority_level {
+            1 => b_p1.push(s),
+            2 => b_p2.push(s),
+            3 => b_p3.push(s),
+            4 => b_open.push(s),
+            _ => b_infill.push(s),
+        }
+    }
+    sort_bucket(&mut b_p1);
+    sort_bucket(&mut b_p2);
+    sort_bucket(&mut b_p3);
+    sort_bucket(&mut b_open);
+    sort_bucket(&mut b_infill);
+
+    // Deterministic-friendly xorshift64 PRNG seeded from wall-clock nanos (or `ROMAN_PLAN_SEED` env var for tests)
+    let mut rng_state: u64 = std::env::var("ROMAN_PLAN_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v != 0)
+        .unwrap_or_else(|| {
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15);
+            ns ^ ((std::process::id() as u64) << 32) ^ 0xA5A5_5A5A_1234_5678
+        });
+    let mut next_pct = || -> u64 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state % 100
+    };
+
+    let mut ordered = Vec::new();
+    // Rule 1: P1 active planet candidates ALWAYS go first (100%)!
+    ordered.append(&mut b_p1);
+
+    // Rule 2: Weighted stochastic draw across P2 (50%), P3 (20%), and Open/Infill (30%)
+    let mut i2 = 0usize;
+    let mut i3 = 0usize;
+    let mut io = 0usize;
+    let mut ii = 0usize;
+    let take_p2 = |b: &[SurveySectorStatus], idx: &mut usize| -> Option<SurveySectorStatus> {
+        if *idx < b.len() {
+            let s = b[*idx].clone();
+            *idx += 1;
+            Some(s)
+        } else {
+            None
         }
     };
-    ordered.sort_by(|a, b| {
-        tier_rank(a)
-            .cmp(&tier_rank(b))
-            .then(b.planet_candidates.cmp(&a.planet_candidates))
-            .then(a.verified_epochs.cmp(&b.verified_epochs))
-            .then(a.available_epochs.cmp(&b.available_epochs))
-            .then(a.sector_id.cmp(&b.sector_id))
-    });
+    while i2 < b_p2.len() || i3 < b_p3.len() || io < b_open.len() || ii < b_infill.len() {
+        let r = next_pct();
+        let chosen = if r < 50 {
+            // 50% -> Priority 2 (unexplained dimming)
+            take_p2(&b_p2, &mut i2)
+                .or_else(|| take_p2(&b_open, &mut io))
+                .or_else(|| take_p2(&b_p3, &mut i3))
+                .or_else(|| take_p2(&b_infill, &mut ii))
+        } else if r < 70 {
+            // 20% -> Priority 3 (actively ruled-out dimming review)
+            take_p2(&b_p3, &mut i3)
+                .or_else(|| take_p2(&b_p2, &mut i2))
+                .or_else(|| take_p2(&b_open, &mut io))
+                .or_else(|| take_p2(&b_infill, &mut ii))
+        } else {
+            // 30% -> Open discovery / infill
+            take_p2(&b_open, &mut io)
+                .or_else(|| take_p2(&b_p2, &mut i2))
+                .or_else(|| take_p2(&b_p3, &mut i3))
+                .or_else(|| take_p2(&b_infill, &mut ii))
+        };
+        if let Some(s) = chosen {
+            ordered.push(s);
+        } else {
+            break;
+        }
+    }
 
     let mut keys_cache: BTreeMap<String, Vec<String>> = preloaded_keys.cloned().unwrap_or_default();
     let mut tasks = Vec::new();
