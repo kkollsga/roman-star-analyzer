@@ -2192,9 +2192,12 @@ function initPixelTimelineLoop() {{
     return {{ arr, real: false }};
   }});
 
-  // Group dithered bursts (< 5 min apart) into Visits so co-added real stamps eliminate NO-STAMP flicker!
+  // Group DQ-clean dithered bursts (< 7.2 min apart) into Visits so co-added real stamps eliminate
+  // NO-STAMP flicker AND Roman DQ-flagged dead/masked center-pixel frames never pollute the loop!
+  const hasCleanPts = pts.some(p => p && p.dqFlagged !== true && p.dqClean !== false && p.clean !== false);
   const visits = [];
   pts.forEach((pt, ei) => {{
+    if (hasCleanPts && (pt.dqFlagged === true || pt.dqClean === false || pt.clean === false)) return;
     const h = Number(pt.hours || 0);
     const prev = visits[visits.length - 1];
     if (prev && Math.abs(h - prev.firstH) <= 0.12) {{

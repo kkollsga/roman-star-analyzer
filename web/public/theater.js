@@ -995,16 +995,19 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
-  // Group dithered bursts taken within ~7.2 min (0.12h, covers full 5-dither Roman bursts)
-  // into clean Visits so dithered self-calibration frames boost SNR without splitting 5-dither visits!
+  // Group DQ-clean dithered bursts taken within ~7.2 min (0.12h, covers full 5-dither Roman bursts)
+  // into clean Visits. Excludes Roman DQ-flagged (`clean === false`) dead/masked center-pixel frames
+  // so a single masked sensor pixel never produces a fake -78% cliff or black center pixel!
   function buildDetailVisits(item) {
-    const pts = item?.lightCurve || [];
+    const allPts = item?.lightCurve || [];
     const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
     const sz = Number(item?.stampSize || 15);
     const nPix = sz * sz;
+    const hasClean = allPts.some((p) => p && p.clean !== false);
     const visits = [];
-    for (let i = 0; i < pts.length; i++) {
-      const pt = pts[i];
+    for (let i = 0; i < allPts.length; i++) {
+      const pt = allPts[i];
+      if (hasClean && pt.clean === false) continue;
       const h = Number(pt.hours || 0);
       const fr = Array.isArray(stamps[i]) && stamps[i].length === nPix ? stamps[i] : null;
       const prev = visits[visits.length - 1];
@@ -1026,7 +1029,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const medFlux = fluxes[Math.floor(fluxes.length / 2)] || 1;
       const spread = fluxes.length > 1 ? fluxes[fluxes.length - 1] - fluxes[0] : 0;
       const ditherGlitch = fluxes.length > 1 && spread > 0.15;
-      // Co-add (average) all real 15x15 Roman F146 stamps within this visit!
+      // Co-add (average) all DQ-clean real 15x15 Roman F146 stamps within this visit!
       let frame = null;
       if (v.realFrames.length > 0) {
         frame = new Array(nPix).fill(0);
@@ -1044,6 +1047,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         dyPx,
         ditherCount: v.points.length,
         ditherGlitch,
+        dqMasked: false,
         frame,
         repIdx: v.indices[v.indices.length - 1],
       };
@@ -1063,6 +1067,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       dyPx: Number(pt.dyPx || 0),
       ditherCount: 1,
       ditherGlitch: false,
+      dqMasked: pt.clean === false,
       frame: Array.isArray(stamps[i]) && stamps[i].length === nPix ? stamps[i] : null,
       repIdx: i,
     }));
@@ -1282,10 +1287,14 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const sz = baseInfo.sz;
     const isDip = Number(v.relFlux || 1) <= 0.985;
 
-    // 1. Unified visit-grouped dual pixel stage (zero NO STAMP flicker across dithered pairs!)
+    // 1. Unified visit-grouped dual pixel stage (zero NO STAMP flicker; DQ-flagged bad-pixel frames explicitly labeled!)
     if (v.frame) {
       paintDetailPixelGrid(detailStarCtx, 180, v.frame, baseInfo, 'raw', isDip);
-      if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${sz}×${sz} px`;
+      if (detailRawCaptionEl) {
+        detailRawCaptionEl.textContent = v.dqMasked
+          ? `DQ MASKED (BAD PIXEL) · ${sz}×${sz} px`
+          : `ROMAN F146 · ${sz}×${sz} px`;
+      }
       if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, v.frame, baseInfo, 'diff', isDip);
     } else {
       drawIsolatedSingleStar(detailStarCtx, 180, item, v.relFlux, (idx + 1) / visits.length, true, v.repIdx);
@@ -1296,15 +1305,20 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const dtPrevMin = idx > 0
       ? Math.round((Number(v.hours || 0) - Number(visits[idx - 1]?.hours || 0)) * 60)
       : 0;
-    const totalExp = (item?.lightCurve || []).length;
+    const allPts = item?.lightCurve || [];
+    const totalExp = allPts.length;
+    const dqMaskedCount = allPts.filter((p) => p && p.clean === false).length;
     const stepKind = t.detailShowAllExposures ? 'Exp' : 'Visit';
-    const ditherTag = !t.detailShowAllExposures && v.ditherCount > 1
-      ? (v.ditherGlitch ? ` · ${v.ditherCount}d ⚠` : ` · ${v.ditherCount}d ✓`)
-      : '';
+    const ditherTag = v.dqMasked
+      ? ' · DQ BAD PX'
+      : (!t.detailShowAllExposures && v.ditherCount > 1
+          ? (v.ditherGlitch ? ` · ${v.ditherCount}d ⚠` : ` · ${v.ditherCount}d ✓`)
+          : '');
+    const dqNote = !t.detailShowAllExposures && dqMaskedCount > 0 ? ` · ${dqMaskedCount} DQ masked` : '';
     if (detailClockEl) detailClockEl.textContent = `T + ${formatHoursHM(clockH)}`;
     detailLoopEpochEl.textContent = idx > 0
       ? `${stepKind} ${idx + 1}/${visits.length}${ditherTag} · +${dtPrevMin}m`
-      : `${stepKind} 1/${visits.length}${ditherTag} · ${totalExp} exp`;
+      : `${stepKind} 1/${visits.length}${ditherTag} · ${totalExp - dqMaskedCount}/${totalExp} clean${dqNote}`;
     const pct = ((Number(v.relFlux || 1) - 1) * 100);
     detailLoopFluxEl.textContent = `Flux: ${v.relFlux.toFixed(3)}× (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`;
     detailLoopShiftEl.textContent = `Δr: ${dr.toFixed(3)} px`;
@@ -1350,7 +1364,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   };
 
   function buildTargetLcSvg(item, activeIdx, isMini) {
-    const pts = item.lightCurve || [];
+    const rawPts = item.lightCurve || [];
+    const cleanPts = rawPts.filter((p) => p && p.clean !== false);
+    const pts = cleanPts.length >= 2 ? cleanPts : rawPts;
     const visits = buildDetailVisits(item);
     if (pts.length < 2) return '<svg viewBox="0 0 460 200"></svg>';
     const W = isMini ? 180 : 500;
@@ -1362,30 +1378,32 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
-    const minT = pts[0].hours;
-    const maxT = Math.max(minT + 0.01, pts[pts.length - 1].hours);
+    const minT = rawPts[0].hours;
+    const maxT = Math.max(minT + 0.01, rawPts[rawPts.length - 1].hours);
     const allFluxes = pts.flatMap((p) => {
       const e = Number(p.relFluxErr || 0.012);
       const arr = [p.relFlux - e, p.relFlux + e];
       if (Number.isFinite(p.modelFlux)) arr.push(p.modelFlux);
       return arr;
     });
-    const minF = Math.min(0.96, ...allFluxes) - 0.015;
-    const maxF = Math.max(1.04, ...allFluxes) + 0.015;
+    const minF = Math.min(0.965, ...allFluxes) - 0.012;
+    const maxF = Math.max(1.035, ...allFluxes) + 0.012;
     const mapX = (hr) => padL + ((hr - minT) / (maxT - minT)) * plotW;
     const mapY = (fl) => padT + plotH - ((fl - minF) / Math.max(0.02, maxF - minF)) * plotH;
 
     const yBase = mapY(1.0);
-    const activePt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))];
+    const rawActive = rawPts[Math.max(0, Math.min(rawPts.length - 1, activeIdx))] || pts[0];
+    const activePt = rawActive.clean !== false ? rawActive : (pts.find((p) => p.hours >= rawActive.hours) || pts[pts.length - 1]);
     const playX = mapX(activePt.hours);
     const playY = mapY(activePt.relFlux);
+    const maskedN = rawPts.length - pts.length;
 
-    // Faint individual exposure dots (for full transparency without clutter)
+    // Faint individual DQ-clean exposure dots
     const rawDots = pts.map((p) =>
       `<circle cx="${mapX(p.hours).toFixed(1)}" cy="${mapY(p.relFlux).toFixed(1)}" r="${isMini ? 1.5 : 2.5}" fill="rgba(130,205,255,0.34)" />`
     ).join('');
 
-    // Bold visit-combined polyline (clean 10-visit curve!)
+    // Bold visit-combined polyline (clean visits, DQ bad pixels excluded!)
     const visitPath = visits.length >= 2
       ? `<path d="${visits.map((vv, i) => `${i === 0 ? 'M' : 'L'} ${mapX(vv.hours).toFixed(1)} ${mapY(vv.relFlux).toFixed(1)}`).join(' ')}" fill="none" stroke="#6ec8ff" stroke-width="${isMini ? 1.8 : 2.6}" />`
       : '';
@@ -1405,7 +1423,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       <text x="${padL - 6}" y="${(yBase + 3).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="10">1.00×</text>
       <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="10">${minF.toFixed(2)}×</text>
       <text x="${padL}" y="${H - 8}" fill="#989DA8" font-size="10">T + ${minT.toFixed(1)}h</text>
-      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Elapsed Time (${visits.length} visits · ${pts.length} exposures)</text>
+      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Elapsed Time (${visits.length} visits · ${pts.length} clean${maskedN > 0 ? ` · ${maskedN} DQ-masked` : ''})</text>
       <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#989DA8" font-size="10">T + ${maxT.toFixed(1)}h</text>
     `;
 
@@ -1496,7 +1514,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   }
 
   function buildCentroidSvg(item, activeIdx, isMini) {
-    const pts = item.lightCurve || [];
+    const rawPts = item.lightCurve || [];
+    const cleanPts = rawPts.filter((p) => p && p.clean !== false);
+    const pts = cleanPts.length >= 2 ? cleanPts : rawPts;
     const W = isMini ? 180 : 500;
     const H = isMini ? 84 : 206;
     const cx = W * 0.5;
@@ -1506,21 +1526,22 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const scale = R / maxPx;
     const threshR = 0.5 * scale;
 
-    const dots = pts.map((p, i) => {
+    const rawAct = rawPts[Math.max(0, Math.min(rawPts.length - 1, activeIdx))] || pts[0] || { dxPx: 0, dyPx: 0 };
+    const actPt = rawAct.clean !== false ? rawAct : (pts[0] || { dxPx: 0, dyPx: 0 });
+    const dots = pts.map((p) => {
       const dx = Math.max(-maxPx, Math.min(maxPx, Number(p.dxPx || 0)));
       const dy = Math.max(-maxPx, Math.min(maxPx, Number(p.dyPx || 0)));
       const x = cx + dx * scale;
       const y = cy - dy * scale;
-      const isAct = i === activeIdx;
+      const isAct = p === actPt;
       return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAct ? (isMini ? 3.4 : 5.2) : (isMini ? 1.8 : 2.8)}" fill="${isAct ? '#FFF0D6' : '#7CE2B2'}" opacity="${isAct ? 1 : 0.72}" />`;
     }).join('');
 
-    const actPt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))] || { dxPx: 0, dyPx: 0 };
     const ax = cx + Math.max(-maxPx, Math.min(maxPx, Number(actPt.dxPx || 0))) * scale;
     const ay = cy - Math.max(-maxPx, Math.min(maxPx, Number(actPt.dyPx || 0))) * scale;
     const labels = isMini ? '' : `
       <text x="${cx + threshR + 8}" y="${cy - 4}" fill="#7ce2b2" font-size="10.5">0.50 px blend veto limit</text>
-      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10.5">Sub-pixel center-of-light scatter across all ${pts.length} exposures (Δr = ${item.algoMetrics?.centroidShiftPx ?? '—'} px)</text>
+      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10.5">Sub-pixel center-of-light scatter across ${pts.length} DQ-clean exposures (Δr = ${item.algoMetrics?.centroidShiftPx ?? '—'} px)</text>
     `;
 
     return `
