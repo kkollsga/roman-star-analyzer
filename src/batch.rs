@@ -137,7 +137,8 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
                 filter: "F146".to_string(),
                 tile_gx: 10,
                 tile_gy: 17,
-                s3_prefix: "roman/public/1054/L2/".to_string(),
+                // Group 02 stared Galactic Bulge time-series field (NOT Group 01 wide mosaic slews!)
+                s3_prefix: "roman/public/1054/L2/r0105402002001".to_string(),
             });
         }
         if program_filter.is_none() || program_filter == Some("1018") {
@@ -150,7 +151,8 @@ pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySecto
                 filter: "F146".to_string(),
                 tile_gx: 15,
                 tile_gy: 16,
-                s3_prefix: "roman/public/1018/L2/".to_string(),
+                // Group 02 stared 21h LMC time-series field (NOT Group 01 mosaic slews!)
+                s3_prefix: "roman/public/1018/L2/r0101802001001".to_string(),
             });
         }
     }
@@ -390,7 +392,7 @@ pub fn plan_contributor_batch(
             continue;
         };
         if !keys_cache.contains_key(&spec.s3_prefix) {
-            let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 4)?;
+            let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 16)?;
             keys_cache.insert(spec.s3_prefix.clone(), fetched);
         }
         let det_pat = format!("_{}_", spec.detector.to_ascii_lowercase());
@@ -478,19 +480,24 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
         let arc_dir = work_root.join(&sector_id);
         if resume && plan.tasks[idx].status == "completed" {
             let valid_on_disk = RomanArchive::open_existing(&arc_dir)
-                .and_then(|a| a.validate())
-                .map(|v| v.valid)
+                .and_then(|a| {
+                    let v = a.validate()?;
+                    let m = a.load_manifest()?;
+                    let aligned = m.epochs.iter().filter(|e| e.alignment_accepted).count();
+                    Ok(v.valid && aligned >= DEFAULT_MIN_EPOCHS_PER_SECTOR)
+                })
                 .unwrap_or(false);
             if valid_on_disk {
                 skipped_already_done += 1;
                 continue;
             }
             eprintln!(
-                "[batch {}/{}] Sector {} was marked completed but archive '{}' is missing/invalid; re-running",
+                "[batch {}/{}] Sector {} was marked completed but archive '{}' is missing, invalid, or has < {} aligned epochs; re-running",
                 idx + 1,
                 total_tasks,
                 sector_id,
-                arc_dir.display()
+                arc_dir.display(),
+                DEFAULT_MIN_EPOCHS_PER_SECTOR
             );
             plan.tasks[idx].status = "pending".to_string();
         }
@@ -515,10 +522,33 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
         };
         match ingest_l2_series(&urls, &arc_dir, &cfg) {
             Ok((_sum, _pkts, newly, skipped)) => {
-                plan.tasks[idx].status = "completed".to_string();
-                plan.tasks[idx].epochs_ingested = newly + skipped;
-                plan.tasks[idx].last_error = None;
-                completed += 1;
+                let (accepted_epochs, total_epochs) = RomanArchive::open_existing(&arc_dir)
+                    .and_then(|a| a.load_manifest())
+                    .map(|m| {
+                        let acc = m.epochs.iter().filter(|e| e.alignment_accepted).count();
+                        (acc, m.epochs.len())
+                    })
+                    .unwrap_or((0, newly + skipped));
+                plan.tasks[idx].epochs_ingested = accepted_epochs;
+                if accepted_epochs < DEFAULT_MIN_EPOCHS_PER_SECTOR {
+                    let msg = format!(
+                        "Only {accepted_epochs} of {total_epochs} exposure(s) passed astrometric alignment (minimum required: {DEFAULT_MIN_EPOCHS_PER_SECTOR})"
+                    );
+                    eprintln!(
+                        "[batch {}/{}] FAILED {}: {}",
+                        idx + 1,
+                        total_tasks,
+                        sector_id,
+                        msg
+                    );
+                    plan.tasks[idx].status = "failed".to_string();
+                    plan.tasks[idx].last_error = Some(msg);
+                    failed += 1;
+                } else {
+                    plan.tasks[idx].status = "completed".to_string();
+                    plan.tasks[idx].last_error = None;
+                    completed += 1;
+                }
             }
             Err(e) => {
                 plan.tasks[idx].status = "failed".to_string();

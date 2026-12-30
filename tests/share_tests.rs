@@ -606,7 +606,7 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert!(spaced[6].ends_with("_0014_wfi01_f146_cal.asdf"));
 
     let mut preloaded = BTreeMap::new();
-    preloaded.insert("roman/public/1054/L2/".to_string(), keys);
+    preloaded.insert("roman/public/1054/L2/r0105402002001".to_string(), keys);
     let plan = plan_contributor_batch(
         &root.join("missing_inv.json"),
         &root.join("plan.json"),
@@ -620,6 +620,10 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].sector_id, "gbtds_f1_wfi01");
     assert_eq!(plan.tasks[0].urls.len(), 7);
+    assert!(plan.tasks[0]
+        .urls
+        .iter()
+        .all(|u| u.contains("/r0105402002001")));
     assert_eq!(plan.open_sectors_at_plan_time, 36);
 
     // 6. Forced export MUST refuse a directory containing only manifest.json + unrelated file,
