@@ -1016,6 +1016,9 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut wcs = None;
     let mut arrays = Vec::new();
     let mut in_exposure_block: Option<usize> = None;
+    let mut in_meta_block: Option<usize> = None;
+    let mut in_ephemeris_block: Option<usize> = None;
+    let mut in_ephemeris_flow = false;
 
     let lines: Vec<&str> = yaml.lines().collect();
     for (i, &line) in lines.iter().enumerate() {
@@ -1026,8 +1029,29 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                 in_exposure_block = None;
             }
         }
+        if let Some(meta_ind) = in_meta_block {
+            if !trimmed.is_empty() && indent <= meta_ind {
+                in_meta_block = None;
+                in_ephemeris_block = None;
+                in_ephemeris_flow = false;
+            }
+        }
+        if let Some(eph_ind) = in_ephemeris_block {
+            if !in_ephemeris_flow && !trimmed.is_empty() && indent <= eph_ind {
+                in_ephemeris_block = None;
+            }
+        }
+        if trimmed == "meta:" {
+            in_meta_block = Some(indent);
+        }
         if trimmed == "exposure:" {
             in_exposure_block = Some(indent);
+        }
+        if in_meta_block.is_some()
+            && (trimmed == "ephemeris:" || trimmed.starts_with("ephemeris: {"))
+        {
+            in_ephemeris_block = Some(indent);
+            in_ephemeris_flow = trimmed.starts_with("ephemeris: {") && !trimmed.contains('}');
         }
 
         if let Some(rest) = trimmed.strip_prefix("#ASDF ") {
@@ -1119,23 +1143,31 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if dec_v1.is_none() && trimmed.starts_with("dec_v1:") {
             dec_v1 = trimmed["dec_v1:".len()..].trim().parse::<f64>().ok();
         }
-        if sp_x.is_none() {
-            sp_x = extract_yaml_f64(trimmed, "spatial_x:");
-        }
-        if sp_y.is_none() {
-            sp_y = extract_yaml_f64(trimmed, "spatial_y:");
-        }
-        if sp_z.is_none() {
-            sp_z = extract_yaml_f64(trimmed, "spatial_z:");
-        }
-        if vel_x.is_none() {
-            vel_x = extract_yaml_f64(trimmed, "velocity_x:");
-        }
-        if vel_y.is_none() {
-            vel_y = extract_yaml_f64(trimmed, "velocity_y:");
-        }
-        if vel_z.is_none() {
-            vel_z = extract_yaml_f64(trimmed, "velocity_z:");
+        if in_ephemeris_block.is_some() {
+            if sp_x.is_none() {
+                sp_x = extract_yaml_f64(trimmed, "spatial_x:");
+            }
+            if sp_y.is_none() {
+                sp_y = extract_yaml_f64(trimmed, "spatial_y:");
+            }
+            if sp_z.is_none() {
+                sp_z = extract_yaml_f64(trimmed, "spatial_z:");
+            }
+            if vel_x.is_none() {
+                vel_x = extract_yaml_f64(trimmed, "velocity_x:");
+            }
+            if vel_y.is_none() {
+                vel_y = extract_yaml_f64(trimmed, "velocity_y:");
+            }
+            if vel_z.is_none() {
+                vel_z = extract_yaml_f64(trimmed, "velocity_z:");
+            }
+            if in_ephemeris_flow && trimmed.contains('}') {
+                in_ephemeris_flow = false;
+                in_ephemeris_block = None;
+            } else if trimmed.starts_with("ephemeris: {") && trimmed.contains('}') {
+                in_ephemeris_block = None;
+            }
         }
         if filter.is_none() {
             if let Some(idx) = trimmed.find("optical_element:") {
@@ -1651,8 +1683,13 @@ mod tests {
 #ASDF 1.0.0
 %YAML 1.1
 --- !core/asdf-1.1.0
+other_section: {spatial_x: 99.0, velocity_z: 42.0}
 roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_mosaic-2.1.0>
   meta:
+    unrelated: {spatial_x: 123.0, spatial_y: 456.0, velocity_x: 7.0}
+    ephemeris: {ephemeris_reference_frame: ICRS/BCRS, spatial_x: 150022952.5,
+      spatial_y: 14434266.25, spatial_z: 6057072.5, velocity_x: -3.5,
+      velocity_y: 27.25, velocity_z: 11.75}
     instrument:
       optical_element: F146
   data: !core/ndarray-1.1.0
@@ -1680,6 +1717,12 @@ roman: !<asdf://stsci.edu/datamodels/roman/tags/wfi_mosaic-2.1.0>
         assert_eq!(img.width, 8);
         assert_eq!(img.height, 8);
         assert_eq!(img.filter.as_deref(), Some("F146"));
+        assert_eq!(
+            img.spacecraft_xyz_km,
+            Some([150022952.5, 14434266.25, 6057072.5]),
+            "Must extract ephemeris strictly from meta.ephemeris, ignoring preceding blocks"
+        );
+        assert_eq!(img.spacecraft_vxyz_kms, Some([-3.5, 27.25, 11.75]));
         assert_eq!(img.data.len(), 64);
         assert_eq!(img.data[17], 17.0);
     }

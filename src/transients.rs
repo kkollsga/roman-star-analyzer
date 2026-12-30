@@ -1361,26 +1361,22 @@ impl MoverCrossingMask {
     }
 }
 
-/// Classifies a moving Solar System object's preliminary orbital regime and Earth-threat class
-/// from its sky-plane angular rate (honestly labeled as rate-based until a multi-day orbit or
-/// JPL Horizons `-211` spacecraft match confirms full orbital elements).
+/// Classifies a moving Solar System object's preliminary sky-plane rate regime and neutral
+/// threat status. Per NASA/JPL CNEOS criteria, NEO/PHA safety cannot be determined from
+/// angular rate alone — threat status stays neutral (`Unassessed · Needs Orbit`) until a
+/// multi-day orbit or JPL Horizons (`-211`) match provides orbital elements.
 pub fn classify_mover_regime_and_threat(speed_arcsec_hr: f64) -> (&'static str, &'static str) {
     if !speed_arcsec_hr.is_finite() || speed_arcsec_hr <= 0.0 {
-        return ("Unknown Orbit (rate est.)", "Unassessed");
+        return ("Unknown Rate", "Unassessed · Needs Orbit");
     }
     if speed_arcsec_hr < 8.0 {
-        ("Distant TNO / Centaur (rate est.)", "Non-NEO · Distant")
-    } else if speed_arcsec_hr <= 20.0 {
-        ("Outer Main-Belt / Trojan (rate est.)", "Non-NEO · Safe")
+        ("Slow / Outer-Belt Rate", "Unassessed · Needs Orbit")
     } else if speed_arcsec_hr <= 55.0 {
-        ("Main-Belt Asteroid (rate est.)", "Non-NEO · Safe")
+        ("Main-Belt-Like Rate", "Unassessed · Needs Orbit")
     } else if speed_arcsec_hr <= 110.0 {
-        (
-            "Inner Main-Belt / Mars-Crosser (rate est.)",
-            "Low · Follow-up",
-        )
+        ("Elevated Rate", "Unassessed · Follow-up")
     } else {
-        ("Fast NEO Candidate (rate est.)", "Watch · Needs Follow-up")
+        ("Fast Rate · Possible NEO", "Watch · Needs Orbit")
     }
 }
 
@@ -1587,6 +1583,18 @@ pub fn link_movers_from_archive(
     let mut used = HashSet::<(usize, usize)>::new();
     let mut tracks = Vec::new();
     let mut track_has_wcs: Vec<bool> = Vec::new();
+    // Determine detector bounds independently of detection coordinates: use archived reference
+    // frame dimensions if present, otherwise standard Roman WFI 4088x4088 dimensions.
+    let (det_w, det_h) =
+        RefDiffFrame::load_checked(archive.root(), manifest.ref_frame_digest.as_deref())
+            .ok()
+            .map(|rf| (rf.width as f64, rf.height as f64))
+            .unwrap_or((4088.0, 4088.0));
+    let border_margin = if det_w >= 256.0 && det_h >= 256.0 {
+        28.0
+    } else {
+        4.0
+    };
     for RawTrack {
         matched,
         mx,
@@ -1643,11 +1651,11 @@ pub fn link_movers_from_archive(
         if disp_px < 6.0 || disp_to_rms < 12.0 {
             continue;
         }
-        let is_full_wfi = epochs_data
-            .iter()
-            .flat_map(|e| e.detections.iter())
-            .any(|d| d.x_ref > 512.0 || d.y_ref > 512.0);
-        if is_full_wfi && (mx < 28.0 || mx > 4088.0 - 28.0 || my < 28.0 || my > 4088.0 - 28.0) {
+        if mx < border_margin
+            || mx > det_w - border_margin
+            || my < border_margin
+            || my > det_h - border_margin
+        {
             continue;
         }
         for &k in &matched {

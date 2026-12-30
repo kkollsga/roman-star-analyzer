@@ -342,7 +342,10 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   );
   const mergedMover = dbAfterAdd.discoveries.find((d) => d.id === 'test:mover:1');
   assert.ok(mergedMover?.orbitalRegime?.includes('Main-Belt'), 'Mover must derive orbitalRegime');
-  assert.ok(mergedMover?.threatClass?.includes('Safe'), 'Main-Belt mover must derive Non-NEO Safe threatClass');
+  assert.ok(
+    mergedMover?.threatClass?.includes('Unassessed'),
+    'Rate-only mover must keep neutral Unassessed threatClass until orbital evidence exists'
+  );
   // Clean up test entries so discoveries_db.json stays clean
   const rClean = mergeCommunityInventoryIntoDb({
     schemaVersion: 2,

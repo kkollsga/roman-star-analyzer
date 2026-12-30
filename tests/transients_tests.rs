@@ -1374,11 +1374,135 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     let (reg_mba, thr_mba) =
         roman_star_analyzer::transients::classify_mover_regime_and_threat(28.0);
     assert!(reg_mba.contains("Main-Belt"));
-    assert!(thr_mba.contains("Safe"));
+    assert!(
+        thr_mba.contains("Unassessed"),
+        "Rate-only mover must remain neutral Unassessed until orbit exists, got {thr_mba}"
+    );
     let (reg_neo, thr_neo) =
         roman_star_analyzer::transients::classify_mover_regime_and_threat(180.0);
     assert!(reg_neo.contains("NEO"));
     assert!(thr_neo.contains("Watch"));
+
+    // 15. Detector-border bypass regression: synthetic full-WFI track at x=20, y=100..220
+    //     (all coords < 512) MUST STILL be rejected by the 28-px border guard!
+    let border_dir = root.join("border_mover_arc");
+    let border_arc = RomanArchive::open_or_create(&border_dir).unwrap();
+    let mut b_stars = Vec::new();
+    for id in 0..8 {
+        b_stars.push(ArchiveStar {
+            id,
+            x_ref: 200.0 + id as f64 * 20.0,
+            y_ref: 200.0,
+            ra_deg: Some(268.5 + id as f64 * 0.001),
+            dec_deg: Some(-28.6),
+            ref_flux_r15: 900.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 120.0,
+            fwhm_px: 1.9,
+            sharpness: 0.72,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        });
+    }
+    let b_cat = border_arc.save_catalog(&b_stars).unwrap();
+    let mut b_cp = [0u8; 16];
+    for (i, ch) in b_cat.as_bytes().chunks(2).take(16).enumerate() {
+        b_cp[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap_or(0);
+    }
+    let b_prof = ExtractionProfile::default();
+    let mut b_man = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").into(),
+        profile_digest: b_prof.digest(),
+        extraction_profile: b_prof,
+        catalog_digest: b_cat,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.6),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "r0105402002001002001_0001_wfi01_f146_cal".into(),
+        master_stars_count: b_stars.len(),
+        total_detected_ref_stars: b_stars.len(),
+        stamps_archived: false,
+        transients_archived: true,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        raw_bytes_ingested_total: 6000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..6usize {
+        let obs_id = format!("r0105402002001002001_{ei:04}_wfi01_f146_cal");
+        let recs = vec![RawStarEpoch::default(); b_stars.len()];
+        let (ef, psha, asha) = border_arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let rctd = Rctd1Epoch {
+            mjd_mid: 61312.8 + ei as f64 * (0.5 / 24.0),
+            sky_sigma: 1.0,
+            p_t: 6.0,
+            catalog_digest_prefix: b_cp,
+            detections: vec![Rctd1Detection {
+                x_ref: 20.0,
+                y_ref: 100.0 + ei as f32 * 24.0,
+                ra_deg: 268.5,
+                dec_deg: -28.6 + ei as f64 * 0.0007,
+                flux: 200.0,
+                snr: 14.0,
+                ref_flux: 0.0,
+                peak_conc: 0.4,
+                roundness: 0.0,
+                neg_dipole_ratio: 0.02,
+                nearest_star_sep_px: 15.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: Vec::new(),
+            }],
+        };
+        let (tf, tsha) = border_arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+        b_man.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"),
+            start_time: format!("2026-09-29T20:{:02}:00Z", ei * 10),
+            mid_time: Some(format!("2026-09-29T20:{:02}:28Z", ei * 10)),
+            exp_time_s: Some(56.0),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: Some(tf),
+            transient_sha256: Some(tsha),
+            transient_count: Some(1),
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.05,
+            matched_align_stars: 30,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            alignment_accepted: true,
+        });
+    }
+    border_arc.save_manifest(&mut b_man).unwrap();
+    let (b_rep, _) = link_movers_from_archive(&border_arc, 5, 0.5, 1600.0, false).unwrap();
+    assert!(
+        b_rep.tracks.is_empty(),
+        "Border track at x=20 (all coords < 512) MUST be rejected by WFI border guard!"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -538,26 +538,23 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
   const s = Number(speedArcsecHr);
   if (!Number.isFinite(s) || s <= 0) {
     return {
-      orbitalRegime: existingRegime || 'Unknown Orbit (rate est.)',
-      threatClass: existingThreat || 'Unassessed',
+      orbitalRegime: existingRegime || 'Unknown Rate',
+      threatClass: existingThreat || 'Unassessed · Needs Orbit',
     };
   }
   let regime, threat;
   if (s < 8.0) {
-    regime = 'Distant TNO / Centaur (rate est.)';
-    threat = 'Non-NEO · Distant';
-  } else if (s <= 20.0) {
-    regime = 'Outer Main-Belt / Trojan (rate est.)';
-    threat = 'Non-NEO · Safe';
+    regime = 'Slow / Outer-Belt Rate';
+    threat = 'Unassessed · Needs Orbit';
   } else if (s <= 55.0) {
-    regime = 'Main-Belt Asteroid (rate est.)';
-    threat = 'Non-NEO · Safe';
+    regime = 'Main-Belt-Like Rate';
+    threat = 'Unassessed · Needs Orbit';
   } else if (s <= 110.0) {
-    regime = 'Inner Main-Belt / Mars-Crosser (rate est.)';
-    threat = 'Low · Follow-up';
+    regime = 'Elevated Rate';
+    threat = 'Unassessed · Follow-up';
   } else {
-    regime = 'Fast NEO Candidate (rate est.)';
-    threat = 'Watch · Needs Follow-up';
+    regime = 'Fast Rate · Possible NEO';
+    threat = 'Watch · Needs Orbit';
   }
   return {
     orbitalRegime: existingRegime || regime,

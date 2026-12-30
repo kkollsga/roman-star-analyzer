@@ -834,7 +834,9 @@ function renderDiscoveriesLedger() {
       ? 'threat-hazard'
       : /watch|follow/i.test(threatText)
         ? 'threat-watch'
-        : 'threat-safe';
+        : !/unassessed|needs orbit/i.test(threatText) && /\b(non-neo|safe)\b/i.test(threatText)
+          ? 'threat-safe'
+          : 'threat-neutral';
     const threatPill = threatText
       ? `<span class="ledger-pill ${threatCls}">${escapeHtml(threatText)}</span>`
       : '';
