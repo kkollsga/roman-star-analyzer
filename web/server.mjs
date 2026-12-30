@@ -529,6 +529,33 @@ function deriveSevenGroupMeta({
   return { discoveryGroup: group, evidenceBadge: badge, noveltyStatus: novelty };
 }
 
+const DISCOVERY_CONFIDENCE_MIN_EPOCHS = 16;
+
+function deriveConfidenceTier({ confidence, epochCount, tier, discoveryGroup }) {
+  if (
+    tier === 'confirmed_planet' ||
+    tier === 'known_system_redetected' ||
+    tier === 'solar_system_mover' ||
+    tier === 'explosion_transient' ||
+    discoveryGroup === 'explosion_transient' ||
+    discoveryGroup === 'solar_system_mover'
+  ) {
+    return 'HIGH';
+  }
+  const explicitLow = typeof confidence === 'string' && confidence.trim().toUpperCase() === 'LOW';
+  if (explicitLow) return 'LOW';
+  if (epochCount !== null && epochCount !== undefined && epochCount !== '') {
+    const ep = Number(epochCount);
+    if (Number.isFinite(ep)) {
+      return ep >= DISCOVERY_CONFIDENCE_MIN_EPOCHS ? 'HIGH' : 'LOW';
+    }
+  }
+  if (typeof confidence === 'string' && confidence.trim()) {
+    return confidence.trim().toUpperCase() === 'HIGH' ? 'HIGH' : 'LOW';
+  }
+  return 'LOW';
+}
+
 function loadOrInitDiscoveriesDb() {
   const machine = getMachineIdentity();
   let db = safeReadJson(DISCOVERIES_DB_PATH);
@@ -580,9 +607,12 @@ function loadOrInitDiscoveriesDb() {
       const isHighValueNonPlanet =
         c.algoMetrics?.vettingStatus === 'PASS' &&
         (c.discoveryGroup === 'explosion_transient' || c.discoveryGroup === 'stellar_flare');
+      const isLowConfidenceWatch =
+        c.algoMetrics?.vettingStatus === 'PASS' && c.confidence === 'LOW' && c.isLowConfidencePlanet;
       if (
         !c.isPlanetCandidate &&
         !isHighValueNonPlanet &&
+        !isLowConfidenceWatch &&
         c.detectionTier !== 'known_system_redetected' &&
         c.detectionTier !== 'confirmed_planet'
       ) {
@@ -611,13 +641,18 @@ function loadOrInitDiscoveriesDb() {
 
       const tier = c.detectionTier === 'confirmed_planet'
         ? 'confirmed_planet'
-        : c.isPlanetCandidate
+        : (c.isPlanetCandidate || isLowConfidenceWatch)
           ? 'planet_candidate'
           : c.discoveryGroup === 'explosion_transient'
             ? 'explosion_transient'
             : c.discoveryGroup === 'stellar_flare'
               ? 'stellar_flare'
               : 'known_system_redetected';
+      const entryConfidence = deriveConfidenceTier({
+        confidence: c.confidence,
+        epochCount: c.epochCount,
+        tier,
+      });
       const sevenMeta = deriveSevenGroupMeta({
         discoveryGroup: c.discoveryGroup,
         evidenceBadge: c.evidenceBadge,
@@ -652,6 +687,7 @@ function loadOrInitDiscoveriesDb() {
         discoveryGroup: sevenMeta.discoveryGroup,
         evidenceBadge: sevenMeta.evidenceBadge,
         noveltyStatus: sevenMeta.noveltyStatus,
+        confidence: entryConfidence,
         signalBadge: c.signalBadge,
         regionId: region.id,
         regionName: region.name,
@@ -711,6 +747,12 @@ function loadOrInitDiscoveriesDb() {
         discoveryGroup: sevenMeta.discoveryGroup,
         evidenceBadge: sevenMeta.evidenceBadge,
         noveltyStatus: sevenMeta.noveltyStatus,
+        confidence: deriveConfidenceTier({
+          confidence: d.confidence,
+          epochCount: d.epochCount,
+          tier: d.tier,
+          discoveryGroup: sevenMeta.discoveryGroup,
+        }),
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
         regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -839,6 +881,12 @@ function loadOrInitDiscoveriesDb() {
       d.evidenceBadge = m.evidenceBadge;
       d.noveltyStatus = m.noveltyStatus;
     }
+    d.confidence = deriveConfidenceTier({
+      confidence: d.confidence,
+      epochCount: d.epochCount,
+      tier: d.tier,
+      discoveryGroup: d.discoveryGroup,
+    });
   }
 
   // Sort: confirmed planets first, then planet candidates, explosions/movers/flares, then known re-detected
@@ -864,12 +912,22 @@ function loadOrInitDiscoveriesDb() {
 }
 
 function summarizeDiscoveriesDb(db) {
+  const isHigh = (d) =>
+    deriveConfidenceTier({
+      confidence: d.confidence,
+      epochCount: d.epochCount,
+      tier: d.tier,
+      discoveryGroup: d.discoveryGroup,
+    }) === 'HIGH';
   const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
-  const planetCandidates = db.discoveries.filter((d) => d.tier === 'planet_candidate').length;
+  const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
   const knownSystemsRedetected = db.discoveries.filter((d) => d.tier === 'known_system_redetected').length;
+  const lowConfidenceCount = db.discoveries.filter((d) => !isHigh(d)).length;
+  const highConfidenceDiscoveries = db.discoveries.length - lowConfidenceCount;
   const localDiscoveries = db.discoveries.filter((d) => d.discoveredBy?.isLocalSystem).length;
   const groupCounts = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
   for (const d of db.discoveries) {
+    if (!isHigh(d)) continue;
     const g = d.discoveryGroup || deriveSevenGroupMeta(d).discoveryGroup;
     groupCounts[g] = (groupCounts[g] || 0) + 1;
   }
@@ -880,6 +938,9 @@ function summarizeDiscoveriesDb(db) {
     confirmedPlanets,
     planetCandidates,
     knownSystemsRedetected,
+    lowConfidenceCount,
+    highConfidenceDiscoveries,
+    discoveryConfidenceMinEpochs: DISCOVERY_CONFIDENCE_MIN_EPOCHS,
     totalDiscoveries: db.discoveries.length,
     localDiscoveries,
     groupCounts,
@@ -1148,10 +1209,23 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     detectionTier = 'known_system_redetected';
   }
 
-  // Strictly require vetted planetary transit OR coherent planetary microlensing anomaly for `isPlanetCandidate`
-  // (NEVER all-DQ-invalid packets, EPOCH_SYSTEMATIC/centroid-failed packets, plain single-lens brightening,
-  // isolated spikes, eclipsing binaries, or known Gaia/VSX variables!)
-  const isPlanetCandidate =
+  // Strictly require vetted planetary transit OR coherent planetary microlensing anomaly AND
+  // the >=16-epoch HIGH confidence discovery boundary for `isPlanetCandidate`. Sparse-epoch
+  // signals (< 16 epochs) with zero evidence against them are retained at `confidence = 'LOW'`
+  // (`isLowConfidencePlanet = true`) for priority follow-up rather than dropped!
+  const dqCleanCount = Array.isArray(pkt.lightCurve)
+    ? pkt.lightCurve.filter((pt) => Number.isFinite(pt.hours) && Number.isFinite(pt.relFlux) && pt.dqClean !== false).length
+    : 0;
+  const validEp = Number(pkt.planetAnalysis?.validEpochsUsed || 0);
+  const cleanEpochCount =
+    dqCleanCount > 0 && validEp > 0 ? Math.min(dqCleanCount, validEp) : dqCleanCount || validEp;
+  const confidence = deriveConfidenceTier({
+    confidence: pkt.confidence,
+    epochCount: cleanEpochCount,
+    tier: detectionTier,
+    discoveryGroup: pkt.discoveryGroup,
+  });
+  const passesPhysicalPlanetCheck =
     hasCleanData &&
     isVettedPass &&
     (detectionTier === 'confirmed_planet' ||
@@ -1159,6 +1233,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
         !isKnownVariable &&
         !vsxIsEclipsing &&
         ((cls === 'transit_candidate' && hasPlanetTransitRegime) || hasPlanetaryMicrolensing)));
+  const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
+  const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence !== 'HIGH';
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
@@ -1298,6 +1374,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     friendlyName,
     detectionTier,
     isPlanetCandidate,
+    isLowConfidencePlanet,
+    confidence,
     rawClassification: cls,
     discoveryGroup: pktSeven.discoveryGroup,
     evidenceBadge: pktSeven.evidenceBadge,
@@ -2867,6 +2945,12 @@ function mergeCommunityInventoryIntoDb(inv) {
       discoveryGroup: sevenMeta.discoveryGroup,
       evidenceBadge: sevenMeta.evidenceBadge,
       noveltyStatus: sevenMeta.noveltyStatus,
+      confidence: deriveConfidenceTier({
+        confidence: d.confidence,
+        epochCount: d.epochCount,
+        tier: d.tier,
+        discoveryGroup: sevenMeta.discoveryGroup,
+      }),
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,
       regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',

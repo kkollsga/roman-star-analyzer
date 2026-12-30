@@ -1874,7 +1874,7 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
                 let recs: Vec<RawStarEpoch> = (0..12)
                     .map(|id| {
                         let sc = if with_transit && id == 5 && (4..7).contains(&ei) {
-                            0.98
+                            0.97
                         } else {
                             1.0
                         };
@@ -2023,6 +2023,34 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
         inv_b.discoveries.is_empty(),
         "Superseded shallower shard `alice`'s discoveries must be pruned when `zoe` wins!"
     );
+
+    // Confidence boundary check:
+    // - 12-epoch (<16) vetted transit is RETAINED at `LOW` confidence (not dropped!),
+    //   excluded from `total_planet_candidates`, and counted in `total_low_confidence`.
+    let solo_low = root.join("solo_low");
+    write_verified_shard(&solo_low, "alice", 12, true);
+    let inv_low = roman_star_analyzer::share::build_community_inventory(
+        &[solo_low],
+        &root.join("inv_low.json"),
+    )
+    .unwrap();
+    assert_eq!(inv_low.discoveries.len(), 1);
+    assert_eq!(inv_low.discoveries[0].confidence.as_deref(), Some("LOW"));
+    assert_eq!(inv_low.total_planet_candidates, 0);
+    assert_eq!(inv_low.total_low_confidence, 1);
+
+    // - 20-epoch (>=16) vetted transit crosses the discovery boundary to `HIGH` confidence!
+    let solo_high = root.join("solo_high");
+    write_verified_shard(&solo_high, "alice", 20, true);
+    let inv_high = roman_star_analyzer::share::build_community_inventory(
+        &[solo_high],
+        &root.join("inv_high.json"),
+    )
+    .unwrap();
+    assert_eq!(inv_high.discoveries.len(), 1);
+    assert_eq!(inv_high.discoveries[0].confidence.as_deref(), Some("HIGH"));
+    assert_eq!(inv_high.total_planet_candidates, 1);
+    assert_eq!(inv_high.total_low_confidence, 0);
 
     let _ = fs::remove_dir_all(&root);
 }

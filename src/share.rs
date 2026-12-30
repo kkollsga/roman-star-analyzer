@@ -310,6 +310,10 @@ pub struct InventoryDiscovery {
     pub evidence_badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub novelty_status: Option<String>,
+    /// Observational confidence tier (`"HIGH"` crosses the >=16-epoch discovery boundary;
+    /// `"LOW"` is retained for priority follow-up infill rather than dropped or counted as a discovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
     pub ra_deg: f64,
     pub dec_deg: f64,
     pub median_ab_mag: f32,
@@ -388,6 +392,10 @@ pub struct CommunityInventory {
     pub total_stars_tracked: usize,
     pub total_planet_candidates: usize,
     pub total_known_systems: usize,
+    /// Number of sparse-epoch vetted signals retained at `LOW` confidence for priority follow-up
+    /// (not dropped, and excluded from headline discovery counts until reaching >=16 epochs).
+    #[serde(default)]
+    pub total_low_confidence: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_counts: BTreeMap<String, usize>,
     pub contributors: Vec<String>,
@@ -2237,6 +2245,21 @@ fn build_community_inventory_inner(
                         .map(|g| format!("Gaia DR3 {}", g.source_id))
                 })
                 .unwrap_or_else(|| cand_id.clone());
+            let dq_clean_count = p.light_curve.iter().filter(|pt| pt.dq_clean).count();
+            let valid_ep = p.planet_analysis.valid_epochs_used;
+            let clean_epochs = if valid_ep > 0 {
+                valid_ep.min(dq_clean_count)
+            } else {
+                dq_clean_count
+            };
+            let confidence = if matches!(
+                tier,
+                "confirmed_planet" | "known_system_redetected" | "explosion_transient"
+            ) {
+                "HIGH".to_string()
+            } else {
+                crate::planet::confidence_tier_for_epochs(clean_epochs).to_string()
+            };
             let id = format!("{region_id}:{sector_id}:{}", p.star_id);
             discoveries_by_id.insert(
                 id.clone(),
@@ -2252,6 +2275,7 @@ fn build_community_inventory_inner(
                     discovery_group: Some(grp.as_str().to_string()),
                     evidence_badge: Some(badge.as_str().to_string()),
                     novelty_status: Some(novelty.as_str().to_string()),
+                    confidence: Some(confidence),
                     ra_deg: p.ra_deg.unwrap_or(0.0),
                     dec_deg: p.dec_deg.unwrap_or(0.0),
                     median_ab_mag: p.median_ab_mag,
@@ -2387,12 +2411,27 @@ fn build_community_inventory_inner(
     let movers: Vec<InventoryMover> = movers_by_id.into_values().collect();
     let transients: Vec<InventoryTransient> = transients_by_id.into_values().collect();
     let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let is_high_confidence = |d: &InventoryDiscovery| -> bool {
+        d.tier == "confirmed_planet"
+            || d.tier == "known_system_redetected"
+            || d.tier == "explosion_transient"
+            || (d.epoch_count >= crate::planet::DISCOVERY_CONFIDENCE_MIN_EPOCHS
+                && !d
+                    .confidence
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("LOW")))
+    };
+    let mut total_low_confidence = 0usize;
     for d in &discoveries {
-        let g = d
-            .discovery_group
-            .clone()
-            .unwrap_or_else(|| "unexplained_signal".to_string());
-        *group_counts.entry(g).or_insert(0) += 1;
+        if is_high_confidence(d) {
+            let g = d
+                .discovery_group
+                .clone()
+                .unwrap_or_else(|| "unexplained_signal".to_string());
+            *group_counts.entry(g).or_insert(0) += 1;
+        } else {
+            total_low_confidence += 1;
+        }
     }
     if !movers.is_empty() {
         *group_counts
@@ -2416,7 +2455,9 @@ fn build_community_inventory_inner(
     let total_stars_tracked: usize = sectors.iter().map(|s| s.master_stars_count).sum();
     let total_planet_candidates = discoveries
         .iter()
-        .filter(|d| d.tier == "planet_candidate" || d.tier == "confirmed_planet")
+        .filter(|d| {
+            is_high_confidence(d) && (d.tier == "planet_candidate" || d.tier == "confirmed_planet")
+        })
         .count();
     let total_known_systems = discoveries
         .iter()
@@ -2447,6 +2488,7 @@ fn build_community_inventory_inner(
         total_stars_tracked,
         total_planet_candidates,
         total_known_systems,
+        total_low_confidence,
         group_counts,
         contributors: all_contributors.into_iter().collect(),
         sectors,

@@ -38,15 +38,11 @@ test('classifyForHobbyist enforces scientific honesty vetoes', () => {
     maxDipSigma: 6.2,
     maxSpikeSigma: 1.1,
     amplitudeMag: 0.04,
-    lightCurve: [
-      { hours: 0, relFlux: 1.0, dqClean: true },
-      { hours: 1, relFlux: 1.0, dqClean: true },
-      { hours: 2, relFlux: 0.99, dqClean: true },
-      { hours: 3, relFlux: 0.99, dqClean: true },
-      { hours: 4, relFlux: 1.0, dqClean: true },
-      { hours: 5, relFlux: 0.99, dqClean: true },
-      { hours: 6, relFlux: 0.99, dqClean: true },
-    ],
+    lightCurve: Array.from({ length: 16 }, (_, i) => ({
+      hours: i,
+      relFlux: i === 2 || i === 3 || i === 8 || i === 9 ? 0.99 : 1.0,
+      dqClean: true,
+    })),
     planetAnalysis: {
       transit: {
         regime: 'sub_neptune',
@@ -252,10 +248,21 @@ test('committed contributions/ proof packets match inventory/community_inventory
     (sum, r) => sum + loadRegionCandidates(r).planetCandidateCount,
     0
   );
+  // Support both post-confidence-boundary inventories (which emit `totalLowConfidence` and count
+  // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
+  // prior to CI minting.
+  const expectedPlanetCandidates =
+    typeof inv.totalLowConfidence === 'number'
+      ? inv.totalPlanetCandidates
+      : (inv.discoveries || []).filter(
+          (d) =>
+            (d.tier === 'planet_candidate' || d.tier === 'confirmed_planet') &&
+            (d.tier === 'confirmed_planet' || Number(d.epochCount || 0) >= 16)
+        ).length;
   assert.equal(
     totalDisplayedPlanetCandidates,
-    inv.totalPlanetCandidates,
-    `Explorer displayed ${totalDisplayedPlanetCandidates} candidates vs inventory ${inv.totalPlanetCandidates}`
+    expectedPlanetCandidates,
+    `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${expectedPlanetCandidates}`
   );
 });
 
@@ -342,4 +349,38 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
     false,
     'classifyForHobbyist must not overwrite derived seven-group noveltyStatus'
   );
+  // Confidence boundary check: 7-epoch transit is retained at LOW confidence (isPlanetCandidate=false),
+  // while 16-epoch transit crosses into HIGH confidence (isPlanetCandidate=true)!
+  const makeTransitPkt = (nEp) => ({
+    starId: 42,
+    classification: 'transit_candidate',
+    vettingStatus: 'PASS',
+    maxDipSigma: 6.2,
+    maxSpikeSigma: 1.1,
+    raDeg: 268.5,
+    decDeg: -28.7,
+    medianAbMag: 18.5,
+    amplitudeMag: 0.04,
+    planetAnalysis: {
+      validEpochsUsed: nEp,
+      transit: { depth: 0.015, periodHr: 3.0, blsSnr: 9.5, regime: 'jupiter', estRadiusEarth: 12.0, validInTransit: 4 },
+    },
+    lightCurve: Array.from({ length: nEp }, (_, i) => ({
+      hours: i * 0.5,
+      flux: 1000,
+      fluxErr: 5,
+      relFlux: i === 3 ? 0.985 : 1.0,
+      dqClean: true,
+    })),
+  });
+  const lowC = classifyForHobbyist(makeTransitPkt(7), null, 'gbtds_f1_wfi01');
+  assert.equal(lowC.confidence, 'LOW');
+  assert.equal(lowC.isPlanetCandidate, false, '7-epoch candidate must NOT cross HIGH discovery boundary');
+  assert.equal(lowC.isLowConfidencePlanet, true, '7-epoch candidate must be retained as low-confidence follow-up');
+  const spoofedLow = classifyForHobbyist({ ...makeTransitPkt(7), confidence: 'HIGH' }, null, 'gbtds_f1_wfi01');
+  assert.equal(spoofedLow.confidence, 'LOW', '7-epoch packet must NEVER spoof HIGH confidence');
+  assert.equal(spoofedLow.isPlanetCandidate, false);
+  const highC = classifyForHobbyist(makeTransitPkt(16), null, 'gbtds_f1_wfi01');
+  assert.equal(highC.confidence, 'HIGH');
+  assert.equal(highC.isPlanetCandidate, true, '16-epoch vetted candidate must cross HIGH discovery boundary');
 });

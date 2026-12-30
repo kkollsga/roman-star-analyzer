@@ -1045,4 +1045,34 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
         fit_paczynski_microlensing(&hours_16, &sub_flare_2, &err_05, &valid, 0.5).is_none(),
         "Multi-interval cusp FRED flare must be defeated by multi-start refined FRED competitor"
     );
+
+    // 7. Sparse 7-epoch Bulge visit (span = 5.4h): a visit-wide smooth hump (`FWHM > 0.65 * span`)
+    //    or slow quadratic trend MUST be actively rejected even when m == 7 (< 16)!
+    let h7: Vec<f64> = (0..7).map(|i| i as f64 * (5.4 / 6.0)).collect();
+    let v7 = vec![true; 7];
+    let e7 = vec![0.005f32; 7];
+    let hump7: Vec<f32> = h7
+        .iter()
+        .map(|&h| {
+            let u = (h - 2.7) / 2.7;
+            (1.0 + 0.08 * (1.0 - u * u)) as f32
+        })
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&h7, &hump7, &e7, &v7, 0.5).is_none(),
+        "7-epoch visit-wide hump must be rejected by baseline-confinement & quadratic drift gates"
+    );
+
+    // Sparse 14-epoch Bulge visit (span = 5.3h): a periodic variable must NOT pass stellar flare!
+    let h14: Vec<f64> = (0..14).map(|i| i as f64 * (5.3 / 13.0)).collect();
+    let v14 = vec![true; 14];
+    let e14 = vec![0.005f32; 14];
+    let per14: Vec<f32> = h14
+        .iter()
+        .map(|&h| (1.0 + 0.09 * (2.0 * std::f64::consts::PI * h / 3.2).sin()) as f32)
+        .collect();
+    assert!(
+        fit_fred_stellar_flare(&h14, &per14, &e14, &v14).is_none(),
+        "14-epoch periodic variable must NOT be misclassified as a stellar flare"
+    );
 }

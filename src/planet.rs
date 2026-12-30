@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+/// Minimum clean observational epochs required for a vetted stellar signal to cross the
+/// `HIGH` confidence Discovery Boundary. Signals with fewer epochs that pass all active
+/// physical vetoes are retained (not dropped!) at `LOW` confidence for priority follow-up infill.
+pub const DISCOVERY_CONFIDENCE_MIN_EPOCHS: usize = 16;
+
+/// Maps clean observational epoch depth into the canonical discovery confidence tier.
+pub fn confidence_tier_for_epochs(epochs: usize) -> &'static str {
+    if epochs >= DISCOVERY_CONFIDENCE_MIN_EPOCHS {
+        "HIGH"
+    } else {
+        "LOW"
+    }
+}
+
 /// Canonical 7-group discovery taxonomy shared identically across Rust (`ProofPacket`,
 /// `CommunityInventory`, `CandidateRegistry`) and Explorer UI (`discoveries_db.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1649,9 +1663,10 @@ pub fn fit_paczynski_microlensing(
         return None;
     }
 
-    // Baseline-confinement gate on multi-hour visits: reject visit-wide humps (`fwhm > 0.65*span`),
-    // one-sided edge plateaus lacking rising or falling baseline, and slow monotonic trends!
-    if span >= 4.0 && m >= 16 {
+    // Baseline-confinement gate on multi-hour visits (`m >= 7`, not only `m >= 16`!):
+    // reject visit-wide humps (`fwhm > 0.65*span`), one-sided edge plateaus lacking rising or
+    // falling baseline, and slow trends wider than the observing window!
+    if span >= 4.0 && m >= 7 {
         if fwhm_hr > 0.65 * span || one_sided_edge_step {
             return None;
         }
@@ -1659,7 +1674,8 @@ pub fn fit_paczynski_microlensing(
             .iter()
             .filter(|&&t| (t - best_t0).abs() > 1.15 * fwhm_hr)
             .count();
-        if off_event_pts < 6 || off_event_pts * 4 < m {
+        let min_off = if m >= 16 { 6 } else { 2 };
+        if off_event_pts < min_off || off_event_pts * 4 < m {
             return None;
         }
     }
@@ -1672,7 +1688,7 @@ pub fn fit_paczynski_microlensing(
     let chi2_flare = fit_fred_flare_chi2(&vt, &vf, &vsig, &vw, peak_idx, best_t0, te_eff, span);
     let delta_chi2_vs_flare = chi2_flare.map(|cf| ((cf - chi2_lens_all) * 10.0).round() / 10.0);
     if let Some(d_fl) = delta_chi2_vs_flare {
-        let min_flare_margin = if m >= 16 { 8.0 } else { 2.0 };
+        let min_flare_margin = if m >= 16 { 8.0 } else { 4.0 };
         if d_fl < min_flare_margin {
             return None;
         }
@@ -1686,11 +1702,11 @@ pub fn fit_paczynski_microlensing(
         }
     }
     // 3. Smooth quadratic baseline drift competitor (`c0 + c1*u + c2*u^2`, 3 params):
-    //    rejects monotonic declines, gradual rises, and broad visit-wide humps!
+    //    rejects monotonic declines, gradual rises, and broad visit-wide humps (down to m >= 7)!
     let chi2_drift = fit_poly_drift_chi2(&vt, &vf, &vsig, &vw, span);
     let delta_chi2_vs_drift = chi2_drift.map(|cd| ((cd - chi2_lens_all) * 10.0).round() / 10.0);
     if let Some(d_dr) = delta_chi2_vs_drift {
-        let min_drift_margin = if m >= 16 { 8.0 } else { 4.0 };
+        let min_drift_margin = if m >= 16 { 8.0 } else { 6.0 };
         if d_dr < min_drift_margin {
             return None;
         }
@@ -1700,7 +1716,7 @@ pub fn fit_paczynski_microlensing(
     let chi2_sin = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cadence);
     let delta_chi2_vs_harmonic = chi2_sin.map(|cs| ((cs - chi2_lens_all) * 10.0).round() / 10.0);
     if let Some(d_hm) = delta_chi2_vs_harmonic {
-        let min_harm_margin = if m >= 16 { 8.0 } else { 3.0 };
+        let min_harm_margin = if m >= 16 { 8.0 } else { 5.0 };
         if d_hm < min_harm_margin {
             return None;
         }
@@ -1963,14 +1979,19 @@ pub fn fit_fred_stellar_flare(
             return None;
         }
     }
-    // On multi-hour visits, reject periodic pulsating stars (e.g. sawtooth RR Lyrae) and smooth
-    // quadratic trends masquerading as long-decay flares!
-    if span >= 4.0 && m >= 16 {
+    // Reject visit-wide slow decays & smooth quadratic trends down to m >= 7,
+    // and periodic pulsating stars (e.g. sawtooth RR Lyrae) down to m >= 10!
+    if span >= 4.0 && m >= 7 && best_td > 0.65 * span {
+        return None;
+    }
+    if span >= 2.0 && m >= 7 {
         if let Some(chi2_drift) = fit_poly_drift_chi2(&vt, &vf, &vsig, &vw, span) {
             if chi2_drift <= best_c2 + 6.0 {
                 return None;
             }
         }
+    }
+    if span >= 4.0 && m >= 10 {
         let mut dts_fl: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
         dts_fl.sort_by(|a, b| a.total_cmp(b));
         let med_cad_fl = dts_fl
@@ -2005,6 +2026,16 @@ pub fn fit_fred_stellar_flare(
         }
     }
     if ev_sigs.len() < 2 {
+        return None;
+    }
+    let min_flare_base = if m >= 16 {
+        4
+    } else if m >= 7 {
+        2
+    } else {
+        1
+    };
+    if base_resids.len() < min_flare_base {
         return None;
     }
     let red_pool = if base_resids.len() >= 8 {
@@ -2399,7 +2430,7 @@ fn fit_step_jump_chi2(vt: &[f64], vf: &[f64], vsig: &[f64], vw: &[f64]) -> Optio
 /// long-timescale stellar trends are never misclassified as isolated microlensing events.
 fn fit_poly_drift_chi2(vt: &[f64], vf: &[f64], vsig: &[f64], vw: &[f64], span: f64) -> Option<f64> {
     let m = vt.len();
-    if m < 8 || span <= 0.0 {
+    if m < 7 || span <= 0.0 {
         return None;
     }
     let t_mid = 0.5 * (vt[0] + vt[m - 1]);

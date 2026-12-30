@@ -720,13 +720,17 @@ function renderDiscoveriesLedger() {
   const sys = data.localSystem || {};
   const t = data.timings || {};
   const list = Array.isArray(data.discoveries) ? data.discoveries : [];
+  const isHighConf = (d) => String(d.confidence || '').toUpperCase() !== 'LOW';
+  const highList = list.filter(isHighConf);
+  const lowList = list.filter((d) => !isHighConf(d));
 
   const filtered = list.filter((d) => {
-    if (state.discoveriesFilter === 'all') return true;
+    if (state.discoveriesFilter === 'low_confidence') return !isHighConf(d);
+    if (state.discoveriesFilter === 'all') return isHighConf(d);
     if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
-    if (state.discoveriesFilter === 'planet_candidate') return d.tier === 'planet_candidate';
+    if (state.discoveriesFilter === 'planet_candidate') return isHighConf(d) && d.tier === 'planet_candidate';
     if (state.discoveriesFilter === 'confirmed_planet') return d.tier === 'confirmed_planet';
-    return (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
+    return isHighConf(d) && (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
   });
 
   discoveriesBody.innerHTML = '';
@@ -740,7 +744,7 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(sysPill);
 
-  // 3 summary counters
+  // Summary counters (strictly separating HIGH-confidence Discoveries from LOW-confidence watchlist!)
   const statsGrid = document.createElement('div');
   statsGrid.className = 'research-stats-grid';
   statsGrid.innerHTML = `
@@ -749,12 +753,12 @@ function renderDiscoveriesLedger() {
       <span class="research-stat-lbl">Confirmed planets</span>
     </div>
     <div class="research-stat-box accent">
-      <span class="research-stat-val">${s.planetCandidates || 0}</span>
-      <span class="research-stat-lbl">Planet candidates</span>
+      <span class="research-stat-val">${s.highConfidenceDiscoveries ?? highList.length}</span>
+      <span class="research-stat-lbl">Discoveries (≥16 ep)</span>
     </div>
-    <div class="research-stat-box win">
-      <span class="research-stat-val">${s.knownSystemsRedetected || 0}</span>
-      <span class="research-stat-lbl">Known re-detected</span>
+    <div class="research-stat-box">
+      <span class="research-stat-val">${s.lowConfidenceCount ?? lowList.length}</span>
+      <span class="research-stat-lbl">Low conf · Needs data</span>
     </div>
   `;
   discoveriesBody.appendChild(statsGrid);
@@ -768,11 +772,12 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(tilesNote);
 
-  // 7-Group Discovery Filter Chips + All + My system
+  // 7-Group Discovery Filter Chips (HIGH confidence) + Low-Confidence Watchlist + My system
   const tabs = document.createElement('div');
   tabs.className = 'ledger-tabs';
   const tabDefs = [
-    { id: 'all', label: `All (${list.length})` },
+    { id: 'all', label: `Discoveries (${highList.length})` },
+    { id: 'low_confidence', label: `Low confidence (${lowList.length})` },
     { id: 'planet_or_lens', label: `Planets & Lenses (${gc.planet_or_lens || 0})` },
     { id: 'solar_system_mover', label: `Asteroids (${gc.solar_system_mover || 0})` },
     { id: 'explosion_transient', label: `Supernovae & Transients (${gc.explosion_transient || 0})` },
@@ -813,9 +818,13 @@ function renderDiscoveriesLedger() {
     const grpKey = entry.discoveryGroup || 'unexplained_signal';
     const grpMeta = DISCOVERY_GROUP_META[grpKey] || DISCOVERY_GROUP_META.unexplained_signal;
     const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
+    const isLow = !isHighConf(entry);
     btn.className = `ledger-entry ${isWin ? 'win' : grpMeta.cls}`;
     const evidenceText = EVIDENCE_BADGE_LABELS[entry.evidenceBadge] || grpMeta.short;
     const noveltyText = NOVELTY_LABELS[entry.noveltyStatus] || (isWin ? '✓ Known' : '✦ Candidate');
+    const confPill = isLow
+      ? `<span class="ledger-pill">LOW CONF · ${entry.epochCount || 0}/16 ep · Needs data</span>`
+      : '';
     const dir = entry.isDip ? '−' : '+';
     const raStr = Number.isFinite(entry.raDeg) ? entry.raDeg.toFixed(4) : '—';
     const decStr = Number.isFinite(entry.decDeg) ? entry.decDeg.toFixed(4) : '—';
@@ -830,6 +839,7 @@ function renderDiscoveriesLedger() {
       <div class="ledger-pills-row">
         <span class="ledger-pill evidence">${escapeHtml(evidenceText)}</span>
         <span class="ledger-pill novelty ${isWin ? 'win' : ''}">${escapeHtml(noveltyText)}</span>
+        ${confPill}
       </div>
       <div class="ledger-entry-meta">
         ${fluxStr}${entry.epochCount || 0} epochs${spanStr} · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName || '')}

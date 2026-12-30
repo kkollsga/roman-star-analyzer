@@ -312,6 +312,10 @@ pub struct ProofPacket {
     /// Physical mechanism / evidence badge explaining WHY this object was grouped there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_badge: Option<EvidenceBadge>,
+    /// Observational confidence tier (`"HIGH"` when clean epochs >= 16 cross the discovery
+    /// boundary; `"LOW"` when sparsely sampled with no active evidence against it yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
     pub vetting_status: String,
     pub aperture_used: String,
     pub catalog_digest: String,
@@ -2866,11 +2870,24 @@ pub fn reanalyze_archive(
             Vec::new()
         };
 
+        let dq_clean_count = lc_points.iter().filter(|pt| pt.dq_clean).count();
+        let clean_epoch_count = if planet_analysis.valid_epochs_used > 0 {
+            planet_analysis.valid_epochs_used.min(dq_clean_count)
+        } else {
+            dq_clean_count
+        };
+        let confidence = if disc_group == DiscoveryGroup::ExplosionTransient {
+            "HIGH".to_string()
+        } else {
+            crate::planet::confidence_tier_for_epochs(clean_epoch_count).to_string()
+        };
+
         packets.push(ProofPacket {
             star_id: ms.id,
             classification,
             discovery_group: Some(disc_group),
             evidence_badge: Some(ev_badge),
+            confidence: Some(confidence),
             vetting_status,
             aperture_used: cfg.aperture.as_str().to_string(),
             catalog_digest: manifest.catalog_digest.clone(),
