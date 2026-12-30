@@ -110,8 +110,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const detailLoopToggleBtn = document.getElementById('detail-loop-toggle');
   const detailFilmstripEl = document.getElementById('detail-filmstrip');
   const popoutStatusBox = document.getElementById('popout-status-box');
-  const detailLcPlotSvg = document.getElementById('detail-lc-plot');
-  const detailCentroidPlotSvg = document.getElementById('detail-centroid-plot');
+  const detailMiniStripEl = document.getElementById('detail-mini-plots');
+  const detailMiniCards = detailMiniStripEl ? [...detailMiniStripEl.querySelectorAll('.mini-plot-card')] : [];
+  const detailMainPlotTitleEl = document.getElementById('detail-main-plot-title');
+  const detailMainPlotLegendEl = document.getElementById('detail-main-plot-legend');
+  const detailMainPlotStageEl = document.getElementById('detail-main-plot-stage');
   const detailCentroidBadgeEl = document.getElementById('detail-centroid-badge');
   const popoutFacts = document.getElementById('popout-facts');
   const popoutContinueBtn = document.getElementById('popout-continue-btn');
@@ -883,6 +886,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailFrameIdx = 0;
     t.detailClockHours = 0;
     t.detailShowAllExposures = false;
+    t.detailMainPlot = 'target_lc';
+    t.detailMiniPlots = ['comparison_lc', 'centroid', 'diff_pixels'];
     t.detailVisits = buildDetailSteps(item, false);
     t.detailBaselineCache = computeDetailBaseline(item, t.detailVisits);
     t.detailLastTickMs = performance.now();
@@ -1306,102 +1311,189 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
     if (bestCell) bestCell.classList.add('active');
 
-    // 2. Analytical Plot 1: Roman F146 Photometric Light Curve (±1σ Error Bars + Quiet Refs + Model + Playhead!)
-    renderAnalyticalLightCurve(item, v.repIdx);
-
-    // 3. Analytical Plot 2: Astrometric Centroid Stability (Δx, Δy Scatter vs 0.5 px Blend Circle!)
-    renderAnalyticalCentroidPlot(item, v.repIdx);
+    // 2. Render 1 Large Swappable Main Plot + 3 Clickable Mini Plots on Top (no curves stacked together!)
+    renderSwappableDetailPlots(item, idx, v);
   }
 
-  function renderAnalyticalLightCurve(item, activeIdx) {
+  const PLOT_META = {
+    target_lc: {
+      shortTitle: 'Target Star',
+      fullTitle: 'Target Star Light Curve (Roman F146)',
+      legendHtml: '<span><i class="pleg-dot"></i>Visit-combined</span><span><i class="pleg-model"></i>Model / ±1σ</span>',
+    },
+    comparison_lc: {
+      shortTitle: 'Quiet Refs',
+      fullTitle: 'Quiet Neighbor Comparison Stars (Zero-Point Check)',
+      legendHtml: '<span><i class="pleg-ref" style="background:#7ce2b2"></i>Ref #1</span><span><i class="pleg-ref" style="background:#7cc2ff"></i>Ref #2</span><span><i class="pleg-ref" style="background:#d6a8ff"></i>Ref #3</span>',
+    },
+    centroid: {
+      shortTitle: 'Centroid Δr',
+      fullTitle: 'Astrometric Centroid Stability (Δx, Δy vs 0.50 px Limit)',
+      legendHtml: '<span><i class="pleg-dot" style="background:#7ce2b2"></i>Epochs</span><span><i class="pleg-dot"></i>Active</span>',
+    },
+    diff_pixels: {
+      shortTitle: 'Diff Pixels',
+      fullTitle: 'Magnified Difference Pixels (CUR − BASELINE · 15×15 px)',
+      legendHtml: '<span style="color:#4ad2ff">■ Dim</span><span style="color:#ff8450">■ Bright</span>',
+    },
+  };
+
+  function buildTargetLcSvg(item, activeIdx, isMini) {
     const pts = item.lightCurve || [];
-    if (pts.length < 2) {
-      detailLcPlotSvg.innerHTML = '';
-      return;
-    }
-    const W = 460;
-    const H = 170;
-    const padL = 46;
-    const padR = 16;
-    const padT = 16;
-    const padB = 28;
+    const visits = buildDetailVisits(item);
+    if (pts.length < 2) return '<svg viewBox="0 0 460 200"></svg>';
+    const W = isMini ? 180 : 500;
+    const H = isMini ? 84 : 206;
+    const padL = isMini ? 8 : 48;
+    const padR = isMini ? 8 : 16;
+    const padT = isMini ? 8 : 16;
+    const padB = isMini ? 10 : 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
     const minT = pts[0].hours;
     const maxT = Math.max(minT + 0.01, pts[pts.length - 1].hours);
     const allFluxes = pts.flatMap((p) => {
-      const e = Number(p.relFluxErr || 0.015);
+      const e = Number(p.relFluxErr || 0.012);
       const arr = [p.relFlux - e, p.relFlux + e];
       if (Number.isFinite(p.modelFlux)) arr.push(p.modelFlux);
       return arr;
     });
-    const minF = Math.min(0.95, ...allFluxes) - 0.02;
-    const maxF = Math.max(1.05, ...allFluxes) + 0.02;
+    const minF = Math.min(0.96, ...allFluxes) - 0.015;
+    const maxF = Math.max(1.04, ...allFluxes) + 0.015;
     const mapX = (hr) => padL + ((hr - minT) / (maxT - minT)) * plotW;
     const mapY = (fl) => padT + plotH - ((fl - minF) / Math.max(0.02, maxF - minF)) * plotH;
 
     const yBase = mapY(1.0);
-    const activePt = pts[activeIdx];
+    const activePt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))];
     const playX = mapX(activePt.hours);
     const playY = mapY(activePt.relFlux);
 
-    // Quiet comparison stars (background proof that telescope zero-point stayed steady!)
-    const refPaths = (item.comparisonCurves || []).map((cc) => {
-      const coords = cc.relFluxes
-        .slice(0, pts.length)
-        .map((fl, i) => `${i === 0 ? 'M' : 'L'} ${mapX(pts[i].hours).toFixed(1)} ${mapY(fl).toFixed(1)}`)
-        .join(' ');
-      return `<path d="${coords}" fill="none" stroke="rgba(183,216,255,0.28)" stroke-width="1.1" />`;
-    }).join('');
+    // Faint individual exposure dots (for full transparency without clutter)
+    const rawDots = pts.map((p) =>
+      `<circle cx="${mapX(p.hours).toFixed(1)}" cy="${mapY(p.relFlux).toFixed(1)}" r="${isMini ? 1.5 : 2.5}" fill="rgba(130,205,255,0.34)" />`
+    ).join('');
 
-    // Analytical fitted model curve (if available)
+    // Bold visit-combined polyline (clean 10-visit curve!)
+    const visitPath = visits.length >= 2
+      ? `<path d="${visits.map((vv, i) => `${i === 0 ? 'M' : 'L'} ${mapX(vv.hours).toFixed(1)} ${mapY(vv.relFlux).toFixed(1)}`).join(' ')}" fill="none" stroke="#6ec8ff" stroke-width="${isMini ? 1.8 : 2.6}" />`
+      : '';
+
+    const visitDots = visits.map((vv) =>
+      `<circle cx="${mapX(vv.hours).toFixed(1)}" cy="${mapY(vv.relFlux).toFixed(1)}" r="${isMini ? 2.2 : 4.2}" fill="#FFF0D6" stroke="#06080D" stroke-width="${isMini ? 0.6 : 1.1}" />`
+    ).join('');
+
+    // Optional fitted model overlay (subtle dashed gold)
     const modelPts = pts.filter((p) => Number.isFinite(p.modelFlux));
-    const modelPath = modelPts.length >= 2
-      ? `<path d="${modelPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.hours).toFixed(1)} ${mapY(p.modelFlux).toFixed(1)}`).join(' ')}" fill="none" stroke="#F4D9AC" stroke-width="2" />`
-      : `<path d="${pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.hours).toFixed(1)} ${mapY(p.relFlux).toFixed(1)}`).join(' ')}" fill="none" stroke="rgba(244,217,172,0.55)" stroke-width="1.4" />`;
+    const modelPath = !isMini && modelPts.length >= 2
+      ? `<path d="${modelPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.hours).toFixed(1)} ${mapY(p.modelFlux).toFixed(1)}`).join(' ')}" fill="none" stroke="rgba(244,217,172,0.75)" stroke-width="1.6" stroke-dasharray="4 3" />`
+      : '';
 
-    // Real ±1σ error bars + measured data points
-    const errBarsAndDots = pts.map((p, i) => {
-      const x = mapX(p.hours);
-      const y = mapY(p.relFlux);
-      const e = Number(p.relFluxErr || 0.015);
-      const yTop = mapY(p.relFlux + e);
-      const yBot = mapY(p.relFlux - e);
-      const isActive = i === activeIdx;
-      return `
-        <line x1="${x.toFixed(1)}" y1="${yTop.toFixed(1)}" x2="${x.toFixed(1)}" y2="${yBot.toFixed(1)}" stroke="${isActive ? '#FFF0D6' : 'rgba(255,240,214,0.45)'}" stroke-width="${isActive ? 1.5 : 1}" />
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isActive ? 4.8 : 2.8}" fill="${isActive ? '#FFF0D6' : '#F4D9AC'}" stroke="${isActive ? '#06080D' : 'none'}" stroke-width="1.2" />
-      `;
-    }).join('');
-
-    detailLcPlotSvg.innerHTML = `
-      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="6" fill="rgba(7,9,13,0.55)" stroke="rgba(255,255,255,0.06)" />
-      <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${W - padR}" y2="${yBase.toFixed(1)}" stroke="rgba(255,255,255,0.16)" stroke-dasharray="4 4" />
-      <line x1="${playX.toFixed(1)}" y1="${padT}" x2="${playX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(244,217,172,0.45)" stroke-width="1.2" stroke-dasharray="3 3" />
-      ${refPaths}
-      ${modelPath}
-      ${errBarsAndDots}
-      <circle cx="${playX.toFixed(1)}" cy="${playY.toFixed(1)}" r="8.5" fill="none" stroke="rgba(244,217,172,0.65)" stroke-width="1.2" />
+    const axisLabels = isMini ? '' : `
       <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#989DA8" font-size="10">${maxF.toFixed(2)}×</text>
       <text x="${padL - 6}" y="${(yBase + 3).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="10">1.00×</text>
       <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="10">${minF.toFixed(2)}×</text>
       <text x="${padL}" y="${H - 8}" fill="#989DA8" font-size="10">T + ${minT.toFixed(1)}h</text>
-      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Elapsed Time (hours)</text>
+      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Elapsed Time (${visits.length} visits · ${pts.length} exposures)</text>
       <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#989DA8" font-size="10">T + ${maxT.toFixed(1)}h</text>
+    `;
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${W - padR}" y2="${yBase.toFixed(1)}" stroke="rgba(255,255,255,0.18)" stroke-dasharray="4 4" />
+        <line x1="${playX.toFixed(1)}" y1="${padT}" x2="${playX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,240,214,0.5)" stroke-width="${isMini ? 1 : 1.4}" stroke-dasharray="3 3" />
+        ${rawDots}
+        ${modelPath}
+        ${visitPath}
+        ${visitDots}
+        <circle cx="${playX.toFixed(1)}" cy="${playY.toFixed(1)}" r="${isMini ? 4.2 : 8.5}" fill="none" stroke="#FFF0D6" stroke-width="${isMini ? 1.2 : 1.6}" />
+        ${axisLabels}
+      </svg>
     `;
   }
 
-  function renderAnalyticalCentroidPlot(item, activeIdx) {
+  function buildComparisonLcSvg(item, activeIdx, isMini) {
     const pts = item.lightCurve || [];
-    const W = 180;
-    const H = 148;
+    const comps = (item.comparisonCurves || []).slice(0, 3);
+    const W = isMini ? 180 : 500;
+    const H = isMini ? 84 : 206;
+    if (pts.length < 2 || comps.length === 0) {
+      return `<svg viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#8595b0" font-size="${isMini ? 10 : 12}">No comparison star curves</text></svg>`;
+    }
+    const padL = isMini ? 8 : 48;
+    const padR = isMini ? 8 : 16;
+    const padT = isMini ? 8 : 16;
+    const padB = isMini ? 10 : 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const minT = pts[0].hours;
+    const maxT = Math.max(minT + 0.01, pts[pts.length - 1].hours);
+    const allF = comps.flatMap((c) => (c.relFluxes || []).slice(0, pts.length).map(Number).filter(Number.isFinite));
+    const minF = Math.min(0.96, ...allF) - 0.012;
+    const maxF = Math.max(1.04, ...allF) + 0.012;
+    const mapX = (hr) => padL + ((hr - minT) / (maxT - minT)) * plotW;
+    const mapY = (fl) => padT + plotH - ((fl - minF) / Math.max(0.02, maxF - minF)) * plotH;
+    const yBase = mapY(1.0);
+    const activePt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))];
+    const playX = mapX(activePt.hours);
+    const palette = ['#7ce2b2', '#7cc2ff', '#d6a8ff'];
+
+    // Group each comparison star into visits too so it matches cleanly without zig-zag clutter!
+    const paths = comps.map((cc, ci) => {
+      const col = palette[ci % palette.length];
+      const arr = (cc.relFluxes || []).slice(0, pts.length);
+      const grouped = [];
+      for (let i = 0; i < arr.length; i++) {
+        const h = Number(pts[i].hours || 0);
+        const f = Number(arr[i] || 1);
+        const prev = grouped[grouped.length - 1];
+        if (prev && Math.abs(h - prev.firstH) <= 0.12) {
+          prev.hs.push(h); prev.fs.push(f);
+        } else {
+          grouped.push({ firstH: h, hs: [h], fs: [f] });
+        }
+      }
+      const vPts = grouped.map((g) => {
+        const fs = g.fs.slice().sort((a, b) => a - b);
+        return {
+          h: g.hs.reduce((a, b) => a + b, 0) / g.hs.length,
+          f: fs[Math.floor(fs.length / 2)],
+        };
+      });
+      const d = vPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.h).toFixed(1)} ${mapY(p.f).toFixed(1)}`).join(' ');
+      const dots = isMini ? '' : vPts.map((p) => `<circle cx="${mapX(p.h).toFixed(1)}" cy="${mapY(p.f).toFixed(1)}" r="2.8" fill="${col}" />`).join('');
+      return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${isMini ? 1.5 : 2.1}" opacity="0.88" />${dots}`;
+    }).join('');
+
+    const axisLabels = isMini ? '' : `
+      <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#989DA8" font-size="10">${maxF.toFixed(2)}×</text>
+      <text x="${padL - 6}" y="${(yBase + 3).toFixed(1)}" text-anchor="end" fill="#989DA8" font-size="10">1.00×</text>
+      <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="10">${minF.toFixed(2)}×</text>
+      <text x="${padL}" y="${H - 8}" fill="#989DA8" font-size="10">T + ${minT.toFixed(1)}h</text>
+      <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10">Steady neighboring stars prove zero-point stability</text>
+      <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#989DA8" font-size="10">T + ${maxT.toFixed(1)}h</text>
+    `;
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${W - padR}" y2="${yBase.toFixed(1)}" stroke="rgba(255,255,255,0.22)" stroke-dasharray="4 4" />
+        <line x1="${playX.toFixed(1)}" y1="${padT}" x2="${playX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,240,214,0.45)" stroke-width="${isMini ? 1 : 1.3}" stroke-dasharray="3 3" />
+        ${paths}
+        ${axisLabels}
+      </svg>
+    `;
+  }
+
+  function buildCentroidSvg(item, activeIdx, isMini) {
+    const pts = item.lightCurve || [];
+    const W = isMini ? 180 : 500;
+    const H = isMini ? 84 : 206;
     const cx = W * 0.5;
-    const cy = H * 0.48;
-    const maxPx = 0.65; // ±0.65 px range
-    const R = 54;
+    const cy = H * (isMini ? 0.5 : 0.46);
+    const maxPx = 0.65;
+    const R = isMini ? 32 : 76;
     const scale = R / maxPx;
-    const threshR = 0.5 * scale; // 0.50 px blend rejection boundary
+    const threshR = 0.5 * scale;
 
     const dots = pts.map((p, i) => {
       const dx = Math.max(-maxPx, Math.min(maxPx, Number(p.dxPx || 0)));
@@ -1409,23 +1501,85 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       const x = cx + dx * scale;
       const y = cy - dy * scale;
       const isAct = i === activeIdx;
-      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAct ? 4.4 : 2.3}" fill="${isAct ? '#FFF0D6' : '#7CE2B2'}" opacity="${isAct ? 1 : 0.72}" />`;
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAct ? (isMini ? 3.4 : 5.2) : (isMini ? 1.8 : 2.8)}" fill="${isAct ? '#FFF0D6' : '#7CE2B2'}" opacity="${isAct ? 1 : 0.72}" />`;
     }).join('');
 
-    const actPt = pts[activeIdx] || { dxPx: 0, dyPx: 0 };
+    const actPt = pts[Math.max(0, Math.min(pts.length - 1, activeIdx))] || { dxPx: 0, dyPx: 0 };
     const ax = cx + Math.max(-maxPx, Math.min(maxPx, Number(actPt.dxPx || 0))) * scale;
     const ay = cy - Math.max(-maxPx, Math.min(maxPx, Number(actPt.dyPx || 0))) * scale;
-
-    detailCentroidPlotSvg.innerHTML = `
-      <rect x="6" y="4" width="${W - 12}" height="${H - 22}" rx="8" fill="rgba(7,9,13,0.55)" stroke="rgba(255,255,255,0.06)" />
-      <line x1="${cx - R}" y1="${cy}" x2="${cx + R}" y2="${cy}" stroke="rgba(255,255,255,0.12)" />
-      <line x1="${cx}" y1="${cy - R}" x2="${cx}" y2="${cy + R}" stroke="rgba(255,255,255,0.12)" />
-      <circle cx="${cx}" cy="${cy}" r="${threshR.toFixed(1)}" fill="none" stroke="rgba(124,226,178,0.45)" stroke-dasharray="3 3" />
-      <circle cx="${cx}" cy="${cy}" r="${(0.2 * scale).toFixed(1)}" fill="none" stroke="rgba(255,255,255,0.12)" />
-      ${dots}
-      <circle cx="${ax.toFixed(1)}" cy="${ay.toFixed(1)}" r="7.5" fill="none" stroke="#F4D9AC" stroke-width="1.2" />
-      <text x="${cx}" y="${H - 5}" text-anchor="middle" fill="#989DA8" font-size="9.5">Δx, Δy (dashed = 0.50 px limit)</text>
+    const labels = isMini ? '' : `
+      <text x="${cx + threshR + 8}" y="${cy - 4}" fill="#7ce2b2" font-size="10.5">0.50 px blend veto limit</text>
+      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="10.5">Sub-pixel center-of-light scatter across all ${pts.length} exposures (Δr = ${item.algoMetrics?.centroidShiftPx ?? '—'} px)</text>
     `;
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${cx - R}" y1="${cy}" x2="${cx + R}" y2="${cy}" stroke="rgba(255,255,255,0.14)" />
+        <line x1="${cx}" y1="${cy - R}" x2="${cx}" y2="${cy + R}" stroke="rgba(255,255,255,0.14)" />
+        <circle cx="${cx}" cy="${cy}" r="${threshR.toFixed(1)}" fill="none" stroke="rgba(124,226,178,0.55)" stroke-dasharray="4 3" stroke-width="${isMini ? 1.1 : 1.5}" />
+        <circle cx="${cx}" cy="${cy}" r="${(0.2 * scale).toFixed(1)}" fill="none" stroke="rgba(255,255,255,0.14)" />
+        ${dots}
+        <circle cx="${ax.toFixed(1)}" cy="${ay.toFixed(1)}" r="${isMini ? 5.5 : 9}" fill="none" stroke="#F4D9AC" stroke-width="1.4" />
+        ${labels}
+      </svg>
+    `;
+  }
+
+  function renderPlotIntoContainer(container, plotId, item, visitObj, isMini) {
+    if (!container) return;
+    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, t.detailVisits);
+    if (plotId === 'diff_pixels') {
+      const dim = isMini ? 72 : 204;
+      let canvas = container.querySelector('canvas');
+      if (!canvas || canvas.width !== dim) {
+        container.innerHTML = '';
+        canvas = document.createElement('canvas');
+        canvas.width = dim;
+        canvas.height = dim;
+        container.appendChild(canvas);
+      }
+      const isDip = Number(visitObj.relFlux || 1) <= 0.985;
+      paintDetailPixelGrid(canvas.getContext('2d'), dim, visitObj.frame, baseInfo, 'diff', isDip);
+      return;
+    }
+    if (plotId === 'target_lc') {
+      container.innerHTML = buildTargetLcSvg(item, visitObj.repIdx, isMini);
+    } else if (plotId === 'comparison_lc') {
+      container.innerHTML = buildComparisonLcSvg(item, visitObj.repIdx, isMini);
+    } else if (plotId === 'centroid') {
+      container.innerHTML = buildCentroidSvg(item, visitObj.repIdx, isMini);
+    }
+  }
+
+  function renderSwappableDetailPlots(item, _visitIdx, visitObj) {
+    const mainId = t.detailMainPlot || 'target_lc';
+    const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+    const mainMeta = PLOT_META[mainId] || PLOT_META.target_lc;
+
+    if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = mainMeta.fullTitle;
+    if (detailMainPlotLegendEl) detailMainPlotLegendEl.innerHTML = mainMeta.legendHtml;
+    renderPlotIntoContainer(detailMainPlotStageEl, mainId, item, visitObj, false);
+
+    detailMiniCards.forEach((card, slotIdx) => {
+      const pid = minis[slotIdx];
+      if (!pid) return;
+      const meta = PLOT_META[pid] || PLOT_META.target_lc;
+      const titleEl = card.querySelector('.mini-plot-title');
+      const badgeEl = card.querySelector('.mini-plot-badge');
+      const stageEl = card.querySelector('.mini-plot-stage');
+      if (titleEl) titleEl.textContent = meta.shortTitle;
+      if (badgeEl) {
+        if (pid === 'centroid') badgeEl.textContent = `${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+        else if (pid === 'comparison_lc') badgeEl.textContent = `${(item.comparisonCurves || []).length} refs`;
+        else if (pid === 'diff_pixels') {
+          const dp = (Number(visitObj.relFlux || 1) - 1) * 100;
+          badgeEl.textContent = `${dp >= 0 ? '+' : ''}${dp.toFixed(1)}%`;
+        } else {
+          badgeEl.textContent = `${item.peakPctChange || item.amplitudePct}%`;
+        }
+      }
+      renderPlotIntoContainer(stageEl, pid, item, visitObj, true);
+    });
   }
 
   function drawIsolatedSingleStar(c, s, item, flux, showProgressFrac = -1, showCrosshair = false, epochIdx = -1) {
@@ -2125,6 +2279,23 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   popoutContinueBtn.addEventListener('click', () => closeCandidateDetailView(true));
   popoutInspectBtn.addEventListener('click', () => {
     if (t.detailItem) openDeepInspect(t.detailItem);
+  });
+
+  detailMiniCards.forEach((card) => {
+    card.addEventListener('click', () => {
+      if (!t.detailItem) return;
+      const slot = Number(card.dataset.slot);
+      const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
+      const clickedId = minis[slot];
+      if (!clickedId) return;
+      const prevMain = t.detailMainPlot || 'target_lc';
+      minis[slot] = prevMain;
+      t.detailMainPlot = clickedId;
+      t.detailMiniPlots = minis;
+      const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(t.detailItem);
+      const v = visits[Math.max(0, Math.min(visits.length - 1, t.detailFrameIdx || 0))];
+      if (v) renderSwappableDetailPlots(t.detailItem, t.detailFrameIdx || 0, v);
+    });
   });
 
   detailCadenceModeBtn?.addEventListener('click', () => {
