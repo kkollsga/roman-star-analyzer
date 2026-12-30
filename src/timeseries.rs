@@ -1747,20 +1747,22 @@ pub fn verify_archive_with_replay(
                                     let flux_tol = (5.0f32).max(0.20 * rdet.flux.abs());
                                     let snr_tol = (1.5f32).max(0.20 * rdet.snr.abs());
                                     let ref_tol = (5.0f32).max(0.25 * rdet.ref_flux.abs());
+                                    let rdet_dip_q = crate::archive::f16_bits_to_f32(
+                                        crate::archive::f32_to_f16_bits(rdet.neg_dipole_ratio),
+                                    );
+                                    let rdet_sep_q = crate::archive::f16_bits_to_f32(
+                                        crate::archive::f32_to_f16_bits(rdet.nearest_star_sep_px),
+                                    );
                                     dist <= 0.75
                                         && (det.flux - rdet.flux).abs() <= flux_tol
                                         && (det.snr - rdet.snr).abs() <= snr_tol
                                         && (det.ref_flux - rdet.ref_flux).abs() <= ref_tol
                                         && (det.flags & disc_flag_mask)
                                             == (rdet.flags & disc_flag_mask)
-                                        && (det.neg_dipole_ratio < 0.35)
-                                            == (rdet.neg_dipole_ratio < 0.35)
-                                        && (det.neg_dipole_ratio - rdet.neg_dipole_ratio).abs()
-                                            <= 0.02
+                                        && (det.neg_dipole_ratio < 0.35) == (rdet_dip_q < 0.35)
+                                        && (det.neg_dipole_ratio - rdet_dip_q).abs() <= 0.02
                                         && (det.peak_conc - rdet.peak_conc).abs() <= 0.05
-                                        && (det.nearest_star_sep_px - rdet.nearest_star_sep_px)
-                                            .abs()
-                                            <= 1.0
+                                        && (det.nearest_star_sep_px - rdet_sep_q).abs() <= 1.0
                                 });
                                 if !matched {
                                     return false;
