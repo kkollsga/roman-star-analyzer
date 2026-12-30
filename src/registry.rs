@@ -100,7 +100,9 @@ pub struct CatalogLookupCache {
 impl CatalogLookupCache {
     /// Strict 0.01 yr (~3.6 day) epoch match tolerance so high-proper-motion stars NEVER stale-hit!
     const EPOCH_TOL_YR: f64 = 0.01;
-    const SCHEMA_VERSION: u32 = 2;
+    /// Schema v3 enforces exact coordinate-center keying & excludes untrusted registry seeding
+    /// (cleanly invalidating any pre-fix v1/v2 cache files on upgrade!).
+    const SCHEMA_VERSION: u32 = 3;
 
     fn compute_records_sha256(records: &[CatalogCacheRecord]) -> String {
         let canonical = serde_json::to_vec(records).unwrap_or_default();

@@ -650,6 +650,19 @@ fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
         30,
         "Locked concurrent read-merge-write saves must retain all 30 distinct records"
     );
+    assert_eq!(conc_loaded.schema_version, 3);
+
+    // 8b. Legacy v2 cache file with matching SHA-256 MUST be rejected on upgrade to v3!
+    let mut legacy_v2 = conc_loaded.clone();
+    legacy_v2.schema_version = 2;
+    let legacy_v2_path = tmp_dir.join("legacy_v2_cache.json");
+    std::fs::write(&legacy_v2_path, serde_json::to_vec(&legacy_v2).unwrap()).unwrap();
+    let v2_rejected = CatalogLookupCache::load_or_empty(&legacy_v2_path);
+    assert!(
+        v2_rejected.records.is_empty(),
+        "Legacy v2 cache must be rejected on upgrade to v3"
+    );
+    assert_eq!(v2_rejected.schema_version, 3);
 
     // 9. Symlinked cache destination MUST be rejected with PermissionDenied (Astra P1 #4)
     #[cfg(unix)]
