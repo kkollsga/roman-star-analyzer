@@ -738,3 +738,550 @@ fn hex_32(bytes: &[u8]) -> String {
     }
     s
 }
+
+// =============================================================================
+// Phase 3: Streaming Star-Major `RCTS2` Archive (PSF + DIA + Exact Precision)
+// =============================================================================
+//
+// Solves all three Phase 3 limitations of `RCTS1`:
+// 1. Streams epochs in bounded star blocks (`<= 300 MB` RAM even for 100k stars x 8,390 GBTDS epochs).
+// 2. Stores calibrated `r15`, `r25`, `r35`, `psf`, and `dia` fluxes + exact propagated uncertainties
+//    (NO hardcoded 0.6% error floor!).
+// 3. Supports `Rcts2Reader::read_block(bi)` so `reanalyze_archive` scans star-major blocks in
+//    1 sequential read per block instead of re-decoding every epoch file per block.
+
+pub const RCTS2_MAGIC: &[u8; 4] = b"RCT2";
+pub const RCTS2_VERSION: u32 = 2;
+pub const RCTS2_HEADER_BYTES: usize = 80;
+pub const RCTS2_RECORD_BYTES: usize = 36; // 5 fluxes (f32) + 2 errs (f32) + dx/dy (f16*2) + flags (u8) + pad (3)
+pub const RCTS2_DEFAULT_BLOCK_STARS: usize = 1024;
+
+pub const RCTS2_FLAG_IN_BOUNDS: u8 = 1 << 0;
+pub const RCTS2_FLAG_CLEAN_R15: u8 = 1 << 1;
+pub const RCTS2_FLAG_CLEAN_R25: u8 = 1 << 2;
+pub const RCTS2_FLAG_CLEAN_R35: u8 = 1 << 3;
+pub const RCTS2_FLAG_CLEAN_PSF: u8 = 1 << 4;
+pub const RCTS2_FLAG_HAS_DIA: u8 = 1 << 5;
+
+/// One calibrated star-epoch measurement stored in star-major `RCTS2` (full f32 flux & error
+/// precision, preserving sub-mmag / 100 ppm sensitivity with zero artificial error floor).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rcts2Point {
+    pub flux_r15: f32,
+    pub flux_r25: f32,
+    pub flux_r35: f32,
+    pub flux_psf: f32,
+    pub flux_dia: f32,
+    pub err_r25: f32,
+    pub err_psf: f32,
+    pub dx_px: f32,
+    pub dy_px: f32,
+    pub flags: u8,
+}
+
+impl Rcts2Point {
+    #[inline]
+    pub fn flux(&self, ap: ApertureChoice) -> f32 {
+        match ap {
+            ApertureChoice::R15 => self.flux_r15,
+            ApertureChoice::R25 => self.flux_r25,
+            ApertureChoice::R35 => self.flux_r35,
+            ApertureChoice::Psf => {
+                if self.flux_psf.is_finite() && self.flux_psf > 0.0 {
+                    self.flux_psf
+                } else {
+                    self.flux_r25
+                }
+            }
+            ApertureChoice::Dia => {
+                if (self.flags & RCTS2_FLAG_HAS_DIA) != 0
+                    && self.flux_dia.is_finite()
+                    && self.flux_dia > 0.0
+                {
+                    self.flux_dia
+                } else {
+                    self.flux_psf
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn err(&self, ap: ApertureChoice) -> f32 {
+        match ap {
+            ApertureChoice::Psf | ApertureChoice::Dia => {
+                if self.err_psf.is_finite() && self.err_psf > 0.0 {
+                    self.err_psf
+                } else {
+                    self.err_r25
+                }
+            }
+            _ => self.err_r25,
+        }
+    }
+
+    #[inline]
+    pub fn dq_clean(&self, ap: ApertureChoice) -> bool {
+        if (self.flags & RCTS2_FLAG_IN_BOUNDS) == 0 {
+            return false;
+        }
+        match ap {
+            ApertureChoice::R15 => (self.flags & RCTS2_FLAG_CLEAN_R15) != 0,
+            ApertureChoice::R25 => (self.flags & RCTS2_FLAG_CLEAN_R25) != 0,
+            ApertureChoice::R35 => (self.flags & RCTS2_FLAG_CLEAN_R35) != 0,
+            ApertureChoice::Psf => (self.flags & RCTS2_FLAG_CLEAN_PSF) != 0,
+            ApertureChoice::Dia => {
+                (self.flags & RCTS2_FLAG_CLEAN_PSF) != 0 && (self.flags & RCTS2_FLAG_HAS_DIA) != 0
+            }
+        }
+    }
+}
+
+/// Returns true ONLY if `timeseries.rcts2` and its sidecar match the archive's current manifest.
+pub fn rcts2_matches_manifest(archive: &RomanArchive, manifest: &ArchiveManifest) -> bool {
+    let rcts_path = archive.root().join("timeseries.rcts2");
+    let meta_path = archive.root().join("timeseries.rcts2.meta.json");
+    if !rcts_path.exists() || !meta_path.exists() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<RctsSidecarMeta>(&bytes) else {
+        return false;
+    };
+    let accepted_count = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .count();
+    if meta.catalog_digest != manifest.catalog_digest
+        || meta.snapshot_digest != manifest.snapshot_digest
+        || meta.star_count != manifest.master_stars_count
+        || meta.epoch_count != accepted_count
+        || meta.payload_sha256.is_empty()
+    {
+        return false;
+    }
+    let Ok(rdr) = Rcts2Reader::open(&rcts_path) else {
+        return false;
+    };
+    rdr.payload_sha256 == meta.payload_sha256
+        && rdr.star_count == manifest.master_stars_count
+        && rdr.epoch_count == accepted_count
+}
+
+/// Removes any packed `timeseries.rcts2` and its sidecar metadata on incremental ingest.
+pub fn invalidate_rcts2(archive: &RomanArchive) {
+    let _ = fs::remove_file(archive.root().join("timeseries.rcts2"));
+    let _ = fs::remove_file(archive.root().join("timeseries.rcts2.meta.json"));
+}
+
+/// Streaming packer: compacts all alignment-accepted `RCE3` epoch files into star-major
+/// `timeseries.rcts2` using bounded star blocks (`stars_per_block` stars at a time, never
+/// loading all `n_stars x n_epochs` into RAM at once!).
+pub fn pack_archive_to_rcts2_streaming(
+    archive: &RomanArchive,
+    stars_per_block: usize,
+) -> io::Result<TsdbPackReport> {
+    let manifest = archive.load_manifest()?;
+    let catalog = archive.load_catalog()?;
+    let accepted: Vec<&ArchiveEpochEntry> = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .collect();
+    if accepted.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No alignment-accepted epochs available to compact into RCTS2",
+        ));
+    }
+
+    let n_stars = catalog.len();
+    let n_epochs = accepted.len();
+    let blk_stars = stars_per_block.clamp(64, 4096);
+    let block_count = if n_stars == 0 {
+        0
+    } else {
+        n_stars.div_ceil(blk_stars)
+    };
+
+    let mut rce_bytes_total = 0u64;
+    for ep in &accepted {
+        let full = archive.resolve_safe_rel(&ep.epoch_file)?;
+        rce_bytes_total += fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+    }
+
+    // Fit 2D spatial zeropoint planes per epoch once (streaming 1 epoch at a time!)
+    let master_idx = accepted
+        .iter()
+        .position(|e| e.obs_id == manifest.master_obs_id)
+        .unwrap_or(0);
+    let master_recs = archive.load_epoch_records(&accepted[master_idx].epoch_file)?;
+    let keep_ram = n_stars.saturating_mul(n_epochs) <= 4_000_000;
+    let mut ram_epochs: Vec<Vec<RawStarEpoch>> = Vec::new();
+    let mut zp_planes = Vec::with_capacity(n_epochs);
+    let mut epoch_metas = Vec::with_capacity(n_epochs);
+
+    for (ei, ep) in accepted.iter().enumerate() {
+        let recs = if ei == master_idx {
+            master_recs.clone()
+        } else {
+            archive.load_epoch_records(&ep.epoch_file)?
+        };
+        let plane = if ei == master_idx {
+            crate::detrend::SpatialZeropointPlane::default()
+        } else {
+            crate::detrend::SpatialZeropointPlane::fit(
+                &catalog,
+                Some(&master_recs),
+                &recs,
+                ApertureChoice::R25,
+            )
+        };
+        epoch_metas.push(RctsEpochMeta {
+            hours_since_start: ep.hours_since_start,
+            zeropoint_r25: plane.c0,
+            align_rms_px: ep.align_rms_px as f32,
+            flags: 2,
+        });
+        zp_planes.push(plane);
+        if keep_ram {
+            ram_epochs.push(recs);
+        }
+    }
+    drop(master_recs);
+
+    let epoch_table_offset = RCTS2_HEADER_BYTES as u64;
+    let block_dir_offset = epoch_table_offset + (n_epochs * RCTS1_EPOCH_ENTRY_BYTES) as u64;
+    let mut cur_offset = block_dir_offset + (block_count * RCTS1_BLOCK_DIR_BYTES) as u64;
+
+    let out_path = archive.root().join("timeseries.rcts2");
+    let pid = std::process::id();
+    let tmp_path = out_path.with_extension(format!("tmp.{pid}"));
+
+    // Reserve header + epoch table + block dir, then stream compressed star-major blocks directly to disk!
+    use std::io::Write;
+    let mut out_file = File::create(&tmp_path)?;
+    out_file.write_all(&vec![0u8; cur_offset as usize])?;
+
+    let mut dir_entries = Vec::with_capacity(block_count);
+    let mut payload_hasher = Sha256::new();
+
+    for bi in 0..block_count {
+        let s0 = bi * blk_stars;
+        let s1 = (s0 + blk_stars).min(n_stars);
+        let ns = s1 - s0;
+        let n_cells = ns * n_epochs;
+        let mut raw = vec![0u8; n_cells * RCTS2_RECORD_BYTES];
+
+        for (ei, ep) in accepted.iter().enumerate() {
+            let recs_guard;
+            let recs: &[RawStarEpoch] = if keep_ram {
+                &ram_epochs[ei]
+            } else {
+                recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                &recs_guard
+            };
+            let plane = zp_planes[ei];
+            for (local_i, sid) in (s0..s1).enumerate() {
+                let star = &catalog[sid];
+                let zp = plane.eval(star.x_ref, star.y_ref);
+                let r = recs.get(sid).copied().unwrap_or_default();
+                let mut fl = 0u8;
+                if r.in_bounds() {
+                    fl |= RCTS2_FLAG_IN_BOUNDS;
+                }
+                if r.dq_clean(ApertureChoice::R15) {
+                    fl |= RCTS2_FLAG_CLEAN_R15;
+                }
+                if r.dq_clean(ApertureChoice::R25) {
+                    fl |= RCTS2_FLAG_CLEAN_R25;
+                }
+                if r.dq_clean(ApertureChoice::R35) {
+                    fl |= RCTS2_FLAG_CLEAN_R35;
+                }
+                if r.dq_clean(ApertureChoice::Psf) {
+                    fl |= RCTS2_FLAG_CLEAN_PSF;
+                }
+                if r.has_dia() {
+                    fl |= RCTS2_FLAG_HAS_DIA;
+                }
+
+                let mut rec = [0u8; RCTS2_RECORD_BYTES];
+                rec[0..4].copy_from_slice(&(r.flux_r15 * zp).to_le_bytes());
+                rec[4..8].copy_from_slice(&(r.flux_r25 * zp).to_le_bytes());
+                rec[8..12].copy_from_slice(&(r.flux_r35 * zp).to_le_bytes());
+                rec[12..16].copy_from_slice(&(r.flux_psf * zp).to_le_bytes());
+                rec[16..20].copy_from_slice(&(r.flux_dia * zp).to_le_bytes());
+                rec[20..24].copy_from_slice(&(r.err_r25 * zp).to_le_bytes());
+                rec[24..28].copy_from_slice(&(r.err_psf * zp).to_le_bytes());
+                rec[28..30].copy_from_slice(&f32_to_f16_bits(r.dx_px).to_le_bytes());
+                rec[30..32].copy_from_slice(&f32_to_f16_bits(r.dy_px).to_le_bytes());
+                rec[32] = fl;
+
+                let cell = local_i * n_epochs + ei;
+                // Byte-transposed SoA planes inside each star-major block for high LZ4 compression!
+                for (plane_i, &b) in rec.iter().enumerate() {
+                    raw[plane_i * n_cells + cell] = b;
+                }
+            }
+        }
+
+        payload_hasher.update(&raw);
+        let comp = compress_prepend_size(&raw);
+        let comp_len = comp.len() as u32;
+        out_file.write_all(&comp)?;
+        dir_entries.push(RctsBlockDirEntry {
+            start_star_id: s0 as u32,
+            star_count: ns as u32,
+            file_offset: cur_offset,
+            compressed_len: comp_len,
+        });
+        cur_offset += comp_len as u64;
+    }
+
+    let payload_digest = payload_hasher.finalize();
+    let payload_hex = hex_32(&payload_digest);
+
+    // Patch final header, epoch table, and block directory at byte 0.
+    let mut prefix = Vec::with_capacity(
+        RCTS2_HEADER_BYTES
+            + n_epochs * RCTS1_EPOCH_ENTRY_BYTES
+            + block_count * RCTS1_BLOCK_DIR_BYTES,
+    );
+    prefix.extend_from_slice(RCTS2_MAGIC);
+    prefix.extend_from_slice(&RCTS2_VERSION.to_le_bytes());
+    prefix.extend_from_slice(&(n_stars as u32).to_le_bytes());
+    prefix.extend_from_slice(&(n_epochs as u32).to_le_bytes());
+    prefix.extend_from_slice(&(block_count as u32).to_le_bytes());
+    prefix.extend_from_slice(&(blk_stars as u32).to_le_bytes());
+    prefix.extend_from_slice(&epoch_table_offset.to_le_bytes());
+    prefix.extend_from_slice(&block_dir_offset.to_le_bytes());
+    prefix.extend_from_slice(&0u64.to_le_bytes());
+    prefix.extend_from_slice(&payload_digest);
+    debug_assert_eq!(prefix.len(), RCTS2_HEADER_BYTES);
+
+    for e in &epoch_metas {
+        prefix.extend_from_slice(&e.hours_since_start.to_le_bytes());
+        prefix.extend_from_slice(&e.zeropoint_r25.to_le_bytes());
+        prefix.extend_from_slice(&e.align_rms_px.to_le_bytes());
+        prefix.extend_from_slice(&e.flags.to_le_bytes());
+    }
+    for d in &dir_entries {
+        prefix.extend_from_slice(&d.start_star_id.to_le_bytes());
+        prefix.extend_from_slice(&d.star_count.to_le_bytes());
+        prefix.extend_from_slice(&d.file_offset.to_le_bytes());
+        prefix.extend_from_slice(&d.compressed_len.to_le_bytes());
+    }
+
+    out_file.seek(SeekFrom::Start(0))?;
+    out_file.write_all(&prefix)?;
+    out_file.sync_all()?;
+    drop(out_file);
+    fs::rename(&tmp_path, &out_path)?;
+
+    let rcts2_bytes = fs::metadata(&out_path)?.len();
+    let sidecar = RctsSidecarMeta {
+        catalog_digest: manifest.catalog_digest.clone(),
+        snapshot_digest: manifest.snapshot_digest.clone(),
+        star_count: n_stars,
+        epoch_count: n_epochs,
+        payload_sha256: payload_hex.clone(),
+        file_bytes: rcts2_bytes,
+    };
+    let meta_path = archive.root().join("timeseries.rcts2.meta.json");
+    let meta_tmp = archive
+        .root()
+        .join(format!("timeseries.rcts2.meta.tmp.{pid}"));
+    fs::write(
+        &meta_tmp,
+        serde_json::to_vec_pretty(&sidecar).map_err(io::Error::other)?,
+    )?;
+    fs::rename(&meta_tmp, &meta_path)?;
+
+    let total_pts = (n_stars * n_epochs).max(1);
+    let bytes_per_star_epoch = ((rcts2_bytes as f64 / total_pts as f64) * 100.0).round() / 100.0;
+    let compression_vs_rce2 = if rcts2_bytes > 0 {
+        ((rce_bytes_total as f64 / rcts2_bytes as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    Ok(TsdbPackReport {
+        output_path: out_path.display().to_string(),
+        star_count: n_stars,
+        epoch_count: n_epochs,
+        block_count,
+        escape_count: 0,
+        rce2_bytes_total: rce_bytes_total,
+        rcts1_bytes: rcts2_bytes,
+        bytes_per_star_epoch,
+        compression_vs_rce2,
+        payload_sha256: payload_hex,
+    })
+}
+
+/// High-speed star-major reader for `timeseries.rcts2` (full f32 flux + PSF + DIA + exact errors).
+pub struct Rcts2Reader {
+    file: File,
+    pub star_count: usize,
+    pub epoch_count: usize,
+    pub stars_per_block: usize,
+    pub block_count: usize,
+    pub payload_sha256: String,
+    pub epochs: Vec<RctsEpochMeta>,
+    blocks: Vec<RctsBlockDirEntry>,
+}
+
+impl Rcts2Reader {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < RCTS2_HEADER_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "File too small for RCTS2 header",
+            ));
+        }
+        let mut hdr = [0u8; RCTS2_HEADER_BYTES];
+        file.read_exact(&mut hdr)?;
+        if &hdr[0..4] != RCTS2_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid RCTS2 magic",
+            ));
+        }
+        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if version != RCTS2_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported RCTS2 version {version}"),
+            ));
+        }
+        let star_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let epoch_count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        let block_count = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+        let stars_per_block = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+        let epoch_table_offset = u64::from_le_bytes([
+            hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+        ]);
+        let block_dir_offset = u64::from_le_bytes([
+            hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+        ]);
+        let payload_sha256 = hex_32(&hdr[48..80]);
+
+        if star_count > MAX_STARS
+            || epoch_count > MAX_EPOCHS
+            || block_count > MAX_BLOCKS
+            || stars_per_block == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RCTS2 header dimensions out of bounds",
+            ));
+        }
+
+        file.seek(SeekFrom::Start(epoch_table_offset))?;
+        let mut ep_buf = vec![0u8; epoch_count * RCTS1_EPOCH_ENTRY_BYTES];
+        file.read_exact(&mut ep_buf)?;
+        let mut epochs = Vec::with_capacity(epoch_count);
+        for c in ep_buf.as_chunks::<RCTS1_EPOCH_ENTRY_BYTES>().0 {
+            epochs.push(RctsEpochMeta {
+                hours_since_start: f64::from_le_bytes([
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                ]),
+                zeropoint_r25: f64::from_le_bytes([
+                    c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
+                ]),
+                align_rms_px: f32::from_le_bytes([c[16], c[17], c[18], c[19]]),
+                flags: u32::from_le_bytes([c[20], c[21], c[22], c[23]]),
+            });
+        }
+
+        file.seek(SeekFrom::Start(block_dir_offset))?;
+        let mut dir_buf = vec![0u8; block_count * RCTS1_BLOCK_DIR_BYTES];
+        file.read_exact(&mut dir_buf)?;
+        let mut blocks = Vec::with_capacity(block_count);
+        for c in dir_buf.as_chunks::<RCTS1_BLOCK_DIR_BYTES>().0 {
+            let e = RctsBlockDirEntry {
+                start_star_id: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                star_count: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                file_offset: u64::from_le_bytes([
+                    c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
+                ]),
+                compressed_len: u32::from_le_bytes([c[16], c[17], c[18], c[19]]),
+            };
+            if e.compressed_len as usize > MAX_BLOCK_COMP_BYTES
+                || e.file_offset.saturating_add(e.compressed_len as u64) > file_len
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RCTS2 block entry out of bounds",
+                ));
+            }
+            blocks.push(e);
+        }
+
+        Ok(Self {
+            file,
+            star_count,
+            epoch_count,
+            stars_per_block,
+            block_count,
+            payload_sha256,
+            epochs,
+            blocks,
+        })
+    }
+
+    /// Reads an entire star-major block (`start_star_id`, `points[local_star][epoch]`) in ONE
+    /// sequential disk read + ONE LZ4 decode — eliminating O(blocks * epochs) epoch re-reads!
+    pub fn read_block(&mut self, block_idx: usize) -> io::Result<(usize, Vec<Vec<Rcts2Point>>)> {
+        let b = self.blocks[block_idx];
+        let ns = b.star_count as usize;
+        let n_epochs = self.epoch_count;
+        let n_cells = ns * n_epochs;
+        let expected_raw = n_cells * RCTS2_RECORD_BYTES;
+
+        self.file.seek(SeekFrom::Start(b.file_offset))?;
+        let mut comp = vec![0u8; b.compressed_len as usize];
+        self.file.read_exact(&mut comp)?;
+        let raw = decompress_size_prepended(&comp)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("RCTS2 lz4: {e}")))?;
+        if raw.len() != expected_raw {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "RCTS2 block raw size mismatch: {} != {expected_raw}",
+                    raw.len()
+                ),
+            ));
+        }
+
+        let mut stars = vec![vec![Rcts2Point::default(); n_epochs]; ns];
+        let mut rec = [0u8; RCTS2_RECORD_BYTES];
+        for (local_i, star_pts) in stars.iter_mut().enumerate().take(ns) {
+            for (ei, pt) in star_pts.iter_mut().enumerate().take(n_epochs) {
+                let cell = local_i * n_epochs + ei;
+                for (plane_i, slot) in rec.iter_mut().enumerate() {
+                    *slot = raw[plane_i * n_cells + cell];
+                }
+                *pt = Rcts2Point {
+                    flux_r15: f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                    flux_r25: f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                    flux_r35: f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+                    flux_psf: f32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]),
+                    flux_dia: f32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]),
+                    err_r25: f32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]),
+                    err_psf: f32::from_le_bytes([rec[24], rec[25], rec[26], rec[27]]),
+                    dx_px: f16_bits_to_f32(u16::from_le_bytes([rec[28], rec[29]])),
+                    dy_px: f16_bits_to_f32(u16::from_le_bytes([rec[30], rec[31]])),
+                    flags: rec[32],
+                };
+            }
+        }
+        Ok((b.start_star_id as usize, stars))
+    }
+}

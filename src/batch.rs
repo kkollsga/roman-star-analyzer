@@ -10,7 +10,7 @@
 //! - `export_contributor_batch`: sanitizes and exports completed sectors into
 //!   `contributions/<sector>/<handle>/` and runs offline zero-trust batch policy verification.
 
-use crate::archive::{ApertureChoice, RomanArchive, UNCAPPED_MAX_STARS};
+use crate::archive::{ApertureChoice, RomanArchive, CANONICAL_MAX_STARS};
 use crate::share::{
     export_contribution_shard_with_options, is_valid_handle, verify_contribution_batch,
     BatchPolicy, CommunityInventory, ContributionBatchReport, DEFAULT_MIN_EPOCHS_PER_SECTOR,
@@ -27,10 +27,13 @@ use std::process::Command;
 /// Canonical target exposures per detector on NASA STScI S3 (Group 02 stared pointings):
 /// - Bulge Fields 1–6 (`1054`): all 35 Group-02 exposures per detector/field (5 passes of 7).
 /// - LMC (`1018`): 35 evenly spaced exposures for quick community passes; full scientific depth
-///   has 216 Nov 17 exposures (`r0101801001001`) + 579 curated / 648 total Nov 29–30 exposures
-///   (`r0101802001001`), kept as distinct pointing sequences (never merged blindly across roll).
+///   has 216 Nov 17 exposures (`r0101801003001`, roll 153.4°) + 579 curated / 648 total Nov 29–30
+///   exposures (`r0101802001001`, roll 166.2°), processed as separate visit archives and linked
+///   by sky coordinates (never blindly merged across the 12.76° roll change!).
 pub const GBTDS_F1_AVAILABLE_EPOCHS: usize = 35;
 pub const LMC_1018_AVAILABLE_EPOCHS: usize = 35;
+pub const LMC_1018_NOV17_PREFIX: &str = "roman/public/1018/L2/r0101801003001";
+pub const LMC_1018_NOV29_PREFIX: &str = "roman/public/1018/L2/r0101802001001";
 pub const LMC_1018_NOV17_EPOCHS: usize = 216;
 pub const LMC_1018_NOV29_CURATED_EPOCHS: usize = 579;
 pub const LMC_1018_NOV29_EXTENDED_EPOCHS: usize = 648;
@@ -1344,16 +1347,23 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
             },
             arc_dir.display()
         );
-        // Inherit existing shard's `max_stars_cap` when infilling a legacy 10k seed archive;
-        // default all brand-new extractions to uncapped (`0`) so faint red dwarfs & microlensing
-        // hosts are never dropped!
-        let effective_max_stars = RomanArchive::open_existing(&arc_dir)
+        // Inherit existing shard's `max_stars_cap` when infilling a seed archive;
+        // default fresh GitHub-PR contributor batches to GitHub-safe `CANONICAL_MAX_STARS` (10k)
+        // so 7–35 epoch PR shards stay well under the 5 MiB/file and 32 MiB/shard PR limits
+        // (while `ingest-l2` and `ingest-field` default to uncapped `0` for deep research runs!).
+        let existing_profile = RomanArchive::open_existing(&arc_dir)
             .and_then(|a| a.load_manifest())
-            .map(|m| m.extraction_profile.max_stars_cap)
-            .unwrap_or(UNCAPPED_MAX_STARS);
+            .map(|m| m.extraction_profile)
+            .ok();
+        let effective_max_stars = existing_profile
+            .as_ref()
+            .map(|p| p.max_stars_cap)
+            .unwrap_or(CANONICAL_MAX_STARS);
+        let effective_dumo = existing_profile.as_ref().is_some_and(|p| p.use_dumo);
         let cfg = IngestConfig {
             canonical_catalog: None,
             max_stars: effective_max_stars,
+            use_dumo: effective_dumo,
             store_stamps: false,
             keep_raw: false,
             run_analysis: true,

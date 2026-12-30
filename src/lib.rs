@@ -5,6 +5,8 @@ pub mod catalog;
 pub mod config;
 pub mod cutout;
 pub mod detect;
+pub mod detrend;
+pub mod epsf;
 pub mod imgdb;
 pub mod io;
 pub mod lookup;

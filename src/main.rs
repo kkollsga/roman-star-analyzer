@@ -263,6 +263,10 @@ enum Commands {
         /// Also pack the reference raw Roman `.asdf` frame into `<image_db>/<master_obs_id>.rci1`
         #[arg(long, default_value_t = false)]
         with_image: bool,
+
+        /// Pack streaming star-major `timeseries.rcts2` (PSF + DIA + exact precision, no 0.6% error floor)
+        #[arg(long, default_value_t = false)]
+        rcts2: bool,
     },
 
     /// Incrementally stream Roman L2 `.asdf` exposures into a calibrated v4 condensed archive
@@ -297,6 +301,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         keep_raw: bool,
 
+        /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry
+        #[arg(long, default_value_t = false)]
+        dumo: bool,
+
         /// Skip running offline analysis after ingestion (useful for shard-extraction workers)
         #[arg(long, default_value_t = false)]
         no_analyze: bool,
@@ -320,6 +328,10 @@ enum Commands {
         /// Photometry mode (`r25` recommended default, or `r15`, `r35`, `psf`, `dia`)
         #[arg(long, default_value = "r25")]
         aperture: String,
+
+        /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry
+        #[arg(long, default_value_t = false)]
+        dumo: bool,
 
         /// List of multi-detector Roman L2 `.asdf` S3 URLs or local paths (auto-grouped by `_wfiNN_`)
         #[arg(required = true)]
@@ -396,6 +408,10 @@ enum Commands {
         /// Export flat `analysis/lightcurves.csv` (opt-in to avoid large CSV writes on big archives)
         #[arg(long, default_value_t = false)]
         export_csv: bool,
+
+        /// Enable Phase 2 spatial zeropoint + sub-pixel decorrelation + 2-mode constrained SysRem
+        #[arg(long, default_value_t = false)]
+        detrend: bool,
     },
 
     /// Cross-match Proof Packet candidates against ESA Gaia DR3 TAP and AAVSO VSX (via VizieR)
@@ -790,6 +806,17 @@ enum Commands {
         /// Optional output MPC ADES PSV file (Roman observatory code 289) for tracks with >= 5 detections
         #[arg(long)]
         ades_out: Option<PathBuf>,
+    },
+
+    /// Run a calibrated synthetic injection-recovery benchmark for shallow transits & finite-source microlensing
+    BenchmarkRecovery {
+        /// Number of synthetic trials per grid cell (default: 8)
+        #[arg(long, default_value_t = 8)]
+        trials: usize,
+
+        /// Deterministic PRNG seed
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
 }
 
@@ -1639,6 +1666,7 @@ fn main() {
             archive,
             image_db,
             with_image,
+            rcts2,
         } => {
             let arc = RomanArchive::open_existing(&archive).unwrap_or_else(|e| {
                 eprintln!("Failed to open archive: {e}");
@@ -1654,10 +1682,21 @@ fn main() {
             } else {
                 None
             };
-            let ts_report = pack_archive_to_rcts1(&arc).unwrap_or_else(|e| {
-                eprintln!("Time-series RCTS1 pack failed: {e}");
-                std::process::exit(1);
-            });
+            let ts_report = if rcts2 {
+                roman_star_analyzer::tsdb::pack_archive_to_rcts2_streaming(
+                    &arc,
+                    roman_star_analyzer::tsdb::RCTS2_DEFAULT_BLOCK_STARS,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Time-series RCTS2 streaming pack failed: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                pack_archive_to_rcts1(&arc).unwrap_or_else(|e| {
+                    eprintln!("Time-series RCTS1 pack failed: {e}");
+                    std::process::exit(1);
+                })
+            };
             let img_report = if with_image {
                 let manifest = arc.load_manifest().unwrap_or_else(|e| {
                     eprintln!("Failed to load manifest: {e}");
@@ -1706,6 +1745,7 @@ fn main() {
             top_candidates,
             stamps,
             keep_raw,
+            dumo,
             no_analyze,
             sources,
         } => {
@@ -1718,6 +1758,7 @@ fn main() {
                 canonical_catalog: catalog,
                 store_stamps: stamps,
                 keep_raw,
+                use_dumo: dumo,
                 run_analysis: !no_analyze,
                 reanalyze: ReanalyzeConfig {
                     aperture: ap,
@@ -1747,6 +1788,7 @@ fn main() {
             dir,
             max_stars,
             aperture,
+            dumo,
             sources,
         } => {
             let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
@@ -1769,6 +1811,7 @@ fn main() {
                 let arc_dir = dir.join(det);
                 let cfg = IngestConfig {
                     max_stars,
+                    use_dumo: dumo,
                     run_analysis: true,
                     reanalyze: ReanalyzeConfig {
                         aperture: ap,
@@ -1968,6 +2011,7 @@ fn main() {
             min_chi2,
             sys_floor_pct,
             export_csv,
+            detrend,
         } => {
             let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
                 eprintln!("Unknown aperture '{aperture}' (use r15, r25, r35, psf, or dia)");
@@ -1985,6 +2029,7 @@ fn main() {
                 export_csv,
                 write_outputs: true,
                 force_include_star_id: None,
+                detrend,
             };
             let (summary, _packets) = reanalyze_archive(&arc, &cfg).unwrap_or_else(|e| {
                 eprintln!("Reanalysis failed: {e}");
@@ -2660,21 +2705,42 @@ fn main() {
             if let Some(p) = out_json {
                 if let Some(par) = p.parent() {
                     if !par.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(par);
+                        if let Err(e) = std::fs::create_dir_all(par) {
+                            eprintln!("Failed to create directory {}: {e}", par.display());
+                            std::process::exit(1);
+                        }
                     }
                 }
-                let _ = std::fs::write(&p, &json);
+                if let Err(e) = std::fs::write(&p, &json) {
+                    eprintln!("Failed to write JSON {}: {e}", p.display());
+                    std::process::exit(1);
+                }
             }
             if let Some(ades_path) = ades_out {
                 if let Some(par) = ades_path.parent() {
                     if !par.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(par);
+                        if let Err(e) = std::fs::create_dir_all(par) {
+                            eprintln!("Failed to create directory {}: {e}", par.display());
+                            std::process::exit(1);
+                        }
                     }
                 }
                 let psv = roman_star_analyzer::cutout::export_tracks_ades_psv(&report);
-                let _ = std::fs::write(&ades_path, psv);
+                if let Err(e) = std::fs::write(&ades_path, psv) {
+                    eprintln!("Failed to write ADES PSV {}: {e}", ades_path.display());
+                    std::process::exit(1);
+                }
             }
             println!("{json}");
+        }
+
+        Commands::BenchmarkRecovery { trials, seed } => {
+            let report =
+                roman_star_analyzer::planet::run_synthetic_recovery_suite(trials.max(1), seed);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
         }
     }
 }

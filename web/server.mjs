@@ -176,6 +176,8 @@ async function checkNewStsciExposures(region, { onlyWritable = false } = {}) {
       archiveName: getArchiveSectorName(dir),
       detector: det.toUpperCase(),
       filter: filt.toUpperCase(),
+      maxStarsCap: Number(manifest.extractionProfile?.maxStarsCap ?? 10000),
+      useDumo: Boolean(manifest.extractionProfile?.useDumo),
       prefix,
       alreadyProcessed: seenObs.size,
       totalOnStsci: matching.length,
@@ -696,6 +698,7 @@ function getRegionInfo(region) {
   );
   let totalStars = 0;
   let totalEpochs = 0;
+  let cappedEpochs = 0;
   let existingSignals = 0;
   let startedRemainingPasses = 0;
   for (const dir of availableArchives) {
@@ -706,6 +709,7 @@ function getRegionInfo(region) {
         ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length
         : Number(manifest.epochCount || 0);
       totalEpochs += ep;
+      cappedEpochs += Math.min(ep, targetPerSector);
       startedRemainingPasses += Math.ceil(Math.max(0, targetPerSector - ep) / 7);
     }
     const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
@@ -715,8 +719,8 @@ function getRegionInfo(region) {
   }
   const regionTotalSectors = regSpec.sectors;
   const openRegionSectors = Math.max(0, regionTotalSectors - availableArchives.length);
-  const availableEpochs = Math.max(totalEpochs, regionTotalSectors * targetPerSector);
-  const remainingEpochs = Math.max(0, availableEpochs - totalEpochs);
+  const availableEpochs = regionTotalSectors * targetPerSector;
+  const remainingEpochs = Math.max(0, availableEpochs - cappedEpochs);
   const remainingPasses7ep =
     startedRemainingPasses + openRegionSectors * Math.ceil(targetPerSector / 7);
   return {
@@ -1982,13 +1986,23 @@ const server = http.createServer((req, res) => {
             message: `Fetching ${batch.length} new unseen ${arcInfo.detector} exposure(s) from STScI S3 (skipping ${arcInfo.alreadyProcessed} already archived)…`,
           });
 
+          const ingestArgs = [
+            'ingest-l2',
+            '--archive',
+            arcInfo.archiveDir,
+            '--max-stars',
+            String(Number.isFinite(arcInfo.maxStarsCap) ? arcInfo.maxStarsCap : 10000),
+            '--aperture',
+            'r25',
+            ...(arcInfo.useDumo ? ['--dumo'] : []),
+            ...batch,
+          ];
           const ingestRes = await new Promise((resolve) => {
             let stderrBuf = '';
-            activeChild = spawn(
-              RUST_BIN,
-              ['ingest-l2', '--archive', arcInfo.archiveDir, '--aperture', 'r25', ...batch],
-              { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'] }
-            );
+            activeChild = spawn(RUST_BIN, ingestArgs, {
+              cwd: REPO_ROOT,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
             activeChild.stderr.on('data', (chunk) => {
               const text = chunk.toString('utf8');
               stderrBuf += text;

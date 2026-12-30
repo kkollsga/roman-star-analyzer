@@ -728,4 +728,163 @@ fn moving_seed_pairs_work_on_lmc_2min_cadence_and_ades_uses_code_289() {
         ades.contains("RSA0001|CCD|289|"),
         "ADES must emit tracklet rows"
     );
+    assert!(
+        ades.contains("# remarks"),
+        "ADES must put draft notice in # remarks block"
+    );
+    assert!(
+        !ades.contains("|band|") && !ades.contains("MIDPOINT_UTC_CHECK_L2_EPHEM"),
+        "ADES must not emit band without mag or invalid >6-char notes"
+    );
+}
+
+#[test]
+fn fspl_uniform_disk_matches_2d_integration_and_rubin_szapudi_table3() {
+    use roman_star_analyzer::planet::{fspl_uniform_disk_exact, paczynski_amp, paczynski_amp_fs};
+
+    // Independent 2D lens-centered polar Riemann sum of `s * A_PSPL(s) ds dphi / (pi * rho^2)`
+    // over the circular source disk `|(s cos phi - u, s sin phi)| <= rho` (ZERO analytic antiderivative,
+    // ZERO 1/s singularity at the lens!).
+    let brute_2d_fspl = |u: f64, rho: f64| -> f64 {
+        let s_min = (u - rho).max(0.0);
+        let s_max = u + rho;
+        let ns = 200usize;
+        let np = 200usize;
+        let phi_max = if u > rho {
+            (rho / u).asin()
+        } else {
+            std::f64::consts::PI
+        };
+        let ds = (s_max - s_min) / ns as f64;
+        let dphi = phi_max / np as f64;
+        let mut sum = 0.0f64;
+        for is in 0..ns {
+            let s = s_min + (is as f64 + 0.5) * ds;
+            let s_amp = (s * s + 2.0) / (s * s + 4.0).sqrt(); // exact s * A_PSPL(s)
+            for ip in 0..np {
+                let phi = (ip as f64 + 0.5) * dphi;
+                let dx = s * phi.cos() - u;
+                let dy = s * phi.sin();
+                if dx * dx + dy * dy <= rho * rho {
+                    sum += s_amp * ds * dphi;
+                }
+            }
+        }
+        (2.0 * sum) / (std::f64::consts::PI * rho * rho)
+    };
+
+    // Check exact analytic center formula A(0, rho) = sqrt(1 + 4/rho^2) AND Rubin & Szapudi
+    // finite-source large-rho regimes (including limb crossing u == rho and u > rho)!
+    let cases = [
+        (0.0, 5.0),   // analytic sqrt(1 + 4/25) = 1.07703 (+7.70%)
+        (0.0, 10.0),  // analytic sqrt(1 + 4/100) = 1.01980 (+1.98%)
+        (2.5, 4.3),   // ~+10% interior FSPL
+        (4.8, 5.6),   // ~+6% near-limb interior FSPL
+        (5.6, 5.6),   // exact limb crossing u == rho
+        (6.2, 5.6),   // outside limb u > rho
+        (8.2, 10.5),  // ~+1.8% large-rho interior FSPL
+        (10.1, 10.3), // ~+1.9% very-near-limb large-rho FSPL
+        (0.5, 0.2),   // small-rho outside limb
+        (2.5, 0.5),   // far-field quadrupole regime
+    ];
+    for (u, rho) in cases {
+        let ref_2d = brute_2d_fspl(u, rho);
+        let exact = fspl_uniform_disk_exact(u, rho);
+        let fast = paczynski_amp_fs(0.0, 0.0, 1.0, u, rho);
+        assert!(
+            (exact - ref_2d).abs() < 0.001,
+            "Exact FSPL mismatch at u={u}, rho={rho}: exact={exact:.6} vs 2D={ref_2d:.6}"
+        );
+        assert!(
+            (fast - exact).abs() < 0.001,
+            "Table FSPL mismatch at u={u}, rho={rho}: fast={fast:.6} vs exact={exact:.6}"
+        );
+    }
+    // Analytic identity check at u = 0
+    assert!((fspl_uniform_disk_exact(0.0, 5.0) - (1.0f64 + 4.0 / 25.0).sqrt()).abs() < 1e-9);
+    assert!((fspl_uniform_disk_exact(0.0, 10.0) - (1.0f64 + 4.0 / 100.0).sqrt()).abs() < 1e-9);
+    // Point-source limit check
+    assert!(
+        (paczynski_amp_fs(1.0, 0.0, 2.0, 0.8, 0.0) - paczynski_amp(1.0, 0.0, 2.0, 0.8)).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn adversarial_flares_step_jumps_sinusoids_ar1_and_l2o_are_rejected() {
+    use roman_star_analyzer::planet::{fit_paczynski_microlensing, run_synthetic_recovery_suite};
+
+    // 1. Self-contained benchmark suite (12 trials/cell): high recovery, near-zero FPs
+    let rep = run_synthetic_recovery_suite(12, 2026);
+    assert!(
+        rep.shallow_transit_recovery_pct >= 80.0,
+        "Shallow 0.35% transit recovery too low: {}%",
+        rep.shallow_transit_recovery_pct
+    );
+    assert!(
+        rep.fspl_microlensing_recovery_pct >= 80.0,
+        "FSPL microlensing recovery too low: {}%",
+        rep.fspl_microlensing_recovery_pct
+    );
+    assert_eq!(
+        rep.flare_false_positives, 0,
+        "6% FRED flares must produce 0 false lenses, got {}",
+        rep.flare_false_positives
+    );
+    assert_eq!(
+        rep.step_jump_false_positives, 0,
+        "2.5% step jumps must produce 0 false transits, got {}",
+        rep.step_jump_false_positives
+    );
+    assert!(
+        rep.ar1_red_noise_false_positives <= 1,
+        "AR(1) r=0.85 red noise must be strongly suppressed, got {} FPs",
+        rep.ar1_red_noise_false_positives
+    );
+
+    // 2. Upward 2.5% step jump & smooth sinusoid must NEVER pass microlensing
+    let n = 120usize;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * (20.0 / (n - 1) as f64)).collect();
+    let valid = vec![true; n];
+    let err = vec![0.004f32; n];
+    let up_step: Vec<f32> = hours
+        .iter()
+        .map(|&h| if h >= 10.0 { 1.025 } else { 1.0 })
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&hours, &up_step, &err, &valid, 0.5).is_none(),
+        "Upward permanent step jump must NOT pass microlensing"
+    );
+    let sinusoid: Vec<f32> = hours
+        .iter()
+        .map(|&h| (1.0 + 0.04 * (2.0 * std::f64::consts::PI * h / 6.5).sin()) as f32)
+        .collect();
+    assert!(
+        fit_paczynski_microlensing(&hours, &sinusoid, &err, &valid, 0.5).is_none(),
+        "Periodic sinusoid must NOT pass microlensing"
+    );
+
+    // 3. Unconditional leave-top-2-points-out: 2 cosmic-ray spikes + 1 mild 3.1σ neighbor must fail
+    let mut two_spike = vec![1.0f32; n];
+    two_spike[60] = 1.25;
+    two_spike[61] = 1.22;
+    two_spike[62] = 1.0125; // ~3.1σ, but l2o_snr = 3.1 < 3.5 -> MUST reject unconditionally!
+    assert!(
+        fit_paczynski_microlensing(&hours, &two_spike, &err, &valid, 0.5).is_none(),
+        "Two-point spike + single 3.1σ neighbor must fail unconditional leave-2-out"
+    );
+}
+
+#[test]
+fn midpoint_utc_formatter_handles_exact_midpoint_and_rollover() {
+    use roman_star_analyzer::cutout::format_iso_utc_from_seconds;
+    // Exact Roman ASDF example from Astra audit:
+    // start = 2026-11-29T23:30:37.956Z (1795995037.956), end = 2026-11-29T23:31:47.531Z -> mid = 23:31:12.744Z
+    let t_s = 1795995037.956f64;
+    let t_e = 1795995107.531f64;
+    let mid = format_iso_utc_from_seconds(0.5 * (t_s + t_e));
+    assert_eq!(mid, "2026-11-29T23:31:12.744Z");
+    // Midnight rollover across leap day 2028-02-29
+    let leap = format_iso_utc_from_seconds(1835395200.0); // 2028-02-29T00:00:00.000Z
+    assert_eq!(leap, "2028-02-29T00:00:00.000Z");
 }

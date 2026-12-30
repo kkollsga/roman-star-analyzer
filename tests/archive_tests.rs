@@ -265,6 +265,7 @@ fn offline_reanalyze_switches_apertures_and_recovers_transit() {
             export_csv: false,
             write_outputs: true,
             force_include_star_id: None,
+            detrend: false,
         };
         let (summary, packets) = reanalyze_archive(&archive, &cfg).expect("reanalyze");
         assert_eq!(summary.aperture_used, ap.as_str());
@@ -914,6 +915,7 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
         export_csv: false,
         write_outputs: true,
         force_include_star_id: None,
+        detrend: false,
     };
     let (_sum_q, packets_q) = reanalyze_archive(&arc_q, &cfg).expect("reanalyze queue archive");
     let shallow_pkt = packets_q
@@ -1158,6 +1160,7 @@ fn candidate_stamps_store_populates_isolated_epoch_frames_without_full_rcs1() {
         export_csv: false,
         write_outputs: true,
         force_include_star_id: None,
+        detrend: false,
     };
     let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
     let p0 = pkts.iter().find(|p| p.star_id == 0).unwrap();
@@ -1176,4 +1179,455 @@ fn candidate_stamps_store_populates_isolated_epoch_frames_without_full_rcs1() {
     assert_eq!(dossier.epoch_stamps[3][0], 0.0);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn periodic_variables_never_starve_rubin_szapudi_microlensing_in_top_12() {
+    use roman_star_analyzer::planet::paczynski_amp_fs;
+
+    let dir = std::env::temp_dir().join(format!("roman_micro_queue_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+
+    // 12 bright sinusoidal variables (eta ~ 0.005) + 2 Rubin & Szapudi-scale FSPL lenses
+    // (Star #12 = Rank 1 ~10% peak, Star #13 = Rank 2 ~6% peak) + 46 quiet reference stars!
+    let n_stars = 60usize;
+    let n_epochs = 240usize;
+    let dt_hr = 20.0 / (n_epochs - 1) as f64;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 80.0 + (id % 10) as f64 * 30.0,
+            y_ref: 80.0 + (id / 10) as f64 * 30.0,
+            ra_deg: Some(80.5 + id as f64 * 0.001),
+            dec_deg: Some(-69.3 - id as f64 * 0.001),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 180.0,
+            fwhm_px: 1.95,
+            sharpness: 0.72,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI04".into()),
+        ra_v1: Some(80.5),
+        dec_v1: Some(-69.3),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 100_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_g = || -> f32 {
+        let mut u = || -> f64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 11) as f64) / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
+        };
+        ((-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos()) as f32
+    };
+
+    for ei in 0..n_epochs {
+        let hrs = ei as f64 * dt_hr;
+        let obs_id = format!("ep_{ei:03}");
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| {
+                let noise = 0.004 * next_g();
+                let mult = if id < 12 {
+                    // 12 smooth sinusoidal periodic variables with tiny Von Neumann eta!
+                    let period = 4.0 + id as f64 * 0.7;
+                    1.0 + 0.08 * (2.0 * std::f64::consts::PI * hrs / period).sin() as f32 + noise
+                } else if id == 12 {
+                    // Rubin & Szapudi Rank #1 scale (~10% FSPL brightening)
+                    paczynski_amp_fs(hrs, 8.5, 0.55, 2.5, 4.3) as f32 + noise
+                } else if id == 13 {
+                    // Rubin & Szapudi Rank #2 scale (~6% FSPL brightening)
+                    paczynski_amp_fs(hrs, 13.0, 0.50, 4.8, 5.6) as f32 + noise
+                } else {
+                    1.0 + noise
+                };
+                RawStarEpoch {
+                    flux_r15: 800.0 * mult,
+                    flux_r25: 1000.0 * mult,
+                    flux_r35: 1050.0 * mult,
+                    err_r15: 3.5,
+                    err_r25: 4.0,
+                    err_r35: 4.5,
+                    sky_bg: 5.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.01,
+                    dy_px: -0.01,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 980.0 * mult,
+                    err_psf: 3.8,
+                    flux_dia: 980.0 * mult,
+                    err_dia: 3.8,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("local://ep_{ei:03}.asdf"),
+            start_time: format!("2026-11-29T{:02}:{:02}:00Z", (ei / 12) % 24, (ei * 5) % 60),
+            hours_since_start: hrs,
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 100),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 5.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    // Default top_candidates = 12 MUST recover BOTH Rank #1 (#12) and Rank #2 (#13)
+    // as `microlensing_candidate` despite 12 competing sinusoidal variables!
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 12,
+        min_chi2_red: 4.0,
+        sys_floor_frac: 0.003,
+        export_csv: false,
+        write_outputs: true,
+        force_include_star_id: None,
+        detrend: false,
+    };
+    let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
+    assert_eq!(pkts.len(), 12);
+    let p12 = pkts
+        .iter()
+        .find(|p| p.star_id == 12)
+        .expect("Rank #1 FSPL microlensing (#12) must appear in default top-12 packets");
+    let p13 = pkts
+        .iter()
+        .find(|p| p.star_id == 13)
+        .expect("Rank #2 FSPL microlensing (#13) must appear in default top-12 packets");
+    assert_eq!(p12.classification, "microlensing_candidate");
+    assert_eq!(p13.classification, "microlensing_candidate");
+    assert_eq!(p12.vetting_status, "PASS");
+    assert_eq!(p13.vetting_status, "PASS");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reanalyze_export_csv_and_dia_fail_closed_without_dia_records() {
+    let dir = std::env::temp_dir().join(format!("roman_csv_dia_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+
+    // 80 stars > needed_vec size, and NO FLAG_HAS_DIA on epochs -> tests BOTH P1.3 and P1.4!
+    let n_stars = 80usize;
+    let n_epochs = 8usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 50.0 + id as f64 * 10.0,
+            y_ref: 50.0 + (id % 8) as f64 * 15.0,
+            ra_deg: Some(268.5),
+            dec_deg: Some(-28.6),
+            ref_flux_r15: 80.0,
+            ref_flux_r25: 100.0 + id as f32,
+            ref_flux_r35: 110.0,
+            ref_snr: 120.0,
+            fwhm_px: 2.0,
+            sharpness: 0.7,
+            roundness: 0.0,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.5),
+        dec_v1: Some(-28.6),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 8000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..n_epochs {
+        let obs_id = format!("ep_{ei:03}");
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| RawStarEpoch {
+                flux_r15: 80.0,
+                flux_r25: 100.0 + id as f32,
+                flux_r35: 110.0,
+                err_r15: 0.5,
+                err_r25: 0.5,
+                err_r35: 0.6,
+                sky_bg: 1.0,
+                sky_rms: 0.1,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                // Note: NO FLAG_HAS_DIA set!
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35
+                    | RawStarEpoch::FLAG_HAS_PSF_DIA,
+                flux_psf: 95.0 + id as f32,
+                err_psf: 0.5,
+                flux_dia: 0.0,
+                err_dia: 0.0,
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("local://ep_{ei:03}.asdf"),
+            start_time: format!("2026-10-01T{:02}:00:00Z", ei),
+            hours_since_start: ei as f64,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 1.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    // P1.3: export_csv MUST succeed without index-out-of-bounds panic and write all 80*8 rows!
+    let cfg_csv = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        export_csv: true,
+        ..Default::default()
+    };
+    let (sum, _) = reanalyze_archive(&arc, &cfg_csv).unwrap();
+    assert_eq!(sum.dia_epochs_available, 0);
+    let csv = fs::read_to_string(arc.analysis_dir().join("lightcurves.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 1 + n_stars * n_epochs);
+    assert!(lines.last().unwrap().starts_with("79,"));
+
+    // P1.4: requesting `--aperture dia` when dia_epochs_available < 2 MUST fail closed!
+    let cfg_dia = ReanalyzeConfig {
+        aperture: ApertureChoice::Dia,
+        ..Default::default()
+    };
+    assert!(
+        reanalyze_archive(&arc, &cfg_dia).is_err(),
+        "--aperture dia must fail closed when archive lacks genuine DIA records"
+    );
+
+    // P1.6: ExtractionProfile::for_options binds `use_dumo` cleanly
+    let p_dumo = ExtractionProfile::for_options(0, true);
+    let p_nodumo = ExtractionProfile::for_options(0, false);
+    assert_ne!(p_dumo.digest(), p_nodumo.digest());
+    assert!(ExtractionProfile::is_accepted_canonical_digest(
+        &p_dumo.digest()
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase2_epsf_crowded_scene_and_detrend_preserve_transit_depth() {
+    use roman_star_analyzer::detrend::{detrend_subpixel_and_centroid, SysRemBasis};
+    use roman_star_analyzer::epsf::{fit_crowded_scene_flux, EmpiricalPsfGrid, StarSpatialIndex};
+
+    // 1. Build synthetic 128x128 frame with 20 isolated stars (to train empirical ePSF)
+    //    plus a crowded pair separated by 2.5 px (target flux=200, bright neighbor flux=800)!
+    let w = 128usize;
+    let h = 128usize;
+    let mut img = vec![2.0f32; w * h];
+    let valid = vec![1u8; w * h];
+    let sigma = 0.85f64;
+    let add_star = |buf: &mut [f32], cx: f64, cy: f64, flux: f64| {
+        let norm = flux / (2.0 * std::f64::consts::PI * sigma * sigma);
+        for y in ((cy - 5.0).max(0.0) as usize)..=((cy + 5.0).min((h - 1) as f64) as usize) {
+            for x in ((cx - 5.0).max(0.0) as usize)..=((cx + 5.0).min((w - 1) as f64) as usize) {
+                let r2 = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
+                buf[y * w + x] += (norm * (-r2 / (2.0 * sigma * sigma)).exp()) as f32;
+            }
+        }
+    };
+    let mut catalog = Vec::new();
+    let mut positions = Vec::new();
+    for iy in 0..4 {
+        for ix in 0..4 {
+            let cx = 18.0 + ix as f64 * 28.0;
+            let cy = 18.0 + iy as f64 * 28.0;
+            add_star(&mut img, cx, cy, 500.0);
+            catalog.push(ArchiveStar {
+                id: catalog.len(),
+                x_ref: cx,
+                y_ref: cy,
+                ra_deg: None,
+                dec_deg: None,
+                ref_flux_r15: 450.0,
+                ref_flux_r25: 500.0,
+                ref_flux_r35: 500.0,
+                ref_snr: 120.0,
+                fwhm_px: 2.0,
+                sharpness: 0.75,
+                roundness: 0.0,
+                psf_chi2: 1.0,
+                is_extended: false,
+            });
+            positions.push((cx, cy));
+        }
+    }
+    // Crowded target (idx 16) at (60.0, 60.0) with flux 200 and bright neighbor (idx 17) at (62.5, 60.0) with flux 800
+    add_star(&mut img, 60.0, 60.0, 200.0);
+    add_star(&mut img, 62.5, 60.0, 800.0);
+    for &(cx, cy, f) in &[(60.0, 60.0, 200.0f32), (62.5, 60.0, 800.0f32)] {
+        catalog.push(ArchiveStar {
+            id: catalog.len(),
+            x_ref: cx,
+            y_ref: cy,
+            ra_deg: None,
+            dec_deg: None,
+            ref_flux_r15: f * 0.9,
+            ref_flux_r25: f,
+            ref_flux_r35: f,
+            ref_snr: 80.0,
+            fwhm_px: 2.0,
+            sharpness: 0.75,
+            roundness: 0.0,
+            psf_chi2: 1.0,
+            is_extended: false,
+        });
+        positions.push((cx, cy));
+    }
+
+    let grid = EmpiricalPsfGrid::build(&img, &valid, w, h, &catalog, &positions, 2);
+    assert!(grid.total_stars_used >= 10);
+    let idx = StarSpatialIndex::build(w, h, &positions);
+    let nbrs = idx.neighbors_within(16, 60.0, 60.0, &positions, 4.5, 4);
+    assert_eq!(nbrs.len(), 1);
+    let (f_scene, _err) = fit_crowded_scene_flux(
+        &img, &valid, None, None, w, h, 60.0, 60.0, 2.0, 0.05, &grid, &nbrs,
+    )
+    .expect("crowded scene ePSF fit must succeed");
+    // Simultaneous target + neighbor fit recovers target flux (~200), NOT blended ~450!
+    assert!(
+        (f_scene - 200.0).abs() < 30.0,
+        "Simultaneous crowded ePSF should separate 200-flux target from 800-flux neighbor, got {f_scene:.1}"
+    );
+
+    // 2. SysRem + sub-pixel detrending reduces common-mode systematics while preserving 0.5% transit depth within <5%!
+    let n_ep = 60usize;
+    let common_mode: Vec<f32> = (0..n_ep).map(|i| 0.008 * (i as f32 * 0.25).sin()).collect();
+    let dx: Vec<f32> = (0..n_ep).map(|i| 0.15 * (i as f32 * 0.4).cos()).collect();
+    let dy: Vec<f32> = (0..n_ep).map(|i| -0.10 * (i as f32 * 0.3).sin()).collect();
+    let clean = vec![true; n_ep];
+    let errs = vec![0.001f32; n_ep];
+    let mut ref_rels = Vec::new();
+    let mut ref_errs = Vec::new();
+    let mut ref_cleans = Vec::new();
+    for r in 0..15 {
+        let coeff = 0.6 + r as f32 * 0.08;
+        ref_rels.push(
+            (0..n_ep)
+                .map(|i| 1.0 + coeff * common_mode[i])
+                .collect::<Vec<f32>>(),
+        );
+        ref_errs.push(errs.clone());
+        ref_cleans.push(clean.clone());
+    }
+    let basis = SysRemBasis::fit(&ref_rels, &ref_errs, &ref_cleans, 2);
+    // Target has common_mode + sub-pixel slope + genuine 0.5% (5000 ppm) transit at epochs 25..31!
+    let target: Vec<f32> = (0..n_ep)
+        .map(|i| {
+            let dip = if (25..31).contains(&i) { 0.005 } else { 0.0 };
+            1.0 + 1.0 * common_mode[i] + 0.01 * dx[i] - dip
+        })
+        .collect();
+    let after_sr = basis.apply(&target, &errs, &clean);
+    let detrended = detrend_subpixel_and_centroid(&after_sr, &errs, &dx, &dy, &clean);
+    let out_vals: Vec<f32> = (0..n_ep)
+        .filter(|i| !(25..31).contains(i))
+        .map(|i| detrended[i])
+        .collect();
+    let out_mean = out_vals.iter().sum::<f32>() / out_vals.len() as f32;
+    let in_mean = (25..31).map(|i| detrended[i]).sum::<f32>() / 6.0;
+    let meas_depth = (out_mean - in_mean) / out_mean;
+    let rel_bias = ((meas_depth - 0.005) / 0.005).abs();
+    assert!(
+        rel_bias < 0.05,
+        "Detrending must preserve transit depth within <5%, got measured={meas_depth:.5} (bias={:.1}%)",
+        rel_bias * 100.0
+    );
 }

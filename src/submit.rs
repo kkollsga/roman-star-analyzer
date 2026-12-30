@@ -259,8 +259,10 @@ pub fn evaluate_submission_guardrails(
     let archive = RomanArchive::open_existing(archive_dir)?;
     let val = archive.validate()?;
     let manifest = archive.load_manifest()?;
-    let expected_profile =
-        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap);
+    let expected_profile = ExtractionProfile::for_options(
+        manifest.extraction_profile.max_stars_cap,
+        manifest.extraction_profile.use_dumo,
+    );
     let canonical_digest = expected_profile.digest();
     let archive_profile_ok = manifest.profile_digest == canonical_digest
         && ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest);

@@ -176,6 +176,8 @@ pub struct IngestConfig {
     pub canonical_catalog: Option<PathBuf>,
     pub store_stamps: bool,
     pub keep_raw: bool,
+    /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry.
+    pub use_dumo: bool,
     pub run_analysis: bool,
     pub reanalyze: ReanalyzeConfig,
 }
@@ -187,6 +189,7 @@ impl Default for IngestConfig {
             canonical_catalog: None,
             store_stamps: false,
             keep_raw: false,
+            use_dumo: false,
             run_analysis: true,
             reanalyze: ReanalyzeConfig::default(),
         }
@@ -208,6 +211,9 @@ pub struct ReanalyzeConfig {
     /// Optional target `star_id` that MUST always be scored and vetted through the full
     /// archive-wide pipeline regardless of top-K ranking (used by `export-submission`).
     pub force_include_star_id: Option<usize>,
+    /// Enable Phase 2 spatial ensemble zeropoint plane + sub-pixel/centroid decorrelation
+    /// + constrained 2-mode SysRem detrending (default `false` to preserve legacy 10k parity).
+    pub detrend: bool,
 }
 
 impl Default for ReanalyzeConfig {
@@ -220,8 +226,32 @@ impl Default for ReanalyzeConfig {
             export_csv: false,
             write_outputs: true,
             force_include_star_id: None,
+            detrend: false,
         }
     }
+}
+
+/// Compact summary of one statistically qualifying candidate saved into `analysis/all_candidates.json`
+/// so deep uncapped archives preserve EVERY qualifying transit / microlensing / variable signal
+/// (even when `proof_packets.json` keeps only the top display slice).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualifyingCandidateEntry {
+    pub star_id: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ra_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dec_deg: Option<f64>,
+    pub median_ab_mag: f32,
+    pub ref_snr: f32,
+    pub chi2_red: f32,
+    pub eta: f32,
+    pub amp_mag: f32,
+    pub max_dip_sigma: f32,
+    pub max_spike_sigma: f32,
+    pub dip_screen_snr: f32,
+    pub dip_screen_depth: f32,
+    pub bright_screen_snr: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +399,8 @@ pub struct TimeSeriesSummary {
     pub snapshot_digest: String,
     pub epochs_processed: usize,
     pub epochs_alignment_rejected: usize,
+    #[serde(default)]
+    pub dia_epochs_available: usize,
     pub epochs_newly_ingested: usize,
     pub epochs_skipped_duplicate: usize,
     pub time_span_hours: f64,
@@ -448,7 +480,7 @@ pub fn build_canonical_catalog(
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+    let (clean, valid, bg_global) = preprocess_l2_frame(&img, false);
     let (mut catalog, _total_detected) = detect_master_catalog(&clean, &img, max_stars);
     let (raw_obs, _) = extract_multi_aperture_epoch(
         &clean,
@@ -532,26 +564,31 @@ pub fn ingest_l2_series(
     let _tmp_dir_guard = TempDirGuard(tmp_dir.clone());
 
     let t_start = Instant::now();
-    let profile = ExtractionProfile::for_max_stars(cfg.max_stars);
+    let profile = ExtractionProfile::for_options(cfg.max_stars, cfg.use_dumo);
     let profile_digest = profile.digest();
 
     let (mut manifest, mut catalog) = if archive.has_manifest() {
         let m = archive.load_manifest()?;
         let actual_m_digest = m.extraction_profile.digest();
-        if !m.profile_digest.is_empty()
-            && (m.profile_digest != actual_m_digest || m.profile_digest != profile_digest)
+        let is_modern_rce3 =
+            m.schema_version >= 2 || m.epochs.iter().any(|e| e.epoch_file.ends_with(".rce3.lz4"));
+        if (is_modern_rce3 && m.profile_digest.is_empty())
+            || (!m.profile_digest.is_empty()
+                && (m.profile_digest != actual_m_digest || m.profile_digest != profile_digest))
         {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Archive extraction profile mismatch (existing={} [{} cap={}] vs requested={} [{} cap={}]). Match --max-stars to the archive or extract into a fresh directory.",
+                    "Archive extraction profile mismatch or missing profileDigest (existing='{}' [{} cap={} dumo={}] vs requested='{}' [{} cap={} dumo={}]). Match --max-stars/--dumo to the archive or extract into a fresh directory.",
                     m.profile_digest,
                     m.extraction_profile.algorithm_version,
                     m.extraction_profile.max_stars_cap,
+                    m.extraction_profile.use_dumo,
                     profile_digest,
                     profile.algorithm_version,
-                    profile.max_stars_cap
+                    profile.max_stars_cap,
+                    profile.use_dumo
                 ),
             ));
         }
@@ -611,6 +648,7 @@ pub fn ingest_l2_series(
     }
     let _tmp_dir_guard = TmpDirGuard(tmp_dir.clone());
     let mut skipped_dup = 0usize;
+    let mut consecutive_align_failures = 0usize;
     // Retain ONLY the true master reference frame + its per-star local sky & PSF flux in RAM
     // for self-consistent 2D local Difference Image Analysis (never substitute an arbitrary frame!).
     let mut ref_frame_cache: Option<RefFrameCache> = None;
@@ -624,7 +662,8 @@ pub fn ingest_l2_series(
             .join(format!("{}.asdf", manifest.master_obs_id));
         if raw_master.exists() {
             if let Ok(m_img) = load_science_image(&raw_master) {
-                let (m_clean, m_valid, m_bg) = preprocess_l2_frame(&m_img);
+                let (m_clean, m_valid, m_bg) =
+                    preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
                 let (m_obs, _) = extract_multi_aperture_epoch(
                     &m_clean,
                     &m_valid,
@@ -709,7 +748,8 @@ pub fn ingest_l2_series(
                 format!("Exposure {obs_id} is missing a valid ISO exposure start_time"),
             )
         })?;
-        let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+        let (clean, valid, bg_global) =
+            preprocess_l2_frame(&img, manifest.extraction_profile.use_dumo);
         let eff_pixel_sr = img.effective_pixel_area_sr();
 
         let is_master_init = catalog.is_empty();
@@ -734,6 +774,7 @@ pub fn ingest_l2_series(
             let (aff, rms, n_match, ok) = align_epoch_affine(
                 &clean,
                 img.err.as_deref(),
+                img.wcs.as_ref(),
                 img.width,
                 img.height,
                 &catalog,
@@ -888,6 +929,7 @@ pub fn ingest_l2_series(
         normalize_epoch_chronology(&mut manifest);
         archive.save_manifest(&mut manifest)?;
         crate::tsdb::invalidate_rcts1(&archive);
+        crate::tsdb::invalidate_rcts2(&archive);
         seen_obs.insert(obs_id.clone());
         newly_ingested += 1;
 
@@ -904,6 +946,20 @@ pub fn ingest_l2_series(
             if alignment_accepted { "OK" } else { "REJECTED" },
             zp_r25
         );
+
+        if alignment_accepted {
+            consecutive_align_failures = 0;
+        } else {
+            consecutive_align_failures += 1;
+            if consecutive_align_failures >= 5 && idx + 1 < sources.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Aborting ingest after {consecutive_align_failures} consecutive alignment rejections (latest: {obs_id}, matched={matched_n}, rms={align_rms:.3}px). Exposures likely belong to a different sky pointing or roll angle; ingest separate visits into distinct archives."
+                    ),
+                ));
+            }
+        }
     }
 
     let accepted_count = manifest
@@ -1073,7 +1129,8 @@ pub fn verify_archive_with_replay(
         {
             if let Ok(m_dl) = materialize_source(&m_ep.source_uri, &tmp_dir, 9999) {
                 if let Ok(m_img) = load_science_image(&m_dl.local_path) {
-                    let (mc, mv, mbg) = preprocess_l2_frame(&m_img);
+                    let (mc, mv, mbg) =
+                        preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
                     let (m_obs, _) = extract_multi_aperture_epoch(
                         &mc,
                         &mv,
@@ -1107,7 +1164,8 @@ pub fn verify_archive_with_replay(
         dl.cleanup_now();
 
         let input_sha256_match = ep.input_sha256.is_empty() || dl.input_sha256 == ep.input_sha256;
-        let (clean, valid, bg_global) = preprocess_l2_frame(&img);
+        let (clean, valid, bg_global) =
+            preprocess_l2_frame(&img, manifest.extraction_profile.use_dumo);
         let is_master = ep.obs_id == manifest.master_obs_id;
         let (affine, _, _, _) = if is_master {
             (Affine2D::identity(), 0.0, catalog.len(), true)
@@ -1115,6 +1173,7 @@ pub fn verify_archive_with_replay(
             align_epoch_affine(
                 &clean,
                 img.err.as_deref(),
+                img.wcs.as_ref(),
                 img.width,
                 img.height,
                 &catalog,
@@ -1366,17 +1425,46 @@ pub fn reanalyze_archive(
         }
     }
 
-    // Pass 1: Compute identical-estimator differential zeropoints & EpochMeta once per epoch.
+    // Pass 1: Compute identical-estimator differential zeropoints (and optional 2D spatial
+    // zeropoint planes when `cfg.detrend` is active) once per epoch, and track genuine DIA coverage.
+    let mut zp_planes: Vec<crate::detrend::SpatialZeropointPlane> = Vec::with_capacity(n_epochs);
+    let mut dia_epochs_available = 0usize;
     for (ei, ep) in accepted_entries.iter().enumerate() {
-        let zp = if ei == master_idx {
-            1.0
+        let (zp, plane, ep_has_dia) = if ei == master_idx {
+            let has_dia = if keep_all_epochs_in_ram {
+                loaded_epochs[ei].iter().any(|r| r.has_dia())
+            } else {
+                master_recs_owned.iter().any(|r| r.has_dia())
+            };
+            (
+                1.0,
+                crate::detrend::SpatialZeropointPlane::default(),
+                has_dia,
+            )
         } else if keep_all_epochs_in_ram {
-            compute_differential_zeropoint(
+            let has_dia = loaded_epochs[ei].iter().any(|r| r.has_dia());
+            let z = compute_differential_zeropoint(
                 &catalog,
                 Some(&loaded_epochs[master_idx]),
                 &loaded_epochs[ei],
                 cfg.aperture,
-            )
+            );
+            let pl = if cfg.detrend {
+                crate::detrend::SpatialZeropointPlane::fit(
+                    &catalog,
+                    Some(&loaded_epochs[master_idx]),
+                    &loaded_epochs[ei],
+                    cfg.aperture,
+                )
+            } else {
+                crate::detrend::SpatialZeropointPlane {
+                    c0: z as f64,
+                    c1: 0.0,
+                    c2: 0.0,
+                    stars_used: 0,
+                }
+            };
+            (z, pl, has_dia)
         } else {
             let recs = archive.load_epoch_records(&ep.epoch_file)?;
             if recs.len() != n_stars {
@@ -1390,9 +1478,35 @@ pub fn reanalyze_archive(
                     ),
                 ));
             }
-            compute_differential_zeropoint(&catalog, Some(&master_recs_owned), &recs, cfg.aperture)
+            let has_dia = recs.iter().any(|r| r.has_dia());
+            let z = compute_differential_zeropoint(
+                &catalog,
+                Some(&master_recs_owned),
+                &recs,
+                cfg.aperture,
+            );
+            let pl = if cfg.detrend {
+                crate::detrend::SpatialZeropointPlane::fit(
+                    &catalog,
+                    Some(&master_recs_owned),
+                    &recs,
+                    cfg.aperture,
+                )
+            } else {
+                crate::detrend::SpatialZeropointPlane {
+                    c0: z as f64,
+                    c1: 0.0,
+                    c2: 0.0,
+                    stars_used: 0,
+                }
+            };
+            (z, pl, has_dia)
         };
+        if ep_has_dia {
+            dia_epochs_available += 1;
+        }
         zp_scales.push(zp);
+        zp_planes.push(plane);
 
         epoch_metas.push(EpochMeta {
             epoch_idx: ei,
@@ -1411,6 +1525,18 @@ pub fn reanalyze_archive(
         });
     }
     drop(master_recs_owned);
+
+    // P1.4 FIX: Fail closed when `--aperture dia` is requested on an archive lacking genuine
+    // difference-image photometry (e.g., incremental runs where `raw/<master>.asdf` was purged).
+    if cfg.aperture == ApertureChoice::Dia && dia_epochs_available < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Archive {} has only {dia_epochs_available} epoch(s) with genuine DIA photometry (at least 2 required for --aperture dia). Re-ingest in a single multi-epoch session or retain the master frame with --keep-raw.",
+                archive.root().display()
+            ),
+        ));
+    }
 
     let hours_vec: Vec<f64> = epoch_metas.iter().map(|e| e.hours_since_start).collect();
 
@@ -1444,19 +1570,40 @@ pub fn reanalyze_archive(
     let mut epoch_clean_cnt = vec![0usize; n_epochs];
     let mut epoch_dip_cnt = vec![0usize; n_epochs];
 
-    // Pass 2: Block-streaming star scoring (4,096 stars per block keeps peak RAM tiny even at 226k x 795!).
+    // Pass 2: High-speed star-major RCTS2 read path (when packed & valid) OR bounded 4,096-star
+    // block-streaming over epoch files (keeping peak RAM < 300 MB even at 228k x 795+!).
+    let mut rcts2_reader =
+        if !keep_all_epochs_in_ram && crate::tsdb::rcts2_matches_manifest(archive, &manifest) {
+            crate::tsdb::Rcts2Reader::open(&archive.root().join("timeseries.rcts2")).ok()
+        } else {
+            None
+        };
+
     const BLOCK_STARS: usize = 4_096;
-    let block_size = if keep_all_epochs_in_ram {
-        n_stars.max(1)
-    } else {
-        BLOCK_STARS
-    };
     let mut blk_flux: Vec<Vec<f32>> = Vec::new();
     let mut blk_err: Vec<Vec<f32>> = Vec::new();
     let mut blk_clean: Vec<Vec<bool>> = Vec::new();
+    let block_ranges: Vec<(usize, usize, Option<usize>)> = if let Some(ref rdr) = rcts2_reader {
+        (0..rdr.block_count)
+            .map(|bi| {
+                let s0 = bi * rdr.stars_per_block;
+                let s1 = (s0 + rdr.stars_per_block).min(n_stars);
+                (s0, s1, Some(bi))
+            })
+            .collect()
+    } else {
+        let block_size = if keep_all_epochs_in_ram {
+            n_stars.max(1)
+        } else {
+            BLOCK_STARS
+        };
+        (0..n_stars)
+            .step_by(block_size)
+            .map(|s0| (s0, (s0 + block_size).min(n_stars), None))
+            .collect()
+    };
 
-    for block_start in (0..n_stars).step_by(block_size) {
-        let block_end = (block_start + block_size).min(n_stars);
+    for (block_start, block_end, rcts2_bi) in block_ranges {
         let b_len = block_end - block_start;
         blk_flux.clear();
         blk_err.clear();
@@ -1465,19 +1612,37 @@ pub fn reanalyze_archive(
         blk_err.resize_with(b_len, || vec![0.0f32; n_epochs]);
         blk_clean.resize_with(b_len, || vec![false; n_epochs]);
 
-        for (ei, ep) in accepted_entries.iter().enumerate() {
-            let zp = zp_scales[ei];
-            let recs_guard;
-            let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
-                &loaded_epochs[ei]
-            } else {
-                recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
-                &recs_guard
-            };
-            for (bi, r) in recs[block_start..block_end].iter().enumerate() {
-                blk_flux[bi][ei] = r.flux(cfg.aperture) * zp;
-                blk_err[bi][ei] = r.flux_err(cfg.aperture) * zp;
-                blk_clean[bi][ei] = r.dq_clean(cfg.aperture);
+        if let (Some(bi), Some(ref mut rdr)) = (rcts2_bi, rcts2_reader.as_mut()) {
+            let (_s0, stars_pts) = rdr.read_block(bi)?;
+            for (bi_loc, pts) in stars_pts.iter().enumerate() {
+                for (ei, pt) in pts.iter().enumerate() {
+                    blk_flux[bi_loc][ei] = pt.flux(cfg.aperture);
+                    blk_err[bi_loc][ei] = pt.err(cfg.aperture);
+                    blk_clean[bi_loc][ei] = pt.dq_clean(cfg.aperture);
+                }
+            }
+        } else {
+            for (ei, ep) in accepted_entries.iter().enumerate() {
+                let zp_scalar = zp_scales[ei];
+                let plane = zp_planes[ei];
+                let recs_guard;
+                let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
+                    &loaded_epochs[ei]
+                } else {
+                    recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                    &recs_guard
+                };
+                for (bi_loc, r) in recs[block_start..block_end].iter().enumerate() {
+                    let zp = if cfg.detrend {
+                        let st = &catalog[block_start + bi_loc];
+                        plane.eval(st.x_ref, st.y_ref)
+                    } else {
+                        zp_scalar
+                    };
+                    blk_flux[bi_loc][ei] = r.flux(cfg.aperture) * zp;
+                    blk_err[bi_loc][ei] = r.flux_err(cfg.aperture) * zp;
+                    blk_clean[bi_loc][ei] = r.dq_clean(cfg.aperture);
+                }
             }
         }
 
@@ -1609,7 +1774,7 @@ pub fn reanalyze_archive(
             let forced = cfg.force_include_star_id == Some(catalog[si].id);
             let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=4.0).contains(&amp_mag);
             let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 4.0;
-            let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.015;
+            let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.012;
             if forced
                 || ((passes_var || passes_bls || passes_bright) && catalog[si].ref_snr >= 10.0)
             {
@@ -1671,11 +1836,37 @@ pub fn reanalyze_archive(
         sb.total_cmp(&sa).then(a.si.cmp(&b.si))
     });
     let variable_candidates_found = star_scores.len();
+    // Preserve compact record of EVERY statistically qualifying candidate (up to 10,000) so deep
+    // uncapped chips never silently discard genuine faint candidates behind `top_candidates = 12`!
+    let all_qualifying_candidates: Vec<QualifyingCandidateEntry> = star_scores
+        .iter()
+        .take(10_000)
+        .map(|s| QualifyingCandidateEntry {
+            star_id: catalog[s.si].id,
+            ra_deg: catalog[s.si].ra_deg,
+            dec_deg: catalog[s.si].dec_deg,
+            median_ab_mag: (s.med_mag * 100.0).round() / 100.0,
+            ref_snr: (catalog[s.si].ref_snr * 10.0).round() / 10.0,
+            chi2_red: (s.chi2_red * 100.0).round() / 100.0,
+            eta: (s.eta * 1000.0).round() / 1000.0,
+            amp_mag: (s.amp_mag * 1000.0).round() / 1000.0,
+            max_dip_sigma: (s.max_dip_sig * 100.0).round() / 100.0,
+            max_spike_sigma: (s.max_spike_sig * 100.0).round() / 100.0,
+            dip_screen_snr: (s.bls_screen_snr * 100.0).round() / 100.0,
+            dip_screen_depth: (s.bls_screen_depth * 10000.0).round() / 10000.0,
+            bright_screen_snr: (s.bright_screen_snr * 100.0).round() / 100.0,
+        })
+        .collect();
 
-    // Separate balanced candidate queues so shallow planet-depth transits (<= 4.2% depth) and
-    // smooth brightenings/microlensing events are NEVER buried behind deep eclipsing binaries!
+    // P0.2 FIX: Fit-before-truncate shortlist!
+    // Build a generous shortlist (`max(cfg.top_candidates, 48)`) with dedicated asymmetric
+    // microlensing & shallow-transit queues so periodic variables (low `eta`, equal dips/spikes)
+    // NEVER starve genuine shallow transits or faint Rubin & Szapudi-scale microlensing events
+    // before full model fitting! After fitting, rank confirmed science detections first and trim
+    // to `cfg.top_candidates`.
+    let shortlist_limit = cfg.top_candidates.max(48);
     let mut picked = HashSet::<usize>::new();
-    let mut top_scores: Vec<StarScore> = Vec::with_capacity(cfg.top_candidates + 1);
+    let mut top_scores: Vec<StarScore> = Vec::with_capacity(shortlist_limit + 1);
 
     // Always include explicitly requested target star first so archive-wide vetoes
     // (`BLENDED_BINARY`, `EPOCH_SYSTEMATIC`) can NEVER be bypassed in crowded fields!
@@ -1687,7 +1878,7 @@ pub fn reanalyze_archive(
         }
     }
 
-    let shallow_quota = (cfg.top_candidates / 3).max(2).min(cfg.top_candidates);
+    let shallow_quota = (shortlist_limit / 3).max(16).min(shortlist_limit);
     let mut shallow_idx: Vec<usize> = (0..star_scores.len())
         .filter(|&i| {
             let s = &star_scores[i];
@@ -1711,29 +1902,40 @@ pub fn reanalyze_archive(
         }
     }
 
-    let micro_quota = (cfg.top_candidates / 3)
-        .max(2)
-        .min(cfg.top_candidates.saturating_sub(top_scores.len()));
+    let micro_quota = (shortlist_limit / 3)
+        .max(16)
+        .min(shortlist_limit.saturating_sub(top_scores.len()));
     let mut micro_idx: Vec<usize> = (0..star_scores.len())
         .filter(|&i| {
             let s = &star_scores[i];
             !picked.contains(&s.si)
                 && (s.bright_screen_snr >= 5.5
-                    || (s.max_spike_sig >= 4.0 && s.max_spike_sig > s.max_dip_sig * 1.15))
-                && s.eta < 1.55
+                    || (s.max_spike_sig >= 4.0
+                        && s.max_spike_sig > s.max_dip_sig * 1.15
+                        && s.eta < 1.85))
         })
         .collect();
     micro_idx.sort_by(|&a, &b| {
-        let sa = star_scores[a]
-            .bright_screen_snr
-            .max(star_scores[a].max_spike_sig)
-            / star_scores[a].eta.clamp(0.15, 2.5);
-        let sb = star_scores[b]
-            .bright_screen_snr
-            .max(star_scores[b].max_spike_sig)
-            / star_scores[b].eta.clamp(0.15, 2.5);
-        sb.total_cmp(&sa)
-            .then(star_scores[a].si.cmp(&star_scores[b].si))
+        let sa = &star_scores[a];
+        let sb = &star_scores[b];
+        // Strongly prefer brightening-asymmetric stars (lenses rise from a flat baseline,
+        // whereas sinusoidal variables dip just as deeply as they peak!).
+        let asym_a = sa.bright_screen_snr > sa.bls_screen_snr * 1.15
+            || sa.max_spike_sig > sa.max_dip_sig * 1.15;
+        let asym_b = sb.bright_screen_snr > sb.bls_screen_snr * 1.15
+            || sb.max_spike_sig > sb.max_dip_sig * 1.15;
+        let score_a = sa.bright_screen_snr.max(sa.max_spike_sig)
+            * (sa.bright_screen_snr.max(sa.max_spike_sig)
+                / (sa.bright_screen_snr.max(sa.max_spike_sig)
+                    + sa.bls_screen_snr.max(sa.max_dip_sig).max(1.0)));
+        let score_b = sb.bright_screen_snr.max(sb.max_spike_sig)
+            * (sb.bright_screen_snr.max(sb.max_spike_sig)
+                / (sb.bright_screen_snr.max(sb.max_spike_sig)
+                    + sb.bls_screen_snr.max(sb.max_dip_sig).max(1.0)));
+        asym_b
+            .cmp(&asym_a)
+            .then_with(|| score_b.total_cmp(&score_a))
+            .then(sa.si.cmp(&sb.si))
     });
     for i in micro_idx.into_iter().take(micro_quota) {
         if picked.insert(star_scores[i].si) {
@@ -1742,7 +1944,7 @@ pub fn reanalyze_archive(
     }
 
     for sc in star_scores {
-        if top_scores.len() >= cfg.top_candidates {
+        if top_scores.len() >= shortlist_limit {
             break;
         }
         if picked.insert(sc.si) {
@@ -1863,6 +2065,40 @@ pub fn reanalyze_archive(
         }
     }
 
+    // Optional Phase 2 SysRem basis trained on quiet comparison stars when `cfg.detrend` is active.
+    let sysrem_basis = if cfg.detrend && n_epochs >= 10 {
+        let mut ref_rels = Vec::new();
+        let mut ref_errs = Vec::new();
+        let mut ref_cleans = Vec::new();
+        for (pos, &si) in needed_vec.iter().enumerate() {
+            if star_var_chi2[si] > 0.0 && star_var_chi2[si] < 2.2 && median_fluxes[si] > 0.0 {
+                let mf = median_fluxes[si];
+                let sys_e = mf * cfg.sys_floor_frac;
+                ref_rels.push(
+                    flux_table[pos]
+                        .iter()
+                        .map(|&f| if mf > 0.0 { f / mf } else { 1.0 })
+                        .collect(),
+                );
+                ref_errs.push(
+                    err_table[pos]
+                        .iter()
+                        .map(|&e| ((e * e + sys_e * sys_e).sqrt() / mf.max(1e-6)).max(0.001))
+                        .collect(),
+                );
+                ref_cleans.push(clean_table[pos].clone());
+            }
+        }
+        Some(crate::detrend::SysRemBasis::fit(
+            &ref_rels,
+            &ref_errs,
+            &ref_cleans,
+            2,
+        ))
+    } else {
+        None
+    };
+
     let mut packets: Vec<ProofPacket> = Vec::with_capacity(top_scores.len());
     for (ci, sc) in top_scores.into_iter().enumerate() {
         let si = sc.si;
@@ -1891,6 +2127,30 @@ pub fn reanalyze_archive(
             rfl.push(rel_f);
             rer.push(rel_e);
             val_mask.push(ok);
+        }
+
+        if cfg.detrend {
+            if let Some(ref sb) = sysrem_basis {
+                rfl = sb.apply(&rfl, &rer, &val_mask);
+            }
+            rfl = crate::detrend::detrend_subpixel_and_centroid(
+                &rfl,
+                &rer,
+                &dx_table[pos],
+                &dy_table[pos],
+                &val_mask,
+            );
+        }
+
+        for (ei, em) in epoch_metas.iter().enumerate() {
+            let rel_f = rfl[ei];
+            let f = if cfg.detrend && sc.med_f > 0.0 {
+                rel_f * sc.med_f
+            } else {
+                flux_table[pos][ei]
+            };
+            let fe = err_table[pos][ei];
+            let ok = val_mask[ei];
             lc_points.push(LightCurvePoint {
                 epoch_idx: ei,
                 hours: em.hours_since_start,
@@ -2259,9 +2519,75 @@ pub fn reanalyze_archive(
         }
     }
 
+    // Post-fit prioritization & truncation to `cfg.top_candidates`:
+    // Confirmed vetted microlensing & transit detections ALWAYS rank ahead of generic periodic/variable stars,
+    // and `force_include_star_id` is ALWAYS preserved.
+    let keep_n = cfg
+        .top_candidates
+        .max(usize::from(cfg.force_include_star_id.is_some()));
+    if packets.len() > keep_n {
+        let packet_tier = |p: &ProofPacket| -> u8 {
+            if cfg.force_include_star_id == Some(p.star_id) {
+                return 0;
+            }
+            let is_planet_or_lens = matches!(
+                p.classification.as_str(),
+                "microlensing_planet_candidate" | "microlensing_candidate" | "transit_candidate"
+            );
+            if is_planet_or_lens && p.vetting_status == "PASS" {
+                1
+            } else if is_planet_or_lens {
+                2
+            } else if p.classification == "brightening_or_lens" {
+                3
+            } else {
+                4
+            }
+        };
+        let packet_sig = |p: &ProofPacket| -> f64 {
+            let ml_s = p
+                .planet_analysis
+                .microlensing
+                .as_ref()
+                .map(|m| m.delta_chi2.max(0.0).sqrt())
+                .unwrap_or(0.0);
+            let tr_s = p
+                .planet_analysis
+                .transit
+                .as_ref()
+                .map(|t| t.bls_snr)
+                .unwrap_or(0.0);
+            ml_s.max(tr_s)
+                .max(p.max_dip_sigma.max(p.max_spike_sigma) as f64)
+        };
+        let mut order: Vec<usize> = (0..packets.len()).collect();
+        order.sort_by(|&a, &b| {
+            packet_tier(&packets[a])
+                .cmp(&packet_tier(&packets[b]))
+                .then_with(|| packet_sig(&packets[b]).total_cmp(&packet_sig(&packets[a])))
+                .then(a.cmp(&b))
+        });
+        order.truncate(keep_n);
+        let kept_set: HashSet<usize> = order.iter().copied().collect();
+        let mut ranked_packets = Vec::with_capacity(order.len());
+        let mut old = std::mem::take(&mut packets)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| kept_set.contains(i))
+            .collect::<HashMap<usize, ProofPacket>>();
+        for idx in order {
+            if let Some(p) = old.remove(&idx) {
+                ranked_packets.push(p);
+            }
+        }
+        packets = ranked_packets;
+    }
+
     let analysis_dir = archive.analysis_dir();
     fs::create_dir_all(&analysis_dir)?;
 
+    // P1.3 FIX: Stream `lightcurves.csv` in bounded 4,096-star blocks across ALL `0..n_stars`
+    // directly from epoch records (never indexing `needed_vec`-sized `flux_table` with `si`!).
     if cfg.export_csv {
         let lc_path = analysis_dir.join("lightcurves.csv");
         let mut w = BufWriter::new(File::create(&lc_path)?);
@@ -2269,24 +2595,53 @@ pub fn reanalyze_archive(
             w,
             "star_id,x_ref,y_ref,epoch_idx,hours,flux,flux_err,ab_mag,dx_px,dy_px,dq_clean"
         )?;
-        for (si, ms) in catalog.iter().enumerate() {
-            for (ei, em) in epoch_metas.iter().enumerate() {
-                let f = flux_table[si][ei];
-                writeln!(
-                    w,
-                    "{},{:.2},{:.2},{},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{}",
-                    ms.id,
-                    ms.x_ref,
-                    ms.y_ref,
-                    ei,
-                    em.hours_since_start,
-                    f,
-                    err_table[si][ei],
-                    flux_to_ab_mag(f.max(1e-4), manifest.pixel_area_sr),
-                    dx_table[si][ei],
-                    dy_table[si][ei],
-                    clean_table[si][ei] as u8
-                )?;
+        let csv_block = 4_096usize;
+        for block_start in (0..n_stars).step_by(csv_block) {
+            let block_end = (block_start + csv_block).min(n_stars);
+            let b_len = block_end - block_start;
+            let mut cf = vec![vec![0.0f32; n_epochs]; b_len];
+            let mut ce = vec![vec![0.0f32; n_epochs]; b_len];
+            let mut cdx = vec![vec![0.0f32; n_epochs]; b_len];
+            let mut cdy = vec![vec![0.0f32; n_epochs]; b_len];
+            let mut cok = vec![vec![false; n_epochs]; b_len];
+            for (ei, ep) in accepted_entries.iter().enumerate() {
+                let zp_scalar = zp_scales[ei];
+                let plane = zp_planes[ei];
+                let recs = archive.load_epoch_records(&ep.epoch_file)?;
+                for (bi_loc, r) in recs[block_start..block_end].iter().enumerate() {
+                    let zp = if cfg.detrend {
+                        let st = &catalog[block_start + bi_loc];
+                        plane.eval(st.x_ref, st.y_ref)
+                    } else {
+                        zp_scalar
+                    };
+                    cf[bi_loc][ei] = r.flux(cfg.aperture) * zp;
+                    ce[bi_loc][ei] = r.flux_err(cfg.aperture) * zp;
+                    cdx[bi_loc][ei] = r.dx_px;
+                    cdy[bi_loc][ei] = r.dy_px;
+                    cok[bi_loc][ei] = r.dq_clean(cfg.aperture);
+                }
+            }
+            for bi_loc in 0..b_len {
+                let ms = &catalog[block_start + bi_loc];
+                for (ei, em) in epoch_metas.iter().enumerate() {
+                    let f = cf[bi_loc][ei];
+                    writeln!(
+                        w,
+                        "{},{:.2},{:.2},{},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{}",
+                        ms.id,
+                        ms.x_ref,
+                        ms.y_ref,
+                        ei,
+                        em.hours_since_start,
+                        f,
+                        ce[bi_loc][ei],
+                        flux_to_ab_mag(f.max(1e-4), manifest.pixel_area_sr),
+                        cdx[bi_loc][ei],
+                        cdy[bi_loc][ei],
+                        cok[bi_loc][ei] as u8
+                    )?;
+                }
             }
         }
         w.flush()?;
@@ -2298,6 +2653,14 @@ pub fn reanalyze_archive(
             &packets_path,
             serde_json::to_string_pretty(&packets).unwrap(),
         )?;
+        // Persist complete ranked index of ALL statistically qualifying candidates on deep chips
+        // (only when > top_candidates so legacy 10k shards don't change tracked layout unexpectedly).
+        if all_qualifying_candidates.len() > packets.len() && n_stars > 20_000 {
+            let _ = fs::write(
+                analysis_dir.join("all_candidates.json"),
+                serde_json::to_string_pretty(&all_qualifying_candidates).unwrap(),
+            );
+        }
     }
 
     let archive_bytes_total = archive.compute_archive_bytes();
@@ -2320,6 +2683,7 @@ pub fn reanalyze_archive(
         snapshot_digest: manifest.snapshot_digest.clone(),
         epochs_processed: n_epochs,
         epochs_alignment_rejected,
+        dia_epochs_available,
         epochs_newly_ingested: 0,
         epochs_skipped_duplicate: 0,
         time_span_hours: manifest.time_span_hours(),
@@ -2885,14 +3249,20 @@ fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<Mater
     }
 }
 
-fn preprocess_l2_frame(img: &AsdfScienceImage) -> (Vec<f32>, Vec<u8>, f32) {
+fn preprocess_l2_frame(img: &AsdfScienceImage, use_dumo: bool) -> (Vec<f32>, Vec<u8>, f32) {
     let n = img.width * img.height;
+    let dumo_owned = if use_dumo {
+        Some(img.data_plus_dumo())
+    } else {
+        None
+    };
+    let src: &[f32] = dumo_owned.as_deref().unwrap_or(&img.data);
     let mut clean = vec![0.0f32; n];
     let mut valid = vec![0u8; n];
     let mut sample = Vec::with_capacity(n / 64 + 1);
 
     for i in 0..n {
-        let v = img.data[i];
+        let v = src[i];
         let dq_ok = img.dq.as_ref().is_none_or(|dq| (dq[i] & 0x0000_0003) == 0);
         if v.is_finite() && dq_ok {
             clean[i] = v;
@@ -2912,12 +3282,14 @@ fn preprocess_l2_frame(img: &AsdfScienceImage) -> (Vec<f32>, Vec<u8>, f32) {
     (clean, valid, bg)
 }
 
-/// Aligns Epoch `k` to the master catalog via coarse offset voting followed by
-/// unique one-to-one matching, 3-sigma outlier clipping, 6-parameter 2D affine least-squares,
-/// and strict quality gates (`min_align_stars`, `max_align_rms_px`).
+/// Aligns Epoch `k` to the master catalog via coarse offset voting (bit-identical for same-roll
+/// exposures), falling back to GWCS sky-to-pixel initialization across arbitrary roll angles
+/// (e.g. `12.76°` between Program 1018 Nov 17 and Nov 29 visits), followed by unique one-to-one
+/// matching, 3-sigma outlier clipping, 6-parameter 2D affine least-squares, and strict quality gates.
 fn align_epoch_affine(
     clean: &[f32],
     err: Option<&[f32]>,
+    wcs: Option<&crate::io::asdf::AsdfWcs>,
     w: usize,
     h: usize,
     catalog: &[ArchiveStar],
@@ -2979,15 +3351,6 @@ fn align_epoch_affine(
         }
     }
 
-    let mut affine = Affine2D {
-        a0: best_dx,
-        a1: 1.0,
-        a2: 0.0,
-        b0: best_dy,
-        b1: 0.0,
-        b2: 1.0,
-    };
-
     let cell = 16usize;
     let gcols = w.div_ceil(cell) + 1;
     let grows = h.div_ceil(cell) + 1;
@@ -2998,90 +3361,127 @@ fn align_epoch_affine(
         grid[gy * gcols + gx].push(i);
     }
 
-    let mut last_rms = f64::INFINITY;
-    let mut last_n = 0usize;
-    let mut fitted_once = false;
+    let refine_from_init = |mut affine: Affine2D, radii: &[f64]| -> (Affine2D, f64, usize, bool) {
+        let mut last_rms = f64::INFINITY;
+        let mut last_n = 0usize;
+        let mut fitted_once = false;
 
-    for &radius in &[2.5f64, 1.0f64, 0.7f64] {
-        let r2 = radius * radius;
-        let mut cand_matches: Vec<(usize, usize, f64)> = Vec::with_capacity(bright_0.len());
-        for (i0, s0) in bright_0.iter().enumerate() {
-            let (px, py) = affine.apply(s0.x_ref, s0.y_ref);
-            if px < 0.0 || py < 0.0 || px >= w as f64 || py >= h as f64 {
-                continue;
-            }
-            let gx = (px as usize / cell).min(gcols - 1);
-            let gy = (py as usize / cell).min(grows - 1);
-            let mut best: Option<(usize, f64)> = None;
-            for ny in gy.saturating_sub(1)..=(gy + 1).min(grows - 1) {
-                for nx in gx.saturating_sub(1)..=(gx + 1).min(gcols - 1) {
-                    for &ki in &grid[ny * gcols + nx] {
-                        let d2 = (bright_k[ki].x - px).powi(2) + (bright_k[ki].y - py).powi(2);
-                        if d2 <= r2 && best.is_none_or(|(_, bd)| d2 < bd) {
-                            best = Some((ki, d2));
+        for &radius in radii {
+            let r2 = radius * radius;
+            let mut cand_matches: Vec<(usize, usize, f64)> = Vec::with_capacity(bright_0.len());
+            for (i0, s0) in bright_0.iter().enumerate() {
+                let (px, py) = affine.apply(s0.x_ref, s0.y_ref);
+                if px < 0.0 || py < 0.0 || px >= w as f64 || py >= h as f64 {
+                    continue;
+                }
+                let gx = (px as usize / cell).min(gcols - 1);
+                let gy = (py as usize / cell).min(grows - 1);
+                let mut best: Option<(usize, f64)> = None;
+                for ny in gy.saturating_sub(1)..=(gy + 1).min(grows - 1) {
+                    for nx in gx.saturating_sub(1)..=(gx + 1).min(gcols - 1) {
+                        for &ki in &grid[ny * gcols + nx] {
+                            let d2 = (bright_k[ki].x - px).powi(2) + (bright_k[ki].y - py).powi(2);
+                            if d2 <= r2 && best.is_none_or(|(_, bd)| d2 < bd) {
+                                best = Some((ki, d2));
+                            }
                         }
                     }
                 }
+                if let Some((ki, d2)) = best {
+                    cand_matches.push((i0, ki, d2));
+                }
             }
-            if let Some((ki, d2)) = best {
-                cand_matches.push((i0, ki, d2));
+
+            // Enforce strict one-to-one matching (closest distance wins per detected star `ki`).
+            cand_matches.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+            let mut used_k: HashSet<usize> = HashSet::with_capacity(cand_matches.len());
+            let mut pairs: Vec<PointPair> = Vec::with_capacity(cand_matches.len());
+            for (i0, ki, _) in cand_matches {
+                if used_k.insert(ki) {
+                    let s0 = bright_0[i0];
+                    pairs.push(((s0.x_ref, s0.y_ref), (bright_k[ki].x, bright_k[ki].y)));
+                }
             }
-        }
 
-        // Enforce strict one-to-one matching (closest distance wins per detected star `ki`).
-        cand_matches.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
-        let mut used_k: HashSet<usize> = HashSet::with_capacity(cand_matches.len());
-        let mut pairs: Vec<PointPair> = Vec::with_capacity(cand_matches.len());
-        for (i0, ki, _) in cand_matches {
-            if used_k.insert(ki) {
-                let s0 = bright_0[i0];
-                pairs.push(((s0.x_ref, s0.y_ref), (bright_k[ki].x, bright_k[ki].y)));
-            }
-        }
-
-        if let Some(fitted) = Affine2D::fit(&pairs) {
-            // Iterative 3-sigma outlier rejection!
-            let resids: Vec<f64> = pairs
-                .iter()
-                .map(|&((x, y), (xp, yp))| {
-                    let (px, py) = fitted.apply(x, y);
-                    (px - xp).hypot(py - yp)
-                })
-                .collect();
-            let rms0 = (resids.iter().map(|r| r * r).sum::<f64>() / resids.len() as f64).sqrt();
-            let clip_lim = (rms0 * 2.8).max(0.25);
-            let inliers: Vec<PointPair> = pairs
-                .iter()
-                .zip(resids.iter())
-                .filter(|&(_, &r)| r <= clip_lim)
-                .map(|(&p, _)| p)
-                .collect();
-
-            if let Some(refined) = Affine2D::fit(&inliers) {
-                affine = refined;
-                let sq: f64 = inliers
+            if let Some(fitted) = Affine2D::fit(&pairs) {
+                // Iterative 3-sigma outlier rejection!
+                let resids: Vec<f64> = pairs
                     .iter()
                     .map(|&((x, y), (xp, yp))| {
-                        let (px, py) = affine.apply(x, y);
-                        (px - xp).powi(2) + (py - yp).powi(2)
+                        let (px, py) = fitted.apply(x, y);
+                        (px - xp).hypot(py - yp)
                     })
-                    .sum();
-                last_rms = (sq / inliers.len() as f64).sqrt();
-                last_n = inliers.len();
-                fitted_once = true;
+                    .collect();
+                let rms0 = (resids.iter().map(|r| r * r).sum::<f64>() / resids.len() as f64).sqrt();
+                let clip_lim = (rms0 * 2.8).max(0.25);
+                let inliers: Vec<PointPair> = pairs
+                    .iter()
+                    .zip(resids.iter())
+                    .filter(|&(_, &r)| r <= clip_lim)
+                    .map(|(&p, _)| p)
+                    .collect();
+
+                if let Some(refined) = Affine2D::fit(&inliers) {
+                    affine = refined;
+                    let sq: f64 = inliers
+                        .iter()
+                        .map(|&((x, y), (xp, yp))| {
+                            let (px, py) = affine.apply(x, y);
+                            (px - xp).powi(2) + (py - yp).powi(2)
+                        })
+                        .sum();
+                    last_rms = (sq / inliers.len() as f64).sqrt();
+                    last_n = inliers.len();
+                    fitted_once = true;
+                }
+            }
+        }
+
+        let accepted = fitted_once
+            && last_n >= profile.min_align_stars
+            && last_rms.is_finite()
+            && last_rms <= profile.max_align_rms_px;
+        if !last_rms.is_finite() {
+            last_rms = 99.0;
+        }
+        (affine, last_rms, last_n, accepted)
+    };
+
+    let init_trans = Affine2D {
+        a0: best_dx,
+        a1: 1.0,
+        a2: 0.0,
+        b0: best_dy,
+        b1: 0.0,
+        b2: 1.0,
+    };
+    let trans_res = refine_from_init(init_trans, &[2.5, 1.0, 0.7]);
+    if trans_res.3 {
+        return trans_res;
+    }
+
+    // P0.1 FIX: If coarse ±64px translation voting failed (e.g., 12.76° cross-visit roll or large
+    // dither), initialize the 2D affine directly from GWCS sky-to-pixel projections and refine!
+    if let Some(w_k) = wcs {
+        let mut wcs_pairs: Vec<PointPair> = Vec::with_capacity(bright_0.len());
+        for s0 in &bright_0 {
+            if let (Some(ra), Some(dec)) = (s0.ra_deg, s0.dec_deg) {
+                if let Some((gx, gy)) = w_k.sky_to_pixel(ra, dec, w, h) {
+                    if gx.is_finite() && gy.is_finite() {
+                        wcs_pairs.push(((s0.x_ref, s0.y_ref), (gx, gy)));
+                    }
+                }
+            }
+        }
+        if let Some(init_wcs) = Affine2D::fit(&wcs_pairs) {
+            let wcs_res = refine_from_init(init_wcs, &[8.0, 3.0, 1.2, 0.7]);
+            if wcs_res.3 || wcs_res.2 > trans_res.2 {
+                return wcs_res;
             }
         }
     }
 
-    let accepted = fitted_once
-        && last_n >= profile.min_align_stars
-        && last_rms.is_finite()
-        && last_rms <= profile.max_align_rms_px;
-    if !last_rms.is_finite() {
-        last_rms = 99.0;
-    }
-
-    (affine, last_rms, last_n, accepted)
+    trans_res
 }
 
 #[inline]
@@ -3133,8 +3533,28 @@ pub fn extract_multi_aperture_epoch(
     };
     let mut ann_vals = Vec::with_capacity(96);
 
+    // Phase 2: Build a spatially varying 2x2 empirical oversampled ePSF + neighbor index on real
+    // Roman detector frames (>= 16 catalog stars) for simultaneous crowded-field scene photometry!
+    let positions: Vec<(f64, f64)> = catalog
+        .iter()
+        .map(|ms| affine.apply(ms.x_ref, ms.y_ref))
+        .collect();
+    let epsf_grid = if catalog.len() >= 16 {
+        let g = crate::epsf::EmpiricalPsfGrid::build(clean, valid, w, h, catalog, &positions, 2);
+        if g.total_stars_used >= 10 {
+            Some(g)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let spatial_idx = epsf_grid
+        .as_ref()
+        .map(|_| crate::epsf::StarSpatialIndex::build(w, h, &positions));
+
     for (si, ms) in catalog.iter().enumerate() {
-        let (tx, ty) = affine.apply(ms.x_ref, ms.y_ref);
+        let (tx, ty) = positions[si];
         let cx = tx.round() as isize;
         let cy = ty.round() as isize;
 
@@ -3290,13 +3710,38 @@ pub fn extract_multi_aperture_epoch(
         var_25 += area_25 * area_25 * bg_var_per_px;
         var_35 += area_35 * area_35 * bg_var_per_px;
 
-        let (flux_psf, err_psf) = if psf_den > 1e-12 && psf_wsum > 0.0 {
+        let (mut flux_psf, mut err_psf) = if psf_den > 1e-12 && psf_wsum > 0.0 {
             let amp = psf_num / psf_den;
             let amp_err = (1.0 / psf_den).sqrt();
             ((amp * psf_wsum) as f32, (amp_err * psf_wsum) as f32)
         } else {
             (flux_25 as f32, var_25.sqrt() as f32)
         };
+
+        // Upgrade PSF flux to empirical spatially-varying ePSF + simultaneous neighbor subtraction
+        // whenever a well-sampled empirical ePSF is available on this exposure!
+        if let (Some(ref epsf), Some(ref sidx)) = (&epsf_grid, &spatial_idx) {
+            let nbrs = sidx.neighbors_within(si, tx, ty, &positions, 4.5, 4);
+            if let Some((sf, se)) = crate::epsf::fit_crowded_scene_flux(
+                clean,
+                valid,
+                err,
+                dq,
+                w,
+                h,
+                tx,
+                ty,
+                local_bg as f64,
+                sky_rms as f64,
+                epsf,
+                &nbrs,
+            ) {
+                if sf.is_finite() && sf > 0.0 && se.is_finite() && se > 0.0 {
+                    flux_psf = sf;
+                    err_psf = se;
+                }
+            }
+        }
 
         let dx_cent = if sum_w > 0.0 {
             (sum_dx / sum_w).clamp(-1.5, 1.5)

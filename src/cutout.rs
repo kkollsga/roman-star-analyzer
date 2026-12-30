@@ -872,6 +872,32 @@ fn parse_iso_seconds(s: &str) -> Option<f64> {
     Some(days as f64 * 86400.0 + hr * 3600.0 + mn * 60.0 + sc)
 }
 
+/// Formats Unix-epoch seconds back into an ISO-8601 UTC string with millisecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.fffZ`), using Howard Hinnant's exact civil-from-days algorithm.
+pub fn format_iso_utc_from_seconds(sec: f64) -> String {
+    let total_ms = (sec * 1000.0).round() as i64;
+    let total_s = total_ms.div_euclid(1000);
+    let ms = total_ms.rem_euclid(1000);
+    let days = total_s.div_euclid(86400);
+    let sod = total_s.rem_euclid(86400);
+    let hr = sod / 3600;
+    let mn = (sod % 3600) / 60;
+    let sc = sod % 60;
+
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+
+    format!("{yr:04}-{m:02}-{d:02}T{hr:02}:{mn:02}:{sc:02}.{ms:03}Z")
+}
+
 fn estimate_subpixel_shift(reference: &[f32], target: &[f32], size: usize) -> (f64, f64) {
     // Normalized cross-correlation on central window over [-2..=2] integer lag + parabolic sub-pixel peak.
     let margin = (size / 6).max(16).min(size / 3);
@@ -1620,8 +1646,13 @@ pub fn export_tracks_ades_psv(report: &MovingObjectSearchReport) -> String {
     out.push_str("! mpcCode 289\n");
     out.push_str("! name Nancy Grace Roman Space Telescope\n");
     out.push_str("# submitter\n");
-    out.push_str("! name roman-star-analyzer (DRAFT - verify archival submitter & L2 pos1/pos2/pos3 before MPC submission)\n");
-    out.push_str("trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|astCat|band|notes\n");
+    out.push_str("! name roman-star-analyzer\n");
+    out.push_str("# remarks\n");
+    out.push_str(&format!(
+        "! line DRAFT ADES export (filter={}) - verify archival submitter status & attach JPL Horizons -211 L2 pos1/pos2/pos3 before MPC submission\n",
+        report.filter
+    ));
+    out.push_str("trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|astCat\n");
     for tr in &report.tracks {
         if tr.matched_frames < 5 {
             continue;
@@ -1635,8 +1666,8 @@ pub fn export_tracks_ades_psv(report: &MovingObjectSearchReport) -> String {
                 format!("{}Z", pt.start_time)
             };
             out.push_str(&format!(
-                "{}|CCD|289|{}|{:.6}|{:.6}|{:.3}|{:.3}|Gaia3|{}|MIDPOINT_UTC_CHECK_L2_EPHEM\n",
-                trk_sub, obs_time, pt.ra_deg, pt.dec_deg, rms_arcsec, rms_arcsec, report.filter
+                "{}|CCD|289|{}|{:.6}|{:.6}|{:.3}|{:.3}|Gaia3\n",
+                trk_sub, obs_time, pt.ra_deg, pt.dec_deg, rms_arcsec, rms_arcsec
             ));
         }
     }
@@ -1695,7 +1726,8 @@ pub fn find_moving_objects(
                     format!("Unparseable end_time '{et}' in {}", local.display()),
                 )
             })?;
-            (st.clone(), 0.5 * (t_s + t_e))
+            let mid_sec = 0.5 * (t_s + t_e);
+            (format_iso_utc_from_seconds(mid_sec), mid_sec)
         } else if let Some(ref st) = meta.start_time {
             let t = parse_iso_seconds(st).ok_or_else(|| {
                 io::Error::new(
@@ -2218,9 +2250,6 @@ pub fn find_moving_objects(
         if overlap * 2 >= matched.len() {
             continue;
         }
-        for &k in &matched {
-            used.insert(k);
-        }
         let mut pts = Vec::with_capacity(matched.len());
         let mut snrs = Vec::with_capacity(matched.len());
         for &(fc, jc) in &matched {
@@ -2246,6 +2275,9 @@ pub fn find_moving_objects(
         let disp_px = (pts.last().unwrap().x - pts[0].x).hypot(pts.last().unwrap().y - pts[0].y);
         if disp_px < 4.0 {
             continue;
+        }
+        for &k in &matched {
+            used.insert(k);
         }
         let spd = fvx.hypot(fvy);
         let (mid_ra, mid_dec) = ref_wcs.pixel_to_sky(mx, my);

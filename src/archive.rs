@@ -129,11 +129,16 @@ pub struct ExtractionProfile {
     pub stamp_size: usize,
     #[serde(default = "default_max_stars_cap")]
     pub max_stars_cap: usize,
+    /// When `true`, stellar extraction adds the Roman L2 `dumo` plane (`DATA + DUMO`, uniform-weight
+    /// ramp without jump-detection clipping, matching Rubin & Szapudi 2026 and Xu & Liu 2026).
+    /// Omitted when `false` to remain 100% bit-identical to legacy profile digests!
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_dumo: bool,
 }
 
 impl Default for ExtractionProfile {
     fn default() -> Self {
-        Self::for_max_stars(CANONICAL_MAX_STARS)
+        Self::for_options(CANONICAL_MAX_STARS, false)
     }
 }
 
@@ -141,6 +146,11 @@ impl ExtractionProfile {
     /// Builds a deterministic extraction profile whose SHA-256 digest explicitly binds
     /// the actual `max_stars_cap` (`0` = uncapped SNR-thresholded extraction).
     pub fn for_max_stars(max_stars_cap: usize) -> Self {
+        Self::for_options(max_stars_cap, false)
+    }
+
+    /// Builds a deterministic extraction profile binding both `max_stars_cap` and `use_dumo`.
+    pub fn for_options(max_stars_cap: usize, use_dumo: bool) -> Self {
         Self {
             algorithm_version: "roman-l2-v4-mjy-rce3".to_string(),
             aperture_radii_px: [1.5, 2.5, 3.5],
@@ -151,14 +161,17 @@ impl ExtractionProfile {
             flux_unit: "MJy/sr".to_string(),
             stamp_size: 15,
             max_stars_cap,
+            use_dumo,
         }
     }
 
-    /// Returns true if `digest` matches either the uncapped research profile (`0`)
-    /// or the legacy `10_000`-star community profile so both verify cleanly without mixing.
+    /// Returns true if `digest` matches an accepted canonical profile:
+    /// legacy 10k community (`(10_000, false)`), uncapped standard (`(0, false)`),
+    /// or uncapped `DATA + DUMO` research (`(0, true)`).
     pub fn is_accepted_canonical_digest(digest: &str) -> bool {
-        digest == Self::for_max_stars(UNCAPPED_MAX_STARS).digest()
-            || digest == Self::for_max_stars(CANONICAL_MAX_STARS).digest()
+        digest == Self::for_options(UNCAPPED_MAX_STARS, false).digest()
+            || digest == Self::for_options(UNCAPPED_MAX_STARS, true).digest()
+            || digest == Self::for_options(CANONICAL_MAX_STARS, false).digest()
     }
 
     pub fn digest(&self) -> String {

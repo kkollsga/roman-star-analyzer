@@ -199,3 +199,154 @@ fn rci1_tiled_image_store_seeks_only_overlapping_tiles_and_builds_side_by_side()
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn rcts2_streaming_pack_preserves_psf_dia_and_sub_mmag_precision() {
+    use roman_star_analyzer::archive::{
+        ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ExtractionProfile, RomanArchive,
+        ARCHIVE_SCHEMA_VERSION,
+    };
+    use roman_star_analyzer::tsdb::{
+        invalidate_rcts2, pack_archive_to_rcts2_streaming, rcts2_matches_manifest, Rcts2Reader,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("roman_rcts2_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let arc = RomanArchive::open_or_create(&tmp).unwrap();
+
+    let n_stars = 160usize;
+    let n_epochs = 24usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 100.0 + (id % 16) as f64 * 20.0,
+            y_ref: 100.0 + (id / 16) as f64 * 20.0,
+            ra_deg: Some(80.5 + id as f64 * 1e-4),
+            dec_deg: Some(-69.3 - id as f64 * 1e-4),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 400.0,
+            fwhm_px: 1.95,
+            sharpness: 0.72,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+        profile_digest: profile.digest(),
+        extraction_profile: profile,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI04".into()),
+        ra_v1: Some(80.5),
+        dec_v1: Some(-69.3),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        raw_bytes_ingested_total: 100_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let obs_id = format!("ep_{ei:03}");
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| {
+                // Star #80 has a tiny 0.08% (800 ppm) transit at epochs 8..12 with 0.05% (500 ppm) error!
+                let mult = if id == 80 && (8..12).contains(&ei) {
+                    0.9992f32
+                } else {
+                    1.0f32
+                };
+                RawStarEpoch {
+                    flux_r15: 800.0 * mult,
+                    flux_r25: 1000.0 * mult,
+                    flux_r35: 1050.0 * mult,
+                    err_r15: 0.4,
+                    err_r25: 0.5, // 0.05% = 500 ppm (far below 0.6% floor!)
+                    err_r35: 0.6,
+                    sky_bg: 5.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.01,
+                    dy_px: -0.01,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 980.0 * mult,
+                    err_psf: 0.45,
+                    flux_dia: 975.0 * mult,
+                    err_dia: 0.42,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("local://ep_{ei:03}.asdf"),
+            start_time: format!("2026-11-29T{:02}:00:00Z", ei % 24),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 4000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 5.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    let report = pack_archive_to_rcts2_streaming(&arc, 64).unwrap();
+    assert_eq!(report.star_count, n_stars);
+    assert_eq!(report.epoch_count, n_epochs);
+    assert_eq!(report.block_count, 3);
+    assert!(rcts2_matches_manifest(&arc, &manifest));
+
+    let mut rdr = Rcts2Reader::open(&tmp.join("timeseries.rcts2")).unwrap();
+    let (s0, block1) = rdr.read_block(1).unwrap();
+    assert_eq!(s0, 64);
+    let star80 = &block1[80 - 64];
+    assert_eq!(star80.len(), n_epochs);
+    // Verify sub-mmag flux & error preservation across r25, PSF, and DIA (NO 0.6% floor!)
+    assert!((star80[10].flux(ApertureChoice::R25) - 999.2).abs() < 0.05);
+    assert!((star80[10].err(ApertureChoice::R25) - 0.5).abs() < 0.01);
+    assert!((star80[10].flux(ApertureChoice::Psf) - 980.0 * 0.9992).abs() < 0.1);
+    assert!((star80[10].flux(ApertureChoice::Dia) - 975.0 * 0.9992).abs() < 0.1);
+    assert!(star80[10].dq_clean(ApertureChoice::Dia));
+
+    invalidate_rcts2(&arc);
+    assert!(!rcts2_matches_manifest(&arc, &manifest));
+    let _ = fs::remove_dir_all(&tmp);
+}

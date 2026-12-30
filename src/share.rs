@@ -665,8 +665,10 @@ pub fn export_contribution_shard_with_options(
         ));
     }
     let manifest = src.load_manifest()?;
-    let expected_profile =
-        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap);
+    let expected_profile = ExtractionProfile::for_options(
+        manifest.extraction_profile.max_stars_cap,
+        manifest.extraction_profile.use_dumo,
+    );
     let expected_digest = expected_profile.digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
@@ -674,10 +676,11 @@ pub fn export_contribution_shard_with_options(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Archive profile_digest {} does not match an accepted canonical profile (expected {} for cap={} or uncapped {})",
+                "Archive profile_digest {} does not match an accepted canonical profile (expected {} for cap={} dumo={} or uncapped {})",
                 manifest.profile_digest,
                 expected_digest,
                 expected_profile.max_stars_cap,
+                expected_profile.use_dumo,
                 ExtractionProfile::for_max_stars(crate::archive::UNCAPPED_MAX_STARS).digest()
             ),
         ));
@@ -1012,17 +1015,29 @@ fn verify_contribution_shard_inner(
     }
 
     let manifest = archive.load_manifest()?;
-    let expected_manifest_digest =
-        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    let expected_manifest_digest = ExtractionProfile::for_options(
+        manifest.extraction_profile.max_stars_cap,
+        manifest.extraction_profile.use_dumo,
+    )
+    .digest();
+    // Enforce cap consistency: a 10k-truncated catalog relabeled as uncapped (cap=0 where
+    // totalDetectedRefStars > masterStarsCount) or a catalog exceeding its declared cap is invalid!
+    let cap_consistent = if manifest.extraction_profile.max_stars_cap == 0 {
+        manifest.total_detected_ref_stars == 0
+            || manifest.master_stars_count >= manifest.total_detected_ref_stars
+    } else {
+        manifest.master_stars_count <= manifest.extraction_profile.max_stars_cap
+    };
     let profile_match_ok = manifest.profile_digest == expected_manifest_digest
         && ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
+        && cap_consistent
         && meta.profile_digest == manifest.profile_digest
         && meta.catalog_digest == manifest.catalog_digest
         && meta.snapshot_digest == manifest.snapshot_digest;
     if !profile_match_ok {
         errors.push(format!(
-            "Digest/profile mismatch: manifest={} meta={} expected={}",
-            manifest.profile_digest, meta.profile_digest, expected_manifest_digest
+            "Digest/profile mismatch: manifest={} meta={} expected={} cap_consistent={}",
+            manifest.profile_digest, meta.profile_digest, expected_manifest_digest, cap_consistent
         ));
     }
 
@@ -1319,8 +1334,11 @@ pub fn write_verification_receipt(
         ));
     }
     let manifest = archive.load_manifest()?;
-    let expected_digest =
-        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    let expected_digest = ExtractionProfile::for_options(
+        manifest.extraction_profile.max_stars_cap,
+        manifest.extraction_profile.use_dumo,
+    )
+    .digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
     {
@@ -1377,8 +1395,11 @@ pub fn write_verification_receipt_from_report(
     }
     let archive = RomanArchive::open_existing(shard_dir)?;
     let manifest = archive.load_manifest()?;
-    let expected_digest =
-        ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+    let expected_digest = ExtractionProfile::for_options(
+        manifest.extraction_profile.max_stars_cap,
+        manifest.extraction_profile.use_dumo,
+    )
+    .digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
     {
@@ -1787,8 +1808,11 @@ fn build_community_inventory_inner(
                 continue;
             }
         };
-        let expected_shard_digest =
-            ExtractionProfile::for_max_stars(manifest.extraction_profile.max_stars_cap).digest();
+        let expected_shard_digest = ExtractionProfile::for_options(
+            manifest.extraction_profile.max_stars_cap,
+            manifest.extraction_profile.use_dumo,
+        )
+        .digest();
         if manifest.profile_digest != expected_shard_digest
             || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
         {
@@ -1919,16 +1943,30 @@ fn build_community_inventory_inner(
                 p3_ruled_out_signals: 0,
             });
         let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
-        if !entry.contributors.contains(&contributor) {
-            entry.contributors.push(contributor.clone());
-        }
-        if same_verified_snapshot && entry.contributors.len() >= 2 {
-            entry.trust_tier = "consensus_verified".to_string();
-        }
         if accepted_epochs_count > entry.epochs_count {
+            // Atomically replace the entire winning shard entry so snapshot, catalog, profile,
+            // star count, shard path, and consensus contributors always belong to the SAME shard!
+            entry.ra_v1 = manifest.ra_v1;
+            entry.dec_v1 = manifest.dec_v1;
             entry.epochs_count = accepted_epochs_count;
+            entry.master_stars_count = manifest.master_stars_count;
             entry.time_span_hours = manifest.time_span_hours();
+            entry.profile_digest = manifest.profile_digest.clone();
+            entry.catalog_digest = manifest.catalog_digest.clone();
             entry.snapshot_digest = manifest.snapshot_digest.clone();
+            entry.trust_tier = receipt.trust_tier.clone();
+            entry.shard_path = rel_display.clone();
+            entry.contributors = vec![contributor.clone()];
+            entry.p1_active_candidates = 0;
+            entry.p2_unexplained_signals = 0;
+            entry.p3_ruled_out_signals = 0;
+        } else if same_verified_snapshot {
+            if !entry.contributors.contains(&contributor) {
+                entry.contributors.push(contributor.clone());
+            }
+            if entry.contributors.len() >= 2 {
+                entry.trust_tier = "consensus_verified".to_string();
+            }
         }
 
         let reg: Option<CandidateRegistry> =
