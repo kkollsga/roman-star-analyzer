@@ -98,6 +98,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const popoutSub = document.getElementById('popout-sub');
   const detailStarCanvas = document.getElementById('detail-star-canvas');
   const detailStarCtx = detailStarCanvas.getContext('2d');
+  const detailDiffCanvas = document.getElementById('detail-diff-canvas');
+  const detailDiffCtx = detailDiffCanvas ? detailDiffCanvas.getContext('2d') : null;
+  const detailClockEl = document.getElementById('detail-loop-clock');
+  const detailRawCaptionEl = document.getElementById('detail-raw-caption');
+  const detailCadenceSvg = document.getElementById('detail-cadence-ruler');
   const detailLoopEpochEl = document.getElementById('detail-loop-epoch');
   const detailLoopFluxEl = document.getElementById('detail-loop-flux');
   const detailLoopShiftEl = document.getElementById('detail-loop-shift');
@@ -155,11 +160,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     statsQuiet: 0,
     statsTotalArchive: 20000,
 
-    // Detailed Candidate View (Looping Image Timeline + Analytical Plots)
+    // Detailed Candidate View (Real-Time Dual Pixel Timeline + Analytical Plots)
     detailOpen: false,
     detailItem: null,
     detailPlaying: true,
     detailFrameIdx: 0,
+    detailClockHours: 0,
+    detailBaselineCache: null,
     detailLastTickMs: 0,
     detailStripCanvases: [],
 
@@ -872,6 +879,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailItem = item;
     t.detailPlaying = true;
     t.detailFrameIdx = 0;
+    t.detailClockHours = 0;
+    t.detailBaselineCache = computeDetailBaseline(item);
     t.detailLastTickMs = performance.now();
     popoutBackdrop.hidden = false;
     detailLoopToggleBtn.textContent = 'Pause loop';
@@ -965,9 +974,163 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
+  function computeDetailBaseline(item) {
+    const sz = Number(item?.stampSize || 15);
+    const nPix = sz * sz;
+    const pts = item?.lightCurve || [];
+    const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
+    let minIdx = 0;
+    pts.forEach((p, i) => {
+      if (Number(p.relFlux || 1) < Number(pts[minIdx]?.relFlux || 1)) minIdx = i;
+    });
+    const realIndices = [];
+    for (let i = 0; i < pts.length; i++) {
+      if (Array.isArray(stamps[i]) && stamps[i].length === nPix) realIndices.push(i);
+    }
+    const baseFrame = new Array(nPix).fill(0);
+    let peakRef = 1.0;
+    let maxDiff = 1.0;
+    if (realIndices.length > 0) {
+      const pool = realIndices.filter((i) => i !== minIdx);
+      const usePool = pool.length > 0 ? pool : realIndices;
+      for (let k = 0; k < nPix; k++) {
+        const vals = usePool.map((i) => Number(stamps[i][k] || 0)).sort((a, b) => a - b);
+        baseFrame[k] = vals[Math.floor(vals.length / 2)] || 0;
+      }
+      for (const i of realIndices) {
+        for (let k = 0; k < nPix; k++) {
+          const v = Number(stamps[i][k] || 0);
+          if (v > peakRef) peakRef = v;
+          const d = Math.abs(v - baseFrame[k]);
+          if (d > maxDiff) maxDiff = d;
+        }
+      }
+    }
+    return {
+      sz,
+      minIdx,
+      hasReal: realIndices.length > 0,
+      baseFrame,
+      peakRef: Math.max(1e-6, peakRef),
+      diffScale: Math.max(8.0, maxDiff * 0.72),
+    };
+  }
+
+  function formatHoursHM(hours) {
+    const mins = Math.max(0, Math.round(Number(hours || 0) * 60));
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return `${h}h ${String(m).padStart(2, '0')}m`;
+  }
+
+  function paintDetailPixelGrid(c, s, frame, baseInfo, mode, isDip) {
+    c.clearRect(0, 0, s, s);
+    c.fillStyle = mode === 'diff' ? '#0c0f18' : '#050811';
+    c.fillRect(0, 0, s, s);
+    if (!frame) {
+      // Honest placeholder when epoch has no archived real frame
+      c.fillStyle = 'rgba(148,163,184,0.65)';
+      c.font = '600 10px -apple-system, sans-serif';
+      c.textAlign = 'center';
+      c.fillText(mode === 'diff' ? 'NO EPOCH FRAME' : 'VISUALIZATION', s * 0.5, s * 0.52);
+      return;
+    }
+    const sz = baseInfo.sz;
+    const off = document.createElement('canvas');
+    off.width = sz;
+    off.height = sz;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(sz, sz);
+    for (let i = 0; i < sz * sz; i++) {
+      const j = i * 4;
+      if (mode === 'diff') {
+        const d = Number(frame[i] || 0) - baseInfo.baseFrame[i];
+        const norm = Math.max(-1, Math.min(1, d / baseInfo.diffScale));
+        if (norm < 0) {
+          const k = Math.pow(-norm, 0.72);
+          img.data[j] = Math.round(14 + k * 241);
+          img.data[j + 1] = Math.round(16 + k * 88);
+          img.data[j + 2] = Math.round(24 + k * 26);
+        } else {
+          const k = Math.pow(norm, 0.72);
+          img.data[j] = Math.round(14 + k * 38);
+          img.data[j + 1] = Math.round(16 + k * 175);
+          img.data[j + 2] = Math.round(24 + k * 231);
+        }
+      } else {
+        const v = Math.max(0, Number(frame[i] || 0));
+        const n = Math.max(0, Math.min(1, Math.pow(v / baseInfo.peakRef, 0.72)));
+        img.data[j] = Math.round(6 + n * 249);
+        img.data[j + 1] = Math.round(10 + Math.pow(n, 1.05) * 238);
+        img.data[j + 2] = Math.round(18 + Math.pow(n, 1.25) * 218);
+      }
+      img.data[j + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    c.imageSmoothingEnabled = false;
+    c.drawImage(off, 0, 0, s, s);
+    if (s >= 100) {
+      const cell = s / sz;
+      c.strokeStyle = 'rgba(255,255,255,0.05)';
+      c.lineWidth = 1;
+      for (let g = 1; g < sz; g++) {
+        c.beginPath(); c.moveTo(g * cell, 0); c.lineTo(g * cell, s); c.stroke();
+        c.beginPath(); c.moveTo(0, g * cell); c.lineTo(s, g * cell); c.stroke();
+      }
+      c.strokeStyle = isDip ? 'rgba(255,155,106,0.85)' : 'rgba(124,226,178,0.65)';
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.arc(s * 0.5, s * 0.5, cell * 2.5, 0, Math.PI * 2);
+      c.stroke();
+    }
+  }
+
+  function renderCadenceRuler(item, activeIdx, clockHours) {
+    if (!detailCadenceSvg) return;
+    const pts = item.lightCurve || [];
+    if (pts.length === 0) { detailCadenceSvg.innerHTML = ''; return; }
+    const W = 380, pad = 16, trackW = W - pad * 2, y = 21;
+    const maxH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+    const gx = (h) => pad + Math.max(0, Math.min(1, h / maxH)) * trackW;
+    const curX = gx(clockHours);
+    const minIdx = t.detailBaselineCache?.minIdx ?? -1;
+
+    let gaps = '';
+    let dots = '';
+    for (let i = 0; i < pts.length; i++) {
+      const x = gx(Number(pts[i].hours || 0));
+      const isAct = i === activeIdx;
+      const isDip = i === minIdx;
+      const col = isAct ? '#ffffff' : (isDip ? '#ff9b6a' : (i < activeIdx ? '#7ce2b2' : '#586782'));
+      if (isAct) {
+        dots += `<circle cx="${x.toFixed(1)}" cy="${y}" r="6.5" fill="none" stroke="${isDip ? '#ff9b6a' : '#7ce2b2'}" stroke-width="1.6"/>`;
+      }
+      dots += `<circle cx="${x.toFixed(1)}" cy="${y}" r="${isAct ? 3.8 : 2.8}" fill="${col}"/>`;
+      if (pts.length <= 10 || i === 0 || i === pts.length - 1 || isAct) {
+        const anchor = i === 0 ? 'start' : (i === pts.length - 1 ? 'end' : 'middle');
+        dots += `<text x="${x.toFixed(1)}" y="37" text-anchor="${anchor}" fill="${isAct ? '#f3f6fc' : '#8595b0'}" font-size="8.5" font-family="ui-monospace,monospace">+${Number(pts[i].hours || 0).toFixed(1)}h</text>`;
+      }
+      if (i > 0 && pts.length <= 10) {
+        const px = gx(Number(pts[i - 1].hours || 0));
+        const gapMin = Math.round((Number(pts[i].hours) - Number(pts[i - 1].hours)) * 60);
+        if (x - px >= 22) {
+          gaps += `<text x="${((px + x) / 2).toFixed(1)}" y="11" text-anchor="middle" fill="${gapMin >= 60 ? '#ffcf86' : '#7888a3'}" font-size="8.5" font-family="ui-monospace,monospace">${gapMin}m</text>`;
+        }
+      }
+    }
+    detailCadenceSvg.innerHTML = `
+      <rect x="${pad}" y="${y - 2}" width="${trackW}" height="4" rx="2" fill="rgba(255,255,255,0.1)"/>
+      <rect x="${pad}" y="${y - 2}" width="${Math.max(0, curX - pad).toFixed(1)}" height="4" rx="2" fill="#7ce2b2"/>
+      ${gaps}
+      ${dots}
+    `;
+  }
+
   function buildDetailFilmstrip(item) {
     const pts = item.lightCurve || [];
     const count = Math.min(8, pts.length);
+    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item);
+    const sz = baseInfo.sz;
     detailFilmstripEl.innerHTML = '';
     t.detailStripCanvases = [];
 
@@ -981,33 +1144,67 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       c.width = 36;
       c.height = 36;
       const lbl = document.createElement('span');
-      lbl.textContent = `${pt.hours.toFixed(1)}h`;
+      lbl.textContent = `+${pt.hours.toFixed(1)}h`;
       cell.appendChild(c);
       cell.appendChild(lbl);
       cell.addEventListener('click', () => {
         t.detailPlaying = false;
         detailLoopToggleBtn.textContent = 'Play loop';
         t.detailFrameIdx = idx;
-        renderDetailFrame(item, idx);
+        t.detailClockHours = Number(pt.hours || 0);
+        renderDetailFrame(item, idx, t.detailClockHours);
       });
       detailFilmstripEl.appendChild(cell);
-      drawIsolatedSingleStar(c.getContext('2d'), 36, item, pt.relFlux, -1, false, idx);
+      const realFrame = Array.isArray(item?.epochStamps?.[idx]) && item.epochStamps[idx].length === sz * sz
+        ? item.epochStamps[idx]
+        : null;
+      if (realFrame && baseInfo.hasReal) {
+        paintDetailPixelGrid(c.getContext('2d'), 36, realFrame, baseInfo, 'diff', idx === baseInfo.minIdx);
+      } else {
+        drawIsolatedSingleStar(c.getContext('2d'), 36, item, pt.relFlux, -1, false, idx);
+      }
       t.detailStripCanvases.push({ cell, idx });
     }
   }
 
-  function renderDetailFrame(item, frameIdx) {
+  function renderDetailFrame(item, frameIdx, clockHoursOverride = null) {
     const pts = item.lightCurve || [];
     if (pts.length === 0) return;
     const idx = Math.max(0, Math.min(pts.length - 1, frameIdx));
     const pt = pts[idx];
+    const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(pt.hours || 0);
     const dr = Math.hypot(Number(pt.dxPx || 0), Number(pt.dyPx || 0));
+    const baseInfo = t.detailBaselineCache || computeDetailBaseline(item);
+    const sz = baseInfo.sz;
+    const realFrame = Array.isArray(item?.epochStamps?.[idx]) && item.epochStamps[idx].length === sz * sz
+      ? item.epochStamps[idx]
+      : null;
+    const isDip = Number(pt.relFlux || 1) <= 0.985;
 
-    // 1. Large looping isolated single-star cutout (zero neighbors!)
-    drawIsolatedSingleStar(detailStarCtx, 220, item, pt.relFlux, (idx + 1) / pts.length, true, idx);
-    detailLoopEpochEl.textContent = `Epoch ${String(idx + 1).padStart(2, '0')} / ${pts.length} · T + ${pt.hours.toFixed(2)}h`;
-    detailLoopFluxEl.textContent = `Rel. Flux: ${pt.relFlux.toFixed(3)}×`;
+    // 1. Unified dual pixel stage: Original linear-stretched Roman F146 + Difference (CUR - BASE)!
+    if (realFrame) {
+      paintDetailPixelGrid(detailStarCtx, 180, realFrame, baseInfo, 'raw', isDip);
+      if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${sz}×${sz} px`;
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, realFrame, baseInfo, 'diff', isDip);
+    } else {
+      drawIsolatedSingleStar(detailStarCtx, 180, item, pt.relFlux, (idx + 1) / pts.length, true, idx);
+      if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'VISUALIZATION (NO FRAME)';
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
+    }
+
+    const dtPrevMin = idx > 0
+      ? Math.round((Number(pt.hours || 0) - Number(pts[idx - 1]?.hours || 0)) * 60)
+      : 0;
+    if (detailClockEl) detailClockEl.textContent = `T + ${formatHoursHM(clockH)}`;
+    detailLoopEpochEl.textContent = idx > 0
+      ? `Ep ${idx + 1}/${pts.length} · Δt +${dtPrevMin}m`
+      : `Ep 1/${pts.length} · Master (T=0)`;
+    const pct = ((Number(pt.relFlux || 1) - 1) * 100);
+    detailLoopFluxEl.textContent = `Flux: ${pt.relFlux.toFixed(3)}× (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`;
     detailLoopShiftEl.textContent = `Δr: ${dr.toFixed(3)} px`;
+
+    // Proportional real-time cadence ruler
+    renderCadenceRuler(item, idx, clockH);
 
     // Highlight nearest filmstrip thumbnail
     let bestCell = null;
@@ -1737,13 +1934,23 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
     drawSkyOverlay(now);
 
-    // Advance Detailed Candidate View looping star timeline (~280ms per epoch frame!)
+    // Advance Detailed Candidate View using REAL-TIME PROPORTIONAL CADENCE (10s loop across actual elapsed hours!)
     if (t.detailOpen && t.detailItem && t.detailPlaying) {
       const pts = t.detailItem.lightCurve || [];
-      if (pts.length > 0 && now - t.detailLastTickMs >= 280) {
-        t.detailLastTickMs = now;
-        t.detailFrameIdx = (t.detailFrameIdx + 1) % pts.length;
-        renderDetailFrame(t.detailItem, t.detailFrameIdx);
+      if (pts.length > 1) {
+        const totalH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+        const loopSec = 10.5;
+        t.detailClockHours = (t.detailClockHours + (dt / 1000) * (totalH / loopSec)) % (totalH * 1.08);
+        const clampedH = Math.min(totalH, t.detailClockHours);
+        let nextIdx = 0;
+        for (let i = 0; i < pts.length; i++) {
+          if (Number(pts[i].hours || 0) <= clampedH + 1e-6) nextIdx = i;
+        }
+        t.detailFrameIdx = nextIdx;
+        if (now - t.detailLastTickMs >= 50) {
+          t.detailLastTickMs = now;
+          renderDetailFrame(t.detailItem, nextIdx, clampedH);
+        }
       }
     }
 

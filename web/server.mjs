@@ -2259,18 +2259,47 @@ function readCurrentCommunityInventory() {
 function getCommunityInventoryStatus() {
   const inv = readCurrentCommunityInventory();
   const sectors = Array.isArray(inv?.sectors) ? inv.sectors : [];
+  const discoveries = Array.isArray(inv?.discoveries) ? inv.discoveries : [];
+  const candCountBySector = new Map();
+  for (const d of discoveries) {
+    if (d?.tier === 'planet_candidate' || d?.tier === 'confirmed_planet') {
+      const sid = String(d.sectorId || '').replace(/_21h$/i, '');
+      candCountBySector.set(sid, (candCountBySector.get(sid) || 0) + 1);
+    }
+  }
   let completeSectors = 0;
   let partialSectors = 0;
   let totalEpochs = 0;
   let startedRemainingPasses = 0;
+  const priorityFollowupSectors = [];
   for (const s of sectors) {
     const ep = Number(s.epochsCount || 0);
     totalEpochs += ep;
     const targetEp = CANONICAL_TARGET_EPOCHS_PER_SECTOR;
     if (ep >= targetEp) completeSectors += 1;
     else if (ep > 0) partialSectors += 1;
-    startedRemainingPasses += Math.ceil(Math.max(0, targetEp - ep) / 7);
+    const rem = Math.max(0, targetEp - ep);
+    const remPasses = Math.ceil(rem / 7);
+    startedRemainingPasses += remPasses;
+    const canonSid = String(s.sectorId || '').replace(/_21h$/i, '');
+    const nCand = candCountBySector.get(canonSid) || 0;
+    if (nCand > 0 && rem > 0) {
+      priorityFollowupSectors.push({
+        sectorId: canonSid,
+        regionId: s.regionId || (canonSid.startsWith('lmc') ? 'lmc' : 'milky-way-heart'),
+        planetCandidates: nCand,
+        epochsCount: ep,
+        availableEpochs: targetEp,
+        remainingEpochs: rem,
+        remainingPasses7ep: remPasses,
+      });
+    }
   }
+  priorityFollowupSectors.sort((a, b) =>
+    b.planetCandidates - a.planetCandidates ||
+    a.epochsCount - b.epochsCount ||
+    a.sectorId.localeCompare(b.sectorId)
+  );
   const startedSectors = sectors.length;
   const openSectors = Math.max(0, CANONICAL_SURVEY_SECTORS - startedSectors);
   const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - totalEpochs);
@@ -2288,6 +2317,8 @@ function getCommunityInventoryStatus() {
     partialSectors,
     openSectors,
     sectorsNeedingWork: openSectors + partialSectors,
+    priorityFollowupCount: priorityFollowupSectors.length,
+    priorityFollowupSectors,
     totalEpochs,
     totalAvailableEpochs: CANONICAL_AVAILABLE_EPOCHS_TOTAL,
     remainingEpochs,

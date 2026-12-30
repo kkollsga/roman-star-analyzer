@@ -632,6 +632,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         incomplete: bool,
 
+        /// Show ONLY high-priority follow-up sectors hosting planet candidates with unprocessed NASA exposures
+        #[arg(long, default_value_t = false)]
+        priority: bool,
+
         /// Optional NASA Roman program filter (`1054` for Galactic Bulge, `1018` for LMC)
         #[arg(long)]
         program: Option<String>,
@@ -735,9 +739,13 @@ enum BatchAction {
         #[arg(long)]
         program: Option<String>,
 
-        /// Include partial sectors for multi-pass infill deepening (appending unscanned epochs onto existing shards)
+        /// Include partial sectors for multi-pass infill deepening (prioritizes planet-candidate sectors first!)
         #[arg(long, default_value_t = false)]
         deepen: bool,
+
+        /// Plan ONLY high-value follow-up passes for sectors that already host planet candidates and have unprocessed exposures
+        #[arg(long, default_value_t = false)]
+        candidates_only: bool,
 
         /// Local working directory where temporary sector archives will be ingested
         #[arg(long, default_value = "out/batch_work")]
@@ -2229,29 +2237,40 @@ fn main() {
             inventory,
             open,
             incomplete,
+            priority,
             program,
             table,
         } => {
             let inv_path = inventory
                 .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
-            let rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
+            let mut rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
                 &inv_path,
-                open,
-                incomplete,
+                open && !priority,
+                incomplete || priority,
                 program.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("Sectors listing failed: {e}");
                 std::process::exit(1);
             });
+            if priority {
+                rep.sectors.retain(|s| s.priority == "candidate_followup");
+                rep.sectors.sort_by(|a, b| {
+                    b.planet_candidates
+                        .cmp(&a.planet_candidates)
+                        .then(a.verified_epochs.cmp(&b.verified_epochs))
+                        .then(a.sector_id.cmp(&b.sector_id))
+                });
+            }
             if table {
                 println!(
-                    "Roman Public Survey Progress: {}/{} sectors started ({} complete, {} partial, {} open; min PR batch: {})",
+                    "Roman Public Survey Progress: {}/{} sectors started ({} complete, {} partial, {} open, {} candidate follow-ups; min PR batch: {})",
                     rep.verified_sectors,
                     rep.total_sectors,
                     rep.complete_sectors,
                     rep.partial_sectors,
                     rep.open_sectors,
+                    rep.priority_followup_sectors,
                     rep.recommended_min_batch
                 );
                 println!(
@@ -2263,25 +2282,21 @@ fn main() {
                     rep.remaining_passes_7ep_total
                 );
                 println!(
-                    "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>11}  CONTRIBUTORS",
-                    "SECTOR", "PROG", "REGION", "DET", "STATUS", "EPOCHS", "PASSES LEFT"
+                    "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>5} {:<18}  CONTRIBUTORS",
+                    "SECTOR", "PROG", "REGION", "DET", "STATUS", "EPOCHS", "CANDS", "PRIORITY"
                 );
                 for s in &rep.sectors {
                     let ep_str = format!("{}/{}", s.verified_epochs, s.available_epochs);
-                    let pass_str = if s.remaining_epochs == 0 {
-                        "done".to_string()
-                    } else {
-                        format!("{} left", s.remaining_passes_7ep)
-                    };
                     println!(
-                        "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>11}  {}",
+                        "{:<18} {:<6} {:<16} {:<5} {:<9} {:>10} {:>5} {:<18}  {}",
                         s.sector_id,
                         s.program_id,
                         s.region_id,
                         s.detector,
                         s.status,
                         ep_str,
-                        pass_str,
+                        s.planet_candidates,
+                        s.priority,
                         if s.contributors.is_empty() {
                             "-".to_string()
                         } else {
@@ -2301,19 +2316,21 @@ fn main() {
                 epochs,
                 program,
                 deepen,
+                candidates_only,
                 work_dir,
                 out,
             } => {
                 let inv_path = inventory
                     .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
-                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_options(
+                let plan = roman_star_analyzer::batch::plan_contributor_batch_prioritized(
                     &inv_path,
                     &out,
                     &work_dir,
                     count,
                     epochs,
                     program.as_deref(),
-                    deepen,
+                    deepen || candidates_only,
+                    candidates_only,
                     None,
                 )
                 .unwrap_or_else(|e| {

@@ -1588,5 +1588,103 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
         }
     }
 
+    // 21. Candidate-priority follow-up queue: partial sectors hosting planet candidates MUST sort
+    //     strictly ahead of open discovery and 0-candidate infill sectors when `--deepen` or `--candidates-only` is set!
+    let prio_inv_path = root.join("priority_inv.json");
+    let prio_inv = serde_json::json!({
+        "schemaVersion": 1,
+        "repo": "kkollsga/roman-star-analyzer",
+        "profileVersion": "3",
+        "profileDigest": "test_prof",
+        "detectionVersion": "v3",
+        "updatedAt": "2026-12-30T00:00:00Z",
+        "totalSectors": 2,
+        "totalEpochs": 14,
+        "totalStarsTracked": 20000,
+        "totalPlanetCandidates": 1,
+        "totalKnownSystems": 0,
+        "contributors": ["alice"],
+        "sectors": [
+            make_sec_json("gbtds_f1_wfi01", "WFI01", 7, "snap_f1_1"),
+            make_sec_json("gbtds_f1_wfi02", "WFI02", 7, "snap_f1_2")
+        ],
+        "discoveries": [
+            {
+                "id": "milky-way-heart:gbtds_f1_wfi02:42",
+                "sectorId": "gbtds_f1_wfi02",
+                "regionId": "milky-way-heart",
+                "starId": 42,
+                "name": "RSA J1754-2830",
+                "candidateId": "RSA J1754-2830",
+                "classification": "transit_candidate",
+                "tier": "planet_candidate",
+                "raDeg": 268.5,
+                "decDeg": -28.5,
+                "medianAbMag": 18.5,
+                "epochCount": 7,
+                "trustTier": "ci_replay_verified",
+                "contributor": "alice"
+            }
+        ],
+        "skippedShards": []
+    });
+    fs::write(
+        &prio_inv_path,
+        serde_json::to_vec_pretty(&prio_inv).unwrap(),
+    )
+    .unwrap();
+    let prio_rep = roman_star_analyzer::batch::list_survey_sectors_filtered(
+        &prio_inv_path,
+        false,
+        true,
+        Some("1054"),
+    )
+    .unwrap();
+    assert_eq!(prio_rep.priority_followup_sectors, 1);
+    let f1_wfi02_row = prio_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi02")
+        .unwrap();
+    assert_eq!(f1_wfi02_row.priority, "candidate_followup");
+    assert_eq!(f1_wfi02_row.planet_candidates, 1);
+    let f1_wfi01_row = prio_rep
+        .sectors
+        .iter()
+        .find(|s| s.sector_id == "gbtds_f1_wfi01")
+        .unwrap();
+    assert_eq!(f1_wfi01_row.priority, "infill");
+
+    let mut prio_keys = BTreeMap::new();
+    let wfi02_f1_keys: Vec<String> = (1..=14)
+        .map(|k| {
+            format!(
+                "roman/public/1054/L2/r0105402002001002001_{:04}_wfi02_f146_cal.asdf",
+                k
+            )
+        })
+        .collect();
+    prio_keys.insert(
+        "roman/public/1054/L2/r0105402002001".to_string(),
+        wfi02_f1_keys,
+    );
+    let prio_plan = roman_star_analyzer::batch::plan_contributor_batch_prioritized(
+        &prio_inv_path,
+        &root.join("prio_plan.json"),
+        &root.join("prio_work"),
+        5,
+        7,
+        Some("1054"),
+        true,
+        true,
+        Some(&prio_keys),
+    )
+    .unwrap();
+    assert_eq!(prio_plan.tasks.len(), 1);
+    assert_eq!(
+        prio_plan.tasks[0].sector_id, "gbtds_f1_wfi02",
+        "--candidates-only must plan ONLY the candidate-hosting sector first!"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

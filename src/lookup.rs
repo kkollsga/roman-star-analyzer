@@ -1697,15 +1697,25 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
   .stamp-box {{ text-align: center; font-size: 11px; color: var(--muted); }}
   .stamp-box canvas {{ image-rendering: pixelated; aspect-ratio: 1 / 1; }}
   .loop-stage {{
-    display: grid; grid-template-columns: 220px 1fr; gap: 14px; align-items: start;
+    display: grid; grid-template-columns: 376px 1fr; gap: 14px; align-items: start;
   }}
-  @media (max-width: 620px) {{ .loop-stage {{ grid-template-columns: 1fr; }} }}
+  @media (max-width: 720px) {{ .loop-stage {{ grid-template-columns: 1fr; }} }}
   .loop-player {{
     display: flex; flex-direction: column; gap: 8px; align-items: center;
   }}
+  .loop-dual {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%;
+  }}
+  .loop-dual-box {{
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    font-size: 10.5px; color: var(--muted); font-family: ui-monospace, monospace;
+  }}
   .loop-player canvas {{
-    width: 220px; height: 220px; image-rendering: pixelated;
+    width: 180px; height: 180px; image-rendering: pixelated;
     border: 1px solid var(--border, #253357); border-radius: 10px; background: #050811;
+  }}
+  .loop-cadence-bar {{
+    width: 100%; height: 38px; display: block;
   }}
   .loop-telemetry {{
     width: 100%; display: flex; justify-content: space-between; font-size: 11px;
@@ -1778,15 +1788,25 @@ pub fn render_dossier_html(d: &ObjectDossier) -> String {
     </div>
     <div class="loop-stage">
       <div class="loop-player">
-        <canvas id="pixelLoopCanvas" width="220" height="220"></canvas>
+        <div class="loop-dual">
+          <div class="loop-dual-box">
+            <canvas id="pixelLoopCanvas" width="180" height="180"></canvas>
+            <span>ROMAN F146 · 15&times;15 px</span>
+          </div>
+          <div class="loop-dual-box">
+            <canvas id="pixelDiffCanvas" width="180" height="180"></canvas>
+            <span><b style="color:#ff8450">&#9632; Dim</b> CUR&minus;BASE <b style="color:#5bc5ff">&#9632; Bright</b></span>
+          </div>
+        </div>
+        <svg id="loopCadenceSvg" class="loop-cadence-bar" viewBox="0 0 376 38"></svg>
         <div class="loop-telemetry">
-          <span id="loopEpochLbl">Epoch 1 / {n_ep}</span>
+          <span id="loopEpochLbl">T + 0h 00m &bull; Ep 1/{n_ep}</span>
           <span id="loopFluxLbl">1.000&times;</span>
         </div>
         <input id="loopScrubber" type="range" min="0" max="0" value="0" style="width:100%; accent-color:#38bdf8;" />
       </div>
       <div>
-        <div class="sub" style="margin-bottom:6px">Epoch Filmstrip (click any timestamp to inspect)</div>
+        <div class="sub" style="margin-bottom:6px">Epoch Difference Filmstrip (CUR &minus; BASE &bull; click any timestamp)</div>
         <div id="loopFilmstrip" class="filmstrip"></div>
       </div>
     </div>
@@ -2172,15 +2192,25 @@ function initPixelTimelineLoop() {{
     return arr;
   }});
 
+  let minFluxIdx = 0;
+  pts.forEach((pt, i) => {{
+    if (Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1) < Number(pts[minFluxIdx].relFluxPrimary ?? pts[minFluxIdx].relFluxR25 ?? 1)) minFluxIdx = i;
+  }});
   const refFrame = new Array(sz * sz).fill(0);
+  const nonDipFrames = frames.filter((_, i) => i !== minFluxIdx);
+  const poolFrames = nonDipFrames.length ? nonDipFrames : frames;
   for (let k = 0; k < sz * sz; k++) {{
-    const vals = frames.map(fr => fr[k]).sort((a, b) => a - b);
+    const vals = poolFrames.map(fr => fr[k]).sort((a, b) => a - b);
     refFrame[k] = vals[Math.floor(vals.length / 2)] || 0;
   }}
   const allVals = frames.flat().filter(v => Number.isFinite(v));
   const maxVal = Math.max(1e-6, ...allVals);
+  let maxDiffVal = 1e-6;
+  frames.forEach(fr => {{ for (let k = 0; k < sz * sz; k++) maxDiffVal = Math.max(maxDiffVal, Math.abs(fr[k] - refFrame[k])); }});
+  const diffScale = Math.max(maxVal * 0.08, maxDiffVal * 0.72);
 
   function paintFrame(cv, arr, isDiff) {{
+    if (!cv) return;
     const ctx = cv.getContext('2d');
     const W = cv.width, H = cv.height;
     const off = document.createElement('canvas');
@@ -2189,18 +2219,24 @@ function initPixelTimelineLoop() {{
     const img = octx.createImageData(sz, sz);
     for (let i = 0; i < sz * sz; i++) {{
       if (isDiff) {{
-        const d = (arr[i] - refFrame[i]) / Math.max(maxVal * 0.12, 1e-6);
-        const mag = Math.min(1, Math.abs(d));
-        img.data[i*4]     = d < 0 ? Math.floor(250 * mag) : Math.floor(56 * mag);
-        img.data[i*4 + 1] = d < 0 ? Math.floor(110 * mag) : Math.floor(189 * mag);
-        img.data[i*4 + 2] = d < 0 ? Math.floor(130 * mag) : Math.floor(248 * mag);
+        const norm = Math.max(-1, Math.min(1, (arr[i] - refFrame[i]) / diffScale));
+        if (norm < 0) {{
+          const t = Math.pow(-norm, 0.72);
+          img.data[i*4]     = Math.round(14 + t * 241);
+          img.data[i*4 + 1] = Math.round(16 + t * 88);
+          img.data[i*4 + 2] = Math.round(24 + t * 26);
+        }} else {{
+          const t = Math.pow(norm, 0.72);
+          img.data[i*4]     = Math.round(14 + t * 38);
+          img.data[i*4 + 1] = Math.round(16 + t * 175);
+          img.data[i*4 + 2] = Math.round(24 + t * 231);
+        }}
         img.data[i*4 + 3] = 255;
       }} else {{
-        const norm = Math.max(0, arr[i] / maxVal);
-        const t = Math.min(1, Math.asinh(norm * 8) / Math.asinh(8));
-        img.data[i*4]     = Math.min(255, Math.floor(t * 255));
-        img.data[i*4 + 1] = Math.min(255, Math.floor(Math.pow(t, 0.85) * 235));
-        img.data[i*4 + 2] = Math.min(255, Math.floor(Math.pow(t, 0.65) * 255));
+        const n = Math.max(0, Math.min(1, Math.pow(Math.max(0, arr[i]) / maxVal, 0.72)));
+        img.data[i*4]     = Math.round(6 + n * 249);
+        img.data[i*4 + 1] = Math.round(10 + Math.pow(n, 1.05) * 238);
+        img.data[i*4 + 2] = Math.round(18 + Math.pow(n, 1.25) * 218);
         img.data[i*4 + 3] = 255;
       }}
     }}
@@ -2208,17 +2244,23 @@ function initPixelTimelineLoop() {{
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(off, 0, 0, W, H);
-    ctx.strokeStyle = 'rgba(56,189,248,0.35)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(W/2, 6); ctx.lineTo(W/2, H/2 - 14);
-    ctx.moveTo(W/2, H/2 + 14); ctx.lineTo(W/2, H - 6);
-    ctx.moveTo(6, H/2); ctx.lineTo(W/2 - 14, H/2);
-    ctx.moveTo(W/2 + 14, H/2); ctx.lineTo(W - 6, H/2);
-    ctx.stroke();
+    if (W >= 100) {{
+      const cell = W / sz;
+      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = 1;
+      for (let g = 1; g < sz; g++) {{
+        ctx.beginPath(); ctx.moveTo(g * cell, 0); ctx.lineTo(g * cell, H); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, g * cell); ctx.lineTo(W, g * cell); ctx.stroke();
+      }}
+      ctx.strokeStyle = 'rgba(124,226,178,0.6)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(W/2, H/2, cell * 2.5, 0, Math.PI * 2); ctx.stroke();
+    }}
   }}
 
   const mainCv = document.getElementById('pixelLoopCanvas');
+  const diffCv = document.getElementById('pixelDiffCanvas');
+  const cadSvg = document.getElementById('loopCadenceSvg');
   const scrub = document.getElementById('loopScrubber');
   const strip = document.getElementById('loopFilmstrip');
   const epLbl = document.getElementById('loopEpochLbl');
@@ -2226,9 +2268,37 @@ function initPixelTimelineLoop() {{
   const playBtn = document.getElementById('loopPlayBtn');
   const spdBtn = document.getElementById('loopSpeedBtn');
   const modeBtn = document.getElementById('loopModeBtn');
+  if (modeBtn) modeBtn.textContent = 'Strip: Diff';
 
   scrub.max = Math.max(0, pts.length - 1);
-  let playing = true, speed = 1, diffMode = false, timer = null;
+  let playing = true, speed = 1, stripDiff = true, clockHours = 0, lastRaf = performance.now();
+  const totalH = Math.max(0.01, Number(pts[pts.length - 1]?.hours || 0));
+
+  function fmtHM(h) {{
+    const m = Math.max(0, Math.round(h * 60));
+    return `${{Math.floor(m / 60)}}h ${{String(m % 60).padStart(2, '0')}}m`;
+  }}
+
+  function renderCadence(ei, clkH) {{
+    if (!cadSvg) return;
+    const W = 376, pad = 14, tw = W - pad * 2, y = 20;
+    const gx = h => pad + Math.max(0, Math.min(1, h / totalH)) * tw;
+    const cx = gx(clkH);
+    let gaps = '', dots = '';
+    pts.forEach((p, i) => {{
+      const x = gx(Number(p.hours || 0));
+      const isAct = i === ei, isDip = i === minFluxIdx;
+      const col = isAct ? '#fff' : (isDip ? '#ff9b6a' : (i < ei ? '#7ce2b2' : '#586782'));
+      if (isAct) dots += `<circle cx="${{x.toFixed(1)}}" cy="${{y}}" r="6" fill="none" stroke="${{isDip ? '#ff9b6a' : '#7ce2b2'}}" stroke-width="1.5"/>`;
+      dots += `<circle cx="${{x.toFixed(1)}}" cy="${{y}}" r="${{isAct ? 3.5 : 2.6}}" fill="${{col}}"/>`;
+      if (i > 0 && pts.length <= 12) {{
+        const px = gx(Number(pts[i-1].hours || 0));
+        const dm = Math.round((Number(p.hours) - Number(pts[i-1].hours)) * 60);
+        if (x - px >= 22) gaps += `<text x="${{((px+x)/2).toFixed(1)}}" y="10" text-anchor="middle" fill="${{dm>=60?'#ffcf86':'#7888a3'}}" font-size="8.5" font-family="ui-monospace,monospace">${{dm}}m</text>`;
+      }}
+    }});
+    cadSvg.innerHTML = `<rect x="${{pad}}" y="${{y-2}}" width="${{tw}}" height="4" rx="2" fill="rgba(255,255,255,0.1)"/><rect x="${{pad}}" y="${{y-2}}" width="${{Math.max(0, cx-pad).toFixed(1)}}" height="4" rx="2" fill="#7ce2b2"/>${{gaps}}${{dots}}`;
+  }}
 
   const thumbs = [];
   strip.innerHTML = '';
@@ -2237,34 +2307,51 @@ function initPixelTimelineLoop() {{
     el.className = 'film-frame' + (ei === 0 ? ' active' : '');
     const tc = document.createElement('canvas');
     tc.width = sz; tc.height = sz;
-    paintFrame(tc, frames[ei], false);
+    paintFrame(tc, frames[ei], stripDiff);
     const cap = document.createElement('div');
     cap.textContent = `+${{pt.hours.toFixed(1)}}h`;
     el.appendChild(tc);
     el.appendChild(cap);
-    el.addEventListener('click', () => {{ playing = false; playBtn.textContent = '▶ Play'; playBtn.classList.remove('active'); showFrame(ei); }});
+    el.addEventListener('click', () => {{
+      playing = false; playBtn.textContent = '▶ Play'; playBtn.classList.remove('active');
+      clockHours = Number(pt.hours || 0);
+      showFrame(ei, clockHours);
+    }});
     strip.appendChild(el);
     thumbs.push({{ el, tc }});
   }});
 
-  function showFrame(ei) {{
+  function showFrame(ei, clkH = null) {{
     activeLoopIdx = ei % pts.length;
     const pt = pts[activeLoopIdx];
-    paintFrame(mainCv, frames[activeLoopIdx], diffMode);
+    const ch = clkH !== null ? clkH : Number(pt.hours || 0);
+    paintFrame(mainCv, frames[activeLoopIdx], false);
+    paintFrame(diffCv, frames[activeLoopIdx], true);
+    renderCadence(activeLoopIdx, ch);
     scrub.value = String(activeLoopIdx);
     const f = Number(pt.relFluxPrimary ?? pt.relFluxR25 ?? 1.0);
-    epLbl.textContent = `Epoch ${{activeLoopIdx + 1}}/${{pts.length}} • T+${{pt.hours.toFixed(2)}}h`;
-    flLbl.textContent = `${{f.toFixed(4)}}× (Δr=${{Math.hypot(pt.dxPx, pt.dyPx).toFixed(2)}}px)`;
+    const dtMin = activeLoopIdx > 0 ? Math.round((Number(pt.hours) - Number(pts[activeLoopIdx - 1].hours)) * 60) : 0;
+    epLbl.textContent = activeLoopIdx > 0
+      ? `T+${{fmtHM(ch)}} • Ep ${{activeLoopIdx + 1}}/${{pts.length}} (Δt +${{dtMin}}m)`
+      : `T+${{fmtHM(ch)}} • Ep 1/${{pts.length}} (Master)`;
+    flLbl.textContent = `${{f.toFixed(4)}}× (${{(f - 1) * 100 >= 0 ? '+' : ''}}${{((f - 1) * 100).toFixed(1)}}%)`;
     thumbs.forEach((th, i) => th.el.classList.toggle('active', i === activeLoopIdx));
     drawLightCurve(activeApMode, activeLoopIdx);
     drawCentroids(activeLoopIdx);
   }}
 
-  function restartTimer() {{
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => {{
-      if (playing && pts.length > 1) showFrame((activeLoopIdx + 1) % pts.length);
-    }}, Math.round(520 / speed));
+  function stepRealTime(now) {{
+    const dtSec = Math.min(0.1, (now - lastRaf) / 1000);
+    lastRaf = now;
+    if (playing && pts.length > 1) {{
+      const loopSec = 10.5 / speed;
+      clockHours = (clockHours + dtSec * (totalH / loopSec)) % (totalH * 1.08);
+      const clampedH = Math.min(totalH, clockHours);
+      let nextIdx = 0;
+      for (let i = 0; i < pts.length; i++) if (Number(pts[i].hours || 0) <= clampedH + 1e-6) nextIdx = i;
+      showFrame(nextIdx, clampedH);
+    }}
+    requestAnimationFrame(stepRealTime);
   }}
 
   playBtn.addEventListener('click', () => {{
@@ -2275,24 +2362,24 @@ function initPixelTimelineLoop() {{
   spdBtn.addEventListener('click', () => {{
     speed = speed === 1 ? 2 : (speed === 2 ? 4 : 1);
     spdBtn.textContent = `${{speed}}×`;
-    restartTimer();
   }});
   modeBtn.addEventListener('click', () => {{
-    diffMode = !diffMode;
-    modeBtn.textContent = diffMode ? 'View: Diff' : 'View: Star';
-    modeBtn.classList.toggle('active', diffMode);
-    thumbs.forEach((th, i) => paintFrame(th.tc, frames[i], diffMode));
-    showFrame(activeLoopIdx);
+    stripDiff = !stripDiff;
+    modeBtn.textContent = stripDiff ? 'Strip: Diff' : 'Strip: Star';
+    modeBtn.classList.toggle('active', stripDiff);
+    thumbs.forEach((th, i) => paintFrame(th.tc, frames[i], stripDiff));
   }});
   scrub.addEventListener('input', () => {{
     playing = false;
     playBtn.textContent = '▶ Play';
     playBtn.classList.remove('active');
-    showFrame(Number(scrub.value));
+    const idx = Number(scrub.value);
+    clockHours = Number(pts[idx]?.hours || 0);
+    showFrame(idx, clockHours);
   }});
 
-  showFrame(0);
-  restartTimer();
+  showFrame(0, 0);
+  requestAnimationFrame(stepRealTime);
 }}
 
 document.getElementById('apBtns').addEventListener('click', e => {{

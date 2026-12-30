@@ -67,6 +67,12 @@ pub struct SurveySectorStatus {
     pub available_epochs: usize,
     pub remaining_epochs: usize,
     pub remaining_passes_7ep: usize,
+    /// Number of unconfirmed/confirmed planet candidates hosted in this sector.
+    #[serde(default)]
+    pub planet_candidates: usize,
+    /// `"candidate_followup"` (highest value!), `"open_discovery"`, `"infill"`, or `"complete"`.
+    #[serde(default)]
+    pub priority: String,
     pub contributors: Vec<String>,
     pub trust_tier: Option<String>,
 }
@@ -82,6 +88,9 @@ pub struct SectorsListReport {
     pub complete_sectors: usize,
     pub open_sectors: usize,
     pub sectors_needing_work: usize,
+    /// Number of incomplete sectors hosting ≥1 planet candidate (highest priority for follow-up!).
+    #[serde(default)]
+    pub priority_followup_sectors: usize,
     pub verified_epochs_total: usize,
     pub available_epochs_total: usize,
     pub remaining_epochs_total: usize,
@@ -326,7 +335,18 @@ pub fn list_survey_sectors_filtered(
 
     let mut verified_by_id = BTreeMap::new();
     let mut verified_by_region_det = BTreeMap::new();
+    let mut candidates_by_sector_id: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(i) = inv {
+        for d in &i.discoveries {
+            if d.tier == "planet_candidate" || d.tier == "confirmed_planet" {
+                let canonical_id = d
+                    .sector_id
+                    .strip_suffix("_21h")
+                    .unwrap_or(&d.sector_id)
+                    .to_string();
+                *candidates_by_sector_id.entry(canonical_id).or_insert(0) += 1;
+            }
+        }
         for s in i.sectors {
             if let Some(ref det) = s.detector {
                 verified_by_region_det
@@ -342,6 +362,7 @@ pub fn list_survey_sectors_filtered(
     let mut partial_count = 0usize;
     let mut complete_count = 0usize;
     let mut open_count = 0usize;
+    let mut priority_followup_sectors = 0usize;
     let mut verified_epochs_total = 0usize;
     let mut available_epochs_total = 0usize;
     let mut remaining_epochs_total = 0usize;
@@ -359,6 +380,10 @@ pub fn list_survey_sectors_filtered(
         });
         let avail = spec.available_epochs;
         available_epochs_total += avail;
+        let planet_candidates = candidates_by_sector_id
+            .get(&spec.sector_id)
+            .copied()
+            .unwrap_or(0);
         if let Some(sec) = matched {
             let v_ep = sec.epochs_count;
             let rem = avail.saturating_sub(v_ep);
@@ -373,6 +398,14 @@ pub fn list_survey_sectors_filtered(
             } else {
                 partial_count += 1;
                 "partial"
+            };
+            let priority = if rem == 0 {
+                "complete"
+            } else if planet_candidates > 0 {
+                priority_followup_sectors += 1;
+                "candidate_followup"
+            } else {
+                "infill"
             };
             let include = !only_open && (!only_incomplete || rem > 0);
             if include {
@@ -390,6 +423,8 @@ pub fn list_survey_sectors_filtered(
                     available_epochs: avail,
                     remaining_epochs: rem,
                     remaining_passes_7ep: rem_passes,
+                    planet_candidates,
+                    priority: priority.to_string(),
                     contributors: sec.contributors.clone(),
                     trust_tier: Some(sec.trust_tier.clone()),
                 });
@@ -413,6 +448,8 @@ pub fn list_survey_sectors_filtered(
                 available_epochs: avail,
                 remaining_epochs: avail,
                 remaining_passes_7ep: rem_passes,
+                planet_candidates,
+                priority: "open_discovery".to_string(),
                 contributors: Vec::new(),
                 trust_tier: None,
             });
@@ -453,6 +490,7 @@ pub fn list_survey_sectors_filtered(
         complete_sectors: complete_count,
         open_sectors: open_count,
         sectors_needing_work: open_count + partial_count,
+        priority_followup_sectors,
         verified_epochs_total,
         available_epochs_total,
         remaining_epochs_total,
@@ -728,6 +766,7 @@ pub fn plan_contributor_batch(
 }
 
 /// Extended batch planner supporting `--deepen` multi-pass infill on partial sectors.
+/// Automatically prioritizes incomplete sectors hosting planet candidates (`candidate_followup`) first!
 #[allow(clippy::too_many_arguments)]
 pub fn plan_contributor_batch_with_options(
     inventory_path: &Path,
@@ -737,6 +776,34 @@ pub fn plan_contributor_batch_with_options(
     epochs_per_sector: usize,
     program_filter: Option<&str>,
     deepen: bool,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
+    plan_contributor_batch_prioritized(
+        inventory_path,
+        out_plan_path,
+        work_dir,
+        count,
+        epochs_per_sector,
+        program_filter,
+        deepen,
+        false,
+        preloaded_keys,
+    )
+}
+
+/// Candidate-priority batch planner supporting both `--deepen` (candidate follow-up first, then
+/// open discovery, then general infill) and `--candidates-only` (strictly follow-up on high-value
+/// sectors that already host unconfirmed/confirmed planet candidates and have unprocessed exposures).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_contributor_batch_prioritized(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    deepen: bool,
+    candidates_only: bool,
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
     let report = list_survey_sectors_filtered(inventory_path, false, true, program_filter)?;
@@ -753,9 +820,17 @@ pub fn plan_contributor_batch_with_options(
         .map(|s| (s.sector_id.clone(), s))
         .collect();
 
-    // Order candidates: unstarted (`open`, 0 epochs) FIRST, then `partial` sectors sorted by
-    // fewest verified epochs ascending (preferring 35-epoch Bulge sectors to reach 35/35 cleanly!).
-    let mut ordered: Vec<SurveySectorStatus> = if deepen || report.open_sectors < target_count {
+    // Priority ordering:
+    //   1. `candidate_followup`: sectors hosting >=1 planet candidate with unprocessed NASA exposures!
+    //   2. `open_discovery`: unstarted 0-epoch sectors
+    //   3. `infill`: remaining partial sectors with 0 candidates so far
+    let mut ordered: Vec<SurveySectorStatus> = if candidates_only {
+        report
+            .sectors
+            .into_iter()
+            .filter(|s| s.priority == "candidate_followup")
+            .collect()
+    } else if deepen || report.open_sectors < target_count {
         report.sectors
     } else {
         report
@@ -764,11 +839,18 @@ pub fn plan_contributor_batch_with_options(
             .filter(|s| s.status == "open")
             .collect()
     };
+    let tier_rank = |s: &SurveySectorStatus| -> u8 {
+        match s.priority.as_str() {
+            "candidate_followup" => 0,
+            "open_discovery" => 1,
+            "infill" => 2,
+            _ => 3,
+        }
+    };
     ordered.sort_by(|a, b| {
-        let a_is_open = a.status == "open";
-        let b_is_open = b.status == "open";
-        b_is_open
-            .cmp(&a_is_open)
+        tier_rank(a)
+            .cmp(&tier_rank(b))
+            .then(b.planet_candidates.cmp(&a.planet_candidates))
             .then(a.verified_epochs.cmp(&b.verified_epochs))
             .then(a.available_epochs.cmp(&b.available_epochs))
             .then(a.sector_id.cmp(&b.sector_id))

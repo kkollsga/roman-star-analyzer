@@ -502,15 +502,25 @@
         </div>
 
         <div class="detail-grid">
-          <!-- Left Column: Looping Isolated Single-Star Image Timeline & Filmstrip -->
+          <!-- Left Column: Unified Real-Time Dual Pixel Stage (Original + Difference) & Cadence Timeline -->
           <div class="detail-timeline-col">
             <div class="detail-loop-box">
               <div class="detail-loop-head">
-                <span>Isolated Star Image Timeline (Loop)</span>
-                <span id="detail-loop-epoch" class="detail-mono">Epoch 01 / 16 · T + 0.00h</span>
+                <span id="detail-loop-clock" class="detail-clock">T + 0h 00m</span>
+                <span id="detail-loop-epoch" class="detail-mono">Epoch 01 / 07 · Master</span>
               </div>
-              <div class="detail-loop-stage">
-                <canvas id="detail-star-canvas" width="220" height="220"></canvas>
+              <div class="detail-loop-stage dual">
+                <div class="detail-pixel-card">
+                  <canvas id="detail-star-canvas" width="180" height="180"></canvas>
+                  <span id="detail-raw-caption" class="detail-pixel-cap">ROMAN F146 · 15×15 px</span>
+                </div>
+                <div class="detail-pixel-card">
+                  <canvas id="detail-diff-canvas" width="180" height="180"></canvas>
+                  <span class="detail-pixel-cap"><b style="color:#ff8450">■ Dim</b> &nbsp;CUR − BASE&nbsp; <b style="color:#5bc5ff">■ Bright</b></span>
+                </div>
+              </div>
+              <div class="detail-cadence-wrap">
+                <svg id="detail-cadence-ruler" class="detail-cadence-svg" viewBox="0 0 380 42" preserveAspectRatio="xMidYMid meet"></svg>
               </div>
               <div class="detail-loop-meta">
                 <span id="detail-loop-flux" class="detail-mono">Rel. Flux: 1.000×</span>
@@ -520,7 +530,7 @@
             </div>
 
             <div class="detail-strip-wrap">
-              <div class="popout-section-label">Epoch filmstrip (neighbors stripped · RCI1)</div>
+              <div class="popout-section-label">Epoch difference filmstrip (CUR − BASE · click to jump)</div>
               <div id="detail-filmstrip" class="detail-filmstrip"></div>
             </div>
 
