@@ -9,12 +9,12 @@
   "profileVersion": "roman-l2-v4-mjy-rce3",
   "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
   "catalogDigest": "5ee73d804878438287fcbe994a7795f1311ab9f1855b61f9d212dc331363cd2c",
-  "snapshotDigest": "cfbca2e7e9d63fe169fc6a2a293df7d99ce794887c0fdeca194dedefd4bef73d",
+  "snapshotDigest": "c8b60abb10fc69f5730dc4a25a411222380aa96e1d2b7605b1c3139ccf9a5858",
   "filter": "F146",
   "detector": "WFI17",
-  "epochsCount": 7,
+  "epochsCount": 35,
   "masterStarsCount": 10000,
   "timeSpanHours": 5.2945,
   "claimsPlanetCandidate": true,
-  "totalBytes": 5168907
+  "totalBytes": 22069474
 }

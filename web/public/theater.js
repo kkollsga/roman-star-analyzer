@@ -106,6 +106,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const detailLoopEpochEl = document.getElementById('detail-loop-epoch');
   const detailLoopFluxEl = document.getElementById('detail-loop-flux');
   const detailLoopShiftEl = document.getElementById('detail-loop-shift');
+  const detailCadenceModeBtn = document.getElementById('detail-cadence-mode');
   const detailLoopToggleBtn = document.getElementById('detail-loop-toggle');
   const detailFilmstripEl = document.getElementById('detail-filmstrip');
   const popoutStatusBox = document.getElementById('popout-status-box');
@@ -881,11 +882,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.detailPlaying = true;
     t.detailFrameIdx = 0;
     t.detailClockHours = 0;
-    t.detailVisits = buildDetailVisits(item);
+    t.detailShowAllExposures = false;
+    t.detailVisits = buildDetailSteps(item, false);
     t.detailBaselineCache = computeDetailBaseline(item, t.detailVisits);
     t.detailLastTickMs = performance.now();
     popoutBackdrop.hidden = false;
     detailLoopToggleBtn.textContent = 'Pause loop';
+    syncDetailCadenceModeBtn(item);
 
     const tier = item.detectionTier || 'candidate';
     const isWin = tier === 'confirmed_planet' || tier === 'known_system_redetected';
@@ -1030,6 +1033,38 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         repIdx: v.indices[v.indices.length - 1],
       };
     });
+  }
+
+  function buildDetailSteps(item, showAllExposures = false) {
+    if (!showAllExposures) return buildDetailVisits(item);
+    const pts = item?.lightCurve || [];
+    const stamps = Array.isArray(item?.epochStamps) ? item.epochStamps : [];
+    const sz = Number(item?.stampSize || 15);
+    const nPix = sz * sz;
+    return pts.map((pt, i) => ({
+      hours: Number(pt.hours || 0),
+      relFlux: Number(pt.relFlux || 1),
+      dxPx: Number(pt.dxPx || 0),
+      dyPx: Number(pt.dyPx || 0),
+      ditherCount: 1,
+      ditherGlitch: false,
+      frame: Array.isArray(stamps[i]) && stamps[i].length === nPix ? stamps[i] : null,
+      repIdx: i,
+    }));
+  }
+
+  function syncDetailCadenceModeBtn(item) {
+    if (!detailCadenceModeBtn) return;
+    const totalExp = (item?.lightCurve || []).length;
+    const nVisits = buildDetailVisits(item).length;
+    if (totalExp <= nVisits) {
+      detailCadenceModeBtn.hidden = true;
+      return;
+    }
+    detailCadenceModeBtn.hidden = false;
+    detailCadenceModeBtn.textContent = t.detailShowAllExposures
+      ? `All ${totalExp} exp`
+      : `${nVisits} visits (${totalExp} exp)`;
   }
 
   function computeDetailBaseline(item, visitsArg = null) {
@@ -1186,7 +1221,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function buildDetailFilmstrip(item) {
     const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
-    const count = Math.min(8, visits.length);
+    const count = Math.min(10, visits.length);
     const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, visits);
     detailFilmstripEl.innerHTML = '';
     t.detailStripCanvases = [];
@@ -1246,13 +1281,15 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const dtPrevMin = idx > 0
       ? Math.round((Number(v.hours || 0) - Number(visits[idx - 1]?.hours || 0)) * 60)
       : 0;
-    const ditherTag = v.ditherCount > 1
+    const totalExp = (item?.lightCurve || []).length;
+    const stepKind = t.detailShowAllExposures ? 'Exp' : 'Visit';
+    const ditherTag = !t.detailShowAllExposures && v.ditherCount > 1
       ? (v.ditherGlitch ? ` · ${v.ditherCount}d ⚠` : ` · ${v.ditherCount}d ✓`)
       : '';
     if (detailClockEl) detailClockEl.textContent = `T + ${formatHoursHM(clockH)}`;
     detailLoopEpochEl.textContent = idx > 0
-      ? `Visit ${idx + 1}/${visits.length}${ditherTag} · +${dtPrevMin}m`
-      : `Visit 1/${visits.length}${ditherTag} · T=0`;
+      ? `${stepKind} ${idx + 1}/${visits.length}${ditherTag} · +${dtPrevMin}m`
+      : `${stepKind} 1/${visits.length}${ditherTag} · ${totalExp} exp`;
     const pct = ((Number(v.relFlux || 1) - 1) * 100);
     detailLoopFluxEl.textContent = `Flux: ${v.relFlux.toFixed(3)}× (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)`;
     detailLoopShiftEl.textContent = `Δr: ${dr.toFixed(3)} px`;
@@ -2089,6 +2126,18 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   popoutContinueBtn.addEventListener('click', () => closeCandidateDetailView(true));
   popoutInspectBtn.addEventListener('click', () => {
     if (t.detailItem) openDeepInspect(t.detailItem);
+  });
+
+  detailCadenceModeBtn?.addEventListener('click', () => {
+    if (!t.detailItem) return;
+    t.detailShowAllExposures = !t.detailShowAllExposures;
+    t.detailVisits = buildDetailSteps(t.detailItem, t.detailShowAllExposures);
+    t.detailBaselineCache = computeDetailBaseline(t.detailItem, t.detailVisits);
+    t.detailFrameIdx = 0;
+    t.detailClockHours = 0;
+    syncDetailCadenceModeBtn(t.detailItem);
+    buildDetailFilmstrip(t.detailItem);
+    renderDetailFrame(t.detailItem, 0, 0);
   });
 
   detailLoopToggleBtn.addEventListener('click', () => {
