@@ -357,14 +357,20 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
 
     // 3. Offline fleet reanalysis (`reanalyze-inventory`) upgrades verified shards with 0 NASA downloads
     //    and sweeps any scratch files while stamping `DETECTION_ALGORITHM_VERSION`!
+    let inv_out = root.join("community_inventory.json");
+    // Must fail closed when an unverified shard (`shard_dirs[1]`) is present in the scanned root!
+    assert!(
+        reanalyze_inventory_shards(&[root.join("contributions")], &inv_out).is_err(),
+        "reanalyze_inventory_shards must refuse to publish a partial inventory when any shard is skipped"
+    );
+    // Succeeds cleanly when all target shards carry valid snapshot-bound receipts and sweeps scratch!
     fs::create_dir_all(shard_dirs[0].join("_stream_tmp_1234")).unwrap();
     fs::write(
         shard_dirs[0].join("_stream_tmp_1234").join("junk.asdf"),
         vec![1u8; 2048],
     )
     .unwrap();
-    let inv_out = root.join("community_inventory.json");
-    let re_rep = reanalyze_inventory_shards(&[root.join("contributions")], &inv_out).unwrap();
+    let re_rep = reanalyze_inventory_shards(&[shard_dirs[0].clone()], &inv_out).unwrap();
     assert_eq!(re_rep.detection_version, DETECTION_ALGORITHM_VERSION);
     assert_eq!(re_rep.shards_reanalyzed, 1);
     assert!(re_rep.scratch_bytes_freed >= 2048);
@@ -1407,6 +1413,105 @@ fn export_shard_protects_overlapping_and_nonempty_dirs_and_batch_fails_fast() {
     assert_eq!(
         restored_arc.load_manifest().unwrap().snapshot_digest,
         orig_snap
+    );
+
+    // 17. P0 security: load_blob_ref MUST reject mismatched/traversal asset_name!
+    let evil_shard = root.join("evil_blob_ref_shard");
+    fs::create_dir_all(&evil_shard).unwrap();
+    let mut bad_ref = blob_ref.clone();
+    bad_ref.asset_name = "../escape.rcab.gz".to_string();
+    fs::write(
+        evil_shard.join("blob_ref.json"),
+        serde_json::to_vec_pretty(&bad_ref).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        roman_star_analyzer::blob::load_blob_ref(&evil_shard).is_err(),
+        "Traversal asset_name in blob_ref.json must be rejected"
+    );
+    bad_ref.asset_name = "different_name.rcab.gz".to_string();
+    fs::write(
+        evil_shard.join("blob_ref.json"),
+        serde_json::to_vec_pretty(&bad_ref).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        roman_star_analyzer::blob::load_blob_ref(&evil_shard).is_err(),
+        "Mismatched asset_name vs download_url must be rejected"
+    );
+
+    // 18. P1 #3: reanalyze_inventory_shards MUST fail closed when any shard fails hydration!
+    let fail_inv_root = root.join("fail_closed_inv");
+    let broken_thin = fail_inv_root.join("gbtds_f1_wfi01").join("alice");
+    fs::create_dir_all(&broken_thin).unwrap();
+    fs::copy(
+        blob_shard.join("manifest.json"),
+        broken_thin.join("manifest.json"),
+    )
+    .unwrap();
+    let mut unreach_ref = blob_ref.clone();
+    unreach_ref.download_url =
+        "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-archive-data-v1/nonexistent_404_blob.rcab.gz"
+            .to_string();
+    unreach_ref.asset_name = "nonexistent_404_blob.rcab.gz".to_string();
+    fs::write(
+        broken_thin.join("blob_ref.json"),
+        serde_json::to_vec_pretty(&unreach_ref).unwrap(),
+    )
+    .unwrap();
+    let inv_guard_out = root.join("guarded_inventory.json");
+    fs::write(&inv_guard_out, r#"{"sentinel":"preserved"}"#).unwrap();
+    assert!(
+        roman_star_analyzer::share::reanalyze_inventory_shards(&[fail_inv_root], &inv_guard_out)
+            .is_err(),
+        "reanalyze_inventory_shards must fail closed on unhydratable shard"
+    );
+    assert_eq!(
+        fs::read_to_string(&inv_guard_out).unwrap(),
+        r#"{"sentinel":"preserved"}"#,
+        "Existing inventory file must remain untouched on failure"
+    );
+
+    // 19. P1 #5: Bulge Field 1 exposure exported under Field 2 MUST be rejected by verify_contribution_shard!
+    let f1_as_f2_src = root.join("f1_as_f2_src");
+    fs::create_dir_all(&f1_as_f2_src).unwrap();
+    // Clone our valid Field-1 seeded archive (`seed_wfi01`) which has real Field-1 S3 keys
+    fn copy_tree_test(src: &std::path::Path, dst: &std::path::Path) {
+        fs::create_dir_all(dst).unwrap();
+        for e in fs::read_dir(src).unwrap().flatten() {
+            let sp = e.path();
+            let dp = dst.join(e.file_name());
+            if sp.is_dir() {
+                copy_tree_test(&sp, &dp);
+            } else {
+                fs::copy(&sp, &dp).unwrap();
+            }
+        }
+    }
+    copy_tree_test(&seed_wfi01, &f1_as_f2_src);
+    let f1_as_f2_shard = root.join("f1_as_f2_shard");
+    export_contribution_shard(
+        &f1_as_f2_src,
+        &f1_as_f2_shard,
+        "alice",
+        "gbtds_f2_wfi01",
+        "milky-way-heart",
+        Some(10),
+        Some(17),
+    )
+    .unwrap();
+    let f2_ver = roman_star_analyzer::share::verify_contribution_shard(&f1_as_f2_shard, 0).unwrap();
+    assert!(
+        !f2_ver.passed,
+        "Bulge Field 1 archive exported under gbtds_f2_wfi01 MUST fail verification!"
+    );
+    assert!(
+        f2_ver
+            .errors
+            .iter()
+            .any(|e| e.contains("does not match canonical field/pointing")),
+        "Expected field/pointing mismatch error, got: {:?}",
+        f2_ver.errors
     );
 
     let _ = fs::remove_dir_all(&root);

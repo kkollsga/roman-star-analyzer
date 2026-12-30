@@ -49,15 +49,21 @@ jobs:
             while IFS= read -r contrib_json; do
               [ -z "$contrib_json" ] && continue
               shard_dir="$(dirname "$contrib_json")"
-              # Skip shards that already have an up-to-date snapshot-bound receipt
+              # Skip shards that already have an up-to-date snapshot-, catalog-, and profile-bound receipt
               if [ -f "$shard_dir/verification.json" ]; then
-                MATCH=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); v=json.load(open(sys.argv[2])); print("1" if (v.get("replayPassed") and v.get("snapshotDigest")==m.get("snapshotDigest") and v.get("profileDigest")==m.get("profileDigest")) else "0")' "$shard_dir/manifest.json" "$shard_dir/verification.json" 2>/dev/null || echo 0)
+                MATCH=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); v=json.load(open(sys.argv[2])); print("1" if (v.get("replayPassed") and int(v.get("epochsReplayed",0))>0 and v.get("snapshotDigest")==m.get("snapshotDigest") and v.get("catalogDigest")==m.get("catalogDigest") and v.get("profileDigest")==m.get("profileDigest")) else "0")' "$shard_dir/manifest.json" "$shard_dir/verification.json" 2>/dev/null || echo 0)
                 if [ "$MATCH" = "1" ]; then
                   continue
                 fi
               fi
               echo "=== Minting trusted STScI S3 receipt for $shard_dir ==="
-              "$BIN" verify-contribution --shard "$shard_dir" --replay 1 --write-receipt
+              if [ -f "$shard_dir/blob_ref.json" ] && [ ! -f "$shard_dir/catalog.rcc1" ]; then
+                HYDRATED=$("$BIN" hydrate --shard "$shard_dir" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hydratedDir"])')
+                "$BIN" verify-contribution --shard "$HYDRATED" --replay 1 --write-receipt
+                cp "$HYDRATED/verification.json" "$shard_dir/verification.json"
+              else
+                "$BIN" verify-contribution --shard "$shard_dir" --replay 1 --write-receipt
+              fi
             done < <(find contributions -name contribution.json | sort)
           fi
 
@@ -105,7 +111,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A contributions/ inventory/community_inventory.json || true
+          git add -- contributions/ inventory/community_inventory.json
           if git diff --cached --quiet; then
             echo "No receipt or inventory updates needed."
             exit 0

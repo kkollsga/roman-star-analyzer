@@ -61,13 +61,34 @@ jobs:
           fi
 
           CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- contributions/)
-          if [ -z "$CHANGED" ]; then
+          DELETED=$(git diff --name-only --diff-filter=D "$BASE_SHA" "$HEAD_SHA" -- contributions/)
+          if [ -z "$CHANGED" ] && [ -z "$DELETED" ]; then
             echo "ERROR: contributions/** triggered workflow but no changed contribution files found."
             exit 1
           fi
 
           if printf "%s\n" "$CHANGED" | grep -E '(^|/)(verification|blob_ref)\.json$' >/dev/null; then
-            echo "ERROR: PRs cannot include verification.json or blob_ref.json (minted exclusively by trusted main CI after merge)."
+            echo "ERROR: PRs cannot add or modify verification.json or blob_ref.json (minted exclusively by trusted main CI after merge)."
+            exit 1
+          fi
+
+          # Allow deleting verification.json / blob_ref.json ONLY when the SAME shard directory
+          # is simultaneously updating manifest.json + epochs/ (authorized thin-to-full infill replacement).
+          if [ -n "$DELETED" ]; then
+            while IFS= read -r df; do
+              [ -z "$df" ] && continue
+              if printf "%s\n" "$df" | grep -E '(^|/)(verification|blob_ref)\.json$' >/dev/null; then
+                sdir="$(dirname "$df")"
+                if ! (printf "%s\n" "$CHANGED" | grep -qx "$sdir/manifest.json" && printf "%s\n" "$CHANGED" | grep -q "^$sdir/epochs/"); then
+                  echo "ERROR: Unauthorized deletion of $df without full infill replacement (manifest.json + epochs/) in $sdir"
+                  exit 1
+                fi
+              fi
+            done <<< "$DELETED"
+          fi
+
+          if [ -z "$CHANGED" ]; then
+            echo "ERROR: PRs cannot only delete files under contributions/ without submitting updated shards."
             exit 1
           fi
 

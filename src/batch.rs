@@ -24,9 +24,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Canonical available exposures per detector on NASA STScI S3 (Group 02 stared pointings).
+/// Canonical target exposures per detector on NASA STScI S3 (Group 02 stared pointings):
+/// - Bulge Fields 1–6 (`1054`): all 35 Group-02 exposures per detector/field (~20 MiB/shard, 5 passes of 7).
+/// - LMC (`1018`): 35 evenly spaced exposures across the 21.2h Group-02 window (~22 MiB/shard,
+///   5 passes of 7; 648 total raw exposures exist on S3, 35 fits cleanly under the 32 MiB PR shard limit).
 pub const GBTDS_F1_AVAILABLE_EPOCHS: usize = 35;
-pub const LMC_1018_AVAILABLE_EPOCHS: usize = 648;
+pub const LMC_1018_AVAILABLE_EPOCHS: usize = 35;
 pub const DEFAULT_PASS_EPOCHS: usize = 7;
 
 /// Definition of one canonical Roman public survey sector.
@@ -147,7 +150,7 @@ pub struct BatchExportReport {
 
 /// Returns the deterministic catalog of canonical Roman Open Universe public survey sectors:
 /// - Program 1054: Galactic Bulge Time Domain Survey Fields 1–6 (`gbtds_f1_wfi01`..`gbtds_f6_wfi18`, 108 sectors × 35 epochs)
-/// - Program 1018: Large Magellanic Cloud (`lmc_1018_wfi01`..`wfi18`, 18 sectors × 648 epochs)
+/// - Program 1018: Large Magellanic Cloud (`lmc_1018_wfi01`..`wfi18`, 18 sectors × 35 target epochs across 21.2h)
 pub fn canonical_survey_sectors(program_filter: Option<&str>) -> Vec<SurveySectorSpec> {
     let mut specs = Vec::with_capacity(126);
     // Keep Field 1 + LMC first in order, followed by Bulge Fields 2–6.
@@ -560,13 +563,18 @@ fn find_compatible_seed_archive(
     if local_work.join("manifest.json").is_file() {
         candidates.push(local_work);
     }
-    let contrib_sec_dir = PathBuf::from("contributions").join(&spec.sector_id);
-    if let Ok(rd) = fs::read_dir(&contrib_sec_dir) {
-        let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        subdirs.sort();
-        for p in subdirs {
-            if p.join("manifest.json").is_file() {
-                candidates.push(p);
+    let mut contrib_dirs = vec![PathBuf::from("contributions").join(&spec.sector_id)];
+    if spec.program_id == "1018" {
+        contrib_dirs.push(PathBuf::from("contributions").join(format!("{}_21h", spec.sector_id)));
+    }
+    for contrib_sec_dir in contrib_dirs {
+        if let Ok(rd) = fs::read_dir(&contrib_sec_dir) {
+            let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            subdirs.sort();
+            for p in subdirs {
+                if p.join("manifest.json").is_file() {
+                    candidates.push(p);
+                }
             }
         }
     }

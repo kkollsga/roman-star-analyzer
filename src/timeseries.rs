@@ -326,8 +326,8 @@ pub struct CandidateStampStore {
     pub stars: BTreeMap<usize, BTreeMap<String, Vec<f32>>>,
 }
 
-/// Applies a smooth radial neighbor-stripping mask (`r <= 3.6 px` full, cosine taper to `0` at
-/// `5.0 px`) so only the target star's own PSF pixels are retained with zero neighboring stars.
+/// Applies a smooth radial mask (`r <= 3.6 px` full, cosine taper to `0` at `5.0 px`) so
+/// outer neighboring stars outside the PSF core are suppressed.
 pub fn isolate_stamp_radial(raw: &[f32], sz: usize) -> Vec<f32> {
     if sz == 0 || raw.len() < sz * sz {
         return Vec::new();
@@ -1042,6 +1042,7 @@ pub fn verify_archive_with_replay(
 
     let mut replays = Vec::with_capacity(chosen.len());
     let mut all_pass = true;
+    let cand_stamp_store = load_candidate_stamp_store(archive);
 
     // Load master reference frame once if any chosen non-master epoch recorded genuine DIA (`FLAG_HAS_DIA`)
     // so scientific replay authenticates `flux_psf` AND `flux_dia`, not just `flux_r25`!
@@ -1126,7 +1127,20 @@ pub fn verify_archive_with_replay(
         } else {
             None
         };
-        let (mut replayed, _) = extract_multi_aperture_epoch(
+        let expected_cand_stamps: Vec<(usize, &[f32])> = cand_stamp_store
+            .as_ref()
+            .map(|store| {
+                store
+                    .stars
+                    .iter()
+                    .filter_map(|(&sid, by_obs)| {
+                        by_obs.get(&ep.obs_id).map(|pix| (sid, pix.as_slice()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let want_stamps = !expected_cand_stamps.is_empty();
+        let (mut replayed, replayed_stamps) = extract_multi_aperture_epoch(
             &clean,
             &valid,
             img.err.as_deref(),
@@ -1137,7 +1151,7 @@ pub fn verify_archive_with_replay(
             &catalog,
             affine,
             ref_slice,
-            false,
+            want_stamps,
         );
         if is_master {
             for r in &mut replayed {
@@ -1145,6 +1159,36 @@ pub fn verify_archive_with_replay(
                     r.flux_dia = r.flux_psf;
                     r.err_dia = r.err_psf;
                     r.flags |= RawStarEpoch::FLAG_HAS_DIA;
+                }
+            }
+        }
+
+        // Independently authenticate contributor-supplied isolated candidate pixel stamps
+        // (`analysis/candidate_stamps.json`) directly against the replayed STScI pixels!
+        let mut candidate_stamps_ok = true;
+        if want_stamps {
+            let expected_len = STAMP_SIZE * STAMP_SIZE;
+            for (sid, submitted_iso) in &expected_cand_stamps {
+                let Some(raw_replayed) =
+                    sid.checked_sub(1).and_then(|idx| replayed_stamps.get(idx))
+                else {
+                    candidate_stamps_ok = false;
+                    break;
+                };
+                if submitted_iso.len() != expected_len || raw_replayed.len() != expected_len {
+                    candidate_stamps_ok = false;
+                    break;
+                }
+                let expected_iso = isolate_stamp_radial(raw_replayed, STAMP_SIZE);
+                for (&sub_v, &exp_v) in submitted_iso.iter().zip(expected_iso.iter()) {
+                    let tol = (0.05_f32).max(0.02 * exp_v.abs());
+                    if !sub_v.is_finite() || (sub_v - exp_v).abs() > tol {
+                        candidate_stamps_ok = false;
+                        break;
+                    }
+                }
+                if !candidate_stamps_ok {
+                    break;
                 }
             }
         }
@@ -1195,6 +1239,7 @@ pub fn verify_archive_with_replay(
 
         let frac_ok = within as f64 / submitted.len().max(1) as f64;
         let scientific_tolerance_pass = input_sha256_match
+            && candidate_stamps_ok
             && (exact_payload_match
                 || (frac_ok >= 0.999 && flag_mismatches <= submitted.len() / 1000));
         if !scientific_tolerance_pass {

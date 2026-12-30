@@ -2616,7 +2616,7 @@ function formatInventorySubLabel(inv, statusSuffix = '') {
   const totalSurvey = Number(inv?.totalSurveySectors || 126);
   const complete = Number(inv?.completeSectors || 0);
   const ep = Number(inv?.totalEpochs || 0);
-  const availEp = Number(inv?.totalAvailableEpochs || 15444);
+  const availEp = Number(inv?.totalAvailableEpochs || 4410);
   const pct = availEp > 0 ? ((ep / availEp) * 100).toFixed(1) : '0.0';
   const base = `${started}/${totalSurvey} sectors started (${complete} complete) · ${ep}/${availEp.toLocaleString()} epochs (${pct}%)`;
   return statusSuffix ? `${base} · ${statusSuffix}` : base;

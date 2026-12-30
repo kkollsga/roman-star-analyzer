@@ -1058,9 +1058,17 @@ fn resolve_in_archives(
 
     if let Some(sid) = maybe_star_id {
         // Prefer an archive where this star is in `proof_packets.json`, otherwise the first archive containing it.
+        // Transparently resolves cached/online thin shards (`blob_ref.json`) before catalog lookup!
         let mut fallback: Option<PathBuf> = None;
         for arc_dir in archives {
-            let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
+            let Ok(eff_dir) = crate::blob::hydrate_shard_to_cache(
+                arc_dir,
+                std::path::Path::new("out/blob_cache"),
+                cfg.allow_online_resolve,
+            ) else {
+                continue;
+            };
+            let Ok(arc) = RomanArchive::open_existing(&eff_dir) else {
                 continue;
             };
             if arc.find_star_by_id(sid).ok().flatten().is_none() {
@@ -1101,9 +1109,14 @@ fn resolve_in_archives(
 
     // 3. Direct coordinate query (`RA Dec`, sexagesimal, `RSA J...`, `2MASS J...`).
     if let Some((ra, dec)) = parse_coordinate_query(query) {
-        if let Some(hit) =
-            cone_search_archives(archives, ra, dec, cfg.radius_arcsec, "coordinate_cone")?
-        {
+        if let Some(hit) = cone_search_archives(
+            archives,
+            ra,
+            dec,
+            cfg.radius_arcsec,
+            "coordinate_cone",
+            cfg.allow_online_resolve,
+        )? {
             return Ok(hit);
         }
     }
@@ -1117,6 +1130,7 @@ fn resolve_in_archives(
                 resolved.dec_deg,
                 cfg.radius_arcsec,
                 "online_id_resolved_cone",
+                cfg.allow_online_resolve,
             )? {
                 hit.resolved_gaia = resolved.gaia_dr3.map(|mut g| {
                     g.sep_arcsec = hit.match_sep_arcsec;
@@ -1153,10 +1167,18 @@ fn cone_search_archives(
     dec_deg: f64,
     radius_arcsec: f64,
     matched_by: &str,
+    allow_online: bool,
 ) -> io::Result<Option<MatchedTarget>> {
     let mut best: Option<MatchedTarget> = None;
     for arc_dir in archives {
-        let Ok(arc) = RomanArchive::open_existing(arc_dir) else {
+        let Ok(eff_dir) = crate::blob::hydrate_shard_to_cache(
+            arc_dir,
+            std::path::Path::new("out/blob_cache"),
+            allow_online,
+        ) else {
+            continue;
+        };
+        let Ok(arc) = RomanArchive::open_existing(&eff_dir) else {
             continue;
         };
         let Ok(hits) = arc.cone_search_catalog(ra_deg, dec_deg, radius_arcsec) else {
@@ -2119,10 +2141,15 @@ function initPixelTimelineLoop() {{
   const sz = (D.stampSize && D.stampSize >= 9) ? D.stampSize : 15;
   const hasRealEpochs = Array.isArray(D.epochStamps) && D.epochStamps.length === pts.length
     && D.epochStamps.some(f => Array.isArray(f) && f.length === sz * sz);
+  const realCount = hasRealEpochs
+    ? D.epochStamps.filter(f => Array.isArray(f) && f.length === sz * sz).length
+    : 0;
   const srcLbl = document.getElementById('loopSourceLabel');
-  srcLbl.textContent = hasRealEpochs
-    ? `Real RCS1 ${{sz}}x${{sz}} Roman pixels (neighbors stripped) • synced to light curve & centroid`
-    : `Isolated ${{sz}}x${{sz}} single-star PSF pixel loop from measured Roman flux & (Δx, Δy) (neighbors stripped)`;
+  srcLbl.textContent = realCount === pts.length && pts.length > 0
+    ? `Real Roman F146 ${{sz}}x${{sz}} isolated pixel frames (${{realCount}}/${{pts.length}} epochs, outer neighbors suppressed)`
+    : realCount > 0
+      ? `Mixed timeline: ${{realCount}}/${{pts.length}} real Roman F146 pixel frames + synthetic flux previews for unframed epochs`
+      : `Synthetic ${{sz}}x${{sz}} single-star PSF preview from measured Roman flux & (Δx, Δy) (no raw pixel frames archived)`;
 
   const sig = Math.max(0.75, Math.min(2.2, (D.fwhmPx || 1.9) / 2.35482));
   const half = (sz - 1) / 2;

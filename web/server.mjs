@@ -333,7 +333,7 @@ export function discoverPlanetRegions(repoRoot = REPO_ROOT) {
           ? 16
           : 17;
       const verified = fs.existsSync(path.join(dir, 'verification.json'));
-      const epochsCount = manifest.epochs.length;
+      const epochsCount = manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length;
       const score = epochsCount * 10 + (verified ? 5 : 0) + (isContribRoot ? 1 : 0);
       const prev = chosenBySector.get(sectorId);
       if (!prev || score > prev.score) {
@@ -667,10 +667,11 @@ function safeReadJson(filePath) {
 
 const REGION_AVAILABLE_EPOCHS = {
   'milky-way-heart': 6 * 18 * 35, // 6 Bulge fields × 18 detectors × 35 Group-02 exposures = 3,780
-  'lmc': 18 * 648,                // 18 detectors × 648 Group-02 exposures = 11,664
+  'lmc': 18 * 35,                 // 18 detectors × 35 evenly-spaced Group-02 exposures (21.2h) = 630
 };
 const CANONICAL_SURVEY_SECTORS = 126; // 108 Bulge (Fields 1–6) + 18 LMC
-const CANONICAL_AVAILABLE_EPOCHS_TOTAL = 6 * 18 * 35 + 18 * 648; // 15,444
+const CANONICAL_TARGET_EPOCHS_PER_SECTOR = 35;
+const CANONICAL_AVAILABLE_EPOCHS_TOTAL = CANONICAL_SURVEY_SECTORS * CANONICAL_TARGET_EPOCHS_PER_SECTOR; // 4,410
 
 function getRegionInfo(region) {
   const availableArchives = region.archives.filter((dir) =>
@@ -679,19 +680,28 @@ function getRegionInfo(region) {
   let totalStars = 0;
   let totalEpochs = 0;
   let existingSignals = 0;
+  let startedRemainingPasses = 0;
   for (const dir of availableArchives) {
     const manifest = safeReadJson(path.join(dir, 'manifest.json'));
     if (manifest) {
       totalStars += Number(manifest.masterStarsCount || manifest.catalogStarCount || manifest.starCount || 10000);
-      totalEpochs += Array.isArray(manifest.epochs) ? manifest.epochs.length : Number(manifest.epochCount || 0);
+      const ep = Array.isArray(manifest.epochs)
+        ? manifest.epochs.filter((e) => e?.alignmentAccepted !== false).length
+        : Number(manifest.epochCount || 0);
+      totalEpochs += ep;
+      startedRemainingPasses += Math.ceil(Math.max(0, CANONICAL_TARGET_EPOCHS_PER_SECTOR - ep) / 7);
     }
     const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
     if (Array.isArray(packets)) {
       existingSignals += packets.filter((p) => !p.vettingStatus || p.vettingStatus === 'PASS').length;
     }
   }
+  const regionTotalSectors = region.id === 'lmc' ? 18 : 6 * 18;
+  const openRegionSectors = Math.max(0, regionTotalSectors - availableArchives.length);
   const availableEpochs = REGION_AVAILABLE_EPOCHS[region.id] || totalEpochs;
   const remainingEpochs = Math.max(0, availableEpochs - totalEpochs);
+  const remainingPasses7ep =
+    startedRemainingPasses + openRegionSectors * Math.ceil(CANONICAL_TARGET_EPOCHS_PER_SECTOR / 7);
   return {
     id: region.id,
     name: region.name,
@@ -703,7 +713,7 @@ function getRegionInfo(region) {
     totalEpochs,
     availableEpochs,
     remainingEpochs,
-    remainingPasses7ep: Math.ceil(remainingEpochs / 7),
+    remainingPasses7ep,
     epochCoveragePct: availableEpochs > 0 ? Math.round((totalEpochs / availableEpochs) * 10000) / 100 : 0,
     existingSignals,
   };
@@ -1572,7 +1582,33 @@ const server = http.createServer((req, res) => {
 
       if (matchingEntries.length > 0) {
         const archiveDir = matchingEntries[0].dir;
-        if (RUST_BIN && fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
+        const isThinShard =
+          fs.existsSync(path.join(archiveDir, 'blob_ref.json')) &&
+          !fs.existsSync(path.join(archiveDir, 'catalog.rcc1'));
+        if (isThinShard) {
+          // Verified thin GitHub Release shard: validate manifest + receipt + blob_ref bindings locally
+          // without forcing a full binary hydration or failing on stripped `catalog.rcc1`.
+          const man = safeReadJson(path.join(archiveDir, 'manifest.json'));
+          const ver = safeReadJson(path.join(archiveDir, 'verification.json'));
+          const bref = safeReadJson(path.join(archiveDir, 'blob_ref.json'));
+          const bindingOk = Boolean(
+            man &&
+              ver &&
+              bref &&
+              ver.replayPassed &&
+              ver.snapshotDigest &&
+              ver.snapshotDigest === man.snapshotDigest &&
+              bref.snapshotDigest === man.snapshotDigest &&
+              bref.catalogDigest === man.catalogDigest
+          );
+          if (!bindingOk) {
+            sendJson(res, 500, {
+              error: 'Thin shard metadata/receipt digest binding check failed.',
+              status: 'failed',
+            });
+            return;
+          }
+        } else if (RUST_BIN && fs.existsSync(path.join(archiveDir, 'manifest.json'))) {
           const rustArgs = isTrackedContributionDir(archiveDir)
             ? ['validate', '--archive', archiveDir]
             : ['reanalyze', '--archive', archiveDir, '--aperture', 'r25'];
@@ -2222,16 +2258,20 @@ function getCommunityInventoryStatus() {
   let completeSectors = 0;
   let partialSectors = 0;
   let totalEpochs = 0;
+  let startedRemainingPasses = 0;
   for (const s of sectors) {
     const ep = Number(s.epochsCount || 0);
     totalEpochs += ep;
-    const targetEp = String(s.regionId || '') === 'lmc' || String(s.sectorId || '').startsWith('lmc_') ? 648 : 35;
+    const targetEp = CANONICAL_TARGET_EPOCHS_PER_SECTOR;
     if (ep >= targetEp) completeSectors += 1;
     else if (ep > 0) partialSectors += 1;
+    startedRemainingPasses += Math.ceil(Math.max(0, targetEp - ep) / 7);
   }
   const startedSectors = sectors.length;
   const openSectors = Math.max(0, CANONICAL_SURVEY_SECTORS - startedSectors);
   const remainingEpochs = Math.max(0, CANONICAL_AVAILABLE_EPOCHS_TOTAL - totalEpochs);
+  const remainingPasses7ep =
+    startedRemainingPasses + openSectors * Math.ceil(CANONICAL_TARGET_EPOCHS_PER_SECTOR / 7);
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,
@@ -2247,7 +2287,7 @@ function getCommunityInventoryStatus() {
     totalEpochs,
     totalAvailableEpochs: CANONICAL_AVAILABLE_EPOCHS_TOTAL,
     remainingEpochs,
-    remainingPasses7ep: Math.ceil(remainingEpochs / 7),
+    remainingPasses7ep,
     epochCoveragePct: Math.round((totalEpochs / CANONICAL_AVAILABLE_EPOCHS_TOTAL) * 10000) / 100,
     totalStarsTracked: Number(inv?.totalStarsTracked || 0),
     totalPlanetCandidates: Number(inv?.totalPlanetCandidates || 0),

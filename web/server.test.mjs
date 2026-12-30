@@ -157,6 +157,16 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(singleData.tile.candidatesFound, 0);
 
   // Neighboring Bulge tile (8,15) has NO sectors mapped to it -> must NOT double-count 160k regional stars!
+  // Surveyed Bulge tile (10,17) MUST return 200 even when shards are thin (blob_ref.json) and RUST_BIN exists!
+  const surveyed = await fetch(`${baseUrl}/api/planets/scan-tile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gx: 10, gy: 17, stars: 1000 }),
+  });
+  assert.equal(surveyed.status, 200, 'Surveyed thin-shard tile must return HTTP 200');
+  const surveyedData = await surveyed.json();
+  assert.equal(surveyedData.tile.status, 'roman_multi_epoch');
+
   const neighbor = await fetch(`${baseUrl}/api/planets/scan-tile`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -167,10 +177,12 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(neighborData.tile.status, 'checked_single_epoch');
 
   // Share endpoint MUST reject re-exporting an already-committed shard under contributions/
+  const committedOnlyArc = (cfg.availableArchives || []).find((a) => a.isContribution);
+  assert.ok(committedOnlyArc, 'Expected at least one committed-only contribution shard');
   const badShare = await fetch(`${baseUrl}/api/share/export`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contributor: 'bob', archive: 'gbtds_f1_wfi03' }),
+    body: JSON.stringify({ contributor: 'bob', archive: committedOnlyArc.sectorId }),
   });
   assert.equal(badShare.status, 400);
 
@@ -193,7 +205,7 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(cfgTiles.some((t) => t.gx === 8 && t.gy === 15), false, 'Visual map must NOT mark (8,15) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 10 && t.gy === 17), true, 'Visual map must mark Bulge (10,17) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 15 && t.gy === 16), true, 'Visual map must mark LMC (15,16) surveyed');
-  assert.ok(cfg.communityInventory.totalAvailableEpochs === 15444, 'Community inventory must track total available STScI epochs');
+  assert.ok(cfg.communityInventory.totalAvailableEpochs === 4410, 'Community inventory must track total available STScI target epochs (126x35)');
   assert.ok(cfg.communityInventory.remainingEpochs > 0, 'Community inventory must honestly report remaining unscanned epochs');
   assert.ok(cfg.communityInventory.partialSectors > 0, '7-epoch sectors must be reported as partial, not complete');
 
@@ -204,9 +216,13 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
     invCommitted.discoveries.length > 0 && discRes.discoveries.length >= invCommitted.discoveries.length,
     `Expected >=${invCommitted.discoveries.length} discoveries matching inventory, got ${discRes.discoveries.length}`
   );
-  const contribEntries = discRes.discoveries.filter((d) =>
-    String(d.archiveName || '').startsWith('gbtds_f1_wfi03')
+  const committedOnlySectors = new Set(
+    (cfg.availableArchives || []).filter((a) => a.isContribution).map((a) => a.sectorId)
   );
+  const contribEntries = discRes.discoveries.filter((d) =>
+    committedOnlySectors.has(String(d.archiveName || ''))
+  );
+  assert.ok(contribEntries.length > 0, 'Expected at least one committed-only contribution discovery');
   for (const e of contribEntries) {
     assert.equal(e.discoveredBy?.isLocalSystem, false, 'Committed contribution must not be labeled local');
   }
@@ -257,8 +273,22 @@ test('mergeCommunityInventoryIntoDb aggregates shared tiles and prunes withdrawn
   };
   const r1 = mergeCommunityInventoryIntoDb(inv1);
   assert.ok(r1.mergedDiscoveries >= 1);
-
-  const inv2 = { ...inv1, discoveries: [] };
+  const inv2 = {
+    schemaVersion: 1,
+    updatedAt: '2026-12-30T00:01:00Z',
+    sectors: inv1.sectors,
+    discoveries: [],
+  };
   const r2 = mergeCommunityInventoryIntoDb(inv2);
-  assert.ok(r2.prunedDiscoveries >= 1, 'Withdrawn community discovery should be pruned on next sync');
+  assert.ok(r2.prunedDiscoveries >= 1);
+});
+
+test('theater.js avoids cross-module state ReferenceError and never labels missing epoch frames as ROMAN F146', () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'theater.js'), 'utf8');
+  assert.equal(/\bstate\.config\b/.test(src), false, 'theater.js must NOT reference app.js state.config');
+  assert.equal(/\.slice\(0,\s*20\)/.test(src), false, 'theater.js must NOT truncate timelines to 20 epochs');
+  assert.ok(
+    src.includes('const hasPerEpochFrame =') && src.includes('epochIdx >= 0') && src.includes('? (hasPerEpochFrame ? item.epochStamps[epochIdx] : null)'),
+    'drawIsolatedSingleStar must NOT substitute stampRef for missing per-epoch frames'
+  );
 });

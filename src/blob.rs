@@ -84,7 +84,8 @@ pub fn is_thin_shard(shard_dir: &Path) -> bool {
     shard_dir.join("blob_ref.json").is_file() && !shard_dir.join("catalog.rcc1").is_file()
 }
 
-/// Loads and validates `blob_ref.json` from `shard_dir`.
+/// Loads and validates `blob_ref.json` from `shard_dir` (strictly checking official GitHub
+/// Release origin, valid basename `asset_name` matching the URL tail, and SHA-256 format).
 pub fn load_blob_ref(shard_dir: &Path) -> io::Result<BlobRef> {
     let p = shard_dir.join("blob_ref.json");
     let bytes = fs::read(&p)?;
@@ -111,6 +112,25 @@ pub fn load_blob_ref(shard_dir: &Path) -> io::Result<BlobRef> {
             format!(
                 "Refusing untrusted release blob URL '{}' (must be under https://github.com/{}/releases/download/)",
                 br.download_url, DEFAULT_RELEASE_REPO
+            ),
+        ));
+    }
+    let url_basename = br.download_url.rsplit('/').next().unwrap_or("");
+    let valid_asset = !br.asset_name.is_empty()
+        && br.asset_name.len() <= 160
+        && br.asset_name.ends_with(".rcab.gz")
+        && br.asset_name == url_basename
+        && !br.asset_name.contains("..")
+        && br
+            .asset_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_asset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Unsafe or mismatched blob_ref assetName '{}' (URL basename '{}')",
+                br.asset_name, url_basename
             ),
         ));
     }
@@ -272,7 +292,17 @@ pub fn unpack_blob_verified(
         ));
     }
 
+    if crate::timeseries::path_has_symlink_component(dst_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing RCAB1 unpack into path with symlink component '{}'",
+                dst_dir.display()
+            ),
+        ));
+    }
     fs::create_dir_all(dst_dir)?;
+    let dst_canon = fs::canonicalize(dst_dir)?;
     for _ in 0..count {
         let mut plen_buf = [0u8; 2];
         gz.read_exact(&mut plen_buf)?;
@@ -302,8 +332,38 @@ pub fn unpack_blob_verified(
         gz.read_exact(&mut data)?;
 
         let target = dst_dir.join(&rel);
+        if crate::timeseries::path_has_symlink_component(&target) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing RCAB1 write through symlink at '{}'",
+                    target.display()
+                ),
+            ));
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
+            let parent_canon = fs::canonicalize(parent)?;
+            if !parent_canon.starts_with(&dst_canon) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "RCAB1 entry '{}' escapes destination root",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+        if let Ok(md) = fs::symlink_metadata(&target) {
+            if md.file_type().is_symlink() || md.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing RCAB1 overwrite of non-regular path '{}'",
+                        target.display()
+                    ),
+                ));
+            }
         }
         fs::write(&target, &data)?;
     }
@@ -396,6 +456,22 @@ pub fn hydrate_shard_to_cache(
         ));
     }
 
+    if crate::timeseries::path_has_symlink_component(cache_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing hydration into symlinked cache root '{}'",
+                cache_root.display()
+            ),
+        ));
+    }
+    let safe_stem: String = blob_ref
+        .asset_name
+        .trim_end_matches(".rcab.gz")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(80)
+        .collect();
     let mut key_hasher = Sha256::new();
     key_hasher.update(blob_ref.asset_name.as_bytes());
     key_hasher.update(b":");
@@ -406,27 +482,31 @@ pub fn hydrate_shard_to_cache(
         .take(10)
         .map(|b| format!("{b:02x}"))
         .collect();
-    let cache_dir = cache_root.join(format!(
-        "{}_{}",
-        blob_ref.asset_name.trim_end_matches(".rcab.gz"),
-        key_hex
-    ));
+    let cache_dir = cache_root.join(format!("{safe_stem}_{key_hex}"));
 
     // Fast path: already hydrated and validated on disk!
     if cache_dir.join("manifest.json").is_file() && cache_dir.join("catalog.rcc1").is_file() {
-        if let Ok(arc) = RomanArchive::open_existing(&cache_dir) {
-            if let Ok(val) = arc.validate() {
-                if val.valid {
-                    if let Ok(cm) = arc.load_manifest() {
-                        if cm.snapshot_digest == manifest.snapshot_digest {
-                            sync_thin_metadata_into_cache(shard_dir, &cache_dir)?;
-                            return Ok(cache_dir);
+        if !crate::timeseries::path_has_symlink_component(&cache_dir) {
+            if let Ok(arc) = RomanArchive::open_existing(&cache_dir) {
+                if let Ok(val) = arc.validate() {
+                    if val.valid {
+                        if let Ok(cm) = arc.load_manifest() {
+                            if cm.snapshot_digest == manifest.snapshot_digest {
+                                sync_thin_metadata_into_cache(shard_dir, &cache_dir)?;
+                                return Ok(cache_dir);
+                            }
                         }
                     }
                 }
             }
         }
-        let _ = fs::remove_dir_all(&cache_dir);
+        if let (Ok(root_c), Ok(dir_c)) =
+            (fs::canonicalize(cache_root), fs::canonicalize(&cache_dir))
+        {
+            if dir_c.starts_with(&root_c) && dir_c != root_c {
+                let _ = fs::remove_dir_all(&dir_c);
+            }
+        }
     }
 
     if !allow_online {
@@ -442,13 +522,35 @@ pub fn hydrate_shard_to_cache(
     }
 
     fs::create_dir_all(cache_root)?;
+    let cache_root_canon = fs::canonicalize(cache_root)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let stage_dir = cache_root.join(format!(".hydrate_stage_{}_{}", std::process::id(), nanos));
-    let _ = fs::remove_dir_all(&stage_dir);
-    fs::create_dir_all(&stage_dir)?;
+    // Create an exclusive temporary staging directory (never removing a pre-existing path!).
+    let mut stage_dir = None;
+    for attempt in 0..32u32 {
+        let cand = cache_root_canon.join(format!(
+            ".hydrate_stage_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            attempt
+        ));
+        match fs::create_dir(&cand) {
+            Ok(()) => {
+                stage_dir = Some(cand);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let stage_dir = stage_dir.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Failed to allocate exclusive hydration staging directory",
+        )
+    })?;
     struct StageGuard(PathBuf);
     impl Drop for StageGuard {
         fn drop(&mut self) {
@@ -505,11 +607,18 @@ pub fn hydrate_shard_to_cache(
         ));
     }
 
-    if cache_dir.exists() {
-        let _ = fs::remove_dir_all(&cache_dir);
+    let final_cache_dir = cache_root_canon.join(format!("{safe_stem}_{key_hex}"));
+    if !final_cache_dir.starts_with(&cache_root_canon) || final_cache_dir == cache_root_canon {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Hydration cache path escaped cache_root",
+        ));
     }
-    fs::rename(&unpack_dir, &cache_dir)?;
-    Ok(cache_dir)
+    if final_cache_dir.exists() {
+        let _ = fs::remove_dir_all(&final_cache_dir);
+    }
+    fs::rename(&unpack_dir, &final_cache_dir)?;
+    Ok(final_cache_dir)
 }
 
 fn sync_thin_metadata_into_cache(shard_dir: &Path, cache_dir: &Path) -> io::Result<()> {

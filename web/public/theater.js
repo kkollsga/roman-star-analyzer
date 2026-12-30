@@ -168,6 +168,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     romanViewTab: 'algo',
     pixelTab: 'original',
     cutoutCache: new Map(),
+    regions: [],
     blinkTimer: null,
     blinkState: false,
     algoAct: 0,
@@ -212,6 +213,9 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const covResp = await fetch(`/api/planets/coverage?gx=${cell.gx}&gy=${cell.gy}`).catch(() => null);
     if (!t.open) return;
     t.coverage = covResp && covResp.ok ? await covResp.json() : { coverage: 'single_epoch_only', availableRegions: [] };
+    if (Array.isArray(t.coverage?.availableRegions) && t.coverage.availableRegions.length > 0) {
+      t.regions = t.coverage.availableRegions;
+    }
 
     if (t.coverage.coverage === 'surveyed' && t.coverage.regionId) {
       await loadAndStartRomanScan(t.coverage.regionId);
@@ -222,8 +226,15 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   async function loadAndStartRomanScan(regionId) {
     t.activeRegionId = regionId;
-    const streamResp = await fetch(`/api/planets/star-stream?sector=${encodeURIComponent(regionId)}`).catch(() => null);
+    const [streamResp, secResp] = await Promise.all([
+      fetch(`/api/planets/star-stream?sector=${encodeURIComponent(regionId)}`).catch(() => null),
+      t.regions.length > 0 ? Promise.resolve(null) : fetch('/api/planets/sectors').catch(() => null),
+    ]);
     if (!t.open) return;
+    if (secResp && secResp.ok) {
+      const secData = await secResp.json().catch(() => null);
+      if (Array.isArray(secData?.regions)) t.regions = secData.regions;
+    }
     t.streamData = streamResp && streamResp.ok
       ? await streamResp.json()
       : { timeSteps: [], queue: [], totalStarsChecked: 0 };
@@ -365,7 +376,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     t.statsConfirmedWins = 0;
     t.statsQuiet = 0;
     t.statsTotalArchive = Number(t.streamData?.totalStarsChecked || 0);
-    t.timeSteps = (t.streamData?.timeSteps || []).slice(0, 20);
+    t.timeSteps = t.streamData?.timeSteps || [];
     t.previouslyDiscovered = t.streamData?.previouslyDiscoveredPlanets || { count: 0, names: [], checked: false };
     t.dataCompleteness = t.streamData?.dataCompleteness || {
       baselineHours: 0,
@@ -1135,16 +1146,20 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     c.fillStyle = '#06080D';
     c.fillRect(0, 0, s, s);
 
-    // Strictly isolate ONLY this single star's PSF core (zero neighboring stars -> zero data duplication!)
+    // Isolate the target star's PSF core (outer neighbors suppressed).
     const cx = s * 0.5;
     const cy = s * 0.5;
     const coreClipR = s * 0.30;
-    const cacheKey = `${item?.archiveName}:${item?.starId}`;
+    const cacheKey = `${item?.archiveName}:${item?.snapshotDigest || ''}:${item?.starId}`;
     const cached = item?.hasNativeCutout ? t.cutoutCache.get(cacheKey) : null;
     const sz = Number(item?.stampSize || 15);
+    const hasPerEpochFrame =
+      epochIdx >= 0 &&
+      Array.isArray(item?.epochStamps?.[epochIdx]) &&
+      item.epochStamps[epochIdx].length === sz * sz;
     const realFrame =
-      epochIdx >= 0 && Array.isArray(item?.epochStamps?.[epochIdx]) && item.epochStamps[epochIdx].length === sz * sz
-        ? item.epochStamps[epochIdx]
+      epochIdx >= 0
+        ? (hasPerEpochFrame ? item.epochStamps[epochIdx] : null)
         : (Array.isArray(item?.stampRef) && item.stampRef.length === sz * sz ? item.stampRef : null);
 
     c.save();
@@ -1153,7 +1168,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     c.clip();
 
     if (realFrame) {
-      // Render genuine per-epoch neighbor-stripped Roman F146 15x15 pixels!
+      // Render genuine per-epoch outer-neighbor-suppressed Roman F146 15x15 pixels!
       // Normalize against the candidate's consistent reference peak so dips & brightenings
       // remain photometrically faithful across every frame of the looping video.
       let refPeak = 0;
@@ -1451,7 +1466,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     switchBtn.type = 'button';
     switchBtn.className = 'btn btn-subtle full-width';
     const nextRegId = t.activeRegionId === 'lmc' ? 'milky-way-heart' : 'lmc';
-    const nextRegMeta = (state.config?.regions || []).find((r) => r.id === nextRegId);
+    const nextRegMeta = (t.regions || []).find((r) => r.id === nextRegId);
     const nextEpLabel = nextRegMeta
       ? `${nextRegMeta.totalEpochs || 0}/${(nextRegMeta.availableEpochs || nextRegMeta.totalEpochs || 0).toLocaleString()} epochs`
       : 'multi-epoch';
@@ -1590,7 +1605,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   // -------------------------------------------------------------------------
   async function prefetchCutout(sig) {
     if (!sig?.hasNativeCutout) return null;
-    const key = `${sig.archiveName}:${sig.starId}`;
+    const key = `${sig.archiveName}:${sig.snapshotDigest || ''}:${sig.starId}`;
     if (t.cutoutCache.has(key)) return t.cutoutCache.get(key);
     try {
       const resp = await fetch(`/api/planets/cutout?starId=${sig.starId}&archive=${encodeURIComponent(sig.archiveName)}`);
@@ -1632,7 +1647,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     updateRomanTabsDom();
     const sig = t.activeSignal;
     if (!sig) return;
-    const entry = t.cutoutCache.get(`${sig.archiveName}:${sig.starId}`);
+    const entry = t.cutoutCache.get(`${sig.archiveName}:${sig.snapshotDigest || ''}:${sig.starId}`);
     if (tabId === 'original' && entry?.original) {
       romanCutoutImg.src = entry.original;
       romanFrameTagEl.textContent = 'Original';
@@ -1758,7 +1773,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     const boxSize = Math.min(200, h - 130);
     const bx = Math.max(30, w * 0.24 - boxSize * 0.5);
     const by = Math.max(54, (h - 90 - boxSize) * 0.5 + 14);
-    const entry = t.cutoutCache.get(`${t.activeSignal.archiveName}:${t.activeSignal.starId}`);
+    const entry = t.cutoutCache.get(`${t.activeSignal.archiveName}:${t.activeSignal.snapshotDigest || ''}:${t.activeSignal.starId}`);
     ctx.fillStyle = 'rgba(7,9,13,0.68)';
     ctx.fillRect(0, 0, w, h);
     if (entry?.origImg && entry.origImg.complete) ctx.drawImage(entry.origImg, bx, by, boxSize, boxSize);

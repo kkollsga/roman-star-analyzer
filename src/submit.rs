@@ -967,7 +967,12 @@ pub fn export_submission_bundle(
     let mut lookup_cfg = cfg.lookup.clone();
     lookup_cfg.enrich_online = false;
     let mut dossier = lookup_object(archive_paths, query, &lookup_cfg)?;
-    let archive_dir = PathBuf::from(&dossier.archive_dir);
+    let raw_archive_dir = PathBuf::from(&dossier.archive_dir);
+    let archive_dir = crate::blob::hydrate_shard_to_cache(
+        &raw_archive_dir,
+        Path::new("out/blob_cache"),
+        cfg.lookup.allow_online_resolve,
+    )?;
 
     let mut catalog_errors = Vec::new();
     let mut catalog_checked_clean =

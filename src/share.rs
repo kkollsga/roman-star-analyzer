@@ -33,8 +33,8 @@ pub const OFFICIAL_STSCI_PREFIX: &str = "https://stpubdata.s3.amazonaws.com/roma
 pub const DEFAULT_COMMUNITY_INVENTORY_URL: &str =
     "https://raw.githubusercontent.com/kkollsga/roman-star-analyzer/main/inventory/community_inventory.json";
 
-/// Maximum total byte size of a single contributed sector shard (25 MiB).
-pub const MAX_CONTRIBUTION_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum total byte size of a single contributed sector shard (32 MiB — fits full 35-epoch Bulge & LMC shards).
+pub const MAX_CONTRIBUTION_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum byte size of any individual file in a contributed shard (5 MiB).
 pub const MAX_CONTRIBUTION_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Default minimum number of distinct sectors required per batched contribution PR.
@@ -1036,6 +1036,16 @@ fn verify_contribution_shard_inner(
         );
     }
 
+    let canonical_spec = {
+        let base_sec = meta
+            .sector_id
+            .strip_suffix("_21h")
+            .unwrap_or(&meta.sector_id);
+        crate::batch::canonical_survey_sectors(None)
+            .into_iter()
+            .find(|s| s.sector_id.eq_ignore_ascii_case(base_sec))
+    };
+
     let mut origin_allowlist_ok = !manifest.epochs.is_empty();
     for ep in &manifest.epochs {
         if !is_official_stsci_uri(&ep.source_uri) {
@@ -1044,6 +1054,62 @@ fn verify_contribution_shard_inner(
                 "Disallowed non-STScI sourceUri on {}: {}",
                 ep.obs_id, ep.source_uri
             ));
+            continue;
+        }
+        if let Some(ref spec) = canonical_spec {
+            let s3_key = ep
+                .source_uri
+                .strip_prefix("https://stpubdata.s3.amazonaws.com/")
+                .unwrap_or("");
+            if !crate::batch::matches_sector_pointing(spec, s3_key) {
+                errors.push(format!(
+                    "Exposure {} ({}) does not match canonical field/pointing for sector '{}'",
+                    ep.obs_id, s3_key, meta.sector_id
+                ));
+            }
+        }
+    }
+
+    // Validate optional contributor-supplied `analysis/candidate_stamps.json` schema & bounds
+    let cand_stamps_path = shard_dir.join("analysis").join("candidate_stamps.json");
+    if cand_stamps_path.exists() {
+        let valid_obs: BTreeSet<&str> = manifest.epochs.iter().map(|e| e.obs_id.as_str()).collect();
+        match fs::read(&cand_stamps_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<crate::timeseries::CandidateStampStore>(&b).ok())
+        {
+            None => {
+                errors.push("Malformed analysis/candidate_stamps.json".to_string());
+            }
+            Some(store) => {
+                if store.schema_version != 1 || store.stamp_size != crate::timeseries::STAMP_SIZE {
+                    errors.push(format!(
+                        "Unsupported candidate_stamps.json schemaVersion={} stampSize={}",
+                        store.schema_version, store.stamp_size
+                    ));
+                }
+                let expected_len = crate::timeseries::STAMP_SIZE * crate::timeseries::STAMP_SIZE;
+                for (&sid, by_obs) in &store.stars {
+                    if sid == 0 || sid > manifest.master_stars_count {
+                        errors.push(format!(
+                            "candidate_stamps.json star_id {} out of range (1..={})",
+                            sid, manifest.master_stars_count
+                        ));
+                    }
+                    for (oid, pix) in by_obs {
+                        if !valid_obs.contains(oid.as_str()) {
+                            errors.push(format!(
+                                "candidate_stamps.json references unknown obsId '{oid}' for star #{sid}"
+                            ));
+                        }
+                        if pix.len() != expected_len || !pix.iter().all(|v| v.is_finite()) {
+                            errors.push(format!(
+                                "candidate_stamps.json invalid pixel frame for star #{sid} obs '{oid}'"
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1511,7 +1577,7 @@ pub fn reanalyze_inventory_shards(
     let t0 = std::time::Instant::now();
     let canonical_profile = ExtractionProfile::default();
     let (inventory, shards_reanalyzed, scratch_bytes_freed) =
-        build_community_inventory_inner(scan_dirs, out_path, true)?;
+        build_community_inventory_inner(scan_dirs, out_path, true, true)?;
     Ok(ReanalyzeInventoryReport {
         detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
         profile_version: canonical_profile.algorithm_version,
@@ -1543,7 +1609,7 @@ pub fn build_community_inventory(
     scan_dirs: &[PathBuf],
     out_path: &Path,
 ) -> io::Result<CommunityInventory> {
-    let (inv, _, _) = build_community_inventory_inner(scan_dirs, out_path, false)?;
+    let (inv, _, _) = build_community_inventory_inner(scan_dirs, out_path, false, false)?;
     Ok(inv)
 }
 
@@ -1551,6 +1617,7 @@ fn build_community_inventory_inner(
     scan_dirs: &[PathBuf],
     out_path: &Path,
     sweep_scratch: bool,
+    fail_on_skipped: bool,
 ) -> io::Result<(CommunityInventory, usize, u64)> {
     let canonical_profile = ExtractionProfile::default();
     let canonical_digest = canonical_profile.digest();
@@ -1743,6 +1810,11 @@ fn build_community_inventory_inner(
             .unwrap_or_else(|| receipt.contributor.clone());
         all_contributors.insert(contributor.clone());
 
+        let accepted_epochs_count = manifest
+            .epochs
+            .iter()
+            .filter(|e| e.alignment_accepted)
+            .count();
         let entry = sectors_by_key
             .entry(sector_id.clone())
             .or_insert_with(|| InventorySector {
@@ -1755,7 +1827,7 @@ fn build_community_inventory_inner(
                 detector: manifest.detector.clone(),
                 ra_v1: manifest.ra_v1,
                 dec_v1: manifest.dec_v1,
-                epochs_count: manifest.epochs.len(),
+                epochs_count: accepted_epochs_count,
                 master_stars_count: manifest.master_stars_count,
                 time_span_hours: manifest.time_span_hours(),
                 profile_digest: manifest.profile_digest.clone(),
@@ -1773,8 +1845,8 @@ fn build_community_inventory_inner(
         if same_verified_snapshot && entry.contributors.len() >= 2 {
             entry.trust_tier = "consensus_verified".to_string();
         }
-        if manifest.epochs.len() > entry.epochs_count {
-            entry.epochs_count = manifest.epochs.len();
+        if accepted_epochs_count > entry.epochs_count {
+            entry.epochs_count = accepted_epochs_count;
             entry.time_span_hours = manifest.time_span_hours();
             entry.snapshot_digest = manifest.snapshot_digest.clone();
         }
@@ -1862,6 +1934,18 @@ fn build_community_inventory_inner(
         .iter()
         .filter(|d| d.tier == "known_system_redetected")
         .count();
+
+    if fail_on_skipped && !skipped_shards.is_empty() {
+        let details: Vec<String> = skipped_shards
+            .iter()
+            .map(|s| format!("{} ({})", s.path, s.reason))
+            .collect();
+        return Err(io::Error::other(format!(
+            "Refusing to publish partial inventory: {} shard(s) skipped: {}",
+            skipped_shards.len(),
+            details.join("; ")
+        )));
+    }
 
     let inv = CommunityInventory {
         schema_version: 1,
