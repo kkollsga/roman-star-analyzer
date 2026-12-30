@@ -2231,6 +2231,132 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/sgra/manifest') {
+    const sgraDirs = [
+      path.join(REPO_ROOT, 'out', 'sgra_timelapse'),
+      path.join(PUBLIC_DIR, 'sgra'),
+    ];
+    let foundDir = null;
+    let manifest = null;
+    for (const d of sgraDirs) {
+      const m = safeReadJson(path.join(d, 'target_timelapse.json'));
+      if (m) {
+        foundDir = d;
+        manifest = m;
+        break;
+      }
+    }
+    if (!manifest || !foundDir) {
+      sendJson(res, 404, {
+        available: false,
+        error: 'Sagittarius A* native time-lapse not extracted yet. Run `roman-star-analyzer extract-target` to generate it.',
+      });
+      return;
+    }
+    const videoCandidates = [
+      path.join(REPO_ROOT, 'out', 'sgra_timelapse', 'sgra_supermassive_blackhole.mp4'),
+      path.join(REPO_ROOT, 'out', 'bluesky', '08_roman_sgra_supermassive_blackhole.mp4'),
+      path.join(PUBLIC_DIR, 'sgra', 'sgra_supermassive_blackhole.mp4'),
+    ];
+    const hasVideo = videoCandidates.some((p) => fs.existsSync(p));
+    sendJson(res, 200, {
+      available: true,
+      hasVideo,
+      videoUrl: hasVideo ? '/api/sgra/video' : null,
+      mediaBase: '/api/sgra/media/',
+      manifest,
+    });
+    return;
+  }
+
+  if (pathname.startsWith('/api/sgra/media/')) {
+    const rel = decodeURIComponent(pathname.slice('/api/sgra/media/'.length));
+    if (!rel || rel.includes('..') || rel.startsWith('/') || rel.includes('\\') || !/^[A-Za-z0-9_./-]+$/.test(rel)) {
+      res.writeHead(400);
+      res.end('Invalid media path');
+      return;
+    }
+    const roots = [
+      path.join(REPO_ROOT, 'out', 'sgra_timelapse'),
+      path.join(PUBLIC_DIR, 'sgra'),
+    ];
+    let targetFile = null;
+    for (const rootDir of roots) {
+      const resolvedRoot = path.resolve(rootDir);
+      const candidate = path.resolve(rootDir, rel);
+      if (
+        (candidate === resolvedRoot || candidate.startsWith(resolvedRoot + path.sep)) &&
+        fs.existsSync(candidate) &&
+        fs.statSync(candidate).isFile()
+      ) {
+        targetFile = candidate;
+        break;
+      }
+    }
+    if (!targetFile) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(targetFile).toLowerCase();
+    const mime =
+      ext === '.png' ? 'image/png' :
+      ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' :
+      ext === '.webp' ? 'image/webp' :
+      ext === '.json' ? 'application/json; charset=utf-8' :
+      'application/octet-stream';
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'public, max-age=3600',
+    });
+    fs.createReadStream(targetFile).pipe(res);
+    return;
+  }
+
+  if (pathname === '/api/sgra/video') {
+    const videoCandidates = [
+      path.join(REPO_ROOT, 'out', 'sgra_timelapse', 'sgra_supermassive_blackhole.mp4'),
+      path.join(REPO_ROOT, 'out', 'bluesky', '08_roman_sgra_supermassive_blackhole.mp4'),
+      path.join(PUBLIC_DIR, 'sgra', 'sgra_supermassive_blackhole.mp4'),
+    ];
+    const videoFile = videoCandidates.find((p) => fs.existsSync(p));
+    if (!videoFile) {
+      res.writeHead(404);
+      res.end('Sgr A* video not generated yet');
+      return;
+    }
+    const stat = fs.statSync(videoFile);
+    const total = stat.size;
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+      const start = m && m[1] ? Number(m[1]) : 0;
+      const end = m && m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(end - start + 1),
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-cache',
+      });
+      fs.createReadStream(videoFile, { start, end }).pipe(res);
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Length': String(total),
+      'Accept-Ranges': 'bytes',
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-cache',
+    });
+    fs.createReadStream(videoFile).pipe(res);
+    return;
+  }
+
   serveStatic(req, res, pathname);
 });
 

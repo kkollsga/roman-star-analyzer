@@ -61,6 +61,13 @@
           </div>
           <span aria-hidden="true" style="color: var(--tertiary);">›</span>
         </button>
+        <button id="menu-sgra-btn" class="menu-item" type="button">
+          <div>
+            Sagittarius A* · Supermassive Black Hole
+            <span class="sub">Native 0.11"/px Roman time-lapse of the Galactic Center</span>
+          </div>
+          <span aria-hidden="true" style="color: #ff9f45;">◉</span>
+        </button>
         <div class="menu-divider"></div>
         <div class="menu-section-label">Community</div>
         <button id="menu-sync-inventory-btn" class="menu-item" type="button">
@@ -100,6 +107,10 @@
       <button id="mode-btn-planets" class="mode-tab" type="button" role="tab" aria-selected="false">
         <span aria-hidden="true">✦</span>
         <span>Planet Discovery</span>
+      </button>
+      <button id="mode-btn-sgra" class="mode-tab mode-tab-sgra" type="button" role="tab" aria-selected="false" title="Native high-resolution Roman time-lapse of Sagittarius A*">
+        <span aria-hidden="true">◉</span>
+        <span>Sgr A* Black Hole</span>
       </button>
     </div>
   </div>
@@ -575,6 +586,144 @@
           </div>
         </div>
       </article>
+    </div>
+  </section>
+
+  <!-- Sagittarius A* Supermassive Black Hole Special View Overlay -->
+  <section id="sgra-overlay" class="sgra-overlay" role="dialog" aria-modal="true" aria-label="Sagittarius A* Supermassive Black Hole High-Resolution Roman View" hidden>
+    <div class="sgra-shell glass">
+      <header class="sgra-header">
+        <div class="sgra-title-wrap">
+          <div class="sgra-kicker">◉ GALACTIC CENTER · ROMAN WFI14 NATIVE 0.11"/PX</div>
+          <h2 id="sgra-title" class="sgra-title">Sagittarius A* · Supermassive Black Hole</h2>
+          <p id="sgra-subtitle" class="sgra-subtitle">17h 45m 40.04s, −29° 00' 28.1" · 4.3 Million M☉ · 26,670 light-years · GBTDS Field 6 (gbtds_f6_wfi14)</p>
+        </div>
+        <div class="sgra-header-actions">
+          <div class="sgra-view-tabs" role="tablist">
+            <button id="sgra-tab-video" class="sgra-tab active" type="button" role="tab" aria-selected="true">Full-Res Video (35 Timestamps)</button>
+            <button id="sgra-tab-timelapse" class="sgra-tab" type="button" role="tab" aria-selected="false">Interactive Scrubber</button>
+            <button id="sgra-tab-rgb" class="sgra-tab" type="button" role="tab" aria-selected="false">Multi-Band IR RGB</button>
+          </div>
+          <button id="sgra-close-btn" class="icon-btn" type="button" aria-label="Close Sagittarius A* view">
+            <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="sgra-loading" class="sgra-loading" hidden>Loading native Roman WFI14 Galactic Center frames...</div>
+      <div id="sgra-error" class="sgra-error" hidden></div>
+
+      <!-- Panel 1: Interactive High-Res Time-Lapse -->
+      <div id="sgra-panel-timelapse" class="sgra-panel">
+        <div class="sgra-toolbar">
+          <div class="sgra-control-group">
+            <span class="sgra-ctrl-lbl">Cadence:</span>
+            <button id="sgra-cadence-visits" class="sgra-chip active" type="button">10 Visits (Stacked)</button>
+            <button id="sgra-cadence-all" class="sgra-chip" type="button">All 35 Timestamps</button>
+          </div>
+          <div class="sgra-control-group">
+            <span class="sgra-ctrl-lbl">Zoom:</span>
+            <button class="sgra-chip sgra-zoom-btn active" data-zoom="1" type="button">1× Wide (56" · 7.3 ly)</button>
+            <button class="sgra-chip sgra-zoom-btn" data-zoom="2.2" type="button">2.2× Core (25" · 3.3 ly)</button>
+            <button class="sgra-chip sgra-zoom-btn" data-zoom="4" type="button">4× Sgr A* (14" · 1.8 ly)</button>
+          </div>
+          <div class="sgra-control-group">
+            <label class="sgra-toggle"><input id="sgra-chk-crosshair" type="checkbox" checked /> Sgr A* Crosshair</label>
+            <label class="sgra-toggle"><input id="sgra-chk-vars" type="checkbox" checked /> Variable Stars</label>
+          </div>
+        </div>
+
+        <div class="sgra-dual-stage">
+          <figure class="sgra-canvas-card">
+            <canvas id="sgra-raw-canvas" width="512" height="512"></canvas>
+            <figcaption class="sgra-cap-row">
+              <span id="sgra-raw-label">ROMAN F146 · NATIVE 0.11"/PX</span>
+              <span id="sgra-clock-badge" class="sgra-mono-amber">T + 0h 00m</span>
+            </figcaption>
+          </figure>
+          <figure class="sgra-canvas-card">
+            <canvas id="sgra-diff-canvas" width="512" height="512"></canvas>
+            <figcaption class="sgra-cap-row">
+              <span>DIFFERENCE (CUR − DEEP MEDIAN)</span>
+              <span><b style="color:#46ccff">■ Dim</b> &nbsp; <b style="color:#ff8450">■ Bright / Flare</b></span>
+            </figcaption>
+          </figure>
+        </div>
+
+        <div class="sgra-transport">
+          <button id="sgra-prev-btn" class="scan-ctrl-btn" type="button" title="Previous timestamp">◀</button>
+          <button id="sgra-play-btn" class="btn btn-primary sgra-play-btn" type="button">Pause</button>
+          <button id="sgra-next-btn" class="scan-ctrl-btn" type="button" title="Next timestamp">▶</button>
+          <input id="sgra-scrubber" class="sgra-scrubber" type="range" min="0" max="9" value="0" aria-label="Timestamp scrubber" />
+          <div class="sgra-speed-wrap">
+            <button class="sgra-chip sgra-speed-btn" data-speed="0.5" type="button">0.5×</button>
+            <button class="sgra-chip sgra-speed-btn active" data-speed="1" type="button">1×</button>
+            <button class="sgra-chip sgra-speed-btn" data-speed="2" type="button">2×</button>
+          </div>
+          <span id="sgra-step-counter" class="sgra-mono">Visit 1/10</span>
+        </div>
+
+        <div class="sgra-bottom-grid">
+          <div class="sgra-lc-card">
+            <div class="plot-head">
+              <span class="plot-title">Sgr A* Core Flux (r = 0.39" Aperture · All 35 Roman F146 Timestamps)</span>
+              <span id="sgra-flux-readout" class="detail-mono">Rel. Flux: 1.000×</span>
+            </div>
+            <svg id="sgra-lc-svg" class="sgra-lc-svg" viewBox="0 0 680 120" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          <div class="sgra-meta-card">
+            <div class="plot-head">
+              <span class="plot-title">Active Timestamp Telemetry</span>
+              <span id="sgra-obs-id" class="detail-mono">WFI14</span>
+            </div>
+            <div id="sgra-telemetry-grid" class="sgra-telemetry-grid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel 2: Multi-Band IR RGB Composite -->
+      <div id="sgra-panel-rgb" class="sgra-panel" hidden>
+        <div class="sgra-toolbar">
+          <div class="sgra-control-group">
+            <span class="sgra-ctrl-lbl">Infrared Band:</span>
+            <button id="sgra-band-rgb" class="sgra-chip active" type="button">Multi-Band IR RGB (F213 + F146 + F087)</button>
+            <button id="sgra-band-f213" class="sgra-chip" type="button">2.13 µm K-Band Deep (5× F213)</button>
+            <button id="sgra-band-f146" class="sgra-chip" type="button">1.46 µm Wide-IR Deep (35× F146)</button>
+          </div>
+          <div class="sgra-control-group">
+            <span class="sgra-ctrl-lbl">Zoom:</span>
+            <button class="sgra-chip sgra-rgb-zoom active" data-zoom="1" type="button">1× Wide</button>
+            <button class="sgra-chip sgra-rgb-zoom" data-zoom="2.2" type="button">2.2× Core</button>
+            <button class="sgra-chip sgra-rgb-zoom" data-zoom="4" type="button">4× Sgr A*</button>
+          </div>
+        </div>
+        <div class="sgra-rgb-stage">
+          <figure class="sgra-canvas-card sgra-rgb-card">
+            <canvas id="sgra-rgb-canvas" width="512" height="512"></canvas>
+            <figcaption class="sgra-cap-row">
+              <span id="sgra-rgb-caption">TRUE MULTI-BAND IR COMPOSITE · R=2.13µm · G=1.46µm · B=0.87µm</span>
+              <span>North Up · East Left · 0.11"/px</span>
+            </figcaption>
+          </figure>
+          <div class="sgra-rgb-notes">
+            <h3>Piercing 30 Magnitudes of Galactic Center Dust</h3>
+            <p>Optical telescopes cannot see Sagittarius A* at all—roughly <strong>30 magnitudes</strong> of interstellar dust block 99.9999999999% of visible light along the 26,670-light-year sightline to the Galactic Center.</p>
+            <p>Roman's Wide Field Instrument breaks straight through in the near-infrared: <strong>F213 (2.13 µm K-band, red)</strong> reveals the dense golden Nuclear Star Cluster and stars orbiting within light-months of the 4.3-million-solar-mass black hole, while <strong>F087 (0.87 µm, blue)</strong> highlights foreground Milky Way disk stars in front of the dust clouds.</p>
+            <p id="sgra-vars-summary" class="sgra-vars-note"></p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel 3: Highest-Resolution MP4 Video -->
+      <div id="sgra-panel-video" class="sgra-panel" hidden>
+        <div class="sgra-video-wrap">
+          <video id="sgra-video-el" class="sgra-video-el" controls autoplay muted loop playsinline preload="metadata"></video>
+          <div class="sgra-video-footer">
+            <span id="sgra-video-caption">Native 0.11"/px Roman WFI14 time-lapse across all 35 timestamps + Multi-Band IR RGB context</span>
+            <a id="sgra-video-download" class="btn btn-primary" href="/api/sgra/video" download="roman_sgra_supermassive_blackhole.mp4">Download High-Res MP4</a>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

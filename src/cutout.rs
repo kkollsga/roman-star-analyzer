@@ -2,6 +2,7 @@ use crate::io::asdf::{load_science_image, AsdfScienceImage};
 use crate::lookup::SkyCutout;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -501,4 +502,1027 @@ pub fn build_native_roman_rgb_cutouts_with_policy(
         });
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetExposureMeta {
+    pub index: usize,
+    pub obs_id: String,
+    pub filter: String,
+    pub detector: String,
+    pub start_time: String,
+    pub hours_since_start: f64,
+    pub visit_index: usize,
+    pub det_x: f64,
+    pub det_y: f64,
+    pub reg_dx: f64,
+    pub reg_dy: f64,
+    pub sky_bg: f64,
+    pub sky_sigma: f64,
+    pub gain_scale: f64,
+    pub target_flux_r20: f64,
+    pub target_flux_r35: f64,
+    pub target_rel_flux: f64,
+    pub frame_file: String,
+    pub diff_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetVisitMeta {
+    pub visit_index: usize,
+    pub start_time: String,
+    pub mid_hours: f64,
+    pub dither_count: usize,
+    pub exposure_indices: Vec<usize>,
+    pub target_rel_flux: f64,
+    pub target_dither_spread: f64,
+    pub frame_file: String,
+    pub diff_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetVariableSpot {
+    pub x: f64,
+    pub y: f64,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub offset_arcsec: f64,
+    pub peak_delta_pct: f64,
+    pub peak_visit: usize,
+    pub base_flux: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetTimelapseManifest {
+    pub name: String,
+    pub subtitle: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub size_px: usize,
+    pub pixscale_arcsec: f64,
+    pub fov_arcsec: f64,
+    pub primary_filter: String,
+    pub detector: String,
+    pub total_exposures: usize,
+    pub total_visits: usize,
+    pub baseline_hours: f64,
+    pub rgb_file: Option<String>,
+    pub deep_primary_file: String,
+    pub deep_red_file: Option<String>,
+    pub deep_blue_file: Option<String>,
+    pub red_count: usize,
+    pub blue_count: usize,
+    pub exposures: Vec<TargetExposureMeta>,
+    pub visits: Vec<TargetVisitMeta>,
+    pub variable_spots: Vec<TargetVariableSpot>,
+}
+
+#[inline]
+fn lanczos3_weight(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-8 {
+        return 1.0;
+    }
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let px = std::f64::consts::PI * ax;
+    (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
+}
+
+fn sample_lanczos3_clean(
+    data: &[f32],
+    dq: Option<&[u32]>,
+    w: usize,
+    h: usize,
+    sx: f64,
+    sy: f64,
+) -> f32 {
+    if sx < 3.0 || sy < 3.0 || sx >= (w - 4) as f64 || sy >= (h - 4) as f64 {
+        return sample_bilinear_clean(data, w, h, sx, sy);
+    }
+    let ix0 = sx.floor() as isize;
+    let iy0 = sy.floor() as isize;
+    let mut sum = 0.0f64;
+    let mut wsum = 0.0f64;
+    for dy in -2..=3 {
+        let yy = (iy0 + dy) as usize;
+        let wy = lanczos3_weight(sy - (iy0 + dy) as f64);
+        let row = yy * w;
+        for dx in -2..=3 {
+            let xx = (ix0 + dx) as usize;
+            let idx = row + xx;
+            // Skip DO_NOT_USE (bit 0) pixels and non-finite values cleanly.
+            if let Some(dq_arr) = dq {
+                if (dq_arr[idx] & 0x0000_0001) != 0 {
+                    continue;
+                }
+            }
+            let v = data[idx];
+            if !v.is_finite() {
+                continue;
+            }
+            let wt = wy * lanczos3_weight(sx - (ix0 + dx) as f64);
+            sum += v as f64 * wt;
+            wsum += wt;
+        }
+    }
+    if wsum.abs() < 1e-6 {
+        sample_bilinear_clean(data, w, h, sx, sy)
+    } else {
+        (sum / wsum) as f32
+    }
+}
+
+/// Resamples a calibrated Roman `AsdfScienceImage` onto a North-up, East-left tangent-plane grid
+/// centered on `(ra_deg, dec_deg)` at `pixscale_arcsec` using sharp Lanczos-3 interpolation.
+pub fn resample_roman_tangent_cutout_lanczos3(
+    img: &AsdfScienceImage,
+    ra_deg: f64,
+    dec_deg: f64,
+    size_px: usize,
+    pixscale_arcsec: f64,
+) -> io::Result<(Vec<f32>, f64, f64)> {
+    let wcs = img.wcs.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Roman ASDF image has no WCS for sky-aligned cutout resampling",
+        )
+    })?;
+    let (xc, yc) = wcs
+        .sky_to_pixel(ra_deg, dec_deg, img.width, img.height)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to invert WCS for ({ra_deg:.6}, {dec_deg:.6})"),
+            )
+        })?;
+    let half_w = size_px as f64 * 0.5;
+    if xc < -half_w
+        || xc > img.width as f64 + half_w
+        || yc < -half_w
+        || yc > img.height as f64 + half_w
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Target ({ra_deg:.6}, {dec_deg:.6}) projects outside frame ({xc:.1}, {yc:.1})"),
+        ));
+    }
+
+    let step_deg = 2.0 / 3600.0;
+    let cos_d = dec_deg.to_radians().cos().max(1e-6);
+    let (xe, ye) = wcs
+        .sky_to_pixel(ra_deg + step_deg / cos_d, dec_deg, img.width, img.height)
+        .ok_or_else(|| io::Error::other("WCS Jacobian East probe failed"))?;
+    let (xn, yn) = wcs
+        .sky_to_pixel(ra_deg, dec_deg + step_deg, img.width, img.height)
+        .ok_or_else(|| io::Error::other("WCS Jacobian North probe failed"))?;
+
+    let scale = pixscale_arcsec / 2.0;
+    let dx_per_ox = -(xe - xc) * scale;
+    let dy_per_ox = -(ye - yc) * scale;
+    let dx_per_oy = -(xn - xc) * scale;
+    let dy_per_oy = -(yn - yc) * scale;
+
+    let half = (size_px as f64 - 1.0) * 0.5;
+    let mut out = vec![0.0f32; size_px * size_px];
+    let w = img.width;
+    let h = img.height;
+    let dq = img.dq.as_deref();
+
+    for oy in 0..size_px {
+        let dy_out = oy as f64 - half;
+        for ox in 0..size_px {
+            let dx_out = ox as f64 - half;
+            let sx = xc + dx_out * dx_per_ox + dy_out * dx_per_oy;
+            let sy = yc + dx_out * dy_per_ox + dy_out * dy_per_oy;
+            let ix = sx.round();
+            let iy = sy.round();
+            // Detect saturated star cores (bit 1 = SATURATED or NaN surrounded by bright pixels)
+            let mut is_sat = false;
+            if ix >= 1.0 && iy >= 1.0 && ix < (w - 1) as f64 && iy < (h - 1) as f64 {
+                let cidx = (iy as usize) * w + (ix as usize);
+                if let Some(dq_arr) = dq {
+                    if (dq_arr[cidx] & 0x0000_0002) != 0 {
+                        is_sat = true;
+                    }
+                }
+                if !img.data[cidx].is_finite() {
+                    is_sat = true;
+                }
+            }
+            let val = if is_sat {
+                // Fill saturated bright star core with max finite neighbor in 5x5 window (no black pinholes!)
+                let cx0 = (ix as isize - 2).max(0) as usize;
+                let cx1 = (ix as isize + 2).min((w - 1) as isize) as usize;
+                let cy0 = (iy as isize - 2).max(0) as usize;
+                let cy1 = (iy as isize + 2).min((h - 1) as isize) as usize;
+                let mut best = 0.0f32;
+                let mut count = 0usize;
+                for yy in cy0..=cy1 {
+                    for xx in cx0..=cx1 {
+                        let idx = yy * w + xx;
+                        let bad = dq.is_some_and(|d| (d[idx] & 0x0000_0003) != 0);
+                        let v = img.data[idx];
+                        if !bad && v.is_finite() && v > best {
+                            best = v;
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    best
+                } else {
+                    sample_lanczos3_clean(&img.data, dq, w, h, sx, sy)
+                }
+            } else {
+                sample_lanczos3_clean(&img.data, dq, w, h, sx, sy)
+            };
+            out[oy * size_px + ox] = val;
+        }
+    }
+    Ok((out, xc, yc))
+}
+
+/// Crowded Galactic Center background estimator (5th percentile + lower-half MAD)
+/// so dense Nuclear Star Cluster light and dust filaments stay silky and unclipped.
+fn robust_crowded_sky_stats(pixels: &[f32]) -> (f32, f32) {
+    let mut vals: Vec<f32> = pixels
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v != 0.0)
+        .collect();
+    if vals.len() < 16 {
+        return (0.0, 1.0);
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let bg = vals[(vals.len() * 5) / 100];
+    let mut devs: Vec<f32> = vals
+        .iter()
+        .take((vals.len() * 40) / 100)
+        .map(|&v| (v - bg).abs())
+        .collect();
+    devs.sort_by(|a, b| a.total_cmp(b));
+    let mad = devs[devs.len() / 2];
+    let sigma = (mad * 1.4826).max(1e-4);
+    (bg, sigma)
+}
+
+/// JWST/Roman-style multi-band infrared RGB tone mapping (`B = F087`, `G = F146`, `R = F213`)
+/// with noise-suppressed jet-black dust lanes, crisp blue-white foreground stars, and warm gold/ruby
+/// Galactic Center Nuclear Star Cluster cores.
+fn tone_map_jwst_ir_rgb(blue: &[f32], green: &[f32], red: &[f32]) -> Vec<u8> {
+    let n = blue.len().min(green.len()).min(red.len());
+    let (bg_b, sig_b) = robust_crowded_sky_stats(&blue[..n]);
+    let (bg_g, sig_g) = robust_crowded_sky_stats(&green[..n]);
+    let (bg_r, sig_r) = robust_crowded_sky_stats(&red[..n]);
+
+    let p_pct = |arr: &[f32], bg: f32, sig: f32, num: usize, den: usize| -> f64 {
+        let mut s: Vec<f32> = arr
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| (v - bg).max(0.0))
+            .collect();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s.get((s.len() * num) / den)
+            .copied()
+            .unwrap_or(sig * 25.0)
+            .max(sig * 6.0) as f64
+    };
+    // Use 99.6th percentile for F146/F213 and 99.85th for F087 (so heavily dust-extinguished F087 sky noise never turns blue!)
+    let sc_b = p_pct(&blue[..n], bg_b, sig_b, 9985, 10000).max(sig_b as f64 * 28.0);
+    let sc_g = p_pct(&green[..n], bg_g, sig_g, 997, 1000);
+    let sc_r = p_pct(&red[..n], bg_r, sig_r, 997, 1000);
+
+    let soft = 0.032f64;
+    let q = 6.5f64;
+    let norm = (q / soft).asinh().max(1e-6);
+
+    let mut out = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        // Soft sky-noise floor suppression so F087 dark dust lanes stay clean velvet black
+        let raw_b = (blue[i] - bg_b - sig_b * 1.4).max(0.0) as f64;
+        let raw_g = (green[i] - bg_g - sig_g * 0.4).max(0.0) as f64;
+        let raw_r = (red[i] - bg_r - sig_r * 0.4).max(0.0) as f64;
+
+        let nb = raw_b / sc_b;
+        let ng = raw_g / sc_g;
+        let nr = raw_r / sc_r;
+
+        // Clean JWST Galactic Center palette mix:
+        // R = deep 2.13µm K-band + warm F146
+        // G = balanced F146 + touch of F213 (warm JWST gold/ivory, no lime-green cast)
+        // B = F087 foreground sapphire + F146 lift so bright cores go pure white
+        let cr0 = (1.02 * nr + 0.14 * ng).max(0.0);
+        let cg0 = (0.52 * ng + 0.24 * nr + 0.10 * nb).max(0.0);
+        let cb0 = (0.85 * nb + 0.26 * ng).max(0.0);
+
+        let lum = (cr0 + cg0 + cb0) / 3.0;
+        if lum <= 1e-12 || !lum.is_finite() {
+            out.extend_from_slice(&[2, 3, 6]);
+            continue;
+        }
+        let mapped = (q * lum / soft).asinh() / norm;
+        let ratio = mapped / lum;
+        // Gentle desaturation on bright saturated cores so star centers gleam pure white instead of neon
+        let mut cr = cr0 * ratio;
+        let mut cg = cg0 * ratio;
+        let mut cb = cb0 * ratio;
+        let mx = cr.max(cg).max(cb);
+        if mx > 1.0 {
+            let excess = (mx - 1.0) / (mx + 0.35);
+            cr = (cr / mx) * (1.0 - excess) + excess;
+            cg = (cg / mx) * (1.0 - excess) + excess;
+            cb = (cb / mx) * (1.0 - excess) + excess;
+        }
+        let r_u8 = (cr.clamp(0.0, 1.0).powf(0.95) * 255.0).round() as u8;
+        let g_u8 = (cg.clamp(0.0, 1.0).powf(0.97) * 255.0).round() as u8;
+        let b_u8 = (cb.clamp(0.0, 1.0).powf(1.00) * 255.0).round() as u8;
+        out.push(r_u8);
+        out.push(g_u8);
+        out.push(b_u8);
+    }
+    out
+}
+
+fn parse_iso_seconds(s: &str) -> Option<f64> {
+    // Parse YYYY-MM-DDTHH:MM:SS(.fff) -> seconds since 2026-01-01T00:00:00Z
+    let t = s.trim().trim_end_matches('Z');
+    let (date_part, time_part) = t.split_once('T')?;
+    let mut dp = date_part.split('-');
+    let yr: i64 = dp.next()?.parse().ok()?;
+    let mo: i64 = dp.next()?.parse().ok()?;
+    let dy: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time_part.split(':');
+    let hr: f64 = tp.next()?.parse().ok()?;
+    let mn: f64 = tp.next()?.parse().ok()?;
+    let sc: f64 = tp.next()?.parse().ok()?;
+    // Civil days since epoch (Howard Hinnant algorithm)
+    let y = if mo <= 2 { yr - 1 } else { yr };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + dy - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days as f64 * 86400.0 + hr * 3600.0 + mn * 60.0 + sc)
+}
+
+fn estimate_subpixel_shift(reference: &[f32], target: &[f32], size: usize) -> (f64, f64) {
+    // Normalized cross-correlation on central window over [-2..=2] integer lag + parabolic sub-pixel peak.
+    let margin = (size / 6).max(16).min(size / 3);
+    let (r_bg, r_sig) = robust_sky_stats(reference);
+    let (t_bg, t_sig) = robust_sky_stats(target);
+    let r_cap = r_sig * 40.0;
+    let t_cap = t_sig * 40.0;
+
+    let score_at = |dx: isize, dy: isize| -> f64 {
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut nt = 0.0f64;
+        for y in margin..(size - margin) {
+            let ty = (y as isize + dy) as usize;
+            let rr = y * size;
+            let tr = ty * size;
+            for x in margin..(size - margin) {
+                let tx = (x as isize + dx) as usize;
+                let rv = ((reference[rr + x] - r_bg).clamp(0.0, r_cap)) as f64;
+                let tv = ((target[tr + tx] - t_bg).clamp(0.0, t_cap)) as f64;
+                dot += rv * tv;
+                nr += rv * rv;
+                nt += tv * tv;
+            }
+        }
+        let denom = (nr * nt).sqrt();
+        if denom > 1e-12 {
+            dot / denom
+        } else {
+            0.0
+        }
+    };
+
+    let mut grid = [[0.0f64; 5]; 5];
+    let mut best_dx = 0isize;
+    let mut best_dy = 0isize;
+    let mut best_s = -1.0f64;
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let s = score_at(dx, dy);
+            grid[(dy + 2) as usize][(dx + 2) as usize] = s;
+            if s > best_s {
+                best_s = s;
+                best_dx = dx;
+                best_dy = dy;
+            }
+        }
+    }
+    let mut fx = best_dx as f64;
+    let mut fy = best_dy as f64;
+    if best_dx.abs() <= 1 {
+        let ix = (best_dx + 2) as usize;
+        let iy = (best_dy + 2) as usize;
+        let sl = grid[iy][ix - 1];
+        let sc = grid[iy][ix];
+        let sr = grid[iy][ix + 1];
+        let d = sl - 2.0 * sc + sr;
+        if d < -1e-9 {
+            fx += (0.5 * (sl - sr) / d).clamp(-0.5, 0.5);
+        }
+    }
+    if best_dy.abs() <= 1 {
+        let ix = (best_dx + 2) as usize;
+        let iy = (best_dy + 2) as usize;
+        let su = grid[iy - 1][ix];
+        let sc = grid[iy][ix];
+        let sd = grid[iy + 1][ix];
+        let d = su - 2.0 * sc + sd;
+        if d < -1e-9 {
+            fy += (0.5 * (su - sd) / d).clamp(-0.5, 0.5);
+        }
+    }
+    (fx, fy)
+}
+
+fn shift_cutout_lanczos3(src: &[f32], size: usize, dx: f64, dy: f64) -> Vec<f32> {
+    if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+        return src.to_vec();
+    }
+    let mut out = vec![0.0f32; size * size];
+    for y in 0..size {
+        let sy = y as f64 + dy;
+        for x in 0..size {
+            let sx = x as f64 + dx;
+            out[y * size + x] = sample_lanczos3_clean(src, None, size, size, sx, sy);
+        }
+    }
+    out
+}
+
+fn pixelwise_median(frames: &[Vec<f32>]) -> Vec<f32> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let n = frames[0].len();
+    let mut out = vec![0.0f32; n];
+    let mut buf = Vec::with_capacity(frames.len());
+    for i in 0..n {
+        buf.clear();
+        for f in frames {
+            let v = f[i];
+            if v.is_finite() {
+                buf.push(v);
+            }
+        }
+        if !buf.is_empty() {
+            buf.sort_by(|a, b| a.total_cmp(b));
+            let mid = buf.len() / 2;
+            out[i] = if buf.len() % 2 == 1 {
+                buf[mid]
+            } else {
+                0.5 * (buf[mid - 1] + buf[mid])
+            };
+        }
+    }
+    out
+}
+
+fn aperture_sum(img: &[f32], size: usize, cx: f64, cy: f64, radius: f64) -> f64 {
+    let r2 = radius * radius;
+    let x0 = (cx - radius - 1.0).floor().max(0.0) as usize;
+    let x1 = (cx + radius + 1.0).ceil().min((size - 1) as f64) as usize;
+    let y0 = (cy - radius - 1.0).floor().max(0.0) as usize;
+    let y1 = (cy + radius + 1.0).ceil().min((size - 1) as f64) as usize;
+    let mut sum = 0.0f64;
+    for y in y0..=y1 {
+        let dy = y as f64 - cy;
+        let row = y * size;
+        for x in x0..=x1 {
+            let dx = x as f64 - cx;
+            if dx * dx + dy * dy <= r2 {
+                let v = img[row + x];
+                if v.is_finite() {
+                    sum += v as f64;
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn tone_map_mono_locked(pixels: &[f32], q: f64, soft: f64, norm: f64) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for &v in pixels {
+        let x = if v.is_finite() {
+            v.max(0.0) as f64
+        } else {
+            0.0
+        };
+        let t = ((q * x / soft).asinh() / norm).clamp(0.0, 1.0);
+        // Subtle warm-ivory Roman IR palette
+        let r = (t.powf(0.92) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let g = (t.powf(0.97) * 250.0).round().clamp(0.0, 255.0) as u8;
+        let b = (t.powf(1.06) * 242.0).round().clamp(0.0, 255.0) as u8;
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+    }
+    rgb
+}
+
+fn tone_map_diff_bipolar(cur: &[f32], base: &[f32], scale_sigma: f64) -> Vec<u8> {
+    let n = cur.len().min(base.len());
+    let mut rgb = Vec::with_capacity(n * 3);
+    let denom = (scale_sigma.max(1e-4) * 3.0).asinh().max(1e-6);
+    for i in 0..n {
+        let d = (cur[i] - base[i]) as f64;
+        if !d.is_finite() {
+            rgb.extend_from_slice(&[6, 10, 18]);
+            continue;
+        }
+        let mag = ((d.abs() / scale_sigma.max(1e-4) * 1.4).asinh() / denom).clamp(0.0, 1.0);
+        let boost = mag.powf(0.85);
+        if d < 0.0 {
+            // Dimming -> electric cyan-blue
+            let r = (6.0 + boost * 32.0).round().clamp(0.0, 255.0) as u8;
+            let g = (10.0 + boost * 195.0).round().clamp(0.0, 255.0) as u8;
+            let b = (18.0 + boost * 237.0).round().clamp(0.0, 255.0) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+        } else {
+            // Brightening / flare -> fiery amber-red
+            let r = (6.0 + boost * 249.0).round().clamp(0.0, 255.0) as u8;
+            let g = (10.0 + boost * 115.0).round().clamp(0.0, 255.0) as u8;
+            let b = (18.0 + boost * 36.0).round().clamp(0.0, 255.0) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    rgb
+}
+
+/// Extracts a sub-pixel-aligned, photometrically normalized, native-resolution (`0.11"/px`)
+/// multi-timestamp cutout stack + optional multi-band Lupton IR RGB composite centered dead-on
+/// `(ra_deg, dec_deg)` (e.g., Sagittarius A* at `266.416837, -29.007811`).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_target_timelapse(
+    name: &str,
+    subtitle: &str,
+    ra_deg: f64,
+    dec_deg: f64,
+    size_px: usize,
+    primary_sources: &[String],
+    red_sources: &[String],
+    blue_sources: &[String],
+    out_dir: &Path,
+    cache_dir: &Path,
+    cleanup_downloads: bool,
+) -> io::Result<TargetTimelapseManifest> {
+    if primary_sources.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "At least one primary ASDF source is required",
+        ));
+    }
+    fs::create_dir_all(out_dir.join("frames"))?;
+    fs::create_dir_all(out_dir.join("visits"))?;
+
+    struct RawFrame {
+        obs_id: String,
+        filter: String,
+        detector: String,
+        start_time: String,
+        time_sec: f64,
+        det_x: f64,
+        det_y: f64,
+        pixels: Vec<f32>,
+    }
+
+    let load_band = |sources: &[String], label: &str| -> io::Result<Vec<RawFrame>> {
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, src) in sources.iter().enumerate() {
+            let is_remote = src.starts_with("http://")
+                || src.starts_with("https://")
+                || src.starts_with("s3://");
+            eprintln!(
+                "[{label} {}/{}] Materializing {} ...",
+                i + 1,
+                sources.len(),
+                src.rsplit('/').next().unwrap_or(src)
+            );
+            let local = materialize_asdf_cached_with_policy(src, cache_dir, true)?;
+            let res = (|| -> io::Result<RawFrame> {
+                let img = load_science_image(&local)?;
+                let (pixels, det_x, det_y) = resample_roman_tangent_cutout_lanczos3(
+                    &img,
+                    ra_deg,
+                    dec_deg,
+                    size_px,
+                    ROMAN_NATIVE_PIXSCALE_ARCSEC,
+                )?;
+                let obs_id = local
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let start_time = img.start_time.clone().unwrap_or_default();
+                let time_sec = parse_iso_seconds(&start_time).unwrap_or(i as f64 * 60.0);
+                Ok(RawFrame {
+                    obs_id,
+                    filter: img.filter.unwrap_or_else(|| label.to_string()),
+                    detector: img.detector.unwrap_or_else(|| "WFI14".to_string()),
+                    start_time,
+                    time_sec,
+                    det_x,
+                    det_y,
+                    pixels,
+                })
+            })();
+            if cleanup_downloads && is_remote {
+                let _ = fs::remove_file(&local);
+            }
+            out.push(res?);
+        }
+        Ok(out)
+    };
+
+    let mut primary = load_band(primary_sources, "PRIMARY")?;
+    primary.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let t0 = primary[0].time_sec;
+    let primary_filter = primary[0].filter.clone();
+    let detector = primary[0].detector.clone();
+
+    // 1. Sub-pixel registration onto Frame 0 + sky background subtraction
+    let ref_raw = primary[0].pixels.clone();
+    let mut aligned_sub: Vec<Vec<f32>> = Vec::with_capacity(primary.len());
+    let mut reg_shifts: Vec<(f64, f64)> = Vec::with_capacity(primary.len());
+    let mut sky_stats: Vec<(f32, f32)> = Vec::with_capacity(primary.len());
+
+    for (i, fr) in primary.iter().enumerate() {
+        let (dx, dy) = if i == 0 {
+            (0.0, 0.0)
+        } else {
+            estimate_subpixel_shift(&ref_raw, &fr.pixels, size_px)
+        };
+        let shifted = shift_cutout_lanczos3(&fr.pixels, size_px, dx, dy);
+        let (bg, sig) = robust_crowded_sky_stats(&shifted);
+        let bg_sub: Vec<f32> = shifted
+            .iter()
+            .map(|&v| if v.is_finite() { v - bg } else { 0.0 })
+            .collect();
+        aligned_sub.push(bg_sub);
+        reg_shifts.push((dx, dy));
+        sky_stats.push((bg, sig));
+    }
+
+    // 2. Preliminary median stack -> relative photometric gain normalization across all timestamps
+    let prelim_med = pixelwise_median(&aligned_sub);
+    let (_, med_sig) = robust_crowded_sky_stats(&prelim_med);
+    let mut med_pos: Vec<f32> = prelim_med
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .collect();
+    med_pos.sort_by(|a, b| a.total_cmp(b));
+    let p995_ref = med_pos
+        .get((med_pos.len() * 995) / 1000)
+        .copied()
+        .unwrap_or(med_sig * 50.0);
+    let low_cut = (med_sig * 8.0).max(p995_ref * 0.08);
+    let high_cut = p995_ref * 0.90;
+
+    let mut gain_scales = Vec::with_capacity(aligned_sub.len());
+    let mut norm_frames: Vec<Vec<f32>> = Vec::with_capacity(aligned_sub.len());
+    for fr in &aligned_sub {
+        let mut ratios: Vec<f32> = Vec::new();
+        for (i, &mv) in prelim_med.iter().enumerate() {
+            if mv >= low_cut && mv <= high_cut && fr[i] > 0.0 {
+                ratios.push(fr[i] / mv);
+            }
+        }
+        let gain = if ratios.len() >= 16 {
+            ratios.sort_by(|a, b| a.total_cmp(b));
+            ratios[ratios.len() / 2].clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        gain_scales.push(gain as f64);
+        let inv = 1.0 / gain;
+        norm_frames.push(fr.iter().map(|&v| v * inv).collect());
+    }
+
+    // 3. Final deep median stack + locked global stretch parameters
+    let deep_primary = pixelwise_median(&norm_frames);
+    let (_, deep_sig) = robust_crowded_sky_stats(&deep_primary);
+    let mut deep_pos: Vec<f32> = deep_primary
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .collect();
+    deep_pos.sort_by(|a, b| a.total_cmp(b));
+    let p998 = deep_pos
+        .get((deep_pos.len() * 998) / 1000)
+        .copied()
+        .unwrap_or(deep_sig * 30.0)
+        .max(deep_sig * 8.0) as f64;
+    let q = 7.5f64;
+    let soft = (deep_sig as f64 * 3.0).max(p998 * 0.018);
+    let norm = (q * p998 / soft).asinh().max(1e-6);
+
+    let deep_primary_file = "composite_f146_deep.png".to_string();
+    let deep_rgb = tone_map_mono_locked(&deep_primary, q, soft, norm);
+    fs::write(
+        out_dir.join(&deep_primary_file),
+        encode_rgb_png(&deep_rgb, size_px, size_px)?,
+    )?;
+
+    // 4. Optional Red (F213 K-band) and Blue (F087) bands for true-color JWST-style IR RGB!
+    let load_and_stack_aux = |sources: &[String], label: &str| -> io::Result<Option<Vec<f32>>> {
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let frames = load_band(sources, label)?;
+        let mut stacked = Vec::with_capacity(frames.len());
+        for fr in &frames {
+            let (dx, dy) = estimate_subpixel_shift(&ref_raw, &fr.pixels, size_px);
+            let shifted = shift_cutout_lanczos3(&fr.pixels, size_px, dx, dy);
+            let (bg, _) = robust_crowded_sky_stats(&shifted);
+            stacked.push(
+                shifted
+                    .iter()
+                    .map(|&v| if v.is_finite() { v - bg } else { 0.0 })
+                    .collect(),
+            );
+        }
+        Ok(Some(pixelwise_median(&stacked)))
+    };
+
+    let deep_red = load_and_stack_aux(red_sources, "RED")?;
+    let deep_blue = load_and_stack_aux(blue_sources, "BLUE")?;
+
+    let deep_red_file = if let Some(ref r_img) = deep_red {
+        let fname = "composite_f213_deep.png".to_string();
+        let (_, r_sig) = robust_crowded_sky_stats(r_img);
+        let mut r_pos: Vec<f32> = r_img
+            .iter()
+            .copied()
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .collect();
+        r_pos.sort_by(|a, b| a.total_cmp(b));
+        let r_p998 = r_pos
+            .get((r_pos.len() * 998) / 1000)
+            .copied()
+            .unwrap_or(r_sig * 30.0)
+            .max(r_sig * 8.0) as f64;
+        let r_soft = (r_sig as f64 * 3.0).max(r_p998 * 0.018);
+        let r_norm = (7.5 * r_p998 / r_soft).asinh().max(1e-6);
+        let rgb = tone_map_mono_locked(r_img, 7.5, r_soft, r_norm);
+        fs::write(
+            out_dir.join(&fname),
+            encode_rgb_png(&rgb, size_px, size_px)?,
+        )?;
+        Some(fname)
+    } else {
+        None
+    };
+
+    let deep_blue_file = if let Some(ref b_img) = deep_blue {
+        let fname = "composite_f087_deep.png".to_string();
+        let rgb = tone_map_mono_asinh(b_img, 7.5, 2.5);
+        fs::write(
+            out_dir.join(&fname),
+            encode_rgb_png(&rgb, size_px, size_px)?,
+        )?;
+        Some(fname)
+    } else {
+        None
+    };
+
+    let rgb_file = if let (Some(ref b_img), Some(ref r_img)) = (&deep_blue, &deep_red) {
+        let fname = "composite_ir_rgb.png".to_string();
+        let rgb = tone_map_jwst_ir_rgb(b_img, &deep_primary, r_img);
+        fs::write(
+            out_dir.join(&fname),
+            encode_rgb_png(&rgb, size_px, size_px)?,
+        )?;
+        Some(fname)
+    } else {
+        None
+    };
+
+    // 5. Group exposures into Visits (consecutive frames within <= 0.12 h = 7.2 min)
+    let mut visit_groups: Vec<Vec<usize>> = Vec::new();
+    for (i, fr) in primary.iter().enumerate() {
+        let hrs = (fr.time_sec - t0) / 3600.0;
+        let same_visit = visit_groups.last().is_some_and(|g| {
+            let last_hrs = (primary[*g.last().unwrap()].time_sec - t0) / 3600.0;
+            (hrs - last_hrs).abs() <= 0.12
+        });
+        if same_visit {
+            visit_groups.last_mut().unwrap().push(i);
+        } else {
+            visit_groups.push(vec![i]);
+        }
+    }
+    let mut exp_to_visit = vec![0usize; primary.len()];
+    for (vi, g) in visit_groups.iter().enumerate() {
+        for &ei in g {
+            exp_to_visit[ei] = vi;
+        }
+    }
+
+    // 6. Measure Sgr A* center flux & emit all individual frames + difference PNGs
+    let center = (size_px as f64 - 1.0) * 0.5;
+    let raw_r20: Vec<f64> = norm_frames
+        .iter()
+        .map(|f| aperture_sum(f, size_px, center, center, 2.0))
+        .collect();
+    let raw_r35: Vec<f64> = norm_frames
+        .iter()
+        .map(|f| aperture_sum(f, size_px, center, center, 3.5))
+        .collect();
+    let mut r35_sorted = raw_r35.clone();
+    r35_sorted.sort_by(|a, b| a.total_cmp(b));
+    let med_r35 = r35_sorted[r35_sorted.len() / 2].max(1e-6);
+
+    let diff_scale = (deep_sig as f64 * 6.5).max(p998 * 0.015);
+    let mut exposures = Vec::with_capacity(primary.len());
+    for (i, fr) in primary.iter().enumerate() {
+        let frame_file = format!("frames/exp_{i:02}.png");
+        let diff_file = format!("frames/diff_{i:02}.png");
+        let rgb = tone_map_mono_locked(&norm_frames[i], q, soft, norm);
+        fs::write(
+            out_dir.join(&frame_file),
+            encode_rgb_png(&rgb, size_px, size_px)?,
+        )?;
+        let drgb = tone_map_diff_bipolar(&norm_frames[i], &deep_primary, diff_scale);
+        fs::write(
+            out_dir.join(&diff_file),
+            encode_rgb_png(&drgb, size_px, size_px)?,
+        )?;
+        exposures.push(TargetExposureMeta {
+            index: i,
+            obs_id: fr.obs_id.clone(),
+            filter: fr.filter.clone(),
+            detector: fr.detector.clone(),
+            start_time: fr.start_time.clone(),
+            hours_since_start: ((fr.time_sec - t0) / 3600.0 * 10000.0).round() / 10000.0,
+            visit_index: exp_to_visit[i],
+            det_x: (fr.det_x * 100.0).round() / 100.0,
+            det_y: (fr.det_y * 100.0).round() / 100.0,
+            reg_dx: (reg_shifts[i].0 * 1000.0).round() / 1000.0,
+            reg_dy: (reg_shifts[i].1 * 1000.0).round() / 1000.0,
+            sky_bg: (sky_stats[i].0 as f64 * 1000.0).round() / 1000.0,
+            sky_sigma: (sky_stats[i].1 as f64 * 1000.0).round() / 1000.0,
+            gain_scale: (gain_scales[i] * 10000.0).round() / 10000.0,
+            target_flux_r20: (raw_r20[i] * 100.0).round() / 100.0,
+            target_flux_r35: (raw_r35[i] * 100.0).round() / 100.0,
+            target_rel_flux: ((raw_r35[i] / med_r35) * 10000.0).round() / 10000.0,
+            frame_file,
+            diff_file,
+        });
+    }
+
+    // 7. Co-add each Visit (crystal-clear SNR, cosmic-ray immune!) + find top variable stars in Nuclear Star Cluster
+    let mut visit_stacks: Vec<Vec<f32>> = Vec::with_capacity(visit_groups.len());
+    let mut visits = Vec::with_capacity(visit_groups.len());
+    for (vi, g) in visit_groups.iter().enumerate() {
+        let sub: Vec<Vec<f32>> = g.iter().map(|&ei| norm_frames[ei].clone()).collect();
+        let vstack = pixelwise_median(&sub);
+        let frame_file = format!("visits/visit_{vi:02}.png");
+        let diff_file = format!("visits/vdiff_{vi:02}.png");
+        let rgb = tone_map_mono_locked(&vstack, q, soft, norm);
+        fs::write(
+            out_dir.join(&frame_file),
+            encode_rgb_png(&rgb, size_px, size_px)?,
+        )?;
+        let drgb = tone_map_diff_bipolar(&vstack, &deep_primary, diff_scale * 0.75);
+        fs::write(
+            out_dir.join(&diff_file),
+            encode_rgb_png(&drgb, size_px, size_px)?,
+        )?;
+        let mid_h = g
+            .iter()
+            .map(|&ei| exposures[ei].hours_since_start)
+            .sum::<f64>()
+            / g.len() as f64;
+        let v_flux = aperture_sum(&vstack, size_px, center, center, 3.5) / med_r35;
+        let rels: Vec<f64> = g.iter().map(|&ei| exposures[ei].target_rel_flux).collect();
+        let spread = rels.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - rels.iter().copied().fold(f64::INFINITY, f64::min);
+        visits.push(TargetVisitMeta {
+            visit_index: vi,
+            start_time: exposures[g[0]].start_time.clone(),
+            mid_hours: (mid_h * 10000.0).round() / 10000.0,
+            dither_count: g.len(),
+            exposure_indices: g.clone(),
+            target_rel_flux: (v_flux * 10000.0).round() / 10000.0,
+            target_dither_spread: (spread * 10000.0).round() / 10000.0,
+            frame_file,
+            diff_file,
+        });
+        visit_stacks.push(vstack);
+    }
+
+    // Detect top coherent variable stars across visits in the Nuclear Star Cluster!
+    let mut variable_spots: Vec<TargetVariableSpot> = Vec::new();
+    if visit_stacks.len() >= 3 {
+        let mut peaks: Vec<(usize, usize, f32)> = Vec::new();
+        for y in 8..(size_px - 8) {
+            for x in 8..(size_px - 8) {
+                let v = deep_primary[y * size_px + x];
+                if v < deep_sig * 25.0 || v > p998 as f32 * 0.95 {
+                    continue;
+                }
+                let mut is_max = true;
+                'nbr: for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if deep_primary
+                            [(y as isize + dy) as usize * size_px + (x as isize + dx) as usize]
+                            > v
+                        {
+                            is_max = false;
+                            break 'nbr;
+                        }
+                    }
+                }
+                if is_max {
+                    peaks.push((x, y, v));
+                }
+            }
+        }
+        let cos_d = dec_deg.to_radians().cos().max(1e-6);
+        let mut cands: Vec<TargetVariableSpot> = Vec::new();
+        for (px, py, _) in peaks {
+            let base_f = aperture_sum(&deep_primary, size_px, px as f64, py as f64, 2.5);
+            if base_f <= (deep_sig as f64) * 50.0 {
+                continue;
+            }
+            let mut max_abs = 0.0f64;
+            let mut peak_pct = 0.0f64;
+            let mut peak_v = 0usize;
+            for (vi, vs) in visit_stacks.iter().enumerate() {
+                let vf = aperture_sum(vs, size_px, px as f64, py as f64, 2.5);
+                let dp = (vf / base_f - 1.0) * 100.0;
+                if dp.abs() > max_abs {
+                    max_abs = dp.abs();
+                    peak_pct = dp;
+                    peak_v = vi;
+                }
+            }
+            if (4.0..=95.0).contains(&max_abs) {
+                let dx_arc = (px as f64 - center) * ROMAN_NATIVE_PIXSCALE_ARCSEC;
+                let dy_arc = (py as f64 - center) * ROMAN_NATIVE_PIXSCALE_ARCSEC;
+                let s_ra = ra_deg - (dx_arc / 3600.0) / cos_d;
+                let s_dec = dec_deg - (dy_arc / 3600.0);
+                cands.push(TargetVariableSpot {
+                    x: px as f64,
+                    y: py as f64,
+                    ra_deg: (s_ra * 1e6).round() / 1e6,
+                    dec_deg: (s_dec * 1e6).round() / 1e6,
+                    offset_arcsec: (dx_arc.hypot(dy_arc) * 100.0).round() / 100.0,
+                    peak_delta_pct: (peak_pct * 100.0).round() / 100.0,
+                    peak_visit: peak_v,
+                    base_flux: (base_f * 10.0).round() / 10.0,
+                });
+            }
+        }
+        cands.sort_by(|a, b| b.peak_delta_pct.abs().total_cmp(&a.peak_delta_pct.abs()));
+        variable_spots = cands.into_iter().take(8).collect();
+    }
+
+    let baseline_hours = exposures.last().map(|e| e.hours_since_start).unwrap_or(0.0);
+    let manifest = TargetTimelapseManifest {
+        name: name.to_string(),
+        subtitle: subtitle.to_string(),
+        ra_deg,
+        dec_deg,
+        size_px,
+        pixscale_arcsec: ROMAN_NATIVE_PIXSCALE_ARCSEC,
+        fov_arcsec: (size_px as f64 * ROMAN_NATIVE_PIXSCALE_ARCSEC * 10.0).round() / 10.0,
+        primary_filter,
+        detector,
+        total_exposures: exposures.len(),
+        total_visits: visits.len(),
+        baseline_hours: (baseline_hours * 1000.0).round() / 1000.0,
+        rgb_file,
+        deep_primary_file,
+        deep_red_file,
+        deep_blue_file,
+        red_count: red_sources.len(),
+        blue_count: blue_sources.len(),
+        exposures,
+        visits,
+        variable_spots,
+    };
+
+    fs::write(
+        out_dir.join("target_timelapse.json"),
+        serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?,
+    )?;
+    Ok(manifest)
 }

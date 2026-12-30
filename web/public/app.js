@@ -8,6 +8,7 @@
  */
 
 import { createStarlightTheater } from '/theater.js';
+import { createSgrAViewer } from '/sgra.js';
 
 const GRID_COLS = 20;
 const GRID_ROWS = 22;
@@ -55,6 +56,7 @@ const hudPlanetMissingLbl = document.getElementById('hud-planet-missing-lbl');
 const hudPlanetEta = document.getElementById('hud-planet-eta');
 const modeBtnStars = document.getElementById('mode-btn-stars');
 const modeBtnPlanets = document.getElementById('mode-btn-planets');
+const modeBtnSgra = document.getElementById('mode-btn-sgra');
 const discoveriesSheet = document.getElementById('discoveries-sheet');
 const discoveriesCloseBtn = document.getElementById('discoveries-close-btn');
 const discoveriesBody = document.getElementById('discoveries-body');
@@ -2721,8 +2723,18 @@ document.getElementById('btn-reset-view').addEventListener('click', () => {
   animateCameraTo(0.5, 0.55, 1.0, 520);
 });
 
+const sgrAViewer = createSgrAViewer();
+
 modeBtnStars?.addEventListener('click', () => setAppMode('stars'));
 modeBtnPlanets?.addEventListener('click', () => setAppMode('planets'));
+modeBtnSgra?.addEventListener('click', () => {
+  closeSkyMenu();
+  sgrAViewer.open();
+});
+document.getElementById('menu-sgra-btn')?.addEventListener('click', () => {
+  closeSkyMenu();
+  sgrAViewer.open();
+});
 discoveriesCloseBtn?.addEventListener('click', closeDiscoveriesLedger);
 
 document.querySelectorAll('.batch-pill').forEach((btn) => {

@@ -721,6 +721,46 @@ enum Commands {
         #[arg(long, default_value = "out/blob_cache")]
         cache_dir: PathBuf,
     },
+
+    /// Extract a sub-pixel-aligned, native-resolution (`0.11"/px`) multi-timestamp cutout cube
+    /// + optional multi-band Lupton IR RGB composite centered on a sky target (e.g. Sagittarius A*)
+    ExtractTarget {
+        /// Display name of the sky target (e.g. "Sagittarius A*")
+        #[arg(long)]
+        name: String,
+
+        /// Short astronomical subtitle
+        #[arg(long, default_value = "Galactic Center Supermassive Black Hole")]
+        subtitle: String,
+
+        /// Target ICRS Right Ascension in degrees (e.g. 266.416837 for Sgr A*)
+        #[arg(long, allow_hyphen_values = true)]
+        ra: f64,
+
+        /// Target ICRS Declination in degrees (e.g. -29.007811 for Sgr A*)
+        #[arg(long, allow_hyphen_values = true)]
+        dec: f64,
+
+        /// Native output cutout size in pixels at 0.11"/px (default: 512 = 56.3" FOV)
+        #[arg(long, default_value_t = 512)]
+        size: usize,
+
+        /// JSON file with `{"primary": [...], "red": [...], "blue": [...]}` ASDF URLs/paths
+        #[arg(long)]
+        sources_json: PathBuf,
+
+        /// Output directory for high-resolution PNG frames, RGB composite, and `target_timelapse.json`
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Scratch cache directory for downloading raw `.asdf` files
+        #[arg(long, default_value = "out/target_asdf_cache")]
+        cache_dir: PathBuf,
+
+        /// Delete each downloaded raw `.asdf` immediately after extracting its native cutout
+        #[arg(long, default_value_t = false)]
+        cleanup_downloads: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2502,6 +2542,58 @@ fn main() {
                     "shard": shard.display().to_string(),
                     "hydratedPath": cached.display().to_string(),
                 })
+            );
+        }
+
+        Commands::ExtractTarget {
+            name,
+            subtitle,
+            ra,
+            dec,
+            size,
+            sources_json,
+            out,
+            cache_dir,
+            cleanup_downloads,
+        } => {
+            #[derive(serde::Deserialize)]
+            struct TargetSources {
+                primary: Vec<String>,
+                #[serde(default)]
+                red: Vec<String>,
+                #[serde(default)]
+                blue: Vec<String>,
+            }
+            let src: TargetSources =
+                serde_json::from_slice(&std::fs::read(&sources_json).unwrap_or_else(|e| {
+                    eprintln!("Failed to read {}: {e}", sources_json.display());
+                    std::process::exit(1);
+                }))
+                .unwrap_or_else(|e| {
+                    eprintln!("Invalid sources JSON {}: {e}", sources_json.display());
+                    std::process::exit(1);
+                });
+
+            let manifest = roman_star_analyzer::cutout::extract_target_timelapse(
+                &name,
+                &subtitle,
+                ra,
+                dec,
+                size,
+                &src.primary,
+                &src.red,
+                &src.blue,
+                &out,
+                &cache_dir,
+                cleanup_downloads,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("extract-target failed: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&manifest).unwrap_or_default()
             );
         }
     }
