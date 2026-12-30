@@ -286,6 +286,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     scanLivePill.hidden = true;
     timelineEl.hidden = true;
     if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
+    if (intuitionEl) intuitionEl.hidden = false;
     stageBadgeEl.hidden = false;
     stageBadgeEl.textContent = '1 epoch on disk · Multi-epoch Roman exposures required';
     stageEl.classList.add('photo-focus');
@@ -441,6 +442,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     peakCalloutEl.hidden = true;
     timelineEl.hidden = true;
     if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
+    if (intuitionEl) intuitionEl.hidden = false;
     scanLivePill.hidden = false;
     skyScanHudEl.hidden = false;
     singleBarEl.hidden = false;
@@ -1594,6 +1596,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   function renderScanSwappablePlots(item) {
     if (!scanPlotsCardEl || !item) return;
     scanPlotsCardEl.hidden = false;
+    if (intuitionEl) intuitionEl.hidden = true;
     const mainId = t.detailMainPlot || 'target_lc';
     const minis = t.detailMiniPlots || ['comparison_lc', 'centroid', 'diff_pixels'];
     const mainMeta = PLOT_META[mainId] || PLOT_META.target_lc;
@@ -1805,6 +1808,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     singleBarEl.hidden = true;
     timelineEl.hidden = false;
     if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
+    if (intuitionEl) intuitionEl.hidden = false;
     stageEl.classList.remove('photo-focus');
     kickerEl.textContent = `ALGORITHM VERIFICATION · ${item.friendlyName.toUpperCase()}`;
     headlineEl.textContent = item.headline;
@@ -1843,6 +1847,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     algoFilmBarEl.hidden = true;
     timelineEl.hidden = true;
     if (scanPlotsCardEl) scanPlotsCardEl.hidden = true;
+    if (intuitionEl) intuitionEl.hidden = false;
     skyScanHudEl.hidden = false;
     singleBarEl.hidden = false;
     headlineEl.textContent = 'Scanning Roman starlight';
