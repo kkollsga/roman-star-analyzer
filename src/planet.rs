@@ -1672,7 +1672,8 @@ pub fn fit_paczynski_microlensing(
     let chi2_flare = fit_fred_flare_chi2(&vt, &vf, &vsig, &vw, peak_idx, best_t0, te_eff, span);
     let delta_chi2_vs_flare = chi2_flare.map(|cf| ((cf - chi2_lens_all) * 10.0).round() / 10.0);
     if let Some(d_fl) = delta_chi2_vs_flare {
-        if d_fl <= 0.0 {
+        let min_flare_margin = if m >= 16 { 8.0 } else { 2.0 };
+        if d_fl < min_flare_margin {
             return None;
         }
     }

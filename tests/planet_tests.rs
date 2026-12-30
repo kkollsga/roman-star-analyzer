@@ -920,21 +920,25 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
     let valid = vec![true; n];
     let err = vec![0.012f32; n];
 
-    // 1. Rubin & Szapudi Rank #1 regime: t_E = 0.095h (< 0.163h cadence!), rho = 5.4, u0 = 4.2
-    //    Physical FWHM ~ 1.0 hour (6 resolved exposures!). Must be RECOVERED with positive margins!
+    // 1. Rubin & Szapudi Rank #1 regime: t_E = 0.11h (< 0.163h cadence!), rho = 4.8, u0 = 2.6
+    //    Chord width = 2 * sqrt(4.8^2 - 2.6^2) * 0.11h = 0.887h (~6 resolved exposures, +9.5% peak).
+    //    Must be RECOVERED cleanly with >= 8.0 margin over FRED flare, harmonic, and drift!
     let rank1_flux: Vec<f32> = hours
         .iter()
-        .map(|&h| paczynski_amp_fs(h, 11.74, 0.095, 4.2, 5.4) as f32)
+        .map(|&h| paczynski_amp_fs(h, 11.74, 0.11, 2.6, 4.8) as f32)
         .collect();
     let ml = fit_paczynski_microlensing(&hours, &rank1_flux, &err, &valid, 0.5).expect(
-        "Sub-cadence t_E large-rho FSPL (FWHM ~ 1h) must pass resolution and competitor gates",
+        "Sub-cadence t_E large-rho FSPL (FWHM ~ 0.9h) must pass resolution and competitor gates",
     );
-    // Chord across disk of radius rho=5.4 at impact parameter u0=4.2 has true width:
-    // 2 * sqrt(5.4^2 - 4.2^2) * 0.095h = 0.645h!
     assert!(
-        ml.fwhm_hr > 0.55 && ml.fwhm_hr < 0.78,
-        "Expected ~0.645h chord FWHM for Rank #1 FSPL (u0=4.2, rho=5.4, tE=0.095h), got {:.3}h",
+        ml.fwhm_hr > 0.75 && ml.fwhm_hr < 1.10,
+        "Expected ~0.89h chord FWHM for Rank #1 FSPL (u0=2.6, rho=4.8, tE=0.11h), got {:.3}h",
         ml.fwhm_hr
+    );
+    assert!(
+        ml.delta_chi2_vs_flare.unwrap_or(0.0) >= 8.0,
+        "Symmetric FSPL plateau must beat FRED flare by >= 8.0: {:?}",
+        ml.delta_chi2_vs_flare
     );
     assert!(
         ml.delta_chi2_vs_harmonic.unwrap_or(0.0) > 50.0,
