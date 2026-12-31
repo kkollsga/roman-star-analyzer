@@ -1642,19 +1642,54 @@ pub fn ingest_l2_series(
             |ep, targets| {
                 let raw_local = archive_dir.join("raw").join(format!("{}.asdf", ep.obs_id));
                 let loaded_img = if raw_local.exists() {
-                    load_science_image(&raw_local).ok()
+                    let bytes = match fs::read(&raw_local) {
+                        Ok(b) => b,
+                        Err(_) => return Ok(None),
+                    };
+                    if !ep.input_sha256.is_empty() {
+                        let got_sha = crate::archive::sha256_hex(&bytes);
+                        if got_sha != ep.input_sha256 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Forced photometry backfill SHA-256 mismatch for {}: expected {}, got {}",
+                                    ep.obs_id, ep.input_sha256, got_sha
+                                ),
+                            ));
+                        }
+                    }
+                    match load_science_image(&raw_local) {
+                        Ok(im) => im,
+                        Err(_) => return Ok(None),
+                    }
                 } else {
                     backfill_idx += 1;
-                    if let Ok(mut dl) =
-                        materialize_source(&ep.source_uri, &tmp_dir, 50_000 + backfill_idx)
-                    {
-                        let img_res = load_science_image(&dl.local_path).ok();
+                    let mut dl = match materialize_source(
+                        &ep.source_uri,
+                        &tmp_dir,
+                        50_000 + backfill_idx,
+                    ) {
+                        Ok(d) => d,
+                        Err(_) => return Ok(None),
+                    };
+                    if !ep.input_sha256.is_empty() && dl.input_sha256 != ep.input_sha256 {
+                        let got_sha = dl.input_sha256.clone();
                         dl.cleanup_now();
-                        img_res
-                    } else {
-                        None
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "Forced photometry backfill SHA-256 mismatch for {}: expected {}, got {}",
+                                ep.obs_id, ep.input_sha256, got_sha
+                            ),
+                        ));
                     }
-                }?;
+                    let img_res = load_science_image(&dl.local_path).ok();
+                    dl.cleanup_now();
+                    match img_res {
+                        Some(im) => im,
+                        None => return Ok(None),
+                    }
+                };
                 let (dumo_c, dumo_v, dumo_bg) = preprocess_l2_frame(&loaded_img, true);
                 let aff = if ep.obs_id == master_obs {
                     Affine2D::identity()
@@ -1701,7 +1736,7 @@ pub fn ingest_l2_series(
                         ),
                     ));
                 }
-                Some(out)
+                Ok(Some(out))
             },
         )?;
     }

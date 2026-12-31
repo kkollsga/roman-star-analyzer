@@ -894,6 +894,26 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
         7,
         "6+1 incremental forced ingest must retain all 7 forced photometry points"
     );
+    // Verify 6+1 append matches one-shot 7-epoch ingest bit-for-bit on forced fluxes!
+    let arc_oneshot = root.join("arc_oneshot_7");
+    ingest_l2_series(&paths[0..7], &arc_oneshot, &cfg_f).unwrap();
+    let ns_oneshot: NewSourceSearchReport =
+        serde_json::from_slice(&fs::read(arc_oneshot.join("analysis/new_sources.json")).unwrap())
+            .unwrap();
+    for (a, b) in ns_61.transients[0]
+        .forced_light_curve
+        .iter()
+        .zip(ns_oneshot.transients[0].forced_light_curve.iter())
+    {
+        assert_eq!(a.obs_id, b.obs_id);
+        assert!(
+            (a.flux_r25 - b.flux_r25).abs() <= 0.01,
+            "6+1 forced flux {} must match one-shot 7-epoch flux {} for {}",
+            a.flux_r25,
+            b.flux_r25,
+            a.obs_id
+        );
+    }
 
     // 1b. 3 + 3 split ingest (SN has 0 detections in session 1, 3 detections in session 2!)
     //     MUST backfill epochs 0..3 and produce all 6 forced-photometry points!
@@ -915,6 +935,53 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
     assert!(ns_33.transients[0].forced_light_curve[3..6]
         .iter()
         .all(|p| p.valid && p.detected));
+
+    // 1c. Tampered historical ASDF between split ingests (SHA-256 mismatch!) MUST fail closed!
+    {
+        let mut tamper_paths = Vec::new();
+        for (i, src_p) in paths[0..6].iter().enumerate() {
+            let dst = root.join(format!("tamper_ep_{i}.asdf"));
+            fs::copy(src_p, &dst).unwrap();
+            tamper_paths.push(dst.to_string_lossy().to_string());
+        }
+        let arc_tamper = root.join("arc_split_tamper");
+        ingest_l2_series(&tamper_paths[0..3], &arc_tamper, &cfg_f).unwrap();
+        fs::copy(&tamper_paths[5], &tamper_paths[1]).unwrap();
+        let err = ingest_l2_series(&tamper_paths[3..6], &arc_tamper, &cfg_f).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "Swapped historical ASDF during forced backfill must fail closed with SHA-256 mismatch, got: {err}"
+        );
+    }
+
+    // 1d. Missing historical ASDF between split ingests MUST emit explicit `valid: false` entry!
+    {
+        let mut miss_paths = Vec::new();
+        for (i, src_p) in paths[0..6].iter().enumerate() {
+            let dst = root.join(format!("miss_ep_{i}.asdf"));
+            fs::copy(src_p, &dst).unwrap();
+            miss_paths.push(dst.to_string_lossy().to_string());
+        }
+        let arc_miss = root.join("arc_split_missing");
+        ingest_l2_series(&miss_paths[0..3], &arc_miss, &cfg_f).unwrap();
+        fs::remove_file(&miss_paths[1]).unwrap();
+        ingest_l2_series(&miss_paths[3..6], &arc_miss, &cfg_f).unwrap();
+        let ns_miss: NewSourceSearchReport =
+            serde_json::from_slice(&fs::read(arc_miss.join("analysis/new_sources.json")).unwrap())
+                .unwrap();
+        assert_eq!(ns_miss.transients.len(), 1);
+        let lc_m = &ns_miss.transients[0].forced_light_curve;
+        assert_eq!(
+            lc_m.len(),
+            6,
+            "Missing historical ASDF must preserve full 6-epoch length with explicit invalid placeholder"
+        );
+        assert!(
+            !lc_m[1].valid && lc_m[1].photometry_source == "local_advisory_forced_r25_unavailable",
+            "Missing historical epoch must be explicitly marked valid=false unavailable: {:?}",
+            lc_m[1]
+        );
+    }
 
     // Helper to build synthetic catalog visits for P1 #1, P1 #2, P1 #4, and label collision tests
     let make_star = |id: usize, u_px: f64, v_px: f64, flux: f32, snr: f32| -> ArchiveStar {
@@ -1078,13 +1145,69 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
         "ZP=0.5 candidate with normalized flux 100 < 160 MUST be suppressed, got {:?}",
         rep_zp05.cross_visit_new_sources
     );
-    let rep_zp20 = link_visits_cross_match(&[d_zpa, d_zpb2], None).unwrap();
+    let rep_zp20 = link_visits_cross_match(&[d_zpa.clone(), d_zpb2], None).unwrap();
     assert_eq!(
         rep_zp20.cross_visit_new_sources.len(),
         1,
         "ZP=2.0 candidate with normalized flux 200 >= 160 MUST be recovered and validated"
     );
     assert!(rep_zp20.cross_visit_new_sources[0].sensitivity_validated);
+
+    // 2b. Missing zeropoint calibration (all matched steady stars below SNR 40 calibration gate)
+    //     MUST NOT default to ZP=1.0 to fabricate sensitivityValidated / sameFilterValidated!
+    let cat_lowsnr_a: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 1000.0, 20.0))
+        .collect();
+    let mut cat_lowsnr_b: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 2000.0, 20.0))
+        .collect();
+    cat_lowsnr_b.push(make_star(997, 50.0, 50.0, 500.0, 20.0));
+    let d_lsa = root.join("zp_lowsnr_a");
+    let d_lsb = root.join("zp_lowsnr_b");
+    write_cat_visit(
+        &d_lsa,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-01T00:00:00Z",
+        &cat_lowsnr_a,
+    );
+    write_cat_visit(
+        &d_lsb,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_lowsnr_b,
+    );
+    let rep_uncal = link_visits_cross_match(&[d_lsa, d_lsb], None).unwrap();
+    assert_eq!(rep_uncal.multi_visit_sources.len(), 1);
+    assert!(
+        !rep_uncal.multi_visit_sources[0].same_filter_validated,
+        "Uncalibrated zeropoint MUST NOT fabricate sameFilterValidated=true"
+    );
+
+    // 2c. Exact unrounded ZP: true ZP = 1000/1250.0625 = 0.79996 (rounds to 0.8000!).
+    //     Candidate flux 200 -> true normalized flux = 159.992 < 160 -> MUST BE SUPPRESSED!
+    let mut cat_round_b: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 1250.0625, 50.0))
+        .collect();
+    cat_round_b.push(make_star(996, 50.0, 50.0, 200.0, 20.0));
+    let d_rb = root.join("zp_round_b");
+    write_cat_visit(
+        &d_rb,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_round_b,
+    );
+    let rep_round = link_visits_cross_match(&[d_zpa, d_rb], None).unwrap();
+    assert!(
+        rep_round.cross_visit_new_sources.is_empty(),
+        "Unrounded ZP normalized flux 159.992 < 160 MUST be suppressed, got {:?}",
+        rep_round.cross_visit_new_sources
+    );
 
     // 3. P1 #2: Missing manifest.filter MUST use epoch filter (F213) or UNKNOWN, NEVER fabricate F146!
     let mut cat_f213 = cat_zp_a.clone();

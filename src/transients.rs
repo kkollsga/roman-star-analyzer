@@ -3513,9 +3513,10 @@ impl ForcedSpool {
     }
 
     /// Attaches local advisory forced aperture light curves across ALL accepted exposures
-    /// (preserving prior forced-photometry history across incremental/split ingests and
-    /// optionally backfilling earlier epochs via `backfill_epoch` when a transient first crosses
-    /// the discovery threshold in a later ingest session!).
+    /// (preserving prior forced-photometry history across incremental/split ingests, re-measuring
+    /// historical epochs when centroids shift and verified inputs are available, emitting explicit
+    /// `valid: false` entries for unavailable historical epochs so curves never silently truncate,
+    /// and propagating integrity errors such as SHA-256 mismatches!).
     pub fn populate_new_sources_report_with_history<F>(
         &self,
         archive: &RomanArchive,
@@ -3526,7 +3527,7 @@ impl ForcedSpool {
         F: FnMut(
             &ArchiveEpochEntry,
             &[(usize, f64, f64)],
-        ) -> Option<Vec<(usize, ForcedEpochPhotometry)>>,
+        ) -> io::Result<Option<Vec<(usize, ForcedEpochPhotometry)>>>,
     {
         let ns_path = archive.analysis_dir().join("new_sources.json");
         if !ns_path.exists() {
@@ -3559,17 +3560,25 @@ impl ForcedSpool {
             .map(|se| (se.obs_id.as_str(), se))
             .collect();
 
-        // 1. Seed per-transient history map from matching prior forced light curves + fresh spool.
+        // 1. Seed per-transient history:
+        //    - Exact centroid match (<= 1e-6 px): reuse directly without re-measuring.
+        //    - Shifted centroid (<= 1.0 px): keep in `fallback_maps` only if backfill is unavailable,
+        //      so refreshed centroids re-measure identically to a one-shot ingest when inputs exist!
         let mut per_tr_maps: Vec<HashMap<String, ForcedEpochPhotometry>> =
+            Vec::with_capacity(report.transients.len());
+        let mut fallback_maps: Vec<HashMap<String, ForcedEpochPhotometry>> =
             Vec::with_capacity(report.transients.len());
         for tr in &report.transients {
             let mut by_obs: HashMap<String, ForcedEpochPhotometry> = HashMap::new();
+            let mut fallback_obs: HashMap<String, ForcedEpochPhotometry> = HashMap::new();
             if let Some(prev) = prior_report {
                 if let Some(prev_tr) = prev
                     .transients
                     .iter()
                     .find(|pt| (pt.x_ref - tr.x_ref).hypot(pt.y_ref - tr.y_ref) <= 1.0)
                 {
+                    let exact_centroid = (prev_tr.x_ref - tr.x_ref).abs() <= 1e-6
+                        && (prev_tr.y_ref - tr.y_ref).abs() <= 1e-6;
                     for pt in &prev_tr.forced_light_curve {
                         if let Some(m_ep) = ep_meta.get(pt.obs_id.as_str()) {
                             let mut kept = pt.clone();
@@ -3579,7 +3588,11 @@ impl ForcedSpool {
                                 .unwrap_or_else(|| m_ep.start_time.clone());
                             kept.hours_since_start =
                                 (m_ep.hours_since_start * 10000.0).round() / 10000.0;
-                            by_obs.insert(pt.obs_id.clone(), kept);
+                            if exact_centroid {
+                                by_obs.insert(pt.obs_id.clone(), kept);
+                            } else {
+                                fallback_obs.insert(pt.obs_id.clone(), kept);
+                            }
                         }
                     }
                 }
@@ -3604,10 +3617,14 @@ impl ForcedSpool {
                 }
             }
             per_tr_maps.push(by_obs);
+            fallback_maps.push(fallback_obs);
         }
 
-        // 2. Backfill any accepted manifest epochs missing from prior history & current spool
-        //    (e.g. a 4+4 split ingest where the supernova first crossed >= 3 detections in session 2!).
+        // 2. Backfill any accepted manifest epochs missing from exact history & current spool.
+        //    - Integrity error (e.g. SHA-256 mismatch): propagate `Err` immediately (fail closed!).
+        //    - Historical exposure missing/unavailable (`Ok(None)`): fall back to shifted-centroid
+        //      cache if present, otherwise emit an explicit `valid: false` entry so the forced
+        //      light curve ALWAYS stays 1:1 with `accepted_eps` and never silently truncates!
         for ep in &accepted_eps {
             let needed: Vec<(usize, f64, f64)> = report
                 .transients
@@ -3617,15 +3634,40 @@ impl ForcedSpool {
                 .map(|(ti, tr)| (ti, tr.x_ref, tr.y_ref))
                 .collect();
             if !needed.is_empty() {
-                if let Some(filled) = backfill_epoch(ep, &needed) {
-                    for (ti, meas) in filled {
-                        per_tr_maps[ti].insert(ep.obs_id.clone(), meas);
+                match backfill_epoch(ep, &needed)? {
+                    Some(filled) => {
+                        for (ti, meas) in filled {
+                            per_tr_maps[ti].insert(ep.obs_id.clone(), meas);
+                        }
+                    }
+                    None => {
+                        let mid = ep.mid_time.clone().unwrap_or_else(|| ep.start_time.clone());
+                        let hrs = (ep.hours_since_start * 10000.0).round() / 10000.0;
+                        for (ti, _, _) in needed {
+                            let entry = fallback_maps[ti].remove(&ep.obs_id).unwrap_or_else(|| {
+                                ForcedEpochPhotometry {
+                                    obs_id: ep.obs_id.clone(),
+                                    mid_time_utc: mid.clone(),
+                                    hours_since_start: hrs,
+                                    flux_r25: 0.0,
+                                    err_r25: 0.0,
+                                    snr: 0.0,
+                                    upper_limit_3sig: 0.0,
+                                    sky_bg: 0.0,
+                                    valid: false,
+                                    detected: false,
+                                    photometry_source: "local_advisory_forced_r25_unavailable"
+                                        .to_string(),
+                                }
+                            });
+                            per_tr_maps[ti].insert(ep.obs_id.clone(), entry);
+                        }
                     }
                 }
             }
         }
 
-        // 3. Emit complete chronologically sorted forced light curves!
+        // 3. Emit complete chronologically sorted forced light curves (exact 1:1 with accepted_eps)!
         for (ti, tr) in report.transients.iter_mut().enumerate() {
             let mut lc = Vec::with_capacity(accepted_eps.len());
             for ep in &accepted_eps {
@@ -3644,7 +3686,7 @@ impl ForcedSpool {
     }
 
     pub fn populate_new_sources_report(&self, archive: &RomanArchive) -> io::Result<usize> {
-        self.populate_new_sources_report_with_history(archive, None, |_, _| None)
+        self.populate_new_sources_report_with_history(archive, None, |_, _| Ok(None))
     }
 }
 
@@ -4192,26 +4234,35 @@ pub fn link_visits_cross_match(
             }
 
             zp_ratios.sort_by(|a, b| a.total_cmp(b));
-            let zp = if zp_ratios.is_empty() {
-                1.0
+            let zp_raw = if zp_ratios.is_empty() {
+                None
             } else {
-                (zp_ratios[zp_ratios.len() / 2] * 10000.0).round() / 10000.0
+                Some(zp_ratios[zp_ratios.len() / 2])
             };
+            let zp = zp_raw
+                .map(|z| (z * 10000.0).round() / 10000.0)
+                .unwrap_or(1.0);
 
-            // Pass 2: Evaluate unmatched sources using Visit A's photometric flux scale
-            // (`flux_in_a_scale = sb.ref_flux_r25 * zp`) so differing zeropoints never cause
-            // false validations or false suppressions!
+            // Pass 2: Evaluate unmatched sources using Visit A's exact unrounded photometric flux
+            // scale (`sb.ref_flux_r25 * z_exact`). If no high-SNR matched steady stars calibrated
+            // the inter-visit zeropoint (`zp_raw.is_none()`), NEVER default to ZP=1.0 to fabricate
+            // `sensitivity_validated = true`!
             for (bi, ra, dec, near_ext) in unmatched_candidates {
                 let sb = &vb.catalog[bi];
-                let flux_in_a_scale = (sb.ref_flux_r25 as f64 * zp) as f32;
                 let sens_ok = if same_filter && va.sensitivity_flux_8sig > 0.0 {
-                    flux_in_a_scale >= va.sensitivity_flux_8sig
+                    if let Some(z_exact) = zp_raw {
+                        let flux_in_a_scale = (sb.ref_flux_r25 as f64) * z_exact;
+                        let ok = flux_in_a_scale >= (va.sensitivity_flux_8sig as f64);
+                        if !ok {
+                            continue;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
-                if same_filter && va.sensitivity_flux_8sig > 0.0 && !sens_ok {
-                    continue;
-                }
                 new_sources.push(CrossVisitNewSource {
                     discovery_group: "explosion_transient".to_string(),
                     evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
