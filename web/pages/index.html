@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Roman Space Telescope · Milky Way Discovery Viewer</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2307090D'/><text x='16' y='23' text-anchor='middle' font-size='20' fill='%23F4D9AC'>✦</text></svg>" />
+  <meta name="description" content="Interactive read-only explorer of 69.1M Milky Way stars and verified Nancy Grace Roman Space Telescope community discoveries." />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main id="sky-stage" aria-label="Interactive Milky Way panorama">
+    <canvas id="sky-canvas"></canvas>
+    <canvas id="overlay-canvas"></canvas>
+    <div id="sky-scrim" aria-hidden="true"></div>
+  </main>
+
+  <!-- Top-Left Viewer Menu (Strictly Read-Only — No Scan Controls) -->
+  <div class="chrome top-left">
+    <button id="sky-menu-btn" class="glass pill-btn" type="button" aria-expanded="false" aria-controls="sky-menu">
+      <span class="sparkle" aria-hidden="true">✦</span>
+      <span>Roman Sky Viewer</span>
+      <svg class="chev" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M2.5 4.25L6 7.75L9.5 4.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+
+    <div id="sky-menu" class="glass dropdown-panel" role="menu">
+      <div id="sky-menu-main">
+        <button id="menu-discoveries-btn" class="menu-item" type="button">
+          <span class="menu-title">Discovery Ledger</span>
+          <span id="menu-discoveries-sub" class="menu-sub">Verified HIGH · MEDIUM · LOW catalog</span>
+        </button>
+        <button id="menu-famous-btn" class="menu-item" type="button">
+          <span class="menu-title">100 Famous Stars</span>
+          <span id="menu-famous-count" class="menu-sub">100 landmarks mapped</span>
+        </button>
+        <div class="menu-divider"></div>
+        <button id="menu-jump-bulge" class="menu-item" type="button">
+          <span class="menu-title">Focus Galactic Bulge</span>
+          <span class="menu-sub">Roman Program 1054 · F146 field</span>
+        </button>
+        <button id="menu-jump-lmc" class="menu-item" type="button">
+          <span class="menu-title">Focus Large Magellanic Cloud</span>
+          <span class="menu-sub">Roman Program 1018 · F146 field</span>
+        </button>
+        <button id="menu-reset-view" class="menu-item" type="button">
+          <span class="menu-title">Full Milky Way Panorama</span>
+          <span class="menu-sub">Reset camera to 1× overview</span>
+        </button>
+        <div class="menu-divider"></div>
+        <a id="menu-fork-link" class="menu-item menu-link" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer">
+          <span class="menu-title">Run Your Own Scans ↗</span>
+          <span class="menu-sub">Fork the Rust backend on GitHub to scan new Roman sectors</span>
+        </a>
+      </div>
+
+      <div id="famous-drawer" class="famous-drawer">
+        <div class="drawer-head">
+          <button id="famous-back-btn" class="icon-btn" type="button" aria-label="Back to menu">←</button>
+          <span class="drawer-title">100 Famous Stars</span>
+        </div>
+        <input id="famous-search" class="search-input" type="search" placeholder="Search Sirius, Betelgeuse, Sgr A*…" autocomplete="off" />
+        <div id="famous-list" class="famous-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top-Center Viewer Controls -->
+  <div class="chrome top-center">
+    <button id="btn-toggle-discoveries" class="glass toggle-pill active" type="button" aria-pressed="true" title="Toggle marked and labeled discoveries on the sky panorama">
+      <span class="dot" aria-hidden="true">✦</span>
+      <span>Discoveries</span>
+      <span id="discoveries-toggle-count" class="count-pill">—</span>
+    </button>
+    <button id="btn-open-ledger" class="glass toggle-pill" type="button">
+      <span>Ledger</span>
+    </button>
+    <a class="glass toggle-pill fork-pill" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" title="Fork the repository to run local Rust scans">
+      <span>Fork to Scan ↗</span>
+    </a>
+  </div>
+
+  <!-- Top-Right Zoom Controls -->
+  <div class="chrome top-right">
+    <div class="glass zoom-group" role="group" aria-label="Zoom controls">
+      <button id="btn-zoom-out" class="zoom-btn" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
+      <button id="btn-reset-view" class="zoom-btn" type="button" aria-label="Reset view" title="Full sky (0)">⌂</button>
+      <button id="btn-zoom-in" class="zoom-btn" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+    </div>
+  </div>
+
+  <!-- Bottom Floating Read-Only Survey Dock -->
+  <section id="viewer-dock" class="chrome glass viewer-dock" aria-label="Survey overview and discovery filters">
+    <div class="dock-head">
+      <div class="dock-title-group">
+        <span id="dock-headline" class="dock-headline">Loading verified Roman discoveries…</span>
+        <span id="dock-subline" class="dock-subline">Read-only viewer · Click any marked discovery on the sky to inspect light curves</span>
+      </div>
+      <div class="dock-jump-group">
+        <button id="jump-bulge-btn" class="chip-btn" type="button">Bulge</button>
+        <button id="jump-lmc-btn" class="chip-btn" type="button">LMC</button>
+        <button id="jump-full-btn" class="chip-btn" type="button">Full Sky</button>
+      </div>
+    </div>
+    <div id="dock-filter-row" class="dock-filter-row" role="tablist" aria-label="Filter discoveries on sky"></div>
+  </section>
+
+  <!-- Right-Hand Full Discovery Ledger Drawer -->
+  <aside id="discoveries-sheet" class="glass right-sheet" aria-label="Verified Discovery Ledger">
+    <div class="sheet-head">
+      <div>
+        <div class="sheet-eyebrow">VERIFIED COMMUNITY INVENTORY</div>
+        <h2 class="sheet-title">Roman Discoveries</h2>
+      </div>
+      <button id="discoveries-close-btn" class="close-btn" type="button" aria-label="Close ledger">×</button>
+    </div>
+    <div class="sheet-search-wrap">
+      <input id="ledger-search" class="search-input" type="search" placeholder="Filter by star, sector, mover, or contributor…" autocomplete="off" />
+    </div>
+    <div id="discoveries-body" class="sheet-body"></div>
+  </aside>
+
+  <!-- Famous Star Story Card -->
+  <aside id="star-card" class="glass popover-card star-card" aria-label="Famous star story">
+    <button id="star-close-btn" class="close-btn card-close" type="button" aria-label="Close star card">×</button>
+    <div class="star-header">
+      <div id="star-orb" class="star-orb"></div>
+      <div>
+        <h2 id="star-name" class="card-title">Sirius</h2>
+        <p id="star-subtitle" class="card-sub"></p>
+      </div>
+    </div>
+    <p id="star-story" class="star-story"></p>
+    <div class="facts-grid">
+      <div><span class="fact-k">Distance</span><span id="star-distance" class="fact-v">—</span></div>
+      <div><span class="fact-k">Color</span><span id="star-color" class="fact-v">—</span></div>
+      <div><span class="fact-k">Constellation</span><span id="star-constellation" class="fact-v">—</span></div>
+      <div><span class="fact-k">Region</span><span id="star-region" class="fact-v">—</span></div>
+    </div>
+    <div class="card-actions">
+      <button id="star-zoom-btn" class="btn btn-primary" type="button">Zoom closer</button>
+      <div class="nav-pair">
+        <button id="star-prev-btn" class="btn btn-subtle" type="button" aria-label="Previous famous star">←</button>
+        <button id="star-next-btn" class="btn btn-subtle" type="button" aria-label="Next famous star">→</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Sky Patch Inspector Card (Zero Backend — Cropped Directly From Panorama) -->
+  <aside id="tile-card" class="glass popover-card tile-card" aria-label="Sky patch breakdown">
+    <button id="tile-close-btn" class="close-btn card-close" type="button" aria-label="Close patch card">×</button>
+    <div class="tile-preview-wrap">
+      <canvas id="tile-crop-canvas" width="256" height="256"></canvas>
+    </div>
+    <div class="tile-meta-row">
+      <h2 id="tile-star-count" class="card-title">— stars</h2>
+      <span id="tile-coords-lbl" class="tile-coords-lbl"></span>
+    </div>
+    <div class="color-bar-wrap">
+      <div class="color-bar">
+        <span id="bar-blue" class="seg-blue"></span>
+        <span id="bar-sun" class="seg-sun"></span>
+        <span id="bar-red" class="seg-red"></span>
+      </div>
+      <div class="color-legend">
+        <span><i class="dot-blue"></i>Hot blue <b id="pct-blue">0%</b></span>
+        <span><i class="dot-sun"></i>Sun-like <b id="pct-sun">0%</b></span>
+        <span><i class="dot-red"></i>Cool red <b id="pct-red">0%</b></span>
+      </div>
+    </div>
+    <div id="tile-famous-section" class="tile-famous-section" hidden>
+      <div class="section-label">Nearby landmarks</div>
+      <div id="tile-famous-list" class="chip-wrap"></div>
+    </div>
+    <div class="card-actions">
+      <button id="tile-zoom-btn" class="btn btn-primary" type="button">Zoom closer</button>
+      <button id="tile-discoveries-btn" class="btn btn-subtle" type="button" hidden>Inspect discoveries</button>
+    </div>
+  </aside>
+
+  <!-- Standalone Discovery Detail View Modal -->
+  <div id="detail-backdrop" class="detail-backdrop" hidden>
+    <div class="detail-card glass" role="dialog" aria-modal="true" aria-labelledby="detail-name">
+      <div class="detail-top">
+        <div class="detail-top-left">
+          <span id="detail-badge" class="detail-badge">✦ DISCOVERY</span>
+          <span id="detail-tag" class="detail-tag">Verified Roman F146</span>
+        </div>
+        <button id="detail-close-btn" class="close-btn" type="button" aria-label="Close detail view">×</button>
+      </div>
+
+      <h2 id="detail-name" class="detail-name">Loading…</h2>
+      <p id="detail-sub" class="detail-sub"></p>
+
+      <div class="detail-grid">
+        <div class="detail-left">
+          <div class="stamp-stage">
+            <div class="stamp-box">
+              <canvas id="detail-ref-canvas" width="160" height="160"></canvas>
+              <span id="detail-ref-caption" class="stamp-caption">ROMAN F146 REFERENCE</span>
+            </div>
+            <div class="stamp-box">
+              <canvas id="detail-diff-canvas" width="160" height="160"></canvas>
+              <span class="stamp-caption">DIFFERENCE STAMP</span>
+            </div>
+          </div>
+          <div id="detail-status-box" class="detail-status-box"></div>
+        </div>
+
+        <div class="detail-right">
+          <div class="plot-card">
+            <div class="plot-head">
+              <span id="detail-plot-title">TARGET LIGHT CURVE (ROMAN F146)</span>
+              <span id="detail-plot-legend" class="plot-legend"></span>
+            </div>
+            <div id="detail-lc-stage" class="plot-stage"></div>
+          </div>
+
+          <div class="plot-card">
+            <div class="plot-head">
+              <span>TELESCOPE QC CONTROL (STEADY NEIGHBOR STARS)</span>
+              <span id="detail-qc-badge" class="qc-badge">QC</span>
+            </div>
+            <div id="detail-qc-stage" class="plot-stage compact"></div>
+          </div>
+
+          <div class="facts-panel">
+            <div class="plot-head">
+              <span>MEASURED ROMAN DATA</span>
+              <span id="detail-vetting-badge" class="vetting-badge">PASS</span>
+            </div>
+            <div id="detail-facts" class="detail-facts"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="detail-actions">
+        <button id="detail-locate-btn" class="btn btn-primary" type="button">Center on Sky Map</button>
+        <a id="detail-fork-btn" class="btn btn-subtle" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer">Fork Repo to Inspect Raw RCE3 / Scan More ↗</a>
+        <button id="detail-done-btn" class="btn btn-ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="sky-toast" class="glass sky-toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

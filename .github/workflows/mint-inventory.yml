@@ -145,4 +145,5 @@ jobs:
             exit 0
           fi
           git commit -m "Mint trusted receipts, offload binary shards to GitHub Releases & update inventory [skip ci]"
+          git pull --rebase origin main
           git push origin main

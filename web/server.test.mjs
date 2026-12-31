@@ -675,3 +675,12 @@ test('GET /api/discoveries/detail serves stellar & mover details and sky overlay
   );
   assert.ok(theaterSrc.includes('openStandaloneDetail'), 'theater.js must expose openStandaloneDetail');
 });
+
+test('GitHub Pages static viewer is strictly read-only with zero backend API calls or scan controls', () => {
+  const pagesHtml = fs.readFileSync(path.join(REPO_ROOT, 'web', 'pages', 'index.html'), 'utf8');
+  const pagesJs = fs.readFileSync(path.join(REPO_ROOT, 'web', 'pages', 'viewer.js'), 'utf8');
+  assert.equal(/\/api\//.test(pagesJs), false, 'GitHub Pages viewer must never call /api/ endpoints');
+  assert.equal(/EventSource/.test(pagesJs), false, 'GitHub Pages viewer must never open SSE streams');
+  assert.equal(/start scan|live scan|scan random|run fresh planet search/i.test(pagesHtml), false, 'GitHub Pages viewer must have no scan buttons');
+  assert.ok(pagesHtml.includes('github.com/kkollsga/roman-star-analyzer'), 'GitHub Pages viewer should link to repo for users who want to fork and scan');
+});
