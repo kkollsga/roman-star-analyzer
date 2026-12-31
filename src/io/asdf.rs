@@ -1043,7 +1043,8 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut meta_child_indent: Option<usize> = None;
     let mut in_ephemeris_block: Option<usize> = None;
     let mut ephemeris_child_indent: Option<usize> = None;
-    let mut in_ephemeris_flow = false;
+    let mut ephemeris_flow_depth: usize = 0;
+    let mut ephemeris_flow_active = false;
 
     let lines: Vec<&str> = yaml.lines().collect();
     for (i, &line) in lines.iter().enumerate() {
@@ -1055,14 +1056,19 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(rom_ind) = in_roman_block {
-            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= rom_ind {
+            if !ephemeris_flow_active
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && indent <= rom_ind
+            {
                 in_roman_block = None;
                 roman_child_indent = None;
                 in_meta_block = None;
                 meta_child_indent = None;
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-                in_ephemeris_flow = false;
+                ephemeris_flow_depth = 0;
+                ephemeris_flow_active = false;
             } else if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && roman_child_indent.is_none()
@@ -1071,12 +1077,17 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(meta_ind) = in_meta_block {
-            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= meta_ind {
+            if !ephemeris_flow_active
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && indent <= meta_ind
+            {
                 in_meta_block = None;
                 meta_child_indent = None;
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-                in_ephemeris_flow = false;
+                ephemeris_flow_depth = 0;
+                ephemeris_flow_active = false;
             } else if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && meta_child_indent.is_none()
@@ -1085,14 +1096,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(eph_ind) = in_ephemeris_block {
-            if !in_ephemeris_flow
+            if !ephemeris_flow_active
                 && !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && indent <= eph_ind
             {
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-            } else if !in_ephemeris_flow
+            } else if !ephemeris_flow_active
                 && !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && ephemeris_child_indent.is_none()
@@ -1113,13 +1124,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("roman:") {
+        if !ephemeris_flow_active && trimmed.starts_with("roman:") {
             in_roman_block = Some(indent);
             roman_child_indent = None;
         }
         // Only enter top-level `meta:` (either direct child of `roman:` or root `meta:` when
         // no `roman:` wrapper exists), NEVER nested `meta.unrelated.meta:`!
-        if trimmed == "meta:"
+        if !ephemeris_flow_active
+            && trimmed == "meta:"
             && in_meta_block.is_none()
             && ((in_roman_block.is_some() && roman_child_indent == Some(indent))
                 || (in_roman_block.is_none() && indent == 0))
@@ -1127,16 +1139,21 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             in_meta_block = Some(indent);
             meta_child_indent = None;
         }
-        if trimmed == "exposure:" {
+        if !ephemeris_flow_active && trimmed == "exposure:" {
             in_exposure_block = Some(indent);
         }
-        if in_meta_block.is_some()
+        let starts_eph_flow = trimmed
+            .strip_prefix("ephemeris:")
+            .is_some_and(|rest| rest.trim_start().starts_with('{'));
+        if !ephemeris_flow_active
+            && in_meta_block.is_some()
             && meta_child_indent == Some(indent)
-            && (trimmed == "ephemeris:" || trimmed.starts_with("ephemeris: {"))
+            && (trimmed == "ephemeris:" || starts_eph_flow)
         {
             in_ephemeris_block = Some(indent);
             ephemeris_child_indent = None;
-            in_ephemeris_flow = trimmed.starts_with("ephemeris: {") && !trimmed.contains('}');
+            ephemeris_flow_depth = 0;
+            ephemeris_flow_active = starts_eph_flow;
         }
         if model_tag.is_none() && trimmed.starts_with("roman: !<") {
             if let Some(start) = trimmed.find("!<") {
@@ -1223,18 +1240,23 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             dec_v1 = trimmed["dec_v1:".len()..].trim().parse::<f64>().ok();
         }
         if in_ephemeris_block.is_some() {
-            let is_flow_eph = in_ephemeris_flow || trimmed.starts_with("ephemeris: {");
+            let is_flow_eph = ephemeris_flow_active;
             let direct_eph_field = is_flow_eph || ephemeris_child_indent == Some(indent);
             if direct_eph_field {
                 // In block style, a direct field MUST be the line's own key (starting at offset 0),
                 // never a nested flow mapping like `nested: {frame: BAD, spatial_x: 99}`!
-                // In flow style, only depth-1 entries inside `ephemeris: { ... }` are visible.
+                // In flow style, track quote-aware brace depth across lines so nested `{...}`
+                // submaps neither contaminate direct fields nor prematurely close the outer flow!
                 let eph_scope_owned = if is_flow_eph {
-                    let body = trimmed
-                        .strip_prefix("ephemeris:")
-                        .map(str::trim)
-                        .unwrap_or(trimmed);
-                    strip_nested_yaml_braces(body)
+                    let body = if ephemeris_flow_depth == 0 {
+                        trimmed
+                            .strip_prefix("ephemeris:")
+                            .map(str::trim)
+                            .unwrap_or(trimmed)
+                    } else {
+                        trimmed
+                    };
+                    filter_yaml_flow_depth_one(body, &mut ephemeris_flow_depth)
                 } else {
                     String::new()
                 };
@@ -1286,11 +1308,8 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                     eph_type = match_str("type:").or_else(|| match_str("ephemeris_type:"));
                 }
             }
-            if in_ephemeris_flow && trimmed.contains('}') {
-                in_ephemeris_flow = false;
-                in_ephemeris_block = None;
-                ephemeris_child_indent = None;
-            } else if trimmed.starts_with("ephemeris: {") && trimmed.contains('}') {
+            if ephemeris_flow_active && ephemeris_flow_depth == 0 {
+                ephemeris_flow_active = false;
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
             }
@@ -1398,15 +1417,14 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     }
 }
 
-fn strip_nested_yaml_braces(s: &str) -> String {
+fn filter_yaml_flow_depth_one(s: &str, depth: &mut usize) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     let mut esc = false;
     for ch in s.chars() {
         if in_single {
-            if depth <= 1 {
+            if *depth == 1 {
                 out.push(ch);
             }
             if ch == '\'' {
@@ -1415,7 +1433,7 @@ fn strip_nested_yaml_braces(s: &str) -> String {
             continue;
         }
         if in_double {
-            if depth <= 1 {
+            if *depth == 1 {
                 out.push(ch);
             }
             if esc {
@@ -1430,30 +1448,30 @@ fn strip_nested_yaml_braces(s: &str) -> String {
         match ch {
             '\'' => {
                 in_single = true;
-                if depth <= 1 {
+                if *depth == 1 {
                     out.push(ch);
                 }
             }
             '"' => {
                 in_double = true;
-                if depth <= 1 {
+                if *depth == 1 {
                     out.push(ch);
                 }
             }
             '{' => {
-                depth += 1;
-                if depth <= 1 {
+                *depth += 1;
+                if *depth == 1 {
                     out.push(ch);
                 }
             }
             '}' => {
-                if depth <= 1 {
+                if *depth == 1 {
                     out.push(ch);
                 }
-                depth = depth.saturating_sub(1);
+                *depth = depth.saturating_sub(1);
             }
             _ => {
-                if depth <= 1 {
+                if *depth == 1 {
                     out.push(ch);
                 }
             }

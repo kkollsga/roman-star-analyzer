@@ -491,6 +491,27 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
             Some([1_500_117.8810493585, 2.0, 3.0])
         );
         assert_eq!(meta.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
+
+        // Multiline nested flow mapping inside `ephemeris:` (Astra P1 #5 regression):
+        let p_ml_flow = root.join("multiline_nested_flow_ephemeris.asdf");
+        let ml_flow_yaml = "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    ephemeris: {other: {frame: WRONG, spatial_x: 900},\n      frame: ICRS, type: DEFINITIVE,\n      time: '2026-10-01T00:00:30Z',\n      nested_ml: {\n        frame: WRONG2,\n        velocity_x: 999\n      },\n      spatial_x: 1500117.8810493585, spatial_y: 2, spatial_z: 3,\n      velocity_x: 4, velocity_y: 5, velocity_z: 6}\n...\n";
+        let mut bytes2 = ml_flow_yaml.as_bytes().to_vec();
+        bytes2.extend_from_slice(&[0xD3, b'B', b'L', b'K']);
+        bytes2.extend_from_slice(&48u16.to_be_bytes());
+        bytes2.extend_from_slice(&[0u8; 48]);
+        fs::write(&p_ml_flow, bytes2).unwrap();
+        let meta2 = inspect_asdf(&p_ml_flow).unwrap();
+        assert_eq!(meta2.ephemeris_reference_frame.as_deref(), Some("ICRS"));
+        assert_eq!(meta2.ephemeris_type.as_deref(), Some("DEFINITIVE"));
+        assert_eq!(
+            meta2.ephemeris_time.as_deref(),
+            Some("2026-10-01T00:00:30Z")
+        );
+        assert_eq!(
+            meta2.spacecraft_xyz_km,
+            Some([1_500_117.8810493585, 2.0, 3.0])
+        );
+        assert_eq!(meta2.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
     }
 
     // Adversarial V4 Attack 14 (Astra P0 #2): Flipping alignment_accepted true -> false to strip
