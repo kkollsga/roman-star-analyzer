@@ -1,0 +1,126 @@
+{
+  "detector": "WFI05",
+  "filter": "F146",
+  "framesScanned": 13,
+  "baselineHours": 5.344,
+  "transientsPerFrame": [
+    9,
+    6,
+    13,
+    54,
+    49,
+    60,
+    54,
+    31,
+    36,
+    34,
+    71,
+    53,
+    56
+  ],
+  "tracks": [
+    {
+      "trackId": 1,
+      "matchedFrames": 7,
+      "totalFrames": 13,
+      "speedPxPerHour": 255.1,
+      "speedArcsecPerHour": 28.06,
+      "vxPxPerHour": 232.48,
+      "vyPxPerHour": -105.03,
+      "totalDisplacementPx": 776.16,
+      "totalDisplacementArcsec": 85.38,
+      "linearRmsPx": 0.322,
+      "medianSnr": 8.5,
+      "midX": 2733.55,
+      "midY": 330.66,
+      "midRaDeg": 268.756142,
+      "midDecDeg": -28.649852,
+      "points": [
+        {
+          "frameIndex": 3,
+          "obsId": "r0105402002001002013_0002_wfi05_f146_cal",
+          "startTime": "2026-09-29T21:34:41.173Z",
+          "hours": 1.5698,
+          "x": 2409.97,
+          "y": 476.88,
+          "raDeg": 268.742497,
+          "decDeg": -28.648342,
+          "peakSnr": 10.0,
+          "flux": 169.9
+        },
+        {
+          "frameIndex": 4,
+          "obsId": "r0105402002001002013_0003_wfi05_f146_cal",
+          "startTime": "2026-09-29T21:36:03.236Z",
+          "hours": 1.5926,
+          "x": 2415.06,
+          "y": 474.23,
+          "raDeg": 268.742691,
+          "decDeg": -28.648354,
+          "peakSnr": 8.6,
+          "flux": 161.3
+        },
+        {
+          "frameIndex": 5,
+          "obsId": "r0105402002001002019_0002_wfi05_f146_cal",
+          "startTime": "2026-09-29T22:21:46.811Z",
+          "hours": 2.3547,
+          "x": 2592.0,
+          "y": 394.82,
+          "raDeg": 268.749212,
+          "decDeg": -28.649086,
+          "peakSnr": 8.5,
+          "flux": 159.1
+        },
+        {
+          "frameIndex": 7,
+          "obsId": "r0105402002001002025_0003_wfi05_f146_cal",
+          "startTime": "2026-09-29T23:10:16.695Z",
+          "hours": 3.163,
+          "x": 2779.98,
+          "y": 309.87,
+          "raDeg": 268.756142,
+          "decDeg": -28.649852,
+          "peakSnr": 8.2,
+          "flux": 158.4
+        },
+        {
+          "frameIndex": 8,
+          "obsId": "r0105402002001002025_0004_wfi05_f146_cal",
+          "startTime": "2026-09-29T23:11:38.758Z",
+          "hours": 3.1858,
+          "x": 2785.82,
+          "y": 307.07,
+          "raDeg": 268.75636,
+          "decDeg": -28.649872,
+          "peakSnr": 8.1,
+          "flux": 149.8
+        },
+        {
+          "frameIndex": 9,
+          "obsId": "r0105402002001003007_0001_wfi05_f146_cal",
+          "startTime": "2026-09-30T00:15:56.600Z",
+          "hours": 4.2574,
+          "x": 3034.87,
+          "y": 194.73,
+          "raDeg": 268.765531,
+          "decDeg": -28.650892,
+          "peakSnr": 8.4,
+          "flux": 160.4
+        },
+        {
+          "frameIndex": 10,
+          "obsId": "r0105402002001003013_0001_wfi05_f146_cal",
+          "startTime": "2026-09-30T00:37:17.886Z",
+          "hours": 4.6133,
+          "x": 3117.16,
+          "y": 157.02,
+          "raDeg": 268.768567,
+          "decDeg": -28.651216,
+          "peakSnr": 9.8,
+          "flux": 173.3
+        }
+      ]
+    }
+  ]
+}

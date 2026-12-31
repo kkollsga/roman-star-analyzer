@@ -1,0 +1,22 @@
+{
+  "detector": "WFI01",
+  "filter": "F146",
+  "framesScanned": 13,
+  "baselineHours": 5.272,
+  "transientsPerFrame": [
+    8,
+    9,
+    9,
+    55,
+    22,
+    61,
+    55,
+    22,
+    39,
+    38,
+    23,
+    63,
+    45
+  ],
+  "tracks": []
+}
