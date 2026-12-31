@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi17",
+  "contributor": "rokyholler",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "394cd13cc21fec7689f14a7c6da0e97b7b0e3a0fe695d65d6773134895ade554",
+  "snapshotDigest": "2ead312e808a628561b475722fd7e0337a8ad1703a4f1783609efd9836cf79b8",
+  "trustTier": "ci_replay_verified",
+  "epochsReplayed": 1,
+  "allExactPayloadMatch": false,
+  "replayPassed": true,
+  "verifiedAt": "2026-12-31T08:36:06Z"
+}

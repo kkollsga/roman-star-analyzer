@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi06",
+  "contributor": "kkollsga",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "e7b182f78dbbab85578c0de0b895eaf6188b7eeab728e1b05ea11eec53dc267a",
+  "snapshotDigest": "77e743e9db69890248cee56dbf88db45fe97b01985839585b6dc69fd615e7837",
+  "trustTier": "full_replay_verified",
+  "epochsReplayed": 7,
+  "allExactPayloadMatch": true,
+  "replayPassed": true,
+  "verifiedAt": "2026-12-31T08:27:20Z"
+}

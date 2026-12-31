@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "gbtds_f3_wfi17",
+  "contributor": "rokyholler",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "b68335b81a4b488a465818363e1a93dcd98733c1abdf51a450bdf88d248b481a",
+  "snapshotDigest": "de0590216ee1a00f875c46f8f37f9d04ac3fcc1bf6ba1aa19720091808d8d486",
+  "trustTier": "ci_replay_verified",
+  "epochsReplayed": 1,
+  "allExactPayloadMatch": false,
+  "replayPassed": true,
+  "verifiedAt": "2026-12-31T08:10:09Z"
+}
