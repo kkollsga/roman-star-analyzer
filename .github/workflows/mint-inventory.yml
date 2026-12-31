@@ -57,12 +57,27 @@ jobs:
                 fi
               fi
               echo "=== Minting trusted STScI S3 receipt for $shard_dir ==="
-              if [ -f "$shard_dir/blob_ref.json" ] && [ ! -f "$shard_dir/catalog.rcc1" ]; then
-                HYDRATED=$("$BIN" hydrate --shard "$shard_dir" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hydratedPath"])')
-                "$BIN" verify-contribution --shard "$HYDRATED" --replay 1 --write-receipt
-                cp "$HYDRATED/verification.json" "$shard_dir/verification.json"
-              else
-                "$BIN" verify-contribution --shard "$shard_dir" --replay 1 --write-receipt
+              MINT_OK=0
+              for attempt in 1 2 3; do
+                if [ -f "$shard_dir/blob_ref.json" ] && [ ! -f "$shard_dir/catalog.rcc1" ]; then
+                  if HYDRATED=$("$BIN" hydrate --shard "$shard_dir" | python3 -c 'import json,sys; print(json.load(sys.stdin)["hydratedPath"])') && \
+                     "$BIN" verify-contribution --shard "$HYDRATED" --replay 1 --write-receipt; then
+                    cp "$HYDRATED/verification.json" "$shard_dir/verification.json"
+                    MINT_OK=1
+                    break
+                  fi
+                else
+                  if "$BIN" verify-contribution --shard "$shard_dir" --replay 1 --write-receipt; then
+                    MINT_OK=1
+                    break
+                  fi
+                fi
+                echo "WARN: Attempt $attempt/3 failed for $shard_dir (retrying after transient network backoff)..."
+                sleep $((attempt * 5))
+              done
+              if [ "$MINT_OK" != "1" ]; then
+                echo "ERROR: Verification failed after 3 attempts for $shard_dir"
+                exit 2
               fi
             done < <(find contributions -name contribution.json | sort)
           fi
@@ -89,7 +104,19 @@ jobs:
                 echo "=== Packing & uploading GitHub Release blob for $shard_dir ==="
                 BLOB_JSON=$("$BIN" pack-release-blob --shard "$shard_dir" --out-dir out/release_blobs --tag "$TAG" --strip)
                 BLOB_PATH=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["blobPath"])' "$BLOB_JSON")
-                gh release upload "$TAG" "$BLOB_PATH" --clobber
+                UPLOAD_OK=0
+                for attempt in 1 2 3; do
+                  if gh release upload "$TAG" "$BLOB_PATH" --clobber; then
+                    UPLOAD_OK=1
+                    break
+                  fi
+                  echo "WARN: Upload attempt $attempt/3 failed for $BLOB_PATH; retrying..."
+                  sleep $((attempt * 5))
+                done
+                if [ "$UPLOAD_OK" != "1" ]; then
+                  echo "ERROR: Failed to upload $BLOB_PATH after 3 attempts"
+                  exit 1
+                fi
                 rm -f "$BLOB_PATH"
               fi
             done < <(find contributions -name contribution.json | sort)
