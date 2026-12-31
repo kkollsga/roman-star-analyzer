@@ -1043,32 +1043,35 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut meta_child_indent: Option<usize> = None;
     let mut in_ephemeris_block: Option<usize> = None;
     let mut ephemeris_child_indent: Option<usize> = None;
-    let mut ephemeris_flow_depth: usize = 0;
-    let mut ephemeris_flow_active = false;
+    let mut ephemeris_block_quote: Option<u8> = None;
+    let mut skip_until_line: usize = 0;
 
     let lines: Vec<&str> = yaml.lines().collect();
     for (i, &line) in lines.iter().enumerate() {
+        if i < skip_until_line {
+            continue;
+        }
         let trimmed = line.trim();
         let indent = line.len() - line.trim_start().len();
+        if let Some(q) = ephemeris_block_quote {
+            // Continue consuming lines of a multiline quoted scalar inside `ephemeris:`
+            // without matching any keys or closing blocks prematurely.
+            ephemeris_block_quote = advance_yaml_quote_state(line, Some(q));
+            continue;
+        }
         if let Some(exp_ind) = in_exposure_block {
             if !trimmed.is_empty() && indent <= exp_ind {
                 in_exposure_block = None;
             }
         }
         if let Some(rom_ind) = in_roman_block {
-            if !ephemeris_flow_active
-                && !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && indent <= rom_ind
-            {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= rom_ind {
                 in_roman_block = None;
                 roman_child_indent = None;
                 in_meta_block = None;
                 meta_child_indent = None;
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-                ephemeris_flow_depth = 0;
-                ephemeris_flow_active = false;
             } else if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && roman_child_indent.is_none()
@@ -1077,17 +1080,11 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(meta_ind) = in_meta_block {
-            if !ephemeris_flow_active
-                && !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && indent <= meta_ind
-            {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= meta_ind {
                 in_meta_block = None;
                 meta_child_indent = None;
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-                ephemeris_flow_depth = 0;
-                ephemeris_flow_active = false;
             } else if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && meta_child_indent.is_none()
@@ -1096,15 +1093,10 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(eph_ind) = in_ephemeris_block {
-            if !ephemeris_flow_active
-                && !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-                && indent <= eph_ind
-            {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= eph_ind {
                 in_ephemeris_block = None;
                 ephemeris_child_indent = None;
-            } else if !ephemeris_flow_active
-                && !trimmed.is_empty()
+            } else if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
                 && ephemeris_child_indent.is_none()
             {
@@ -1124,14 +1116,13 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if trimmed.is_empty() {
             continue;
         }
-        if !ephemeris_flow_active && trimmed.starts_with("roman:") {
+        if trimmed.starts_with("roman:") {
             in_roman_block = Some(indent);
             roman_child_indent = None;
         }
         // Only enter top-level `meta:` (either direct child of `roman:` or root `meta:` when
         // no `roman:` wrapper exists), NEVER nested `meta.unrelated.meta:`!
-        if !ephemeris_flow_active
-            && trimmed == "meta:"
+        if trimmed == "meta:"
             && in_meta_block.is_none()
             && ((in_roman_block.is_some() && roman_child_indent == Some(indent))
                 || (in_roman_block.is_none() && indent == 0))
@@ -1139,21 +1130,41 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             in_meta_block = Some(indent);
             meta_child_indent = None;
         }
-        if !ephemeris_flow_active && trimmed == "exposure:" {
+        if trimmed == "exposure:" {
             in_exposure_block = Some(indent);
         }
         let starts_eph_flow = trimmed
             .strip_prefix("ephemeris:")
             .is_some_and(|rest| rest.trim_start().starts_with('{'));
-        if !ephemeris_flow_active
-            && in_meta_block.is_some()
+        if in_meta_block.is_some()
             && meta_child_indent == Some(indent)
             && (trimmed == "ephemeris:" || starts_eph_flow)
         {
-            in_ephemeris_block = Some(indent);
-            ephemeris_child_indent = None;
-            ephemeris_flow_depth = 0;
-            ephemeris_flow_active = starts_eph_flow;
+            if starts_eph_flow {
+                let (pairs, consumed_lines) = parse_yaml_flow_top_level_pairs(&lines[i..]);
+                for (k, v) in pairs {
+                    apply_ephemeris_kv(
+                        &k,
+                        &v,
+                        &mut sp_x,
+                        &mut sp_y,
+                        &mut sp_z,
+                        &mut vel_x,
+                        &mut vel_y,
+                        &mut vel_z,
+                        &mut eph_ref_frame,
+                        &mut eph_time,
+                        &mut eph_type,
+                    );
+                }
+                skip_until_line = i + consumed_lines.max(1);
+                in_ephemeris_block = None;
+                ephemeris_child_indent = None;
+                continue;
+            } else {
+                in_ephemeris_block = Some(indent);
+                ephemeris_child_indent = None;
+            }
         }
         if model_tag.is_none() && trimmed.starts_with("roman: !<") {
             if let Some(start) = trimmed.find("!<") {
@@ -1239,79 +1250,31 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
         if dec_v1.is_none() && trimmed.starts_with("dec_v1:") {
             dec_v1 = trimmed["dec_v1:".len()..].trim().parse::<f64>().ok();
         }
-        if in_ephemeris_block.is_some() {
-            let is_flow_eph = ephemeris_flow_active;
-            let direct_eph_field = is_flow_eph || ephemeris_child_indent == Some(indent);
-            if direct_eph_field {
-                // In block style, a direct field MUST be the line's own key (starting at offset 0),
-                // never a nested flow mapping like `nested: {frame: BAD, spatial_x: 99}`!
-                // In flow style, track quote-aware brace depth across lines so nested `{...}`
-                // submaps neither contaminate direct fields nor prematurely close the outer flow!
-                let eph_scope_owned = if is_flow_eph {
-                    let body = if ephemeris_flow_depth == 0 {
-                        trimmed
-                            .strip_prefix("ephemeris:")
-                            .map(str::trim)
-                            .unwrap_or(trimmed)
-                    } else {
-                        trimmed
-                    };
-                    filter_yaml_flow_depth_one(body, &mut ephemeris_flow_depth)
+        if in_ephemeris_block.is_some() && ephemeris_child_indent == Some(indent) {
+            if let Some((k, raw_val)) = split_yaml_block_kv(line.trim()) {
+                // If the scalar opens a quote that does not close on this line, track quote state
+                // across subsequent lines so quoted lines can never masquerade as direct keys!
+                let after_q = advance_yaml_quote_state(&raw_val, None);
+                if after_q.is_some() {
+                    ephemeris_block_quote = after_q;
                 } else {
-                    String::new()
-                };
-                let eph_line = if is_flow_eph {
-                    eph_scope_owned.as_str()
-                } else {
-                    trimmed
-                };
-                let match_f64 = |key: &str| -> Option<f64> {
-                    if is_flow_eph || eph_line.starts_with(key) {
-                        extract_yaml_f64(eph_line, key)
-                    } else {
-                        None
+                    let clean_val = strip_yaml_inline_comment(&raw_val).trim();
+                    if let Some(v) = unquote_yaml_scalar(clean_val) {
+                        apply_ephemeris_kv(
+                            &k,
+                            &v,
+                            &mut sp_x,
+                            &mut sp_y,
+                            &mut sp_z,
+                            &mut vel_x,
+                            &mut vel_y,
+                            &mut vel_z,
+                            &mut eph_ref_frame,
+                            &mut eph_time,
+                            &mut eph_type,
+                        );
                     }
-                };
-                let match_str = |key: &str| -> Option<String> {
-                    if is_flow_eph || eph_line.starts_with(key) {
-                        extract_yaml_str(eph_line, key)
-                    } else {
-                        None
-                    }
-                };
-                if sp_x.is_none() {
-                    sp_x = match_f64("spatial_x:");
                 }
-                if sp_y.is_none() {
-                    sp_y = match_f64("spatial_y:");
-                }
-                if sp_z.is_none() {
-                    sp_z = match_f64("spatial_z:");
-                }
-                if vel_x.is_none() {
-                    vel_x = match_f64("velocity_x:");
-                }
-                if vel_y.is_none() {
-                    vel_y = match_f64("velocity_y:");
-                }
-                if vel_z.is_none() {
-                    vel_z = match_f64("velocity_z:");
-                }
-                if eph_ref_frame.is_none() {
-                    eph_ref_frame =
-                        match_str("ephemeris_reference_frame:").or_else(|| match_str("frame:"));
-                }
-                if eph_time.is_none() {
-                    eph_time = match_str("ephemeris_time:").or_else(|| match_str("time:"));
-                }
-                if eph_type.is_none() {
-                    eph_type = match_str("type:").or_else(|| match_str("ephemeris_type:"));
-                }
-            }
-            if ephemeris_flow_active && ephemeris_flow_depth == 0 {
-                ephemeris_flow_active = false;
-                in_ephemeris_block = None;
-                ephemeris_child_indent = None;
             }
         }
         if filter.is_none() {
@@ -1417,67 +1380,352 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     }
 }
 
-fn filter_yaml_flow_depth_one(s: &str, depth: &mut usize) -> String {
-    let mut out = String::with_capacity(s.len());
+#[allow(clippy::too_many_arguments)]
+fn apply_ephemeris_kv(
+    key: &str,
+    val: &str,
+    sp_x: &mut Option<f64>,
+    sp_y: &mut Option<f64>,
+    sp_z: &mut Option<f64>,
+    vel_x: &mut Option<f64>,
+    vel_y: &mut Option<f64>,
+    vel_z: &mut Option<f64>,
+    eph_ref_frame: &mut Option<String>,
+    eph_time: &mut Option<String>,
+    eph_type: &mut Option<String>,
+) {
+    match key {
+        "spatial_x" if sp_x.is_none() => *sp_x = val.parse::<f64>().ok(),
+        "spatial_y" if sp_y.is_none() => *sp_y = val.parse::<f64>().ok(),
+        "spatial_z" if sp_z.is_none() => *sp_z = val.parse::<f64>().ok(),
+        "velocity_x" if vel_x.is_none() => *vel_x = val.parse::<f64>().ok(),
+        "velocity_y" if vel_y.is_none() => *vel_y = val.parse::<f64>().ok(),
+        "velocity_z" if vel_z.is_none() => *vel_z = val.parse::<f64>().ok(),
+        "ephemeris_reference_frame" | "frame" if eph_ref_frame.is_none() && !val.is_empty() => {
+            *eph_ref_frame = Some(val.to_string());
+        }
+        "ephemeris_time" | "time" if eph_time.is_none() && !val.is_empty() => {
+            *eph_time = Some(val.to_string());
+        }
+        "type" | "ephemeris_type" if eph_type.is_none() && !val.is_empty() => {
+            *eph_type = Some(val.to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Unquotes a YAML scalar value, returning `None` for nested mappings/sequences/tags or empty values.
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('{') || s.starts_with('[') || s.starts_with('!') {
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        let out = inner.replace("''", "'");
+        return if out.is_empty() { None } else { Some(out) };
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return if out.is_empty() { None } else { Some(out) };
+    }
+    Some(s.to_string())
+}
+
+/// Tracks whether a line leaves an unclosed single- or double-quoted YAML string open across lines.
+fn advance_yaml_quote_state(s: &str, initial: Option<u8>) -> Option<u8> {
+    let bytes = s.as_bytes();
+    let mut state = initial;
+    let mut i = 0usize;
+    // When starting fresh on a value token, only enter multiline quote tracking if the scalar
+    // itself begins with `'` or `"`.
+    if state.is_none() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'\'' && bytes[i] != b'"') {
+            return None;
+        }
+        state = Some(bytes[i]);
+        i += 1;
+    }
+    while i < bytes.len() {
+        match state {
+            Some(b'\'') => {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    state = None;
+                    break;
+                }
+            }
+            Some(b'"') => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    state = None;
+                    break;
+                }
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    state
+}
+
+/// Splits a single YAML block-mapping line into `(unquoted_key, raw_value)` at the first unquoted
+/// `:` followed by whitespace or end-of-line. Never matches `:` inside quoted strings!
+fn split_yaml_block_kv(trimmed: &str) -> Option<(String, String)> {
+    let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    let mut esc = false;
-    for ch in s.chars() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if in_single {
-            if *depth == 1 {
-                out.push(ch);
-            }
-            if ch == '\'' {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 in_single = false;
             }
-            continue;
-        }
-        if in_double {
-            if *depth == 1 {
-                out.push(ch);
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
             }
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
+            if b == b'"' {
                 in_double = false;
             }
-            continue;
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => return None,
+                b':' if i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t' => {
+                    let raw_k = trimmed[..i].trim();
+                    let k = unquote_yaml_scalar(raw_k)?;
+                    let v = trimmed[i + 1..].trim().to_string();
+                    return Some((k, v));
+                }
+                _ => {}
+            }
         }
-        match ch {
-            '\'' => {
-                in_single = true;
-                if *depth == 1 {
-                    out.push(ch);
+        i += 1;
+    }
+    None
+}
+
+/// Stateful, multiline, quote-aware YAML flow-mapping parser for `ephemeris: { ... }`.
+/// Returns `(top_level_scalar_pairs, lines_consumed)` while preserving quote state, escaped quotes,
+/// `#` comments, and arbitrary nested `{...}` / `[...]` across lines.
+fn parse_yaml_flow_top_level_pairs(lines: &[&str]) -> (Vec<(String, String)>, usize) {
+    let mut pairs = Vec::new();
+    let first = match lines.first() {
+        Some(l) => *l,
+        None => return (pairs, 0),
+    };
+    let Some(open_pos) = first.find('{') else {
+        return (pairs, 1);
+    };
+
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut cur_entry = String::new();
+    let mut consumed_lines = 0usize;
+
+    let mut flush_entry = |entry: &mut String| {
+        if let Some((k, v)) = split_flow_entry_kv(entry) {
+            pairs.push((k, v));
+        }
+        entry.clear();
+    };
+
+    for (li, &line) in lines.iter().enumerate() {
+        consumed_lines = li + 1;
+        let slice = if li == 0 { &line[open_pos..] } else { line };
+        let bytes = slice.as_bytes();
+        let mut i = 0usize;
+        let mut finished = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let ch = slice[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            if in_single {
+                if brace_depth == 1 && bracket_depth == 0 {
+                    cur_entry.push(ch);
+                }
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        if brace_depth == 1 && bracket_depth == 0 {
+                            cur_entry.push('\'');
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += ch_len;
+                continue;
+            }
+            if in_double {
+                if brace_depth == 1 && bracket_depth == 0 {
+                    cur_entry.push(ch);
+                }
+                if b == b'\\' && i + 1 < bytes.len() {
+                    let next_ch = slice[i + 1..].chars().next().unwrap();
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push(next_ch);
+                    }
+                    i += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += ch_len;
+                continue;
+            }
+            // Outside quotes: `#` starts a comment to end-of-line (at start or after whitespace)
+            if b == b'#'
+                && (i == 0
+                    || bytes[i - 1] == b' '
+                    || bytes[i - 1] == b'\t'
+                    || bytes[i - 1] == b','
+                    || bytes[i - 1] == b'{')
+            {
+                break;
+            }
+            match b {
+                b'\'' => {
+                    in_single = true;
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push('\'');
+                    }
+                }
+                b'"' => {
+                    in_double = true;
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push('"');
+                    }
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    if brace_depth > 1 && bracket_depth == 0 && brace_depth == 2 {
+                        cur_entry.push('{');
+                    }
+                }
+                b'}' => {
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        flush_entry(&mut cur_entry);
+                        brace_depth = 0;
+                        finished = true;
+                        break;
+                    }
+                    if brace_depth == 2 && bracket_depth == 0 {
+                        cur_entry.push('}');
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                b'[' => {
+                    bracket_depth += 1;
+                    if brace_depth == 1 && bracket_depth == 1 {
+                        cur_entry.push('[');
+                    }
+                }
+                b']' => {
+                    if brace_depth == 1 && bracket_depth == 1 {
+                        cur_entry.push(']');
+                    }
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                b',' if brace_depth == 1 && bracket_depth == 0 => {
+                    flush_entry(&mut cur_entry);
+                }
+                _ => {
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push(ch);
+                    }
                 }
             }
-            '"' => {
-                in_double = true;
-                if *depth == 1 {
-                    out.push(ch);
-                }
-            }
-            '{' => {
-                *depth += 1;
-                if *depth == 1 {
-                    out.push(ch);
-                }
-            }
-            '}' => {
-                if *depth == 1 {
-                    out.push(ch);
-                }
-                *depth = depth.saturating_sub(1);
-            }
-            _ => {
-                if *depth == 1 {
-                    out.push(ch);
-                }
-            }
+            i += ch_len;
+        }
+        if brace_depth == 1 && bracket_depth == 0 && !cur_entry.is_empty() {
+            cur_entry.push(' ');
+        }
+        if finished {
+            break;
         }
     }
-    out
+    (pairs, consumed_lines)
+}
+
+fn split_flow_entry_kv(entry: &str) -> Option<(String, String)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b':' if i + 1 == bytes.len()
+                    || matches!(
+                        bytes[i + 1],
+                        b' ' | b'\t' | b',' | b'{' | b'[' | b'\'' | b'"'
+                    ) =>
+                {
+                    let raw_k = trimmed[..i].trim();
+                    let raw_v = trimmed[i + 1..].trim();
+                    let k = unquote_yaml_scalar(raw_k)?;
+                    let v = unquote_yaml_scalar(raw_v)?;
+                    return Some((k, v));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn strip_yaml_inline_comment(line: &str) -> &str {
@@ -1510,30 +1758,6 @@ fn strip_yaml_inline_comment(line: &str) -> &str {
         i += 1;
     }
     line
-}
-
-fn extract_yaml_str(trimmed: &str, key_with_colon: &str) -> Option<String> {
-    let clean = strip_yaml_inline_comment(trimmed);
-    let idx = clean.find(key_with_colon)?;
-    if idx > 0 {
-        let prev = clean.as_bytes()[idx - 1];
-        if !matches!(prev, b' ' | b'\t' | b'{' | b',') {
-            return None;
-        }
-    }
-    let after = clean[idx + key_with_colon.len()..].trim();
-    let tok = if let Some(rest) = after.strip_prefix('\'') {
-        rest.split('\'').next().unwrap_or("").trim()
-    } else if let Some(rest) = after.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("").trim()
-    } else {
-        let raw = after.split([',', '}']).next().unwrap_or("");
-        raw.trim()
-    };
-    if tok.is_empty() || tok.starts_with('[') || tok.starts_with('{') || tok.starts_with('!') {
-        return None;
-    }
-    Some(tok.to_string())
 }
 
 fn extract_yaml_f64(trimmed: &str, key_with_colon: &str) -> Option<f64> {
