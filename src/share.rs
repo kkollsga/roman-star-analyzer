@@ -355,6 +355,8 @@ pub struct InventoryMover {
     pub linked_sectors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_detectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_contributors: Vec<String>,
     pub contributor: String,
 }
 
@@ -2470,6 +2472,7 @@ fn build_community_inventory_inner(
                                 threat_class: Some(threat.to_string()),
                                 linked_sectors: Vec::new(),
                                 linked_detectors: Vec::new(),
+                                linked_contributors: Vec::new(),
                                 contributor: contributor.clone(),
                             },
                         );
@@ -2866,10 +2869,15 @@ fn coalesce_cross_detector_movers(
                 for (mi, existing) in merged.iter().enumerate() {
                     if existing.mover.region_id != cand.mover.region_id
                         || existing.mover.sector_id == cand.mover.sector_id
+                        || existing.mover.detector == cand.mover.detector
                         || existing
                             .mover
                             .linked_sectors
                             .contains(&cand.mover.sector_id)
+                        || existing
+                            .mover
+                            .linked_detectors
+                            .contains(&cand.mover.detector)
                     {
                         continue;
                     }
@@ -2919,6 +2927,22 @@ fn coalesce_cross_detector_movers(
             }
             if !ex.mover.linked_detectors.contains(&cand.mover.detector) {
                 ex.mover.linked_detectors.push(cand.mover.detector.clone());
+            }
+            if ex.mover.contributor != cand.mover.contributor {
+                if ex.mover.linked_contributors.is_empty() {
+                    ex.mover
+                        .linked_contributors
+                        .push(ex.mover.contributor.clone());
+                }
+                if !ex
+                    .mover
+                    .linked_contributors
+                    .contains(&cand.mover.contributor)
+                {
+                    ex.mover
+                        .linked_contributors
+                        .push(cand.mover.contributor.clone());
+                }
             }
             let total_det = ex.mover.detections + cand.mover.detections;
             let weighted_snr = (ex.mover.median_snr * ex.mover.detections as f32

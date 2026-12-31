@@ -2099,3 +2099,198 @@ fn blind_reanalyze_ranks_faint_isolated_fspl_first_ahead_of_40_bright_smooth_var
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_vetoes() {
+    let dir = std::env::temp_dir().join(format!(
+        "roman_astra_p1_dq_and_sys_conf_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+    let n_stars = 60usize;
+    let n_epochs = 20usize;
+
+    let stars: Vec<ArchiveStar> = (0..n_stars)
+        .map(|i| ArchiveStar {
+            id: i,
+            x_ref: 400.0 + (i % 10) as f64 * 120.0,
+            y_ref: 400.0 + (i / 10) as f64 * 120.0,
+            ra_deg: Some(268.0 + (i as f64) * 0.001),
+            dec_deg: Some(-29.0 + (i as f64) * 0.001),
+            ref_flux_r15: 1000.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1000.0,
+            ref_snr: 100.0,
+            fwhm_px: 1.9,
+            sharpness: 0.5,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&stars).unwrap();
+    let prof = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "roman-l2-v4-mjy-rce3".into(),
+        profile_digest: prof.digest(),
+        extraction_profile: prof,
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(268.0),
+        dec_v1: Some(-29.0),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        raw_bytes_ingested_total: 20_000,
+        archive_bytes_total: 0,
+        compression_ratio: 10.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let obs_id = format!("ep_{ei:03}");
+        let mut recs = Vec::with_capacity(n_stars);
+        for si in 0..n_stars {
+            let mut f15 = 1000.0f32;
+            let mut f25 = 1000.0f32;
+            let mut f35 = 1000.0f32;
+            let mut fpsf = 1000.0f32;
+            let mut dq25 = 0u32;
+            let mut dq35 = 0u32;
+            if si == 0 && (6..=8).contains(&ei) {
+                // 3.5% genuine r25/psf dip, r15=1.7% (48.6% of r25 -> passes core check, but
+                // would falsely trigger outward_blend if DQ-invalid r35=800.0 were NOT skipped!)
+                f15 = 983.0;
+                f25 = 965.0;
+                fpsf = 965.0;
+                f35 = 800.0;
+                dq35 = 1;
+            }
+            if si == 1 && (6..=8).contains(&ei) {
+                f15 = 850.0;
+                f25 = 850.0;
+                f35 = 850.0;
+                fpsf = 850.0;
+                dq25 = 1;
+            }
+            if (5..17).contains(&si) && (12..=14).contains(&ei) {
+                f15 = 965.0;
+                f25 = 965.0;
+                f35 = 965.0;
+                fpsf = 965.0;
+            }
+            let mut fl = clean_flags() | RawStarEpoch::FLAG_HAS_PSF_DIA;
+            if dq25 != 0 {
+                fl &= !RawStarEpoch::FLAG_CLEAN_R25;
+            }
+            if dq35 != 0 {
+                fl &= !RawStarEpoch::FLAG_CLEAN_R35;
+            }
+            recs.push(RawStarEpoch {
+                flux_r15: f15,
+                err_r15: 2.0,
+                flux_r25: f25,
+                err_r25: 2.0,
+                flux_r35: f35,
+                err_r35: 2.0,
+                flux_psf: fpsf,
+                err_psf: 2.0,
+                flux_dia: 0.0,
+                err_dia: 2.0,
+                sky_bg: 10.0,
+                sky_rms: 1.0,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: dq25,
+                dq_r35: dq35,
+                flags: fl,
+            });
+        }
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/test_{ei:03}.asdf"
+            ),
+            start_time: format!("2026-09-29T{:02}:00:00Z", ei),
+            mid_time: None,
+            exp_time_s: Some(56.0),
+            hours_since_start: ei as f64 * 0.5,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    let cfg = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 25,
+        min_chi2_red: 2.0,
+        sys_floor_frac: 0.003,
+        write_outputs: false,
+        ..Default::default()
+    };
+    let (_sum, pkts) = reanalyze_archive(&arc, &cfg).unwrap();
+    let p0 = pkts.iter().find(|p| p.star_id == 0).unwrap_or_else(|| {
+        panic!(
+            "Genuine transit star #0 must be present; got ids={:?}",
+            pkts.iter()
+                .map(|p| (p.star_id, &p.classification, &p.vetting_status))
+                .collect::<Vec<_>>()
+        )
+    });
+    assert_eq!(p0.classification, "transit_candidate");
+    assert_eq!(
+        p0.vetting_status, "PASS",
+        "DQ-invalid r35 & comparison-star measurements must NEVER falsely veto genuine transit"
+    );
+    assert_eq!(p0.confidence.as_deref(), Some("HIGH"));
+
+    let p5 = pkts
+        .iter()
+        .find(|p| p.star_id == 5)
+        .expect("Systematic-dip star #5 must be present");
+    assert_eq!(p5.vetting_status, "EPOCH_SYSTEMATIC");
+    assert_eq!(
+        p5.confidence.as_deref(),
+        Some("LOW"),
+        "EPOCH_SYSTEMATIC veto MUST reset packet confidence to LOW"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -576,12 +576,12 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
   };
 }
 
-function deriveConfidenceTier({ confidence, epochCount, tier, evidenceBadge }) {
+function deriveConfidenceTier({ confidence, epochCount, tier, isNewSourceTransient }) {
   if (
     tier === 'confirmed_planet' ||
     tier === 'known_system_redetected' ||
     tier === 'solar_system_mover' ||
-    evidenceBadge === 'NEW_SOURCE_TRANSIENT'
+    (tier === 'explosion_transient' && isNewSourceTransient === true)
   ) {
     return 'HIGH';
   }
@@ -706,7 +706,7 @@ function loadOrInitDiscoveriesDb() {
         confidence: c.confidence,
         epochCount: c.epochCount,
         tier,
-        evidenceBadge: sevenMeta.evidenceBadge,
+        isNewSourceTransient: Boolean(c.isNewSource && tier === 'explosion_transient'),
       });
 
       const provenance = isContribArchive
@@ -795,7 +795,7 @@ function loadOrInitDiscoveriesDb() {
           confidence: d.confidence,
           epochCount: d.epochCount,
           tier: d.tier,
-          evidenceBadge: sevenMeta.evidenceBadge,
+          isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
         }),
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
@@ -943,7 +943,7 @@ function loadOrInitDiscoveriesDb() {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      evidenceBadge: d.evidenceBadge,
+      isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
     });
     if (d.tier === 'solar_system_mover' || d.discoveryGroup === 'solar_system_mover') {
       const parsedSpd =
@@ -989,7 +989,7 @@ function summarizeDiscoveriesDb(db) {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      evidenceBadge: d.evidenceBadge,
+      isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
     }) === 'HIGH';
   const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
   const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
@@ -1158,7 +1158,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
       !isBrighteningDominated &&
       transit &&
       PLANET_TRANSIT_REGIMES.has(String(transit.regime || '')) &&
-      Number(transit.blsSnr || 0) >= 6.0
+      Number(transit.blsSnr || 0) >= 6.0 &&
+      Number(transit.validInTransit || 0) >= 3
   );
   // A single-lens Paczyński brightening alone is NOT planetary evidence — planetary microlensing
   // requires a coherent multi-epoch planetary caustic anomaly (`anomalyDurationHr` present)!
@@ -1307,7 +1308,7 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     confidence: pkt.confidence,
     epochCount: cleanEpochCount,
     tier: effectiveConfidenceTier,
-    evidenceBadge: pkt.evidenceBadge,
+    isNewSourceTransient: false,
   });
   const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
   const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence !== 'HIGH';
@@ -3049,7 +3050,7 @@ function mergeCommunityInventoryIntoDb(inv) {
         confidence: d.confidence,
         epochCount: d.epochCount,
         tier: d.tier,
-        evidenceBadge: sevenMeta.evidenceBadge,
+        isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
       }),
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,

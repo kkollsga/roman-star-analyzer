@@ -275,14 +275,33 @@ test('committed contributions/ proof packets match inventory/community_inventory
   // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
   // prior to CI minting (where `totalPlanetCandidates` combined HIGH + LOW sparse candidates).
   if (typeof inv.totalLowConfidence === 'number') {
+    const isLegacyDetV6 = inv.detectionVersion && inv.detectionVersion !== 'det-v7-zero-rescan-vetoes';
+    const legacyTwoPointIds = new Set();
+    if (isLegacyDetV6) {
+      for (const [relShard, invSec] of invSectorByPath.entries()) {
+        const ppPath = path.join(REPO_ROOT, relShard, 'analysis', 'proof_packets.json');
+        if (!fs.existsSync(ppPath)) continue;
+        const pkts = JSON.parse(fs.readFileSync(ppPath, 'utf8'));
+        for (const p of Array.isArray(pkts) ? pkts : []) {
+          if (
+            p.classification === 'transit_candidate' &&
+            Number(p.planetAnalysis?.transit?.validInTransit || 0) < 3
+          ) {
+            legacyTwoPointIds.add(`${invSec.sectorId}:${p.starId}`);
+          }
+        }
+      }
+    }
     const expectedMatchedHighPlanets = (inv.discoveries || []).filter(
       (d) =>
         matchedSectorIds.has(String(d.sectorId || '')) &&
         d.confidence === 'HIGH' &&
         (d.tier === 'planet_candidate' || d.tier === 'confirmed_planet') &&
-        d.classification !== 'microlensing_candidate'
+        d.classification !== 'microlensing_candidate' &&
+        !legacyTwoPointIds.has(`${d.sectorId}:${d.starId}`)
     ).length;
     const expectedTotal =
+      !isLegacyDetV6 &&
       allInvSectorsMatched &&
       !(inv.discoveries || []).some(
         (d) => d.tier === 'planet_candidate' && d.classification === 'microlensing_candidate'
@@ -474,6 +493,17 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
     assert.equal(grpSpoof.confidence, 'LOW', `7-epoch transit must NEVER spoof HIGH via discoveryGroup=${spoofGrp}`);
     assert.equal(grpSpoof.isPlanetCandidate, false);
   }
+  const badgeSpoof = classifyForHobbyist(
+    { ...makeTransitPkt(7), confidence: 'LOW', evidenceBadge: 'NEW_SOURCE_TRANSIENT' },
+    null,
+    'gbtds_f1_wfi01'
+  );
+  assert.equal(badgeSpoof.confidence, 'LOW', '7-epoch transit must NEVER spoof HIGH via evidenceBadge=NEW_SOURCE_TRANSIENT');
+  assert.equal(badgeSpoof.isPlanetCandidate, false);
+  const twoPtPkt = makeTransitPkt(16);
+  twoPtPkt.planetAnalysis.transit.validInTransit = 2;
+  const twoPtRes = classifyForHobbyist(twoPtPkt, null, 'gbtds_f1_wfi01');
+  assert.equal(twoPtRes.isPlanetCandidate, false, '2-point transit must NOT be promoted to planet candidate (Rust/Node parity)');
   const mixedDirty = makeTransitPkt(18);
   mixedDirty.planetAnalysis.validEpochsUsed = 7;
   mixedDirty.lightCurve = mixedDirty.lightCurve.map((pt, i) => ({ ...pt, dqClean: i < 7 }));

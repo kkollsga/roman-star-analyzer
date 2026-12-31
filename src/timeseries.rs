@@ -2720,6 +2720,7 @@ pub fn reanalyze_archive(
     let mut r15_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
     let mut r15_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
     let mut r35_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
+    let mut r35_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
     let mut psf_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
     let mut psf_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
     let mut dx_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
@@ -2750,6 +2751,7 @@ pub fn reanalyze_archive(
                 r15_table[pos][ei] = r.flux_r15 * zp;
                 r15_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R15);
                 r35_table[pos][ei] = r.flux_r35 * zp;
+                r35_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R35);
                 psf_table[pos][ei] = r.flux_psf * zp;
                 psf_clean_table[pos][ei] = r.dq_clean(ApertureChoice::Psf);
                 dx_table[pos][ei] = r.dx_px;
@@ -3259,6 +3261,7 @@ pub fn reanalyze_archive(
             );
             packets[pi].discovery_group = Some(grp);
             packets[pi].evidence_badge = Some(badge);
+            packets[pi].confidence = Some("LOW".to_string());
         }
     }
 
@@ -3332,7 +3335,7 @@ pub fn reanalyze_archive(
             let mut out_v = Vec::new();
             for ei in 0..n_epochs {
                 let f = r35_table[pos][ei];
-                if clean_table[pos][ei] && f.is_finite() && f > 0.0 {
+                if r35_clean_table[pos][ei] && f.is_finite() && f > 0.0 {
                     if in_eps.contains(&ei) {
                         in_v.push(f as f64);
                     } else {
@@ -3394,12 +3397,20 @@ pub fn reanalyze_archive(
                     (Some(d15), Some(d35)) => d35 > 2.2 * d15.max(0.001) && d15 < 0.50 * d_r25,
                     _ => false,
                 };
-            let comp_correlated = pkt.comparison_stars.iter().any(|cs| {
+            let comp_correlated = pkt.comparison_stars.iter().enumerate().any(|(csi, cs)| {
+                let comp_clean_row = comp_lists
+                    .get(pi)
+                    .and_then(|lst| lst.get(csi))
+                    .and_then(|&(j, _)| needed_pos.get(&j))
+                    .map(|&cpos| &clean_table[cpos]);
                 let mut c_in = Vec::new();
                 let mut c_out = Vec::new();
                 let mut co_deep_hits = 0usize;
                 for (ei, pt) in pkt.light_curve.iter().enumerate() {
                     if !pt.dq_clean {
+                        continue;
+                    }
+                    if comp_clean_row.is_some_and(|row| !row[ei]) {
                         continue;
                     }
                     let Some(&cf) = cs.rel_fluxes.get(ei) else {

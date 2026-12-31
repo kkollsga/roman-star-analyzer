@@ -2142,7 +2142,8 @@ pub fn find_new_source_transients(
     struct Cluster {
         sx: f64,
         sy: f64,
-        sra: f64,
+        s_sin_ra: f64,
+        s_cos_ra: f64,
         sdec: f64,
         xs: Vec<f64>,
         ys: Vec<f64>,
@@ -2225,7 +2226,9 @@ pub fn find_new_source_transients(
                 let cl = &mut clusters[ci];
                 cl.sx += dx;
                 cl.sy += dy;
-                cl.sra += d.ra_deg;
+                let ra_rad = d.ra_deg.to_radians();
+                cl.s_sin_ra += ra_rad.sin();
+                cl.s_cos_ra += ra_rad.cos();
                 cl.sdec += d.dec_deg;
                 cl.xs.push(dx);
                 cl.ys.push(dy);
@@ -2246,10 +2249,12 @@ pub fn find_new_source_transients(
                     cl.best_stamp = d.stamp_9x9.clone();
                 }
             } else {
+                let ra_rad = d.ra_deg.to_radians();
                 clusters.push(Cluster {
                     sx: dx,
                     sy: dy,
-                    sra: d.ra_deg,
+                    s_sin_ra: ra_rad.sin(),
+                    s_cos_ra: ra_rad.cos(),
                     sdec: d.dec_deg,
                     xs: vec![dx],
                     ys: vec![dy],
@@ -2323,7 +2328,17 @@ pub fn find_new_source_transients(
             evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
             has_wcs: cl.all_wcs,
             ra_deg: if cl.all_wcs {
-                ((cl.sra / n) * 1e6).round() / 1e6
+                let mean_ra = cl
+                    .s_sin_ra
+                    .atan2(cl.s_cos_ra)
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                let rounded = (mean_ra * 1e6).round() / 1e6;
+                if rounded >= 360.0 {
+                    0.0
+                } else {
+                    rounded
+                }
             } else {
                 0.0
             },
