@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "storage": "github_release",
+  "releaseTag": "roman-archive-data-v1",
+  "assetName": "lmc_1018_wfi08__thaumoscientific__bbeee5bae3d1.rcab.gz",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-archive-data-v1/lmc_1018_wfi08__thaumoscientific__bbeee5bae3d1.rcab.gz",
+  "sha256": "4dcbdc59701ade4058ca0c72bc7bcbb4e4cc56fd756c225920277bcc54a1627e",
+  "bytes": 14551069,
+  "snapshotDigest": "bbeee5bae3d1c3691863099a00b8157232c77634ac0bfcafb475bab755eda035",
+  "catalogDigest": "847e53df868167771ab630e3e58453c3a53aa79ab2ac928c3430332f7a73b8f1",
+  "epochsCount": 21
+}
