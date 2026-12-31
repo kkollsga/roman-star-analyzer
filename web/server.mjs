@@ -706,7 +706,9 @@ function loadOrInitDiscoveriesDb() {
         confidence: c.confidence,
         epochCount: c.epochCount,
         tier,
-        isNewSourceTransient: Boolean(c.isNewSource && tier === 'explosion_transient'),
+        isNewSourceTransient: Boolean(
+          (c.isInventoryTransient === true || c.isNewSource === true) && tier === 'explosion_transient'
+        ),
       });
 
       const provenance = isContribArchive
@@ -795,7 +797,9 @@ function loadOrInitDiscoveriesDb() {
           confidence: d.confidence,
           epochCount: d.epochCount,
           tier: d.tier,
-          isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
+          isNewSourceTransient: Boolean(
+            (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+          ),
         }),
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
@@ -894,6 +898,9 @@ function loadOrInitDiscoveriesDb() {
         fluxChangePct: null,
         isDip: false,
         epochCount: tr.nDetections,
+        isNewSource: tr.isNewSource === true,
+        isInventoryTransient: true,
+        confidence: 'HIGH',
         spanHours: sectorSpan.get(tr.sectorId) ?? null,
         trustTier: 'verified_community',
         discoveredBy: {
@@ -943,7 +950,9 @@ function loadOrInitDiscoveriesDb() {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
+      isNewSourceTransient: Boolean(
+        (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+      ),
     });
     if (d.tier === 'solar_system_mover' || d.discoveryGroup === 'solar_system_mover') {
       const parsedSpd =
@@ -989,7 +998,9 @@ function summarizeDiscoveriesDb(db) {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
-      isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
+      isNewSourceTransient: Boolean(
+        (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+      ),
     }) === 'HIGH';
   const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
   const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
@@ -3050,7 +3061,9 @@ function mergeCommunityInventoryIntoDb(inv) {
         confidence: d.confidence,
         epochCount: d.epochCount,
         tier: d.tier,
-        isNewSourceTransient: Boolean(d.isNewSource && d.tier === 'explosion_transient'),
+        isNewSourceTransient: Boolean(
+          (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+        ),
       }),
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,
@@ -3160,6 +3173,9 @@ function mergeCommunityInventoryIntoDb(inv) {
       decDeg: tr.decDeg,
       medianAbMag: null,
       epochCount: tr.nDetections,
+      isNewSource: tr.isNewSource === true,
+      isInventoryTransient: true,
+      confidence: 'HIGH',
       trustTier: 'verified_community',
       discoveredBy: prev?.discoveredBy || {
         host: tr.contributor || 'community',

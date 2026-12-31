@@ -2163,18 +2163,23 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
         let obs_id = format!("ep_{ei:03}");
         let mut recs = Vec::with_capacity(n_stars);
         for si in 0..n_stars {
-            let mut f15 = 1000.0f32;
-            let mut f25 = 1000.0f32;
-            let mut f35 = 1000.0f32;
-            let mut fpsf = 1000.0f32;
+            let jitter = if si == 0 {
+                0.0f32
+            } else {
+                (((ei * 7 + si * 13) % 5) as f32 - 2.0) * 1.0
+            };
+            let mut f15 = 1000.0f32 + jitter;
+            let mut f25 = 1000.0f32 + jitter;
+            let mut f35 = 1000.0f32 + jitter;
+            let mut fpsf = 1000.0f32 + jitter;
             let mut dq25 = 0u32;
             let mut dq35 = 0u32;
             if si == 0 && (6..=8).contains(&ei) {
-                // 3.5% genuine r25/psf dip, r15=1.7% (48.6% of r25 -> passes core check, but
+                // 3.1% genuine r25/psf dip, r15=1.48% (47.7% of r25 -> passes core check, but
                 // would falsely trigger outward_blend if DQ-invalid r35=800.0 were NOT skipped!)
-                f15 = 983.0;
-                f25 = 965.0;
-                fpsf = 965.0;
+                f15 = 985.2;
+                f25 = 969.0;
+                fpsf = 969.0;
                 f35 = 800.0;
                 dq35 = 1;
             }
@@ -2275,6 +2280,11 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
         )
     });
     assert_eq!(p0.classification, "transit_candidate");
+    assert!(
+        p0.comparison_stars.iter().any(|c| c.star_id == 1),
+        "Corrupted DQ-invalid comparison star #1 must actually be selected in comparison_stars, got {:?}",
+        p0.comparison_stars.iter().map(|c| c.star_id).collect::<Vec<_>>()
+    );
     assert_eq!(
         p0.vetting_status, "PASS",
         "DQ-invalid r35 & comparison-star measurements must NEVER falsely veto genuine transit"

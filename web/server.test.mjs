@@ -397,6 +397,10 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
     mergedMover?.threatClass?.includes('Unassessed'),
     'Rate-only mover must keep neutral Unassessed threatClass until orbital evidence exists'
   );
+  const mergedTrans = dbAfterAdd.discoveries.find((d) => d.id === 'test:trans:1');
+  assert.equal(mergedTrans?.isNewSource, true, 'isNewSource must persist on merged inventory transient');
+  assert.equal(mergedTrans?.isInventoryTransient, true, 'isInventoryTransient must persist on merged inventory transient');
+  assert.equal(mergedTrans?.confidence, 'HIGH', 'Genuine 5-epoch inventory new-source transient must retain HIGH confidence');
   // Legacy f41fff2 safety label without orbital proof MUST downgrade to neutral Unassessed on merge!
   mergeCommunityInventoryIntoDb({
     ...invV2,
