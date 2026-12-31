@@ -7,8 +7,9 @@ use crate::registry::{
     TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{
-    classify_proof_signal, compute_differential_zeropoint, compute_star_curve_stats,
-    ComparisonStarCurve, ProofPacket,
+    assign_visit_groups, classify_proof_signal, compute_differential_zeropoint,
+    compute_star_curve_stats_with_hours, visit_weighted_median_flux, ComparisonStarCurve,
+    ProofPacket,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -483,20 +484,16 @@ pub fn lookup_object(
             clean_pri_v.push(r.dq_clean(cfg.aperture) && fp.is_finite() && fp > 0.0);
         }
 
-        // Normalize strictly over DQ-clean positive samples (never contaminated by DQ-invalid epochs!)
+        // Normalize strictly over DQ-clean positive samples with equal-weight visit medians
+        // (matching `reanalyze_archive` so uneven Bulge cadences never skew baselines).
+        let ep_hours: Vec<f64> = accepted_epochs
+            .iter()
+            .map(|e| e.hours_since_start)
+            .collect();
+        let (v_groups, n_vgroups) = assign_visit_groups(&ep_hours);
         let median_clean = |vals: &[f32], mask: &[bool], fallback: f32| -> f32 {
-            let mut clean_vals: Vec<f32> = vals
-                .iter()
-                .zip(mask.iter())
-                .filter(|&(&v, &ok)| ok && v.is_finite() && v > 0.0)
-                .map(|(&v, _)| v)
-                .collect();
-            if clean_vals.is_empty() {
-                fallback
-            } else {
-                clean_vals.sort_by(|a, b| a.total_cmp(b));
-                clean_vals[clean_vals.len() / 2]
-            }
+            visit_weighted_median_flux(vals, mask, &ep_hours, &v_groups, n_vgroups)
+                .unwrap_or(fallback)
         };
         let med_r15 = median_clean(&raw_r15, &clean_r15_v, star.ref_flux_r15.max(1e-6));
         med_r25 = median_clean(&raw_r25, &clean_r25_v, star.ref_flux_r25.max(1e-6));
@@ -613,12 +610,13 @@ pub fn lookup_object(
         // Use the EXACT same `compute_star_curve_stats` helper as `reanalyze_archive`
         // so magnitude, amplitude, χ², η, centroid RMS, event shift, and vetting status agree 100%!
         let (med_mag, amp_mag, eta, chi2, c_rms, ev_shift, class, vetting) = if let Some(st) =
-            compute_star_curve_stats(
+            compute_star_curve_stats_with_hours(
                 &raw_primary_all,
                 &err_primary_all,
                 &dx_all,
                 &dy_all,
                 &clean_primary,
+                Some(&hours_vec),
                 0.006,
                 sr_per_px,
             ) {

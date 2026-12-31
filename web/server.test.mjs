@@ -278,7 +278,7 @@ test('committed contributions/ proof packets match inventory/community_inventory
     const isLegacyDetV6 =
       inv.detectionVersion &&
       inv.detectionVersion !== 'det-v7-zero-rescan-vetoes' &&
-      inv.detectionVersion !== 'det-v8-three-tier-evidence';
+      inv.detectionVersion !== 'det-v9-visit-baseline-eb-morphology';
     const legacyTwoPointIds = new Set();
     if (isLegacyDetV6) {
       for (const [relShard, invSec] of invSectorByPath.entries()) {

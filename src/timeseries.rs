@@ -3024,6 +3024,11 @@ pub fn reanalyze_archive(
     }
 
     let mut star_scores: Vec<StarScore> = Vec::new();
+    let accepted_hours: Vec<f64> = accepted_entries
+        .iter()
+        .map(|e| e.hours_since_start)
+        .collect();
+    let (epoch_visit_groups, n_visit_groups) = assign_visit_groups(&accepted_hours);
     let mut median_fluxes = vec![0.0f32; n_stars];
     let mut median_mags = vec![25.0f32; n_stars];
     let mut star_var_chi2 = vec![0.0f32; n_stars];
@@ -3139,7 +3144,14 @@ pub fn reanalyze_archive(
                 continue;
             }
             clean_fluxes.sort_by(|a, b| a.total_cmp(b));
-            let mut med_f = clean_fluxes[clean_fluxes.len() / 2];
+            let mut med_f = visit_weighted_median_flux(
+                &blk_flux[bi],
+                &blk_clean[bi],
+                &accepted_hours,
+                &epoch_visit_groups,
+                n_visit_groups,
+            )
+            .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
             // High-duty-cycle sustained outburst baseline protection (P1.2):
             // If a classical nova / dwarf-nova outburst occupies >= 50% of exposures, the raw
             // median jumps onto the bright outburst plateau, making the quiescent pre-outburst
@@ -3150,7 +3162,7 @@ pub fn reanalyze_archive(
             let min_clean = clean_fluxes[0];
             let max_clean = *clean_fluxes.last().unwrap();
             let raw_amp_mag = (2.5 * (max_clean / min_clean).log10()).abs();
-            if raw_amp_mag >= 0.8 && med_f > min_clean * 1.8 {
+            if raw_amp_mag >= 0.65 {
                 let first_clean_f = (0..n_epochs)
                     .find(|&ei| {
                         blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
@@ -3163,13 +3175,40 @@ pub fn reanalyze_archive(
                 };
                 let d_lo = (ref_anchor / min_clean).ln().abs();
                 let d_hi = (ref_anchor / max_clean).ln().abs();
-                let floor_vals: Vec<f32> = clean_fluxes
-                    .iter()
-                    .copied()
-                    .filter(|&v| v <= min_clean * 2.0)
-                    .collect();
-                if floor_vals.len() >= 2 && d_lo < d_hi {
-                    med_f = floor_vals[floor_vals.len() / 2];
+                if raw_amp_mag >= 0.8 && med_f > min_clean * 1.8 && d_lo < d_hi {
+                    let floor_vals: Vec<f32> = clean_fluxes
+                        .iter()
+                        .copied()
+                        .filter(|&v| v <= min_clean * 2.0)
+                        .collect();
+                    if floor_vals.len() >= 2 {
+                        med_f = symmetric_median_f32(&floor_vals);
+                    }
+                } else if med_f < max_clean * 0.85 && d_hi < d_lo {
+                    // Wide deep eclipse out-of-eclipse upper-envelope protection (Prša+ 2022,
+                    // Hippke+ 2019): when a wide eclipse (or DQ-masked shoulder visit) pulls the
+                    // 50th-percentile baseline down onto the ingress/egress slope, anchor `med_f`
+                    // to the flat bright continuum plateau (>= 88% of max across >= 2 visits / >= 4
+                    // exposures) so a deep eclipse with a bright shoulder never masquerades as an
+                    // eruptive outburst!
+                    let plateau_thr = max_clean * 0.88;
+                    let mut plateau_vals: Vec<f32> = Vec::new();
+                    let mut plateau_visits: HashSet<usize> = HashSet::new();
+                    for ei in 0..n_epochs {
+                        let f = blk_flux[bi][ei];
+                        if blk_clean[bi][ei] && f.is_finite() && f >= plateau_thr {
+                            plateau_vals.push(f);
+                            if let Some(&vg) = epoch_visit_groups.get(ei) {
+                                plateau_visits.insert(vg);
+                            }
+                        }
+                    }
+                    let has_plateau = (n_visit_groups >= 4 && plateau_visits.len() >= 2)
+                        || (n_visit_groups < 4 && plateau_vals.len() >= 4);
+                    if has_plateau && plateau_vals.len() >= 2 {
+                        plateau_vals.sort_by(|a, b| a.total_cmp(b));
+                        med_f = symmetric_median_f32(&plateau_vals);
+                    }
                 }
             }
             median_fluxes[si] = med_f;
@@ -4633,6 +4672,16 @@ pub fn reanalyze_archive(
         let disc_group = pkt
             .discovery_group
             .unwrap_or(DiscoveryGroup::UnexplainedSignal);
+        // Kepler/TESS/Gaia EB catalog standard (Kirk+ 2016, Prša+ 2022, Mowlavi+ 2023):
+        // One-sided partial ingresses/egresses at the boundary of a short observation window
+        // (missing recovery on one side) are capped at `MEDIUM` (`PARTIAL_ECLIPSE_EDGE`) rather
+        // than promoted ahead of complete U/V-shaped eclipses with both ingress and egress.
+        if disc_group == DiscoveryGroup::EclipsingBinary
+            && is_partial_edge_eclipse(&pkt.light_curve, &pkt.planet_analysis)
+            && !ambiguity_reasons[pi].contains(&ReasonCode::PartialEclipseEdge)
+        {
+            ambiguity_reasons[pi].push(ReasonCode::PartialEclipseEdge);
+        }
         let decision = evaluate_stellar_confidence(&StellarConfidenceInput {
             discovery_group: disc_group,
             classification: &pkt.classification,
@@ -4667,7 +4716,7 @@ pub fn reanalyze_archive(
             }
             let conf = p.confidence.as_deref().unwrap_or("LOW");
             if conf == "VETOED" || conf == "INSUFFICIENT" {
-                return 8;
+                return 9;
             }
             let is_planet_or_lens = p.discovery_group == Some(DiscoveryGroup::PlanetOrLens)
                 || matches!(
@@ -4688,12 +4737,15 @@ pub fn reanalyze_archive(
                 3
             } else if is_transient_or_flare && conf == "MEDIUM" {
                 4
-            } else if is_planet_or_lens || p.vetting_status == "BLENDED_BINARY" {
+            } else if is_planet_or_lens || (p.vetting_status == "BLENDED_BINARY" && conf == "HIGH")
+            {
                 5
-            } else if conf == "HIGH" || conf == "MEDIUM" {
+            } else if conf == "HIGH" {
                 6
-            } else {
+            } else if conf == "MEDIUM" {
                 7
+            } else {
+                8
             }
         };
         let packet_sig = |p: &ProofPacket| -> f64 {
@@ -5001,12 +5053,290 @@ pub struct StarCurveStats {
 
 /// Computes exact per-star variability, magnitude, amplitude, and centroid vetting statistics
 /// identically for `reanalyze_archive` and `lookup_object`.
+/// Minimum inter-visit timestamp gap (hours) used to group back-to-back dither exposures into
+/// equal-weight visits (9 min: cleanly separates Roman within-visit bursts ~1.4 min apart from
+/// inter-visit cadences >= 12-40 min).
+pub const VISIT_GAP_HOURS: f64 = 0.15;
+
+#[inline]
+pub fn symmetric_median_f32(sorted: &[f32]) -> f32 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+#[inline]
+fn symmetric_median_f64(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
+/// Groups chronologically sorted timestamps (hours) into visits separated by gaps exceeding
+/// `VISIT_GAP_HOURS`.
+pub fn assign_visit_groups(hours: &[f64]) -> (Vec<usize>, usize) {
+    if hours.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut groups = Vec::with_capacity(hours.len());
+    let mut cur = 0usize;
+    groups.push(0);
+    for i in 1..hours.len() {
+        if hours[i].is_finite()
+            && hours[i - 1].is_finite()
+            && (hours[i] - hours[i - 1]) > VISIT_GAP_HOURS
+        {
+            cur += 1;
+        }
+        groups.push(cur);
+    }
+    (groups, cur + 1)
+}
+
+/// Computes a time-reversal-symmetric, cadence-unbiased baseline flux using trapezoidal
+/// clock-time-weighted visit medians (Voronoi time-interval weights across visits grouped by
+/// `VISIT_GAP_HOURS`) when at least 4 distinct clean visits span `> 0` hours.
+///
+/// This guarantees every unit of clock time receives equal baseline weight regardless of
+/// exposure-per-visit density (e.g. Bulge V1-V5 5-exp/0.78h vs V6-V10 2-exp/0.35h) without
+/// over-weighting tightly spaced late visits, while remaining exact time-reversal symmetric and
+/// unbiased on quiet stars, shallow transits, and microlensing events.
+pub fn visit_weighted_median_flux(
+    flux: &[f32],
+    clean: &[bool],
+    hours: &[f64],
+    visit_groups: &[usize],
+    n_visits: usize,
+) -> Option<f32> {
+    if flux.len() != clean.len() || flux.is_empty() {
+        return None;
+    }
+    if n_visits >= 4 && visit_groups.len() == flux.len() && hours.len() == flux.len() {
+        let mut per_visit_f: Vec<Vec<f32>> = vec![Vec::new(); n_visits];
+        let mut per_visit_t: Vec<Vec<f64>> = vec![Vec::new(); n_visits];
+        for i in 0..flux.len() {
+            let f = flux[i];
+            let h = hours[i];
+            if clean[i] && f.is_finite() && f > 0.0 && h.is_finite() {
+                if let Some(vg) = visit_groups.get(i).copied() {
+                    if vg < n_visits {
+                        per_visit_f[vg].push(f);
+                        per_visit_t[vg].push(h);
+                    }
+                }
+            }
+        }
+        let mut visit_pts: Vec<(f64, f32)> = Vec::with_capacity(n_visits);
+        for v in 0..n_visits {
+            if !per_visit_f[v].is_empty() {
+                per_visit_f[v].sort_by(|a, b| a.total_cmp(b));
+                per_visit_t[v].sort_by(|a, b| a.total_cmp(b));
+                visit_pts.push((
+                    symmetric_median_f64(&per_visit_t[v]),
+                    symmetric_median_f32(&per_visit_f[v]),
+                ));
+            }
+        }
+        if visit_pts.len() >= 4 {
+            visit_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let k = visit_pts.len();
+            let span = visit_pts[k - 1].0 - visit_pts[0].0;
+            if span.is_finite() && span > 1e-6 {
+                let mut weighted: Vec<(f32, f64)> = Vec::with_capacity(k);
+                let mut total_w = 0.0f64;
+                for i in 0..k {
+                    let w = if i == 0 {
+                        0.5 * (visit_pts[1].0 - visit_pts[0].0)
+                    } else if i + 1 == k {
+                        0.5 * (visit_pts[k - 1].0 - visit_pts[k - 2].0)
+                    } else {
+                        0.5 * (visit_pts[i + 1].0 - visit_pts[i - 1].0)
+                    }
+                    .max(1e-6);
+                    weighted.push((visit_pts[i].1, w));
+                    total_w += w;
+                }
+                weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let half = 0.5 * total_w;
+                let mut cum = 0.0f64;
+                let mut f_lo = weighted[0].0;
+                let mut f_hi = weighted[k - 1].0;
+                let mut got_lo = false;
+                for &(fv, w) in &weighted {
+                    cum += w;
+                    if !got_lo && cum >= half - 1e-12 {
+                        f_lo = fv;
+                        got_lo = true;
+                    }
+                    if cum > half + 1e-12 {
+                        f_hi = fv;
+                        break;
+                    }
+                }
+                return Some(0.5 * (f_lo + f_hi));
+            }
+        }
+    }
+    let mut all_clean: Vec<f32> = (0..flux.len())
+        .filter(|&i| clean[i] && flux[i].is_finite() && flux[i] > 0.0)
+        .map(|i| flux[i])
+        .collect();
+    if all_clean.is_empty() {
+        None
+    } else {
+        all_clean.sort_by(|a, b| a.total_cmp(b));
+        Some(symmetric_median_f32(&all_clean))
+    }
+}
+
+/// Evaluates whether an eclipsing-binary light curve captures only a one-sided partial ingress or
+/// egress at the edge of the observation window (missing meaningful recovery on one side),
+/// following Kepler/TESS/Gaia EB catalog vetting standards (Kirk+ 2016, Prša+ 2022, Mowlavi+ 2023).
+pub fn is_partial_edge_eclipse(
+    light_curve: &[LightCurvePoint],
+    planet_analysis: &PlanetAnalysis,
+) -> bool {
+    if planet_analysis
+        .transit
+        .as_ref()
+        .is_some_and(|t| t.period_hr.is_some() && t.bls_snr >= 8.0)
+    {
+        return false;
+    }
+
+    let mut pts: Vec<(f64, f64, f64)> = light_curve
+        .iter()
+        .filter(|pt| {
+            pt.dq_clean && pt.hours.is_finite() && pt.rel_flux.is_finite() && pt.rel_flux > 0.0
+        })
+        .map(|pt| {
+            let re = if pt.flux.is_finite()
+                && pt.flux > 0.0
+                && pt.flux_err.is_finite()
+                && pt.flux_err > 0.0
+            {
+                (pt.flux_err / pt.flux) as f64
+            } else {
+                0.01
+            };
+            (pt.hours, pt.rel_flux as f64, re.clamp(0.004, 0.25))
+        })
+        .collect();
+    if pts.len() < 4 {
+        return true;
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let hours: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    let (vgroups, n_visits) = assign_visit_groups(&hours);
+    let series: Vec<(f64, f64)> = if n_visits >= 4 {
+        let mut buckets: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_visits];
+        for (i, &(_, rf, re)) in pts.iter().enumerate() {
+            buckets[vgroups[i]].push((rf, re));
+        }
+        let mut out = Vec::with_capacity(n_visits);
+        for b in buckets {
+            if b.is_empty() {
+                continue;
+            }
+            let mut fs: Vec<f64> = b.iter().map(|x| x.0).collect();
+            let mut es: Vec<f64> = b.iter().map(|x| x.1).collect();
+            fs.sort_by(|a, b| a.total_cmp(b));
+            es.sort_by(|a, b| a.total_cmp(b));
+            let v_err = (symmetric_median_f64(&es) / (b.len() as f64).sqrt()).max(0.004);
+            out.push((symmetric_median_f64(&fs), v_err));
+        }
+        out
+    } else {
+        pts.iter().map(|p| (p.1, p.2)).collect()
+    };
+
+    if series.len() < 4 {
+        return true;
+    }
+
+    let f_min = series.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    // Use first & last indices matching `f_min` so flat-bottomed ties stay strictly time-reversal symmetric.
+    let first_min = series
+        .iter()
+        .position(|s| (s.0 - f_min).abs() <= 1e-9)
+        .unwrap_or(0);
+    let last_min = series
+        .iter()
+        .rposition(|s| (s.0 - f_min).abs() <= 1e-9)
+        .unwrap_or(first_min);
+
+    if first_min == 0 || last_min + 1 >= series.len() {
+        return true;
+    }
+
+    let (before_max, before_err) = series[..first_min]
+        .iter()
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((f_min, 0.01));
+    let (after_max, after_err) = series[last_min + 1..]
+        .iter()
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((f_min, 0.01));
+
+    let depth_before = (before_max - f_min).max(0.0);
+    let depth_after = (after_max - f_min).max(0.0);
+    let peak_depth = depth_before.max(depth_after);
+    if peak_depth <= 1e-6 {
+        return true;
+    }
+    let min_err = series[first_min].1.max(series[last_min].1);
+    let sig_before = min_err.hypot(before_err).max(0.005);
+    let sig_after = min_err.hypot(after_err).max(0.005);
+
+    let before_ok = depth_before >= 0.25 * peak_depth && depth_before >= 3.0 * sig_before;
+    let after_ok = depth_after >= 0.25 * peak_depth && depth_after >= 3.0 * sig_after;
+    !(before_ok && after_ok)
+}
+
 pub fn compute_star_curve_stats(
     flux: &[f32],
     err: &[f32],
     dx: &[f32],
     dy: &[f32],
     clean: &[bool],
+    sys_floor_frac: f32,
+    pixel_area_sr: f64,
+) -> Option<StarCurveStats> {
+    compute_star_curve_stats_with_hours(
+        flux,
+        err,
+        dx,
+        dy,
+        clean,
+        None,
+        sys_floor_frac,
+        pixel_area_sr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_star_curve_stats_with_hours(
+    flux: &[f32],
+    err: &[f32],
+    dx: &[f32],
+    dy: &[f32],
+    clean: &[bool],
+    hours: Option<&[f64]>,
     sys_floor_frac: f32,
     pixel_area_sr: f64,
 ) -> Option<StarCurveStats> {
@@ -5022,7 +5352,13 @@ pub fn compute_star_curve_stats(
         return None;
     }
     clean_fluxes.sort_by(|a, b| a.total_cmp(b));
-    let med_f = clean_fluxes[clean_fluxes.len() / 2];
+    let med_f = if let Some(hrs) = hours.filter(|h| h.len() == n) {
+        let (vg, nv) = assign_visit_groups(hrs);
+        visit_weighted_median_flux(flux, clean, hrs, &vg, nv)
+            .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes))
+    } else {
+        symmetric_median_f32(&clean_fluxes)
+    };
     let med_mag = flux_to_ab_mag(med_f, pixel_area_sr);
 
     let rels: Vec<f64> = (0..n)

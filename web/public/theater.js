@@ -981,14 +981,28 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         </div>
       `;
     } else {
-      const grpTitle = grp === 'eclipsing_binary'
-        ? 'ECLIPSING BINARY'
-        : grp === 'pulsating_rotating_variable'
-          ? 'VARIABLE STAR'
-          : 'STELLAR VARIATION';
+      const isPartialEdgeEb = grp === 'eclipsing_binary' && reasons.includes('PARTIAL_ECLIPSE_EDGE');
+      const grpTitle = isPartialEdgeEb
+        ? 'PARTIAL ECLIPSE CANDIDATE'
+        : grp === 'eclipsing_binary'
+          ? 'ECLIPSING BINARY'
+          : grp === 'pulsating_rotating_variable'
+            ? 'VARIABLE STAR'
+            : 'STELLAR VARIATION';
       popoutBadge.textContent = `✦ ${grpTitle}${confTag || ' · UNCONFIRMED'}`;
-      popoutHonestTag.textContent = conf ? `${conf} confidence${reasonNote}` : 'Variable star candidate';
-      popoutStatusBox.innerHTML = `
+      popoutHonestTag.textContent = isPartialEdgeEb
+        ? `${conf || 'MEDIUM'} confidence · Ingress/egress only (needs recovery)`
+        : conf
+          ? `${conf} confidence${reasonNote}`
+          : 'Variable star candidate';
+      popoutStatusBox.innerHTML = isPartialEdgeEb
+        ? `
+        <div class="popout-honest-box">
+          <strong>Partial Eclipse (One-Sided Edge Drop)</strong>
+          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} across ${item.epochCount} Roman F146 exposures (${item.spanHours}h) with flat quiet comparison stars, but only one side of the dip fell inside this observation window. Follow-up visits are required to capture full recovery and distinguish a binary eclipse from a longer-period variable.</p>
+        </div>
+      `
+        : `
         <div class="popout-honest-box">
           <strong>Uncatalogued Stellar Variation</strong>
           <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} variation across ${item.epochCount} Roman F146 exposures (${item.spanHours}h). Consistent with stellar variability or an eclipsing binary.${escapeHtml(reasonNote)}</p>

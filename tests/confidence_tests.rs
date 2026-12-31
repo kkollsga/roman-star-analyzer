@@ -743,3 +743,335 @@ fn astra_gate1_regressions_large_chip_spike_psf_blended_bypass_and_2pt_eb() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
+    use roman_star_analyzer::timeseries::{
+        assign_visit_groups, is_partial_edge_eclipse, visit_weighted_median_flux, LightCurvePoint,
+    };
+
+    // 1. Exact time-reversal symmetry on uneven Bulge cadence (5,5,5,5,5,2,2,2,2,2 = 35 epochs)
+    let visit_t = [0.0, 0.78, 1.57, 2.35, 3.135, 3.78, 4.14, 4.49, 4.85, 5.20];
+    let visit_n = [5usize, 5, 5, 5, 5, 2, 2, 2, 2, 2];
+    let mut hours_fwd = Vec::new();
+    for (vi, &t0) in visit_t.iter().enumerate() {
+        for k in 0..visit_n[vi] {
+            hours_fwd.push(t0 + k as f64 * 0.0228);
+        }
+    }
+    let t_max = *hours_fwd.last().unwrap();
+    let hours_rev: Vec<f64> = hours_fwd.iter().rev().map(|&t| t_max - t).collect();
+
+    let v_profile = [
+        1.12f32, 1.10, 1.11, 1.00, 0.85, 0.70, 0.59, 0.49, 0.39, 0.35,
+    ];
+    let mut flux_fwd = Vec::new();
+    for (vi, &f) in v_profile.iter().enumerate() {
+        for _ in 0..visit_n[vi] {
+            flux_fwd.push(f * 1000.0);
+        }
+    }
+    let flux_rev: Vec<f32> = flux_fwd.iter().rev().copied().collect();
+    let clean = vec![true; flux_fwd.len()];
+
+    let (vg_fwd, nv_fwd) = assign_visit_groups(&hours_fwd);
+    let (vg_rev, nv_rev) = assign_visit_groups(&hours_rev);
+    assert_eq!(nv_fwd, 10);
+    assert_eq!(nv_rev, 10);
+
+    let med_fwd =
+        visit_weighted_median_flux(&flux_fwd, &clean, &hours_fwd, &vg_fwd, nv_fwd).unwrap();
+    let med_rev =
+        visit_weighted_median_flux(&flux_rev, &clean, &hours_rev, &vg_rev, nv_rev).unwrap();
+    assert!(
+        (med_fwd - med_rev).abs() < 1e-4,
+        "Time-weighted visit baseline must be time-reversal symmetric: fwd={med_fwd}, rev={med_rev}"
+    );
+    // In true clock time (0..5.2h), V1-V4 span 2.745h (52.8% of time) and V5-V10 span 2.455h (47.2%),
+    // so the continuous clock-time median lands cleanly on V4 (1000.0) without over-weighting densely
+    // packed V6-V10 visits (which would pull it down to 775 and create false outbursts)!
+    assert!(
+        (med_fwd - 1000.0).abs() < 1.0,
+        "Expected continuous clock-time weighted median ~1000, got {med_fwd}"
+    );
+
+    // 2. Unit tests for `is_partial_edge_eclipse` across all morphological cases
+    let mk_lc = |vals: &[f32]| -> Vec<LightCurvePoint> {
+        let mut out = Vec::new();
+        let mut idx = 0;
+        for (vi, &rf) in vals.iter().enumerate() {
+            for k in 0..visit_n[vi] {
+                out.push(LightCurvePoint {
+                    epoch_idx: idx,
+                    hours: visit_t[vi] + k as f64 * 0.0228,
+                    flux: rf * 1000.0,
+                    flux_err: 5.0,
+                    rel_flux: rf,
+                    ab_mag: 18.5,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_clean: true,
+                });
+                idx += 1;
+            }
+        }
+        out
+    };
+    let pa_empty = PlanetAnalysis::default();
+    // Binary #366-like late drop (no egress) -> partial edge
+    assert!(is_partial_edge_eclipse(&mk_lc(&v_profile), &pa_empty));
+    // Exact time-reversed early rising egress -> partial edge
+    let v_rev: Vec<f32> = v_profile.iter().rev().copied().collect();
+    assert!(is_partial_edge_eclipse(&mk_lc(&v_rev), &pa_empty));
+    // Binary #376-like late drop flattening at V9-V10 (no egress) -> partial edge
+    assert!(is_partial_edge_eclipse(
+        &mk_lc(&[1.09, 1.08, 1.08, 1.00, 0.87, 0.72, 0.68, 0.62, 0.58, 0.58]),
+        &pa_empty
+    ));
+    // Binary #397-like late eclipse WITH genuine recovery V9-V10 -> complete!
+    assert!(!is_partial_edge_eclipse(
+        &mk_lc(&[1.11, 1.10, 1.10, 1.00, 0.79, 0.58, 0.52, 0.53, 0.61, 0.73]),
+        &pa_empty
+    ));
+    // Binary #371-like complete symmetric U-eclipse -> complete!
+    assert!(!is_partial_edge_eclipse(
+        &mk_lc(&[1.06, 1.01, 0.88, 0.67, 0.84, 0.97, 1.01, 1.06, 1.07, 1.04]),
+        &pa_empty
+    ));
+    // Middle flat-bottomed total eclipse (V4-V6 tied at 0.50) -> complete!
+    assert!(!is_partial_edge_eclipse(
+        &mk_lc(&[1.0, 1.0, 1.0, 0.50, 0.50, 0.50, 1.0, 1.0, 1.0, 1.0]),
+        &pa_empty
+    ));
+
+    // 3. End-to-end `reanalyze_archive` on uneven Bulge 5,5,5,5,5,2,2,2,2,2 archive:
+    //    Star #1 = complete U-eclipse (V4 min 0.65x, full recovery) -> HIGH & ranked #1
+    //    Star #2 = deeper one-sided late edge drop (V1-V6 flat 1.0, V7-V10 drop to 0.45) -> MEDIUM PARTIAL_ECLIPSE_EDGE
+    let dir = std::env::temp_dir().join(format!(
+        "roman_det_v9_eb_morph_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let arc = RomanArchive::open_or_create(&dir).unwrap();
+
+    let n_stars = 60usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 200.0 + (id % 10) as f64 * 250.0,
+            y_ref: 200.0 + (id / 10) as f64 * 250.0,
+            ra_deg: Some(266.4 + (id % 10) as f64 * 0.004),
+            dec_deg: Some(-29.0 + (id / 10) as f64 * 0.004),
+            ref_flux_r15: 720.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1040.0,
+            ref_snr: 200.0,
+            fwhm_px: 2.1,
+            sharpness: 0.72,
+            roundness: 0.03,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_digest = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        extraction_profile: profile.clone(),
+        profile_digest: profile.digest(),
+        catalog_digest: cat_digest,
+        snapshot_digest: String::new(),
+        master_obs_id: "obs_000".into(),
+        filter: Some("F146".into()),
+        detector: Some("WFI03".into()),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        ra_v1: Some(266.4),
+        dec_v1: Some(-29.0),
+        total_detected_ref_stars: n_stars,
+        master_stars_count: n_stars,
+        stamp_size: 15,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 35_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    let star1_u = [
+        1.00f32, 0.99, 0.86, 0.65, 0.84, 0.98, 1.00, 1.00, 1.00, 1.00,
+    ];
+    let star2_edge = [
+        1.00f32, 1.00, 1.00, 1.00, 1.00, 0.99, 0.82, 0.68, 0.54, 0.45,
+    ];
+    // Star #3: wide deep eclipse with V4 DQ-masked (real gbtds_f5_wfi08 #6711 failure mode):
+    // must anchor to bright continuum and stay HIGH EclipsingBinary, NEVER ExplosionTransient!
+    let star3_wide = [
+        1.00f32, 0.99, 0.94, 0.85, 0.68, 0.56, 0.50, 0.50, 0.58, 0.65,
+    ];
+
+    let mut ei = 0usize;
+    for (vi, &t0) in visit_t.iter().enumerate() {
+        for k in 0..visit_n[vi] {
+            let hrs = t0 + k as f64 * 0.0228;
+            let obs_id = format!("obs_{ei:03}");
+            let mut recs = Vec::with_capacity(n_stars);
+            for sid in 0..n_stars {
+                let mult = if sid == 1 {
+                    star1_u[vi]
+                } else if sid == 2 {
+                    star2_edge[vi]
+                } else if sid == 3 {
+                    star3_wide[vi]
+                } else {
+                    1.0
+                };
+                let is_dq_masked = sid == 3 && vi == 3;
+                let f25 = 1000.0 * mult;
+                let f15 = 720.0 * mult;
+                let f35 = 1040.0 * mult;
+                let clean_flags = if is_dq_masked {
+                    RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA
+                } else {
+                    RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA
+                };
+                recs.push(RawStarEpoch {
+                    flux_r15: f15,
+                    flux_r25: f25,
+                    flux_r35: f35,
+                    err_r15: 4.0,
+                    err_r25: 5.0,
+                    err_r35: 6.0,
+                    sky_bg: 1.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.01,
+                    dy_px: -0.01,
+                    dq_r15: if is_dq_masked { 1 } else { 0 },
+                    dq_r25: if is_dq_masked { 1 } else { 0 },
+                    dq_r35: if is_dq_masked { 1 } else { 0 },
+                    flags: clean_flags,
+                    flux_psf: 980.0 * mult,
+                    err_psf: 5.0,
+                    flux_dia: 980.0 * mult,
+                    err_dia: 5.0,
+                });
+            }
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+            manifest.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                ),
+                start_time: format!("2026-10-01T00:{:02}:00Z", ei % 60),
+                mid_time: Some(format!("2026-10-01T00:{:02}:30Z", ei % 60)),
+                exp_time_s: Some(60.0),
+                hours_since_start: hrs,
+                filter: Some("F146".into()),
+                detector: Some("WFI03".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{:064x}", ei + 1),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: None,
+                transient_sha256: None,
+                transient_count: None,
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: n_stars,
+                alignment_accepted: true,
+                global_sky_bg: 1.0,
+                zeropoint_r25_est: 1.0,
+                spacecraft_pos_km: None,
+                spacecraft_vel_kms: None,
+                ephemeris_reference_frame: None,
+                ephemeris_time: None,
+                ephemeris_type: None,
+                median_fwhm_px: None,
+                sky_rms: None,
+                transient_total_detected: None,
+                transient_min_retained_snr: None,
+                transient_ref_frames: None,
+            });
+            ei += 1;
+        }
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+
+    let (_sum, pkts) = reanalyze_archive(
+        &arc,
+        &ReanalyzeConfig {
+            top_candidates: 12,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let idx1 = pkts
+        .iter()
+        .position(|p| p.star_id == 1)
+        .expect("Star #1 (complete U-eclipse) must be in packets");
+    let idx2 = pkts
+        .iter()
+        .position(|p| p.star_id == 2)
+        .expect("Star #2 (partial edge drop) must be in packets");
+
+    assert_eq!(
+        pkts[idx1].discovery_group,
+        Some(DiscoveryGroup::EclipsingBinary)
+    );
+    assert_eq!(pkts[idx1].confidence.as_deref(), Some("HIGH"));
+    assert!(pkts[idx1].confidence_reasons.is_empty());
+
+    assert_eq!(
+        pkts[idx2].discovery_group,
+        Some(DiscoveryGroup::EclipsingBinary)
+    );
+    assert_eq!(pkts[idx2].confidence.as_deref(), Some("MEDIUM"));
+    assert!(
+        pkts[idx2]
+            .confidence_reasons
+            .contains(&"PARTIAL_ECLIPSE_EDGE".to_string()),
+        "Expected PARTIAL_ECLIPSE_EDGE on one-sided edge drop, got {:?}",
+        pkts[idx2].confidence_reasons
+    );
+    assert!(
+        idx1 < idx2,
+        "Complete HIGH U-eclipse (idx={idx1}) must rank ahead of deeper MEDIUM partial edge drop (idx={idx2})"
+    );
+    let p3 = pkts
+        .iter()
+        .find(|p| p.star_id == 3)
+        .expect("Star #3 (wide DQ-masked eclipse) must be in packets");
+    assert_eq!(
+        p3.discovery_group,
+        Some(DiscoveryGroup::EclipsingBinary),
+        "Wide deep eclipse with DQ-masked shoulder visit must stay EclipsingBinary, never ExplosionTransient"
+    );
+    assert_eq!(p3.confidence.as_deref(), Some("HIGH"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

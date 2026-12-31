@@ -1169,6 +1169,7 @@ const CONFIDENCE_REASON_LABELS = {
   INCOMPLETE_BASELINE: 'Partial baseline',
   CROWDED_FIELD: 'Crowded field',
   SINGLE_ECLIPSE_ONLY: 'Single eclipse',
+  PARTIAL_ECLIPSE_EDGE: 'Partial eclipse',
   INCOMPLETE_PERIOD: 'Partial period',
   MODERATE_SIGNAL_SNR: 'Moderate SNR',
   MODERATE_MOVER_QUALITY: 'Short/faint arc',

@@ -897,7 +897,7 @@ function main() {
     communityInventory: {
       available: true,
       updatedAt: inv.updatedAt || null,
-      detectionVersion: inv.detectionVersion || 'det-v8-three-tier-evidence',
+      detectionVersion: inv.detectionVersion || 'det-v9-visit-baseline-eb-morphology',
       totalSectors: sectors.length,
       startedSectors: sectors.length,
       totalSurveySectors,
