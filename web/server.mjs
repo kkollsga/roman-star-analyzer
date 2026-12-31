@@ -707,11 +707,13 @@ function loadOrInitDiscoveriesDb() {
         ? 'confirmed_planet'
         : (c.isPlanetCandidate || isMediumConfidenceWatch || isLowConfidenceWatch)
           ? 'planet_candidate'
-          : c.discoveryGroup === 'explosion_transient'
-            ? 'explosion_transient'
-            : c.discoveryGroup === 'stellar_flare'
-              ? 'stellar_flare'
-              : 'known_system_redetected';
+          : c.detectionTier === 'known_system_redetected'
+            ? 'known_system_redetected'
+            : c.discoveryGroup === 'explosion_transient'
+              ? 'explosion_transient'
+              : c.discoveryGroup === 'stellar_flare'
+                ? 'stellar_flare'
+                : 'known_system_redetected';
       const sevenMeta = deriveSevenGroupMeta({
         discoveryGroup: c.discoveryGroup,
         evidenceBadge: c.evidenceBadge,
@@ -874,7 +876,7 @@ function loadOrInitDiscoveriesDb() {
       });
       if (mConf === 'VETOED' || mConf === 'INSUFFICIENT') continue;
       invActiveIds.add(m.id);
-      if (existingById.has(m.id)) continue;
+      const prev = existingById.get(m.id);
       const mHasOrbit = hasOrbitProvenance(m);
       const moverClass = classifyMoverRegimeAndThreat(
         m.speedArcsecHr,
@@ -892,12 +894,7 @@ function loadOrInitDiscoveriesDb() {
         discoveryGroup: m.discoveryGroup || 'solar_system_mover',
         evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
         noveltyStatus: m.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
-        confidence: deriveConfidenceTier({
-          confidence: m.confidence,
-          epochCount: m.detections,
-          tier: 'solar_system_mover',
-          isNewSourceTransient: false,
-        }),
+        confidence: mConf,
         confidenceReasons: Array.isArray(m.confidenceReasons) ? m.confidenceReasons : [],
         speedArcsecHr: Number(m.speedArcsecHr || 0),
         orbitalRegime: moverClass.orbitalRegime,
@@ -918,16 +915,23 @@ function loadOrInitDiscoveriesDb() {
         epochCount: m.detections,
         spanHours: sectorSpan.get(m.sectorId) ?? null,
         trustTier: 'verified_community',
-        discoveredBy: {
+        discoveredBy: prev?.discoveredBy || {
           host: m.contributor || 'community',
           platform: 'github-verified',
           isLocalSystem: false,
         },
-        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+        discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
-      db.discoveries.push(seededMover);
-      existingById.set(m.id, seededMover);
-      dirty = true;
+      if (prev) {
+        if (prev.discoveredBy?.isLocalSystem === false && JSON.stringify(prev) !== JSON.stringify(seededMover)) {
+          Object.assign(prev, seededMover);
+          dirty = true;
+        }
+      } else {
+        db.discoveries.push(seededMover);
+        existingById.set(m.id, seededMover);
+        dirty = true;
+      }
     }
     for (const tr of invLocal.transients || []) {
       if (!tr?.id) continue;
@@ -939,7 +943,7 @@ function loadOrInitDiscoveriesDb() {
       });
       if (trConf === 'VETOED' || trConf === 'INSUFFICIENT') continue;
       invActiveIds.add(tr.id);
-      if (existingById.has(tr.id)) continue;
+      const prev = existingById.get(tr.id);
       const seededTrans = {
         id: tr.id,
         starId: tr.transientId,
@@ -963,25 +967,27 @@ function loadOrInitDiscoveriesDb() {
         epochCount: tr.nDetections,
         isNewSource: tr.isNewSource === true,
         isInventoryTransient: true,
-        confidence: deriveConfidenceTier({
-          confidence: tr.confidence,
-          epochCount: tr.nDetections,
-          tier: 'explosion_transient',
-          isNewSourceTransient: true,
-        }),
+        confidence: trConf,
         confidenceReasons: Array.isArray(tr.confidenceReasons) ? tr.confidenceReasons : [],
         spanHours: sectorSpan.get(tr.sectorId) ?? null,
         trustTier: 'verified_community',
-        discoveredBy: {
+        discoveredBy: prev?.discoveredBy || {
           host: tr.contributor || 'community',
           platform: 'github-verified',
           isLocalSystem: false,
         },
-        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+        discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
-      db.discoveries.push(seededTrans);
-      existingById.set(tr.id, seededTrans);
-      dirty = true;
+      if (prev) {
+        if (prev.discoveredBy?.isLocalSystem === false && JSON.stringify(prev) !== JSON.stringify(seededTrans)) {
+          Object.assign(prev, seededTrans);
+          dirty = true;
+        }
+      } else {
+        db.discoveries.push(seededTrans);
+        existingById.set(tr.id, seededTrans);
+        dirty = true;
+      }
     }
   }
 

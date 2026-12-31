@@ -605,4 +605,19 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   };
   const mergeVetoRes = mergeCommunityInventoryIntoDb(mergeVetoInv);
   assert.equal(mergeVetoRes.mergedDiscoveries, 0, 'VETOED and INSUFFICIENT inventory entries must never merge');
+
+  // VSX-known stellar flare must retain detectionTier='known_system_redetected'
+  const vsxFlare = classifyForHobbyist(
+    {
+      ...makeTransitPkt(20),
+      classification: 'stellar_flare',
+      discoveryGroup: 'stellar_flare',
+      confidence: 'MEDIUM',
+      planetAnalysis: { validEpochsUsed: 20, flare: { deltaChi2: 80, l1oSnr: 5 } },
+    },
+    { vsx: { name: 'V* TEST FLARE', varType: 'UV', sepArcsec: 0.2 } },
+    'gbtds_f6_wfi06'
+  );
+  assert.equal(vsxFlare.detectionTier, 'known_system_redetected');
+  assert.equal(vsxFlare.confidence, 'MEDIUM');
 });
