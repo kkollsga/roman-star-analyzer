@@ -2,10 +2,12 @@
 /**
  * Build script for the read-only GitHub Pages Roman Discovery Viewer.
  *
- * Reads the canonical `inventory/community_inventory.json`, committed
- * `contributions/` analysis files (`proof_packets.json`, `candidate_registry.json`,
- * `movers.json`, `new_sources.json`), and static Milky Way reference datasets,
- * emitting a 100% static, zero-backend site ready for GitHub Pages.
+ * SINGLE-CODEBASE ARCHITECTURE:
+ * Uses the exact same frontend source files from `web/public/` (`index.html`,
+ * `styles.css`, `app.js`, `theater.js`, `sgra.js`, `assets/milkyway_core.jpg`),
+ * injecting `window.__ROMAN_STATIC_PAGES__ = true` so every UI adjustment in
+ * `web/public/` automatically appears in both the local app and GitHub Pages
+ * with zero duplicated frontend code.
  */
 
 import fs from 'node:fs';
@@ -41,18 +43,10 @@ function deriveMoverRegime(speedArcsecHr, existingRegime = null, existingThreat 
   if (orbitProven && existingRegime && existingThreat) {
     return { orbitalRegime: existingRegime, threatClass: existingThreat };
   }
-  if (spd < 5) {
-    return { orbitalRegime: 'Outer Solar System / KBO-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
-  }
-  if (spd < 15) {
-    return { orbitalRegime: 'Trojan / Outer Belt Rate', threatClass: 'Unassessed · Needs Orbit' };
-  }
-  if (spd < 55) {
-    return { orbitalRegime: 'Main-Belt-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
-  }
-  if (spd < 150) {
-    return { orbitalRegime: 'Fast Rate · Possible NEO', threatClass: 'Unassessed · Follow-up' };
-  }
+  if (spd < 5) return { orbitalRegime: 'Outer Solar System / KBO-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
+  if (spd < 15) return { orbitalRegime: 'Trojan / Outer Belt Rate', threatClass: 'Unassessed · Needs Orbit' };
+  if (spd < 55) return { orbitalRegime: 'Main-Belt-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
+  if (spd < 150) return { orbitalRegime: 'Fast Rate · Possible NEO', threatClass: 'Unassessed · Follow-up' };
   return { orbitalRegime: 'Very Fast Rate · Possible Close NEO', threatClass: 'Unassessed · Priority Follow-up' };
 }
 
@@ -89,13 +83,10 @@ function buildGroupCounts(list, targetConf = null) {
 
 function resolveShardDir(sector) {
   const candidates = [];
-  if (sector.shardPath) {
-    candidates.push(path.join(REPO_ROOT, sector.shardPath));
-  }
+  if (sector.shardPath) candidates.push(path.join(REPO_ROOT, sector.shardPath));
   const secDir = path.join(REPO_ROOT, 'contributions', String(sector.sectorId || ''));
   if (fs.existsSync(secDir)) {
-    const contribs = Array.isArray(sector.contributors) ? sector.contributors : [];
-    for (const c of contribs) {
+    for (const c of Array.isArray(sector.contributors) ? sector.contributors : []) {
       candidates.push(path.join(secDir, String(c)));
     }
     try {
@@ -116,7 +107,7 @@ function compactPacketDetail(pkt, regEntry, entry) {
     epoch: idx + 1,
     hours: Math.round(Number(pt.hoursSinceStart ?? pt.hours ?? 0) * 1000) / 1000,
     relFlux: Math.round(Number(pt.relFlux ?? 1) * 10000) / 10000,
-    relErr: Math.round(Number(pt.relFluxErr ?? pt.relErr ?? 0.01) * 10000) / 10000,
+    relFluxErr: Math.round(Number(pt.relFluxErr ?? pt.relErr ?? 0.01) * 10000) / 10000,
     modelFlux: Number.isFinite(pt.modelFlux) ? Math.round(Number(pt.modelFlux) * 10000) / 10000 : null,
     dxPx: Math.round(Number(pt.dxPx ?? 0) * 1000) / 1000,
     dyPx: Math.round(Number(pt.dyPx ?? 0) * 1000) / 1000,
@@ -160,29 +151,34 @@ function compactPacketDetail(pkt, regEntry, entry) {
   return {
     id: entry.id,
     starId: entry.starId,
-    sectorId: entry.sectorId,
+    archiveName: entry.archiveName,
+    hasNativeCutout: false,
     friendlyName: entry.name,
     candidateId: entry.candidateId || entry.name,
     detectionTier: entry.tier,
+    isPlanetCandidate: entry.tier === 'planet_candidate' && entry.confidence === 'HIGH',
     discoveryGroup: entry.discoveryGroup,
     evidenceBadge: entry.evidenceBadge,
     noveltyStatus: entry.noveltyStatus,
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
+    reportedBy: entry.reportedBy,
+    trustTier: entry.trustTier,
+    kind: entry.discoveryGroup === 'planet_or_lens' && !isDip ? 'microlensing' : (isDip ? 'transit' : 'brightening'),
     isDip,
     peakPctChange,
+    amplitudePct: peakPctChange,
     epochCount: entry.epochCount,
     spanHours: entry.spanHours,
     raDeg: entry.raDeg,
     decDeg: entry.decDeg,
     medianAbMag: entry.medianAbMag,
-    contributor: entry.contributor,
     vsxName: vsx?.name || null,
     catalogLabel,
     headline: isDip
       ? `Measured ${peakPctChange}% dimming across ${entry.epochCount} Roman F146 exposures`
       : `Measured ${peakPctChange}% brightening across ${entry.epochCount} Roman F146 exposures`,
-    summary: pa.summaryNote || pkt.vettingNotes || `Verified Roman Space Telescope F146 light curve from ${entry.sectorId} (${entry.epochCount} clean epochs, ${entry.spanHours}h baseline).`,
+    summary: pa.summaryNote || pkt.vettingNotes || `Verified Roman Space Telescope F146 light curve from ${entry.archiveName} (${entry.epochCount} clean epochs, ${entry.spanHours}h baseline).`,
     algoMetrics: {
       medianSnr: Number.isFinite(pkt.medianSnr) ? Math.round(pkt.medianSnr * 10) / 10 : null,
       varChi2Red: Number.isFinite(pkt.varChi2Red) ? Math.round(pkt.varChi2Red * 10) / 10 : null,
@@ -197,9 +193,13 @@ function compactPacketDetail(pkt, regEntry, entry) {
     },
     lightCurve,
     comparisonCurves,
-    stampSize: refStamp.length === 225 ? 15 : 0,
+    stampSize: 15,
+    stamp: refStamp,
     stampRef: refStamp,
+    stampMin: [],
+    stampMax: [],
     stampDiff: diffStamp,
+    epochStamps: [],
   };
 }
 
@@ -210,7 +210,7 @@ function compactMoverDetail(track, movReport, entry) {
     epoch: idx + 1,
     hours: Math.round(Number(p.hours || 0) * 1000) / 1000,
     relFlux: Math.round((Number(p.peakSnr || medSnr) / medSnr) * 10000) / 10000,
-    relErr: 0.05,
+    relFluxErr: 0.05,
     dxPx: 0,
     dyPx: 0,
     clean: true,
@@ -222,28 +222,33 @@ function compactMoverDetail(track, movReport, entry) {
   return {
     id: entry.id,
     starId: entry.starId,
-    sectorId: entry.sectorId,
+    archiveName: entry.archiveName,
+    hasNativeCutout: false,
     friendlyName: entry.name,
     candidateId: entry.candidateId || entry.name,
     detectionTier: 'solar_system_mover',
+    isPlanetCandidate: false,
     discoveryGroup: 'solar_system_mover',
     evidenceBadge: entry.evidenceBadge || 'MOVING_TRACK_ADES',
     noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
+    reportedBy: entry.reportedBy,
+    trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime,
     threatClass: entry.threatClass,
     speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
     orbitReadiness: track.orbitReadiness || null,
     morphology: track.morphology || null,
+    kind: 'mover',
     isDip: false,
     peakPctChange: 0,
+    amplitudePct: 0,
     epochCount: Number(track.matchedFrames || entry.epochCount || 0),
     spanHours: Math.round(Number(movReport?.baselineHours || entry.spanHours || 0) * 100) / 100,
     raDeg: Number(track.midRaDeg || entry.raDeg || 0),
     decDeg: Number(track.midDecDeg || entry.decDeg || 0),
     medianAbMag: null,
-    contributor: entry.contributor,
     catalogLabel: 'MPC Code 289 (Roman L2) · Orbit unassessed',
     headline: `Moving Solar System object · ${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr across ${track.matchedFrames} exposures`,
     summary: `Linked linear trajectory spanning ${Number(track.totalDisplacementArcsec || 0).toFixed(1)}" with ${Number(track.linearRmsPx || 0).toFixed(3)} px RMS.`,
@@ -256,9 +261,13 @@ function compactMoverDetail(track, movReport, entry) {
     },
     lightCurve,
     comparisonCurves: [],
-    stampSize: 0,
+    stampSize: 9,
+    stamp: [],
     stampRef: [],
+    stampMin: [],
+    stampMax: [],
     stampDiff: [],
+    epochStamps: [],
   };
 }
 
@@ -269,33 +278,41 @@ function compactTransientDetail(tr, entry) {
     epoch: idx + 1,
     hours: Math.round(Number(p.hoursSinceStart || 0) * 1000) / 1000,
     relFlux: Math.round((1 + Number(p.fluxR25 || 0) / peakFlux) * 10000) / 10000,
-    relErr: Math.round((Number(p.errR25 || 0) / peakFlux) * 10000) / 10000,
+    relFluxErr: Math.round((Number(p.errR25 || 0) / peakFlux) * 10000) / 10000,
     dxPx: 0,
     dyPx: 0,
     clean: p.valid !== false,
   }));
+  const stamp = Array.isArray(tr.stamp9x9) && tr.stamp9x9.length === 81
+    ? tr.stamp9x9.map((v) => Math.round(Number(v || 0) * 10) / 10)
+    : [];
 
   return {
     id: entry.id,
     starId: entry.starId,
-    sectorId: entry.sectorId,
+    archiveName: entry.archiveName,
+    hasNativeCutout: false,
     friendlyName: entry.name,
     candidateId: entry.candidateId || entry.name,
     detectionTier: 'explosion_transient',
+    isPlanetCandidate: false,
     discoveryGroup: 'explosion_transient',
     evidenceBadge: entry.evidenceBadge || 'NEW_SOURCE_TRANSIENT',
     noveltyStatus: entry.noveltyStatus || 'NOVEL_CANDIDATE',
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
+    reportedBy: entry.reportedBy,
+    trustTier: entry.trustTier,
     morphology: tr.morphology || null,
+    kind: 'brightening',
     isDip: false,
     peakPctChange: 100,
+    amplitudePct: 100,
     epochCount: Number(tr.matchedEpochs || entry.epochCount || 0),
     spanHours: entry.spanHours,
     raDeg: Number(tr.raDeg || entry.raDeg || 0),
     decDeg: Number(tr.decDeg || entry.decDeg || 0),
     medianAbMag: null,
-    contributor: entry.contributor,
     catalogLabel: tr.nearExtendedHost ? 'Near extended host galaxy' : 'Blank-sky new source',
     headline: `Stationary new-source transient · Peak SNR ${Number(tr.peakSnr || 0).toFixed(1)} across ${tr.matchedEpochs} epochs`,
     summary: `Detected across ${tr.matchedEpochs}/${tr.totalEpochs} exposures with position scatter ${Number(tr.posStdPx || 0).toFixed(3)} px.`,
@@ -306,11 +323,13 @@ function compactTransientDetail(tr, entry) {
     },
     lightCurve,
     comparisonCurves: [],
-    stampSize: Array.isArray(tr.stamp9x9) && tr.stamp9x9.length === 81 ? 9 : 0,
-    stampRef: Array.isArray(tr.stamp9x9) && tr.stamp9x9.length === 81
-      ? tr.stamp9x9.map((v) => Math.round(Number(v || 0) * 10) / 10)
-      : [],
-    stampDiff: [],
+    stampSize: 9,
+    stamp,
+    stampRef: stamp,
+    stampMin: [],
+    stampMax: [],
+    stampDiff: stamp,
+    epochStamps: [],
   };
 }
 
@@ -318,37 +337,44 @@ function buildMetadataFallbackDetail(entry) {
   return {
     id: entry.id,
     starId: entry.starId,
-    sectorId: entry.sectorId,
+    archiveName: entry.archiveName,
+    hasNativeCutout: false,
     friendlyName: entry.name,
     candidateId: entry.candidateId || entry.name,
     detectionTier: entry.tier,
+    isPlanetCandidate: entry.tier === 'planet_candidate' && entry.confidence === 'HIGH',
     discoveryGroup: entry.discoveryGroup,
     evidenceBadge: entry.evidenceBadge,
     noveltyStatus: entry.noveltyStatus,
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
+    reportedBy: entry.reportedBy,
+    trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime || null,
     threatClass: entry.threatClass || null,
     speedArcsecHr: entry.speedArcsecHr || null,
+    kind: entry.isDip ? 'transit' : 'brightening',
     isDip: Boolean(entry.isDip),
     peakPctChange: entry.fluxChangePct || 0,
+    amplitudePct: entry.fluxChangePct || 0,
     epochCount: entry.epochCount || 0,
     spanHours: entry.spanHours || 0,
     raDeg: entry.raDeg || 0,
     decDeg: entry.decDeg || 0,
     medianAbMag: entry.medianAbMag || null,
-    contributor: entry.contributor,
     catalogLabel: 'Verified community Roman inventory',
     headline: entry.signalBadge || `${entry.epochCount || 0} Roman F146 exposures`,
-    summary: `Verified discovery from ${entry.sectorId} (${entry.regionName}). Fork the repository to inspect full raw RCE3 epoch cutouts and run new scans.`,
-    algoMetrics: {
-      vettingStatus: 'PASS',
-    },
+    summary: `Verified discovery from ${entry.archiveName} (${entry.regionName}).`,
+    algoMetrics: { vettingStatus: 'PASS' },
     lightCurve: [],
     comparisonCurves: [],
-    stampSize: 0,
+    stampSize: 15,
+    stamp: [],
     stampRef: [],
+    stampMin: [],
+    stampMax: [],
     stampDiff: [],
+    epochStamps: [],
   };
 }
 
@@ -362,21 +388,32 @@ function main() {
   fs.mkdirSync(detailsDir, { recursive: true });
   fs.mkdirSync(assetsDir, { recursive: true });
 
-  // 1. Copy static frontend shell and panorama asset
-  const pagesSrcDir = path.join(REPO_ROOT, 'web', 'pages');
-  for (const fname of ['index.html', 'styles.css', 'viewer.js']) {
-    fs.copyFileSync(path.join(pagesSrcDir, fname), path.join(outDir, fname));
+  // 1. Copy SINGLE-SOURCE unified frontend from web/public/ (zero double coding!)
+  const pubDir = path.join(REPO_ROOT, 'web', 'public');
+  let html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
+  html = html
+    .replace('href="/styles.css"', 'href="./styles.css"')
+    .replace('src="/app.js"', 'src="./app.js"')
+    .replace(
+      '</head>',
+      '  <script>window.__ROMAN_STATIC_PAGES__ = true;</script>\n</head>'
+    );
+  fs.writeFileSync(path.join(outDir, 'index.html'), html);
+
+  for (const fname of ['styles.css', 'app.js', 'theater.js', 'sgra.js']) {
+    fs.copyFileSync(path.join(pubDir, fname), path.join(outDir, fname));
   }
   fs.copyFileSync(
-    path.join(REPO_ROOT, 'web', 'public', 'assets', 'milkyway_core.jpg'),
+    path.join(pubDir, 'assets', 'milkyway_core.jpg'),
     path.join(assetsDir, 'milkyway_core.jpg')
   );
   fs.writeFileSync(path.join(outDir, '.nojekyll'), '');
 
-  // 2. Copy famous stars & compact sky grid
-  const famousSrc = path.join(REPO_ROOT, 'web', 'data', 'famous_stars_100.json');
-  fs.copyFileSync(famousSrc, path.join(dataDir, 'famous_stars.json'));
-
+  // 2. Copy famous stars & pre-saved 69.1M Milky Way grid
+  fs.copyFileSync(
+    path.join(REPO_ROOT, 'web', 'data', 'famous_stars_100.json'),
+    path.join(dataDir, 'famous_stars.json')
+  );
   const presaved = safeReadJson(path.join(REPO_ROOT, 'web', 'data', 'presaved_milkyway_scan.json'));
   if (presaved) {
     fs.writeFileSync(path.join(dataDir, 'sky_grid.json'), JSON.stringify(presaved));
@@ -384,16 +421,12 @@ function main() {
 
   // 3. Parse canonical community inventory
   const inv = safeReadJson(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'));
-  if (!inv) {
-    throw new Error('Missing inventory/community_inventory.json');
-  }
+  if (!inv) throw new Error('Missing inventory/community_inventory.json');
 
   const sectors = Array.isArray(inv.sectors) ? inv.sectors : [];
   const sectorById = new Map(sectors.map((s) => [String(s.sectorId), s]));
-
   const discoveries = [];
 
-  // 3a. Stellar discoveries
   for (const d of inv.discoveries || []) {
     const sec = sectorById.get(String(d.sectorId || '')) || {};
     const conf = normalizeConfidence(d.confidence, d.epochCount, false);
@@ -401,8 +434,10 @@ function main() {
     const regionId = d.regionId || sec.regionId || (String(d.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
+    const reporter = d.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community');
     discoveries.push({
       id: String(d.id),
+      archiveName: String(d.sectorId || ''),
       sectorId: String(d.sectorId || ''),
       regionId,
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
@@ -424,12 +459,13 @@ function main() {
       isDip: typeof d.isDip === 'boolean' ? d.isDip : null,
       epochCount: Number(d.epochCount || sec.epochsCount || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
-      contributor: d.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community'),
+      reportedBy: reporter,
+      discoveredBy: { host: reporter, isLocalSystem: false },
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
       trustTier: d.trustTier || sec.trustTier || 'ci_replay_verified',
     });
   }
 
-  // 3b. Solar System movers (asteroids)
   for (const m of inv.movers || []) {
     const sec = sectorById.get(String(m.sectorId || '')) || {};
     const conf = normalizeConfidence(m.confidence, m.detections, true);
@@ -444,8 +480,10 @@ function main() {
     const decMid = Number.isFinite(m.startDecDeg) && Number.isFinite(m.endDecDeg)
       ? (Number(m.startDecDeg) + Number(m.endDecDeg)) * 0.5
       : Number(m.startDecDeg || 0);
+    const reporter = m.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community');
     discoveries.push({
       id: String(m.id),
+      archiveName: String(m.sectorId || ''),
       sectorId: String(m.sectorId || ''),
       regionId,
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
@@ -471,12 +509,13 @@ function main() {
       isDip: false,
       epochCount: Number(m.detections || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
-      contributor: m.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community'),
+      reportedBy: reporter,
+      discoveredBy: { host: reporter, isLocalSystem: false },
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
     });
   }
 
-  // 3c. Stationary new-source transients (supernovae / novae / outbursts)
   for (const tr of inv.transients || []) {
     const sec = sectorById.get(String(tr.sectorId || '')) || {};
     const conf = normalizeConfidence(tr.confidence, tr.nDetections, true);
@@ -484,8 +523,10 @@ function main() {
     const regionId = tr.regionId || sec.regionId || (String(tr.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
+    const reporter = tr.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community');
     discoveries.push({
       id: String(tr.id),
+      archiveName: String(tr.sectorId || ''),
       sectorId: String(tr.sectorId || ''),
       regionId,
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
@@ -508,12 +549,14 @@ function main() {
       isDip: false,
       epochCount: Number(tr.nDetections || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
-      contributor: tr.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community'),
+      reportedBy: reporter,
+      discoveredBy: { host: reporter, isLocalSystem: false },
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
     });
   }
 
-  // 4. Generate lazy-loaded per-sector detail JSON shards (with real light curves & QC control stars!)
+  // 4. Lazy-loaded per-sector detail shards
   const entriesBySector = new Map();
   for (const d of discoveries) {
     if (!entriesBySector.has(d.sectorId)) entriesBySector.set(d.sectorId, []);
@@ -522,21 +565,16 @@ function main() {
 
   let detailsGenerated = 0;
   let detailsWithLightCurve = 0;
-
   for (const [sectorId, secEntries] of entriesBySector.entries()) {
     const sec = sectorById.get(sectorId) || { sectorId };
     const shardDir = resolveShardDir(sec);
     const packetsRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'proof_packets.json')) : null;
     const packetsList = Array.isArray(packetsRaw) ? packetsRaw : (Array.isArray(packetsRaw?.packets) ? packetsRaw.packets : []);
     const packetByStar = new Map(packetsList.map((p) => [Number(p.starId), p]));
-
     const regRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'candidate_registry.json')) : null;
-    const regList = Array.isArray(regRaw?.entries) ? regRaw.entries : [];
-    const regByStar = new Map(regList.map((r) => [Number(r.starId), r]));
-
+    const regByStar = new Map((Array.isArray(regRaw?.entries) ? regRaw.entries : []).map((r) => [Number(r.starId), r]));
     const movReport = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'movers.json')) : null;
     const trackById = new Map((Array.isArray(movReport?.tracks) ? movReport.tracks : []).map((t) => [Number(t.trackId), t]));
-
     const nsReport = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'new_sources.json')) : null;
     const transById = new Map((Array.isArray(nsReport?.transients) ? nsReport.transients : []).map((t) => [Number(t.transientId), t]));
 
@@ -553,7 +591,6 @@ function main() {
         const pkt = packetByStar.get(Number(entry.starId));
         if (pkt) {
           detail = compactPacketDetail(pkt, regByStar.get(Number(entry.starId)) || null, entry);
-          // Backfill exact fluxChangePct & isDip into main list if missing
           if (entry.fluxChangePct === null && Number.isFinite(detail.peakPctChange)) {
             entry.fluxChangePct = detail.peakPctChange;
             entry.isDip = detail.isDip;
@@ -561,23 +598,20 @@ function main() {
         }
       }
       if (!detail) detail = buildMetadataFallbackDetail(entry);
-      if (Array.isArray(detail.lightCurve) && detail.lightCurve.length >= 2) {
-        detailsWithLightCurve += 1;
-      }
+      if (Array.isArray(detail.lightCurve) && detail.lightCurve.length >= 2) detailsWithLightCurve += 1;
       sectorDetails[entry.id] = detail;
       detailsGenerated += 1;
     }
-
-    fs.writeFileSync(
-      path.join(detailsDir, `${sectorId}.json`),
-      JSON.stringify(sectorDetails)
-    );
+    fs.writeFileSync(path.join(detailsDir, `${sectorId}.json`), JSON.stringify(sectorDetails));
   }
 
-  // 5. Write summary.json & discoveries.json
+  // 5. Build unified config.json & discoveries.json matching /api/config and /api/discoveries
   const totalSurveySectors = 126;
   const totalAvailableEpochs = totalSurveySectors * 35;
   const completeSectors = sectors.filter((s) => Number(s.epochsCount || 0) >= 35).length;
+  const incompleteSectors = sectors
+    .filter((s) => Number(s.epochsCount || 0) < 35)
+    .map((s) => ({ sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: 35 }));
   const bulgeSectors = sectors.filter((s) => String(s.sectorId).startsWith('gbtds_'));
   const lmcSectors = sectors.filter((s) => String(s.sectorId).startsWith('lmc_'));
 
@@ -585,59 +619,128 @@ function main() {
   const medCount = discoveries.filter((d) => d.confidence === 'MEDIUM').length;
   const lowCount = discoveries.filter((d) => d.confidence === 'LOW').length;
 
+  const contribMap = new Map();
+  const ensureContrib = (handle) => {
+    const h = String(handle || '').trim();
+    if (!h) return null;
+    if (!contribMap.has(h)) {
+      contribMap.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, totalDiscoveries: 0 });
+    }
+    return contribMap.get(h);
+  };
+  for (const s of sectors) {
+    for (const h of Array.isArray(s.contributors) ? s.contributors : []) {
+      const rec = ensureContrib(h);
+      if (rec) rec.sectorsCount += 1;
+    }
+  }
+  for (const d of discoveries) {
+    const rec = ensureContrib(d.reportedBy);
+    if (!rec) continue;
+    rec.totalDiscoveries += 1;
+    if (d.confidence === 'HIGH') rec.highCount += 1;
+    else if (d.confidence === 'MEDIUM') rec.mediumCount += 1;
+    else if (d.confidence === 'LOW') rec.lowCount += 1;
+  }
+  const contributorStats = [...contribMap.values()].sort(
+    (a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount || a.handle.localeCompare(b.handle)
+  );
+
   const summary = {
-    generatedAt: new Date().toISOString(),
-    inventoryUpdatedAt: inv.updatedAt || null,
-    repoUrl: 'https://github.com/kkollsga/roman-star-analyzer',
-    detectionVersion: inv.detectionVersion || 'det-v8-three-tier-evidence',
-    profileVersion: inv.profileVersion || 'roman-l2-v4-mjy-rce3',
-    totalSectors: sectors.length,
-    totalSurveySectors,
-    completeSectors,
-    totalEpochs: Number(inv.totalEpochs || 0),
-    totalAvailableEpochs,
-    totalStarsTracked: Number(inv.totalStarsTracked || 0),
-    totalMilkyWayStars: Number(presaved?.totalStars || 69123334),
-    contributors: Array.isArray(inv.contributors) ? inv.contributors : [],
+    totalDiscoveries: discoveries.length,
     highConfidenceDiscoveries: highCount,
     mediumConfidenceCount: medCount,
     lowConfidenceCount: lowCount,
-    totalDiscoveries: discoveries.length,
+    planetCandidates: discoveries.filter((d) => d.confidence === 'HIGH' && d.tier === 'planet_candidate').length,
+    confirmedPlanets: discoveries.filter((d) => d.confidence === 'HIGH' && d.tier === 'confirmed_planet').length,
+    localDiscoveries: 0,
+    tilesScannedTotal: 2,
+    romanTilesScanned: 2,
+    singleEpochChecked: 0,
+    groupCounts: buildGroupCounts(discoveries, 'HIGH'),
     groupCountsHigh: buildGroupCounts(discoveries, 'HIGH'),
     groupCountsMedium: buildGroupCounts(discoveries, 'MEDIUM'),
     groupCountsLow: buildGroupCounts(discoveries, 'LOW'),
-    surveyedTiles: [
-      {
-        regionId: 'milky-way-heart',
-        regionName: 'Roman Galactic Bulge (Program 1054)',
-        gx: 10,
-        gy: 17,
-        sectorsCount: bulgeSectors.length,
-        completeSectors: bulgeSectors.filter((s) => Number(s.epochsCount || 0) >= 35).length,
-        epochsCount: bulgeSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
-        availableEpochs: 108 * 35,
-        starsTracked: bulgeSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
-      },
-      {
-        regionId: 'lmc',
-        regionName: 'Large Magellanic Cloud (Program 1018)',
-        gx: 15,
-        gy: 16,
-        sectorsCount: lmcSectors.length,
-        completeSectors: lmcSectors.filter((s) => Number(s.epochsCount || 0) >= 35).length,
-        epochsCount: lmcSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
-        availableEpochs: 18 * 35,
-        starsTracked: lmcSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
-      },
-    ],
   };
 
-  fs.writeFileSync(path.join(dataDir, 'summary.json'), JSON.stringify(summary));
-  fs.writeFileSync(path.join(dataDir, 'discoveries.json'), JSON.stringify({ summary, discoveries }));
+  const config = {
+    startPresaved: true,
+    hasPresaved: true,
+    hasLiveScan: false,
+    regions: [
+      {
+        id: 'milky-way-heart',
+        name: 'The heart of the Milky Way',
+        description: 'Roman Galactic Bulge Time-Domain Survey (Program 1054)',
+        available: true,
+        totalStars: bulgeSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
+        skyFocus: { u: 10.5 / 20, v: 17.5 / 22 },
+      },
+      {
+        id: 'lmc',
+        name: 'Large Magellanic Cloud',
+        description: 'Roman LMC F146 Survey (Program 1018)',
+        available: true,
+        totalStars: lmcSectors.reduce((a, s) => a + Number(s.masterStarsCount || 0), 0),
+        skyFocus: { u: 15.5 / 20, v: 16.5 / 22 },
+      },
+    ],
+    planetSurveyedBox: { gxMin: 10, gxMax: 10, gyMin: 17, gyMax: 17 },
+    planetSurveyedTiles: [
+      {
+        gx: 10,
+        gy: 17,
+        regionId: 'milky-way-heart',
+        regionName: 'Roman Galactic Bulge',
+        epochsCount: bulgeSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
+        availableEpochs: 108 * 35,
+      },
+      {
+        gx: 15,
+        gy: 16,
+        regionId: 'lmc',
+        regionName: 'Large Magellanic Cloud',
+        epochsCount: lmcSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
+        availableEpochs: 18 * 35,
+      },
+    ],
+    timings: { romanTileAvgSec: 0.72, singleEpochCheckAvgSec: 0.14, stsciExposureIngestAvgSec: 12.4 },
+    localSystem: { host: 'github-pages-viewer', platform: 'web', arch: 'static' },
+    discoverySummary: summary,
+    scannedTiles: {},
+    communityInventory: {
+      available: true,
+      updatedAt: inv.updatedAt || null,
+      detectionVersion: inv.detectionVersion || 'det-v8-three-tier-evidence',
+      totalSectors: sectors.length,
+      startedSectors: sectors.length,
+      totalSurveySectors,
+      completeSectors,
+      incompleteSectors,
+      totalEpochs: Number(inv.totalEpochs || 0),
+      totalAvailableEpochs,
+      remainingEpochs: Math.max(0, totalAvailableEpochs - Number(inv.totalEpochs || 0)),
+      totalStarsTracked: Number(inv.totalStarsTracked || 0),
+      contributors: Array.isArray(inv.contributors) ? inv.contributors : [],
+      contributorStats,
+    },
+  };
+
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify(config));
+  fs.writeFileSync(
+    path.join(dataDir, 'discoveries.json'),
+    JSON.stringify({
+      summary,
+      localSystem: config.localSystem,
+      timings: config.timings,
+      scannedTiles: {},
+      discoveries,
+    })
+  );
 
   console.log(
-    `Built GitHub Pages static viewer -> ${outDir}\n` +
-    `  Sectors: ${sectors.length}/${totalSurveySectors} (${completeSectors} complete, ${summary.totalEpochs}/${totalAvailableEpochs} epochs)\n` +
+    `Built unified GitHub Pages static viewer -> ${outDir}\n` +
+    `  Sectors: ${sectors.length}/${totalSurveySectors} (${completeSectors} complete, ${config.communityInventory.totalEpochs}/${totalAvailableEpochs} epochs)\n` +
     `  Discoveries: ${highCount} HIGH / ${medCount} MEDIUM / ${lowCount} LOW (${discoveries.length} total)\n` +
     `  Detail shards: ${entriesBySector.size} sectors, ${detailsGenerated} entries (${detailsWithLightCurve} with full light curves)`
   );

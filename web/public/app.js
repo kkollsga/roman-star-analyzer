@@ -7,8 +7,53 @@
  * tile inspection, fullscreen immersion, and integrated Roman planet searches.
  */
 
-import { createStarlightTheater } from '/theater.js';
-import { createSgrAViewer } from '/sgra.js';
+import { createStarlightTheater } from './theater.js';
+import { createSgrAViewer } from './sgra.js';
+
+const IS_STATIC_PAGES = Boolean(window.__ROMAN_STATIC_PAGES__);
+if (IS_STATIC_PAGES) {
+  document.body.classList.add('static-pages');
+}
+const staticSectorDetailsCache = new Map();
+
+async function fetchAppJson(apiPath) {
+  if (!IS_STATIC_PAGES) {
+    const r = await fetch(apiPath);
+    if (!r.ok) return null;
+    return r.json();
+  }
+  const map = {
+    '/api/config': './data/config.json',
+    '/api/famous-stars': './data/famous_stars.json',
+    '/api/presaved': './data/sky_grid.json',
+    '/api/discoveries': './data/discoveries.json',
+  };
+  const target = map[apiPath];
+  if (!target) return null;
+  const r = await fetch(target);
+  if (!r.ok) return null;
+  return r.json();
+}
+
+async function fetchDiscoveryDetailJson(entry) {
+  if (!IS_STATIC_PAGES) {
+    const resp = await fetch(`/api/discoveries/detail?id=${encodeURIComponent(entry.id)}`);
+    if (!resp.ok) return null;
+    return resp.json();
+  }
+  const sectorId = String(entry.archiveName || entry.sectorId || '').trim();
+  if (!sectorId) return null;
+  let secObj = staticSectorDetailsCache.get(sectorId);
+  if (!secObj) {
+    const resp = await fetch(`./data/details/${encodeURIComponent(sectorId)}.json`);
+    if (!resp.ok) return null;
+    secObj = await resp.json();
+    staticSectorDetailsCache.set(sectorId, secObj);
+  }
+  const detail = secObj?.[entry.id];
+  if (!detail) return null;
+  return { ok: true, entry, detail };
+}
 
 const GRID_COLS = 20;
 const GRID_ROWS = 22;
@@ -59,6 +104,17 @@ const modeBtnPlanets = document.getElementById('mode-btn-planets');
 const modeBtnSgra = document.getElementById('mode-btn-sgra');
 const btnToggleDiscoveries = document.getElementById('btn-toggle-discoveries');
 const discoveriesToggleCount = document.getElementById('discoveries-toggle-count');
+const btnOpenLedger = document.getElementById('btn-open-ledger');
+const btnOpenAbout = document.getElementById('btn-open-about');
+const aboutBackdrop = document.getElementById('about-backdrop');
+const aboutCloseBtn = document.getElementById('about-close-btn');
+const aboutDoneBtn = document.getElementById('about-done-btn');
+const aboutCoverageGrid = document.getElementById('about-coverage-grid');
+const aboutRemainingText = document.getElementById('about-remaining-text');
+const aboutContributorsList = document.getElementById('about-contributors-list');
+const staticDockHeadline = document.getElementById('static-dock-headline');
+const staticDockSubline = document.getElementById('static-dock-subline');
+const staticFilterRow = document.getElementById('static-filter-row');
 const discoveriesSheet = document.getElementById('discoveries-sheet');
 const discoveriesCloseBtn = document.getElementById('discoveries-close-btn');
 const discoveriesBody = document.getElementById('discoveries-body');
@@ -391,6 +447,7 @@ function compileShader(gl, type, src) {
 }
 
 function uploadSkyImage(img) {
+  state.skyImg = img;
   state.imgWidth = img.width;
   state.imgHeight = img.height;
   state.imageLoaded = true;
@@ -718,7 +775,15 @@ async function openDiscoveryDetailFromSky(entry) {
   state.selectedDiscoveryId = entry.id;
   requestRender();
 
-  const openRegionFallback = () => {
+  const openRegionOrFocus = () => {
+    if (IS_STATIC_PAGES) {
+      state.showDiscoveriesOnSky = true;
+      const uv = projectDiscoveryToSkyUv(entry);
+      animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale, 6.2), 650);
+      syncDiscoveriesToggleUi();
+      requestRender();
+      return;
+    }
     const tGx = entry.tile?.gx ?? (entry.regionId === 'lmc' ? 15 : 10);
     const tGy = entry.tile?.gy ?? (entry.regionId === 'lmc' ? 16 : 17);
     const cell = state.cells[tGy * GRID_COLS + tGx] || { gx: tGx, gy: tGy, stars: 0, sampleCol: 190, sampleRow: 320 };
@@ -730,28 +795,29 @@ async function openDiscoveryDetailFromSky(entry) {
   };
 
   try {
-    const resp = await fetch(`/api/discoveries/detail?id=${encodeURIComponent(entry.id)}`);
-    if (!resp.ok) {
-      openRegionFallback();
-      return;
-    }
-    const payload = await resp.json();
+    const payload = await fetchDiscoveryDetailJson(entry);
     if (payload?.ok && payload.detail && theater.openStandaloneDetail) {
-      theater.openStandaloneDetail(payload.detail, openRegionFallback);
+      const enriched = {
+        ...payload.detail,
+        reportedBy: payload.detail.reportedBy || payload.detail.contributor || entry.reportedBy || entry.discoveredBy?.host || '',
+        trustTier: payload.detail.trustTier || entry.trustTier || 'ci_replay_verified',
+      };
+      const primaryLabel = IS_STATIC_PAGES ? 'Center on Sky Map' : 'Open Full Region Scan →';
+      theater.openStandaloneDetail(enriched, openRegionOrFocus, primaryLabel);
       return;
     }
   } catch {
-    // fall through to region scan
+    // fall through
   }
-  openRegionFallback();
+  openRegionOrFocus();
 }
 
 async function refreshDiscoveriesLedger() {
   if (!discoveriesBody) return;
   try {
-    const resp = await fetch('/api/discoveries');
-    if (resp.ok) {
-      state.discoveriesData = await resp.json();
+    const data = await fetchAppJson('/api/discoveries');
+    if (data) {
+      state.discoveriesData = data;
       if (state.discoveriesData.timings) state.config.timings = state.discoveriesData.timings;
       if (state.discoveriesData.summary) state.config.discoverySummary = state.discoveriesData.summary;
       if (state.discoveriesData.scannedTiles) state.scannedTilesMap = { ...state.discoveriesData.scannedTiles };
@@ -761,7 +827,149 @@ async function refreshDiscoveriesLedger() {
   }
   renderDiscoveriesLedger();
   syncDiscoveriesToggleUi();
+  renderStaticDock();
   if (state.showDiscoveriesOnSky) requestRender();
+}
+
+function renderStaticDock() {
+  if (!IS_STATIC_PAGES || !staticDockHeadline || !staticFilterRow) return;
+  const inv = state.config.communityInventory || {};
+  const s = state.discoveriesData?.summary || state.config.discoverySummary || {};
+  const totalEp = Number(inv.totalEpochs ?? 0);
+  const availEp = Number(inv.totalAvailableEpochs ?? 4410);
+  const covPct = availEp > 0 ? ((totalEp / availEp) * 100).toFixed(1) : '0.0';
+  const highN = Number(s.highConfidenceDiscoveries ?? 0);
+  const medN = Number(s.mediumConfidenceCount ?? 0);
+  const lowN = Number(s.lowConfidenceCount ?? 0);
+  const completeSec = Number(inv.completeSectors ?? 0);
+  const totalSec = Number(inv.totalSurveySectors ?? 126);
+  const starsTracked = Number(inv.totalStarsTracked ?? 1260000);
+
+  staticDockHeadline.textContent = `${totalEp.toLocaleString()} / ${availEp.toLocaleString()} Roman epochs (${covPct}%) · ${highN} HIGH · ${medN} MEDIUM · ${lowN} LOW`;
+  if (staticDockSubline) {
+    staticDockSubline.textContent = `${completeSec}/${totalSec} sectors complete · ${(starsTracked / 1e6).toFixed(2)}M Roman stars · 69.1M Milky Way stars · Click any discovery on the sky to inspect`;
+  }
+
+  const gcH = s.groupCountsHigh || {};
+  const gcM = s.groupCountsMedium || {};
+  const gcL = s.groupCountsLow || {};
+  const grpTotal = (k) => (gcH[k] || 0) + (gcM[k] || 0) + (gcL[k] || 0);
+  const defs = [
+    { id: 'all', label: `HIGH (${highN})` },
+    { id: 'planet_or_lens', label: `Planets & Lenses (${grpTotal('planet_or_lens')})` },
+    { id: 'solar_system_mover', label: `Asteroids (${grpTotal('solar_system_mover')})` },
+    { id: 'explosion_transient', label: `Transients (${grpTotal('explosion_transient')})` },
+    { id: 'stellar_flare', label: `Flares (${grpTotal('stellar_flare')})` },
+    { id: 'eclipsing_binary', label: `Binaries (${grpTotal('eclipsing_binary')})` },
+    { id: 'pulsating_rotating_variable', label: `Variables (${grpTotal('pulsating_rotating_variable')})` },
+    { id: 'medium_confidence', label: `MEDIUM (${medN})` },
+    { id: 'low_confidence', label: `LOW (${lowN})` },
+  ];
+  staticFilterRow.innerHTML = '';
+  for (const d of defs) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `static-filter-chip${state.discoveriesFilter === d.id ? ' active' : ''}`;
+    b.textContent = d.label;
+    b.addEventListener('click', () => {
+      state.discoveriesFilter = d.id;
+      if (!state.showDiscoveriesOnSky) state.showDiscoveriesOnSky = true;
+      renderDiscoveriesLedger();
+      syncDiscoveriesToggleUi();
+      renderStaticDock();
+      requestRender();
+    });
+    staticFilterRow.appendChild(b);
+  }
+}
+
+async function openAboutModal() {
+  closeInspectors();
+  closeSkyMenu();
+  if (!state.discoveriesData) {
+    await refreshDiscoveriesLedger();
+  }
+  const inv = state.config.communityInventory || {};
+  const s = state.discoveriesData?.summary || state.config.discoverySummary || {};
+  const totalEp = Number(inv.totalEpochs ?? 0);
+  const availEp = Number(inv.totalAvailableEpochs ?? 4410);
+  const remEp = Math.max(0, availEp - totalEp);
+  const benchPct = availEp > 0 ? Math.round((totalEp / availEp) * 1000) / 10 : 0;
+  const stsciTotal = 108 * 35 + 18 * 864; // 19,332 public F146 time-series exposures
+  const stsciPct = Math.round((totalEp / stsciTotal) * 1000) / 10;
+  const stsciRem = Math.max(0, stsciTotal - totalEp);
+  const flightFrames = 740000;
+  const flightPct = Math.round((totalEp / flightFrames) * 10000) / 100;
+  const completeSec = Number(inv.completeSectors ?? 0);
+  const totalSec = Number(inv.totalSurveySectors ?? 126);
+
+  if (aboutCoverageGrid) {
+    aboutCoverageGrid.innerHTML = `
+      <div class="cov-card highlight">
+        <span class="cov-eyebrow">Community 126-Sector Benchmark</span>
+        <span class="cov-pct">${benchPct}%</span>
+        <div class="cov-bar"><div class="cov-bar-fill" style="width:${Math.min(100, benchPct)}%"></div></div>
+        <span class="cov-detail"><strong>${totalEp.toLocaleString()} / ${availEp.toLocaleString()}</strong> F146 exposures scanned (${completeSec}/${totalSec} sectors at full 35-epoch depth; ${remEp.toLocaleString()} left).</span>
+      </div>
+      <div class="cov-card">
+        <span class="cov-eyebrow">Public STScI S3 F146 Archive</span>
+        <span class="cov-pct">${stsciPct}%</span>
+        <div class="cov-bar"><div class="cov-bar-fill" style="width:${Math.min(100, stsciPct)}%"></div></div>
+        <span class="cov-detail"><strong>${totalEp.toLocaleString()} / ${stsciTotal.toLocaleString()}</strong> total public F146 time-series exposures (Bulge 3,780 + full-depth LMC 15,552).</span>
+      </div>
+      <div class="cov-card">
+        <span class="cov-eyebrow">5-Year Flight Mission Scale</span>
+        <span class="cov-pct">~${flightPct}%</span>
+        <div class="cov-bar"><div class="cov-bar-fill" style="width:${Math.max(2, Math.min(100, flightPct))}%"></div></div>
+        <span class="cov-detail">Equivalent to ~${flightPct}% of Roman's planned ~${flightFrames.toLocaleString()} flight GBTDS detector frames (~20 PB total mission data).</span>
+      </div>
+    `;
+  }
+
+  if (aboutRemainingText) {
+    const remList = Array.isArray(inv.incompleteSectors) ? inv.incompleteSectors : [];
+    aboutRemainingText.innerHTML = remList.length > 0
+      ? `We have <strong>${remList.length} sectors</strong> left to reach 100% of our 126-sector community benchmark (${remEp.toLocaleString()} exposures remaining: ${remList.slice(0, 8).map((r) => `${escapeHtml(r.sectorId)} (${r.epochsCount}/${r.targetEpochs || 35})`).join(', ')}${remList.length > 8 ? '…' : ''}). Beyond that, <strong>${stsciRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) are waiting on NASA STScI S3 before Roman's real flight data arrives.`
+      : `All <strong>${totalSec} / ${totalSec}</strong> sectors of our community benchmark are complete! Beyond that, <strong>${stsciRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) remain available on NASA STScI S3.`;
+  }
+
+  if (aboutContributorsList) {
+    // Build contributor rollup from summary or live discoveries list
+    let stats = Array.isArray(inv.contributorStats) ? inv.contributorStats : [];
+    if (!stats.length && Array.isArray(state.discoveriesData?.discoveries)) {
+      const m = new Map();
+      for (const d of state.discoveriesData.discoveries) {
+        const h = String(d.reportedBy || d.discoveredBy?.host || '').trim();
+        if (!h || h.includes('.local')) continue;
+        if (!m.has(h)) m.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, _secs: new Set() });
+        const rec = m.get(h);
+        if (d.archiveName) rec._secs.add(d.archiveName);
+        const c = String(d.confidence || '').toUpperCase();
+        if (c === 'HIGH') rec.highCount++;
+        else if (c === 'MEDIUM') rec.mediumCount++;
+        else if (c === 'LOW') rec.lowCount++;
+      }
+      stats = [...m.values()].map((r) => ({ ...r, sectorsCount: r._secs.size })).sort((a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount);
+    }
+    aboutContributorsList.innerHTML = stats.length
+      ? stats.map((c) => {
+          const safe = /^[A-Za-z0-9_-]{1,39}$/.test(c.handle);
+          const href = safe ? `https://github.com/${encodeURIComponent(c.handle)}` : 'https://github.com/kkollsga/roman-star-analyzer';
+          return `
+            <a class="contrib-card" href="${href}" target="_blank" rel="noopener noreferrer">
+              <span class="contrib-handle">@${escapeHtml(c.handle)} ↗</span>
+              <span class="contrib-meta">${c.sectorsCount} verified sectors · ${c.highCount} HIGH · ${c.mediumCount} MED · ${c.lowCount} LOW</span>
+            </a>
+          `;
+        }).join('')
+      : '<p class="about-note">Verified contributor counts will appear once community inventory loads.</p>';
+  }
+
+  if (aboutBackdrop) aboutBackdrop.hidden = false;
+}
+
+function closeAboutModal() {
+  if (aboutBackdrop) aboutBackdrop.hidden = true;
 }
 
 function formatIsoShort(iso) {
@@ -1004,6 +1212,13 @@ function renderDiscoveriesLedger() {
     const isMine = Boolean(entry.discoveredBy?.isLocalSystem);
     const fluxStr = Number.isFinite(entry.fluxChangePct) ? `${dir}${entry.fluxChangePct}% · ` : '';
     const spanStr = Number.isFinite(entry.spanHours) ? ` (${entry.spanHours}h)` : '';
+    const reporter = String(entry.reportedBy || entry.discoveredBy?.host || 'contributor').trim();
+    const safeReporter = /^[A-Za-z0-9_-]{1,39}$/.test(reporter);
+    const reporterHtml = isMine && !IS_STATIC_PAGES
+      ? '<span class="ledger-local-tag">● Reported by this system</span>'
+      : safeReporter
+        ? `Reported by <a class="ledger-reported-link" href="https://github.com/${encodeURIComponent(reporter)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(reporter)}</a>`
+        : `Reported by <strong>${escapeHtml(reporter)}</strong>`;
     btn.innerHTML = `
       <div class="ledger-entry-top">
         <span class="ledger-entry-name">${escapeHtml(entry.name)}</span>
@@ -1020,10 +1235,13 @@ function renderDiscoveriesLedger() {
         ${fluxStr}${entry.epochCount || 0} epochs${spanStr} · RA ${raStr}°, Dec ${decStr}° · ${escapeHtml(entry.regionName || '')}
       </div>
       <div class="ledger-entry-prov">
-        <span>${isMine ? '<span class="ledger-local-tag">● Discovered by this system</span>' : `Found by ${escapeHtml(entry.discoveredBy?.host || 'contributor')}`}</span>
-        <span>${escapeHtml(formatIsoShort(entry.discoveredAt))}</span>
+        <span>${reporterHtml}</span>
+        <span>${entry.trustTier === 'consensus_verified' ? '✓ Consensus' : escapeHtml(formatIsoShort(entry.discoveredAt))}</span>
       </div>
     `;
+    btn.querySelectorAll('a.ledger-reported-link').forEach((a) => {
+      a.addEventListener('click', (ev) => ev.stopPropagation());
+    });
     btn.addEventListener('click', () => {
       closeDiscoveriesLedger();
       openDiscoveryDetailFromSky(entry);
@@ -2351,8 +2569,19 @@ function openTileInspector(cell, clickX, clickY) {
   state.highlightedDot = null;
   tilePhotoHighlight.classList.remove('visible');
 
-  // Actual 256x256 Roman/Hubble high-res tile closeup!
-  tilePhoto.src = `/api/tile-image/${cell.sampleCol}/${cell.sampleRow}`;
+  // Actual 256x256 Roman/Hubble high-res tile closeup (or client-side panorama crop in static GitHub Pages mode!)
+  if (IS_STATIC_PAGES && state.skyImg) {
+    const off = document.createElement('canvas');
+    off.width = 256;
+    off.height = 256;
+    const octx = off.getContext('2d');
+    const sx = (cell.gx / GRID_COLS) * state.imgWidth;
+    const sy = (cell.gy / GRID_ROWS) * state.imgHeight;
+    octx.drawImage(state.skyImg, sx, sy, state.imgWidth / GRID_COLS, state.imgHeight / GRID_ROWS, 0, 0, 256, 256);
+    tilePhoto.src = off.toDataURL('image/jpeg', 0.9);
+  } else {
+    tilePhoto.src = `/api/tile-image/${cell.sampleCol}/${cell.sampleRow}`;
+  }
   tileStarCount.textContent = `${Number(cell.stars).toLocaleString()} stars`;
 
   const [blue, white, warm, red] = cell.colors || [0, 0, 0, 0];
@@ -3277,6 +3506,28 @@ modeBtnSgra?.addEventListener('click', () => {
 btnToggleDiscoveries?.addEventListener('click', () => {
   setShowDiscoveriesOnSky(!state.showDiscoveriesOnSky, true);
 });
+btnOpenLedger?.addEventListener('click', () => {
+  if (state.discoveriesOpen) closeDiscoveriesLedger();
+  else openDiscoveriesLedger();
+});
+document.getElementById('menu-discoveries-btn')?.addEventListener('click', openDiscoveriesLedger);
+document.getElementById('menu-about-btn')?.addEventListener('click', openAboutModal);
+btnOpenAbout?.addEventListener('click', openAboutModal);
+document.getElementById('static-open-about')?.addEventListener('click', openAboutModal);
+aboutCloseBtn?.addEventListener('click', closeAboutModal);
+aboutDoneBtn?.addEventListener('click', closeAboutModal);
+aboutBackdrop?.addEventListener('click', (e) => {
+  if (e.target === aboutBackdrop) closeAboutModal();
+});
+document.getElementById('static-jump-bulge')?.addEventListener('click', () => {
+  animateCameraTo((10 + 0.5) / GRID_COLS, (17 + 0.5) / GRID_ROWS, 4.2, 650);
+});
+document.getElementById('static-jump-lmc')?.addEventListener('click', () => {
+  animateCameraTo((15 + 0.5) / GRID_COLS, (16 + 0.5) / GRID_ROWS, 4.2, 650);
+});
+document.getElementById('static-jump-full')?.addEventListener('click', () => {
+  animateCameraTo(0.5, 0.55, 1.0, 560);
+});
 document.getElementById('menu-sgra-btn')?.addEventListener('click', () => {
   closeSkyMenu();
   sgrAViewer.open();
@@ -3436,7 +3687,8 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     animateCameraTo(0.5, 0.55, 1.0, 500);
   } else if (e.key === 'Escape') {
-    if (theater.isDetailOpen?.()) theater.closeDetail();
+    if (aboutBackdrop && !aboutBackdrop.hidden) closeAboutModal();
+    else if (theater.isDetailOpen?.()) theater.closeDetail();
     else if (theater.isOpen()) theater.close();
     else if (state.discoveriesOpen) closeDiscoveriesLedger();
     else if (skyMenu.classList.contains('open')) closeSkyMenu();
@@ -3504,17 +3756,17 @@ async function boot() {
     img.decoding = 'async';
     img.onload = () => resolve(img);
     img.onerror = reject;
-    img.src = '/assets/milkyway_core.jpg';
+    img.src = './assets/milkyway_core.jpg';
   });
 
-  const [cfgResp, famousResp, presavedResp] = await Promise.all([
-    fetch('/api/config'),
-    fetch('/api/famous-stars'),
-    fetch('/api/presaved').catch(() => null),
+  const [cfgData, famousData, presavedData] = await Promise.all([
+    fetchAppJson('/api/config').catch(() => null),
+    fetchAppJson('/api/famous-stars').catch(() => null),
+    fetchAppJson('/api/presaved').catch(() => null),
   ]);
 
-  if (cfgResp.ok) {
-    state.config = await cfgResp.json();
+  if (cfgData) {
+    state.config = cfgData;
     state.scannedTilesMap = { ...(state.config.scannedTiles || {}) };
     if (state.config.regions.length > 0) {
       const firstAvail = state.config.regions.find((r) => r.available) || state.config.regions[0];
@@ -3529,12 +3781,12 @@ async function boot() {
     }
   }
 
-  if (famousResp.ok) {
-    state.famousStars = await famousResp.json();
+  if (famousData) {
+    state.famousStars = famousData;
   }
 
-  if (presavedResp && presavedResp.ok) {
-    state.presavedData = await presavedResp.json();
+  if (presavedData) {
+    state.presavedData = presavedData;
   }
 
   try {
@@ -3552,6 +3804,15 @@ async function boot() {
     requestRender();
   }
   syncDiscoveriesToggleUi();
+
+  if (IS_STATIC_PAGES) {
+    // In GitHub Pages read-only mode, turn discoveries ON by default and frame the Galactic Bulge discovery field!
+    await refreshDiscoveriesLedger();
+    state.showDiscoveriesOnSky = true;
+    syncDiscoveriesToggleUi();
+    renderStaticDock();
+    animateCameraTo((10 + 0.5) / GRID_COLS, (17 + 0.5) / GRID_ROWS, 3.8, 700);
+  }
 }
 
 boot();

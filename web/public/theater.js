@@ -102,6 +102,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const popoutHonestTag = document.getElementById('popout-honest-tag');
   const popoutName = document.getElementById('popout-name');
   const popoutSub = document.getElementById('popout-sub');
+  const popoutReportedBar = document.getElementById('popout-reported-bar');
   const detailStarCanvas = document.getElementById('detail-star-canvas');
   const detailStarCtx = detailStarCanvas.getContext('2d');
   const detailDiffCanvas = document.getElementById('detail-diff-canvas');
@@ -995,6 +996,26 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     popoutName.textContent = item.friendlyName;
     popoutSub.textContent = item.headline;
 
+    const reporter = String(item.reportedBy || item.contributor || '').trim();
+    if (popoutReportedBar) {
+      if (reporter) {
+        const safeHandle = /^[A-Za-z0-9_-]{1,39}$/.test(reporter) ? reporter : null;
+        const linkHtml = safeHandle
+          ? `<a href="https://github.com/${encodeURIComponent(safeHandle)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(safeHandle)}</a>`
+          : `<strong>${escapeHtml(reporter)}</strong>`;
+        const trustLabel = item.trustTier === 'consensus_verified'
+          ? '✓ Consensus-verified (2+ independent STScI replays)'
+          : '✓ Verified against NASA STScI S3';
+        popoutReportedBar.innerHTML = `
+          <span>Reported by ${linkHtml} · Sector <code>${escapeHtml(item.archiveName || 'Roman F146')}</code></span>
+          <span class="detail-reported-verified">${trustLabel}</span>
+        `;
+        popoutReportedBar.hidden = false;
+      } else {
+        popoutReportedBar.hidden = true;
+      }
+    }
+
     if (tier === 'solar_system_mover' || grp === 'solar_system_mover') {
       const morph = item.morphology;
       const morphStr = morph && Number.isFinite(morph.axisRatio)
@@ -1009,7 +1030,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
         <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} detections · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
         <div class="fact-row"><span class="label">Orbit readiness</span><span class="value">${escapeHtml(orbStr)} · Morph: ${escapeHtml(morphStr)}</span></div>
-        <div class="fact-row"><span class="label">Catalog / MPC</span><span class="value">${escapeHtml(item.catalogLabel || 'MPC Code 289 (Roman L2)')}</span></div>
+        <div class="fact-row"><span class="label">Reported by</span><span class="value">${escapeHtml(reporter ? `@${reporter}` : 'Roman community')} · ${escapeHtml(item.catalogLabel || 'MPC Code 289')}</span></div>
       `;
     } else if (tier === 'explosion_transient' || grp === 'explosion_transient') {
       const morph = item.morphology;
@@ -1022,7 +1043,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
         <div class="fact-row"><span class="label">Stamp morphology</span><span class="value">${escapeHtml(morphStr)}</span></div>
         <div class="fact-row"><span class="label">Confidence</span><span class="value">${escapeHtml(conf || 'MEDIUM')}${escapeHtml(reasonNote)}</span></div>
-        <div class="fact-row"><span class="label">Environment</span><span class="value">${escapeHtml(item.catalogLabel || 'Roman F146 difference stack')}</span></div>
+        <div class="fact-row"><span class="label">Reported by</span><span class="value">${escapeHtml(reporter ? `@${reporter}` : 'Roman community')} · ${escapeHtml(item.catalogLabel || 'F146 stack')}</span></div>
       `;
     } else {
       const fitMetric = item.kind === 'microlensing' || item.kind === 'brightening'
@@ -1035,7 +1056,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
         <div class="fact-row"><span class="label">SNR / χ²_ν / η</span><span class="value">${item.algoMetrics?.medianSnr ?? '—'} / ${item.algoMetrics?.varChi2Red ?? '—'} / ${item.algoMetrics?.vonNeumannEta ?? '—'}</span></div>
         <div class="fact-row"><span class="label">Model fit</span><span class="value">${escapeHtml(fitMetric)}</span></div>
-        <div class="fact-row"><span class="label">Catalog match</span><span class="value">${escapeHtml(item.catalogLabel)}</span></div>
+        <div class="fact-row"><span class="label">Reported by</span><span class="value">${escapeHtml(reporter ? `@${reporter}` : 'Roman community')} · ${escapeHtml(item.catalogLabel || 'No catalog match yet')}</span></div>
       `;
     }
 
@@ -1075,10 +1096,10 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
-  function openStandaloneDetail(item, onOpenRegion = null) {
+  function openStandaloneDetail(item, onOpenRegion = null, primaryLabel = null) {
     if (!item) return;
     t.detailOnOpenRegion = typeof onOpenRegion === 'function' ? onOpenRegion : null;
-    popoutContinueBtn.textContent = t.detailOnOpenRegion ? 'Open Full Region Scan →' : 'Close';
+    popoutContinueBtn.textContent = primaryLabel || (t.detailOnOpenRegion ? 'Open Full Region Scan →' : 'Close');
     if (popoutInspectBtn) {
       popoutInspectBtn.hidden = !t.open;
       popoutInspectBtn.style.display = t.open ? '' : 'none';

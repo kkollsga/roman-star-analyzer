@@ -6,7 +6,7 @@ on:
     paths:
       - 'inventory/community_inventory.json'
       - 'contributions/**'
-      - 'web/pages/**'
+      - 'web/public/**'
       - 'web/build-pages.mjs'
       - 'web/data/**'
       - '.github/workflows/deploy-pages.yml'

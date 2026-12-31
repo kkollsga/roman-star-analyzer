@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Milky Way Explorer — Roman Space Telescope</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2307090D'/><text x='16' y='23' text-anchor='middle' font-size='20' fill='%23F4D9AC'>✦</text></svg>" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -28,25 +29,20 @@
     <div id="sky-menu" class="sky-menu glass" role="menu">
       <div id="sky-menu-main">
         <div class="menu-section-label">Explore</div>
-        <button id="menu-open-saved" class="menu-item" type="button">
+        <button id="menu-discoveries-btn" class="menu-item" type="button">
           <div>
-            Saved Milky Way scan
-            <span class="sub">All 69.1 million stars ready to explore</span>
+            Discovery Ledger
+            <span class="sub" id="menu-discoveries-sub">Verified HIGH · MEDIUM · LOW catalog</span>
           </div>
+          <span aria-hidden="true" style="color: var(--tertiary);">›</span>
         </button>
-        <button id="menu-replay" class="menu-item" type="button">
+        <button id="menu-about-btn" class="menu-item" type="button">
           <div>
-            Replay scan animation
-            <span class="sub">Watch the galaxy wake up tile by tile</span>
+            About Roman &amp; Survey Progress
+            <span class="sub">How much we've scanned, what's ahead &amp; contributors</span>
           </div>
+          <span aria-hidden="true" style="color: var(--accent);">✦</span>
         </button>
-        <button id="menu-live-scan" class="menu-item" type="button">
-          <div>
-            Run live star scan
-            <span class="sub" id="menu-live-sub">Scan 160,782 tiles in real time</span>
-          </div>
-        </button>
-        <div class="menu-divider"></div>
         <button id="menu-famous-btn" class="menu-item" type="button">
           <div>
             100 Famous Milky Way Stars
@@ -54,14 +50,33 @@
           </div>
           <span aria-hidden="true" style="color: var(--tertiary);">›</span>
         </button>
-        <button id="menu-planets-btn" class="menu-item" type="button">
+        <div class="menu-divider" data-requires-backend="true"></div>
+        <button id="menu-open-saved" class="menu-item" type="button" data-requires-backend="true">
+          <div>
+            Saved Milky Way scan
+            <span class="sub">All 69.1 million stars ready to explore</span>
+          </div>
+        </button>
+        <button id="menu-replay" class="menu-item" type="button" data-requires-backend="true">
+          <div>
+            Replay scan animation
+            <span class="sub">Watch the galaxy wake up tile by tile</span>
+          </div>
+        </button>
+        <button id="menu-live-scan" class="menu-item" type="button" data-requires-backend="true">
+          <div>
+            Run live star scan
+            <span class="sub" id="menu-live-sub">Scan 160,782 tiles in real time</span>
+          </div>
+        </button>
+        <button id="menu-planets-btn" class="menu-item" type="button" data-requires-backend="true">
           <div>
             Planet Hunter
             <span class="sub">Search starlight for hidden worlds</span>
           </div>
           <span aria-hidden="true" style="color: var(--tertiary);">›</span>
         </button>
-        <button id="menu-sgra-btn" class="menu-item" type="button">
+        <button id="menu-sgra-btn" class="menu-item" type="button" data-requires-backend="true">
           <div>
             Sagittarius A* · Supermassive Black Hole
             <span class="sub">Native 0.11"/px Roman time-lapse of the Galactic Center</span>
@@ -70,18 +85,24 @@
         </button>
         <div class="menu-divider"></div>
         <div class="menu-section-label">Community</div>
-        <button id="menu-sync-inventory-btn" class="menu-item" type="button">
+        <button id="menu-sync-inventory-btn" class="menu-item" type="button" data-requires-backend="true">
           <div>
             Sync community inventory
             <span class="sub" id="menu-inventory-sub">Auto-syncs newly verified Roman sectors</span>
           </div>
         </button>
-        <button id="menu-share-sector-btn" class="menu-item" type="button">
+        <button id="menu-share-sector-btn" class="menu-item" type="button" data-requires-backend="true">
           <div>
             Share scanned sector (Opt-in)
             <span class="sub">Export privacy-stripped shard for NASA S3 CI verification</span>
           </div>
         </button>
+        <a id="menu-fork-link" class="menu-item" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">
+          <div>
+            Run Your Own Scans (GitHub) ↗
+            <span class="sub">Fork the Rust backend to scan new Roman sectors</span>
+          </div>
+        </a>
       </div>
 
       <!-- Searchable Famous Stars Sub-Drawer -->
@@ -97,9 +118,9 @@
     </div>
   </div>
 
-  <!-- Top-Center Apple-Minimalist Mode Switcher (Star Count vs Planet Discovery) -->
+  <!-- Top-Center Mode Switcher & Discovery Controls -->
   <div class="top-center top-chrome chrome">
-    <div id="mode-switcher" class="mode-switcher glass" role="tablist" aria-label="Explorer mode">
+    <div id="mode-switcher" class="mode-switcher glass" role="tablist" aria-label="Explorer mode" data-requires-backend="true">
       <button id="mode-btn-stars" class="mode-tab active" type="button" role="tab" aria-selected="true">
         <span aria-hidden="true">★</span>
         <span>Star Count</span>
@@ -118,6 +139,15 @@
       <span>Discoveries</span>
       <span id="discoveries-toggle-count" class="discoveries-toggle-count" hidden>0</span>
     </button>
+    <button id="btn-open-ledger" class="pill-btn glass discoveries-sky-toggle" type="button" data-static-only="true" title="Browse the verified Discovery Ledger">
+      <span>Ledger</span>
+    </button>
+    <button id="btn-open-about" class="pill-btn glass discoveries-sky-toggle" type="button" title="See how much Roman data we've scanned, what's ahead, and community contributors">
+      <span>About Roman</span>
+    </button>
+    <a id="btn-fork-pages" class="pill-btn glass discoveries-sky-toggle" data-static-only="true" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;" title="Fork the repository to run local Rust scans">
+      <span>Fork to Scan ↗</span>
+    </a>
   </div>
 
   <!-- Top-Right Zoom Controls -->
@@ -142,8 +172,8 @@
   <div id="fs-mini-pill" class="glass" aria-hidden="true"></div>
 
   <!-- Floating Bottom HUD -->
-  <section id="hud" class="glass chrome" aria-label="Star scan progress">
-    <div class="hud-top">
+  <section id="hud" class="glass chrome" aria-label="Survey overview and explorer controls">
+    <div class="hud-top" data-requires-backend="true">
       <div class="hud-hero">
         <span id="hud-count">Explore the Milky Way</span>
         <span id="hud-unit"></span>
@@ -151,14 +181,14 @@
       <span id="hud-status"></span>
     </div>
 
-    <p id="hud-subtitle" class="hud-subtitle" hidden>Discover the stars hidden in this photograph.</p>
+    <p id="hud-subtitle" class="hud-subtitle" hidden data-requires-backend="true">Discover the stars hidden in this photograph.</p>
 
-    <div id="hud-progress-wrap" class="progress-track">
+    <div id="hud-progress-wrap" class="progress-track" data-requires-backend="true">
       <div id="hud-progress-fill" class="progress-fill"></div>
     </div>
 
     <!-- Planet Discovery Mode Missing-Coverage Bar & Batch ETA Controls inside Bottom HUD -->
-    <div id="hud-planet-coverage" class="hud-planet-coverage" hidden>
+    <div id="hud-planet-coverage" class="hud-planet-coverage" hidden data-requires-backend="true">
       <div class="coverage-bar-shell" style="height:18px;">
         <div id="hud-planet-avail-zone" class="coverage-avail-zone" style="width:14%;">
           <div class="coverage-scan-fill" style="width:100%;"></div>
@@ -180,7 +210,7 @@
       </div>
     </div>
 
-    <div class="hud-actions">
+    <div class="hud-actions" data-requires-backend="true">
       <div class="hud-actions-left">
         <button id="btn-primary" class="btn btn-primary" type="button">
           <svg id="btn-primary-icon" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" /></svg>
@@ -202,10 +232,27 @@
         </svg>
       </button>
     </div>
+
+    <!-- Read-Only GitHub Pages Survey & Discovery Filter Dock (Single Unified HUD) -->
+    <div id="hud-static-dock" class="static-dock" data-static-only="true">
+      <div class="static-dock-head">
+        <div class="static-dock-titles">
+          <span id="static-dock-headline" class="static-dock-headline">Loading verified Roman Space Telescope discoveries…</span>
+          <span id="static-dock-subline" class="static-dock-subline">Scroll or drag to explore · Click any marked discovery on the sky to inspect real light curves</span>
+        </div>
+        <div class="static-dock-jumps">
+          <button id="static-jump-bulge" class="static-chip-btn" type="button">Bulge</button>
+          <button id="static-jump-lmc" class="static-chip-btn" type="button">LMC</button>
+          <button id="static-jump-full" class="static-chip-btn" type="button">Full Sky</button>
+          <button id="static-open-about" class="static-chip-btn accent" type="button">Survey &amp; Mission</button>
+        </div>
+      </div>
+      <div id="static-filter-row" class="static-filter-row" role="tablist" aria-label="Filter discoveries on sky"></div>
+    </div>
   </section>
 
   <!-- Unprocessed Tile Gentle Tooltip -->
-  <div id="unprocessed-tip" class="glass" role="dialog" aria-label="Unexplored sky patch">
+  <div id="unprocessed-tip" class="glass" role="dialog" aria-label="Unexplored sky patch" data-requires-backend="true">
     <p>This part of the sky is still waiting to be explored.</p>
     <button id="tip-start-btn" class="btn btn-primary full-width" type="button">Start scan</button>
   </div>
@@ -264,7 +311,7 @@
     </div>
 
     <div class="card-cta-stack">
-      <button id="tile-planet-btn" class="btn btn-primary full-width" type="button">
+      <button id="tile-planet-btn" class="btn btn-primary full-width" type="button" data-requires-backend="true">
         <span aria-hidden="true">✦</span>
         <span>Search this patch for planets</span>
       </button>
@@ -299,7 +346,7 @@
     </div>
 
     <div class="card-cta-stack">
-      <button id="star-planet-btn" class="btn btn-primary full-width" type="button">
+      <button id="star-planet-btn" class="btn btn-primary full-width" type="button" data-requires-backend="true">
         <span aria-hidden="true">✦</span>
         <span>Search this patch for planets</span>
       </button>
@@ -328,7 +375,7 @@
   </aside>
 
   <!-- Planet Hunter Right-Hand Floating Sheet (420px) -->
-  <aside id="planet-sheet" class="glass" role="dialog" aria-label="Planet Hunter">
+  <aside id="planet-sheet" class="glass" role="dialog" aria-label="Planet Hunter" data-requires-backend="true">
     <div class="sheet-header">
       <h2 class="sheet-heading">Planet Hunter</h2>
       <button id="planet-close-btn" class="icon-btn" type="button" aria-label="Close Planet Hunter">
@@ -535,6 +582,7 @@
             <p id="popout-sub" class="popout-sub">Measured multi-epoch Roman Space Telescope signal</p>
           </div>
         </div>
+        <div id="popout-reported-bar" class="detail-reported-bar" hidden></div>
 
         <div class="detail-grid">
           <!-- Left Column: Unified Real-Time Dual Pixel Stage (Original + Difference) & Cadence Timeline -->
@@ -601,12 +649,66 @@
 
             <div class="popout-actions">
               <button id="popout-continue-btn" class="btn btn-primary" type="button" style="flex:1;">Continue scanning →</button>
-              <button id="popout-inspect-btn" class="btn btn-subtle" type="button">5-step algorithm</button>
+              <button id="popout-inspect-btn" class="btn btn-subtle" type="button" data-requires-backend="true">5-step algorithm</button>
+              <a id="popout-fork-btn" class="btn btn-subtle" data-static-only="true" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Fork Repo to Run Scans ↗</a>
             </div>
           </div>
         </div>
       </article>
     </div>
+
+  <!-- Shared About Roman Space Telescope, Coverage Honesty & Community Contributors Modal -->
+  <div id="about-backdrop" class="popout-backdrop" hidden>
+    <article id="about-card" class="popout-card about-modal glass" role="dialog" aria-modal="true" aria-labelledby="about-title">
+      <div class="popout-top">
+        <div class="popout-top-left">
+          <span class="popout-badge">✦ NANCY GRACE ROMAN SPACE TELESCOPE</span>
+          <span class="popout-honest-tag">Open Citizen-Science Discovery Map</span>
+        </div>
+        <button id="about-close-btn" class="icon-btn" type="button" aria-label="Close About Roman guide">
+          <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+        </button>
+      </div>
+
+      <h2 id="about-title" class="popout-name" style="margin-top:6px;">Exploring NASA's Next Great Space Telescope — Together</h2>
+      <p class="about-lead">
+        Scroll around the 69.1-million-star Milky Way panorama, click any glowing discovery label, and inspect real multi-epoch light curves measured from NASA's official Roman Space Telescope preview datasets. Every discovery is independently verified against public STScI cloud archives and credited to the volunteer who reported it.
+      </p>
+
+      <div id="about-coverage-grid" class="about-coverage-grid"></div>
+
+      <div class="about-story-grid">
+        <div class="about-box">
+          <h3>What Data Are We Looking At Today?</h3>
+          <p>
+            The Nancy Grace Roman Space Telescope has not launched yet — today's public data on NASA/STScI's AWS S3 archive are <strong>official flight-format simulated L2 commissioning exposures</strong> (matching Roman's real Wide Field Instrument optics, PSF, noise, and astrometry). We are battle-testing this open-source discovery pipeline across those public fields <em>now</em> so it is scientifically proven on Day 1 of flight.
+          </p>
+        </div>
+        <div class="about-box">
+          <h3>The Way Forward for the Roman Space Program</h3>
+          <p>
+            Once Roman launches to the Sun–Earth L2 point, its Wide Field Instrument will capture a field of view <strong>100× larger than Hubble's</strong>. Over its 5-year primary mission (~20 petabytes of open public data), Roman's Galactic Bulge Time-Domain Survey will take ~41,000 exposures (~740,000 detector frames) to discover thousands of exoplanets, rogue worlds, supernovae, and Solar System asteroids.
+          </p>
+        </div>
+      </div>
+
+      <div class="about-box">
+        <h3>What We Still Have Left to Scan</h3>
+        <p id="about-remaining-text">Loading remaining survey breakdown…</p>
+      </div>
+
+      <div class="about-box">
+        <h3>Community Contributors (Verified STScI Replay)</h3>
+        <p class="about-note">Every discovery carries a designated <strong>Reported by</strong> reference crediting the contributor who processed and submitted that sector.</p>
+        <div id="about-contributors-list" class="contrib-grid"></div>
+      </div>
+
+      <div class="popout-actions">
+        <a class="btn btn-primary" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Fork on GitHub to Run Scans &amp; Contribute ↗</a>
+        <button id="about-done-btn" class="btn btn-ghost" type="button">Back to Sky Map</button>
+      </div>
+    </article>
+  </div>
 
   <!-- Sagittarius A* Supermassive Black Hole Special View Overlay -->
   <section id="sgra-overlay" class="sgra-overlay" role="dialog" aria-modal="true" aria-label="Sagittarius A* Supermassive Black Hole High-Resolution Roman View" hidden>

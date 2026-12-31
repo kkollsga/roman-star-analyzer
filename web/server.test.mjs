@@ -676,11 +676,15 @@ test('GET /api/discoveries/detail serves stellar & mover details and sky overlay
   assert.ok(theaterSrc.includes('openStandaloneDetail'), 'theater.js must expose openStandaloneDetail');
 });
 
-test('GitHub Pages static viewer is strictly read-only with zero backend API calls or scan controls', () => {
-  const pagesHtml = fs.readFileSync(path.join(REPO_ROOT, 'web', 'pages', 'index.html'), 'utf8');
-  const pagesJs = fs.readFileSync(path.join(REPO_ROOT, 'web', 'pages', 'viewer.js'), 'utf8');
-  assert.equal(/\/api\//.test(pagesJs), false, 'GitHub Pages viewer must never call /api/ endpoints');
-  assert.equal(/EventSource/.test(pagesJs), false, 'GitHub Pages viewer must never open SSE streams');
-  assert.equal(/start scan|live scan|scan random|run fresh planet search/i.test(pagesHtml), false, 'GitHub Pages viewer must have no scan buttons');
-  assert.ok(pagesHtml.includes('github.com/kkollsga/roman-star-analyzer'), 'GitHub Pages viewer should link to repo for users who want to fork and scan');
+test('Unified frontend supports read-only GitHub Pages mode with zero double coding', () => {
+  const pubHtml = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'index.html'), 'utf8');
+  const pubJs = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'app.js'), 'utf8');
+  const pubCss = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'styles.css'), 'utf8');
+  const builder = fs.readFileSync(path.join(REPO_ROOT, 'web', 'build-pages.mjs'), 'utf8');
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'web', 'pages')), false, 'web/pages/ must not exist (single unified frontend in web/public/)');
+  assert.ok(pubJs.includes('window.__ROMAN_STATIC_PAGES__'), 'app.js must support static GitHub Pages mode');
+  assert.ok(pubCss.includes('body.static-pages [data-requires-backend="true"]'), 'styles.css must hide backend scan controls in static-pages mode');
+  assert.ok(pubHtml.includes('id="about-backdrop"'), 'index.html must include shared About Roman survey modal');
+  assert.ok(pubHtml.includes('id="popout-reported-bar"'), 'index.html must include designated Reported by bar in detail view');
+  assert.ok(builder.includes("path.join(REPO_ROOT, 'web', 'public')"), 'build-pages.mjs must build directly from web/public/');
 });

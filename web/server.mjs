@@ -2361,6 +2361,10 @@ const server = http.createServer((req, res) => {
       };
     }
 
+    if (detail) {
+      detail.reportedBy = detail.reportedBy || entry.discoveredBy?.host || 'community';
+      detail.trustTier = detail.trustTier || entry.trustTier || 'ci_replay_verified';
+    }
     sendJson(res, 200, { ok: true, entry, detail });
     return;
   }
