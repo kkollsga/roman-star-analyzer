@@ -1170,14 +1170,16 @@ function renderDiscoveriesLedger() {
 
   discoveriesBody.innerHTML = '';
 
-  // Local system identity & measured speed pill
-  const sysPill = document.createElement('div');
-  sysPill.className = 'ledger-system-pill';
-  sysPill.innerHTML = `
-    <div><strong>This system:</strong> ${escapeHtml(sys.host || 'local')} (${escapeHtml(sys.platform || '')}/${escapeHtml(sys.arch || '')})</div>
-    <span>${Number(t.romanTileAvgSec || 0.72).toFixed(2)}s / tile</span>
-  `;
-  discoveriesBody.appendChild(sysPill);
+  // Local system identity & measured speed pill (local Explorer only — omitted in static GitHub Pages viewer!)
+  if (!IS_STATIC_PAGES) {
+    const sysPill = document.createElement('div');
+    sysPill.className = 'ledger-system-pill';
+    sysPill.innerHTML = `
+      <div><strong>This system:</strong> ${escapeHtml(sys.host || 'local')} (${escapeHtml(sys.platform || '')}/${escapeHtml(sys.arch || '')})</div>
+      <span>${Number(t.romanTileAvgSec || 0.72).toFixed(2)}s / tile</span>
+    `;
+    discoveriesBody.appendChild(sysPill);
+  }
 
   // Summary counters (strictly separating HIGH Discoveries, MEDIUM Follow-up, and LOW Watchlist!)
   const statsGrid = document.createElement('div');
@@ -1198,14 +1200,16 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(statsGrid);
 
-  // Tiles scanned ledger summary
-  const tilesNote = document.createElement('div');
-  tilesNote.className = 'ledger-system-pill';
-  tilesNote.innerHTML = `
-    <div><strong>Tiles logged by this system:</strong> ${s.tilesScannedTotal || 0} / 440</div>
-    <span>${s.romanTilesScanned || 0} Roman · ${s.singleEpochChecked || 0} single-epoch</span>
-  `;
-  discoveriesBody.appendChild(tilesNote);
+  // Tiles scanned ledger summary (local Explorer only)
+  if (!IS_STATIC_PAGES) {
+    const tilesNote = document.createElement('div');
+    tilesNote.className = 'ledger-system-pill';
+    tilesNote.innerHTML = `
+      <div><strong>Tiles logged by this system:</strong> ${s.tilesScannedTotal || 0} / 440</div>
+      <span>${s.romanTilesScanned || 0} Roman · ${s.singleEpochChecked || 0} single-epoch</span>
+    `;
+    discoveriesBody.appendChild(tilesNote);
+  }
 
   const fmtGrpCount = (key) => {
     const h = gc[key] || 0;
@@ -1231,7 +1235,7 @@ function renderDiscoveriesLedger() {
     { id: 'eclipsing_binary', label: `Eclipsing Binaries (${fmtGrpCount('eclipsing_binary')})` },
     { id: 'pulsating_rotating_variable', label: `Variables (${fmtGrpCount('pulsating_rotating_variable')})` },
     { id: 'unexplained_signal', label: `Unexplained (${fmtGrpCount('unexplained_signal')})` },
-    { id: 'local', label: `My system (${s.localDiscoveries || 0})` },
+    ...(!IS_STATIC_PAGES ? [{ id: 'local', label: `My system (${s.localDiscoveries || 0})` }] : []),
   ];
   for (const td of tabDefs) {
     const b = document.createElement('button');
@@ -3318,27 +3322,58 @@ function resetIdleChromeTimer() {
 }
 
 // ---------------------------------------------------------------------------
-// Pointer Pan, Pinch/Wheel Zoom, Hover & Click
+// Pointer Pan, Two-Finger Pinch / Wheel Zoom, Hover & Click
 // ---------------------------------------------------------------------------
 let pointerDown = false;
 let pointerDragged = false;
 let lastPointer = { x: 0, y: 0 };
 let downPointer = { x: 0, y: 0 };
+const activePointers = new Map();
+let lastPinchDist = 0;
 
 skyStage.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  state.camAnim = null;
+  skyStage.setPointerCapture(e.pointerId);
+  resetIdleChromeTimer();
+  if (activePointers.size === 2) {
+    const pts = [...activePointers.values()];
+    lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    pointerDragged = true;
+    return;
+  }
   pointerDown = true;
   pointerDragged = false;
   lastPointer = { x: e.clientX, y: e.clientY };
   downPointer = { x: e.clientX, y: e.clientY };
-  state.camAnim = null;
   skyStage.classList.add('dragging');
-  skyStage.setPointerCapture(e.pointerId);
-  resetIdleChromeTimer();
 });
 
 skyStage.addEventListener('pointermove', (e) => {
   resetIdleChromeTimer();
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
+  if (activePointers.size === 2) {
+    const pts = [...activePointers.values()];
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    const midX = (pts[0].x + pts[1].x) * 0.5;
+    const midY = (pts[0].y + pts[1].y) * 0.5;
+    if (lastPinchDist > 4 && dist > 4) {
+      const before = screenToWorld(midX, midY);
+      const factor = dist / lastPinchDist;
+      state.cam.scale = Math.max(state.cam.minScale, Math.min(state.cam.maxScale, state.cam.scale * factor));
+      const after = screenToWorld(midX, midY);
+      state.cam.u += before.u - after.u;
+      state.cam.v += before.v - after.v;
+      clampCamera();
+      requestRender();
+    }
+    lastPinchDist = dist;
+    pointerDragged = true;
+    return;
+  }
   if (pointerDown) {
     const dx = e.clientX - lastPointer.x;
     const dy = e.clientY - lastPointer.y;
@@ -3367,15 +3402,34 @@ skyStage.addEventListener('pointermove', (e) => {
   }
 });
 
-skyStage.addEventListener('pointerup', (e) => {
-  if (!pointerDown) return;
-  pointerDown = false;
-  skyStage.classList.remove('dragging');
+function releaseSkyPointer(e) {
+  activePointers.delete(e.pointerId);
+  if (activePointers.size < 2) lastPinchDist = 0;
   try {
     skyStage.releasePointerCapture(e.pointerId);
   } catch {
     // ignore
   }
+}
+
+skyStage.addEventListener('pointercancel', (e) => {
+  releaseSkyPointer(e);
+  if (activePointers.size === 0) {
+    pointerDown = false;
+    skyStage.classList.remove('dragging');
+  }
+});
+
+skyStage.addEventListener('pointerup', (e) => {
+  releaseSkyPointer(e);
+  if (activePointers.size > 0) {
+    const remaining = [...activePointers.values()][0];
+    if (remaining) lastPointer = { x: remaining.x, y: remaining.y };
+    return;
+  }
+  if (!pointerDown) return;
+  pointerDown = false;
+  skyStage.classList.remove('dragging');
 
   if (pointerDragged) return;
 

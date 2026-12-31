@@ -4599,36 +4599,158 @@ body.theater-mode .theater-panel {
   .sgra-rgb-stage {
     grid-template-columns: 1fr;
   }
+  .detail-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .detail-plots-col {
+    order: -1;
+  }
+  .detail-loop-meta {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    white-space: normal;
+  }
+  .detail-pixel-cap {
+    white-space: normal;
+    text-align: center;
+  }
 }
 
 /* Reduced motion & mobile responsiveness */
 @media (max-width: 640px) {
-  .top-left { top: max(14px, env(safe-area-inset-top)); left: 12px; }
-  .top-center { top: max(62px, env(safe-area-inset-top)); }
-  .top-right { top: max(14px, env(safe-area-inset-top)); right: 12px; }
-  #hud {
-    bottom: max(14px, env(safe-area-inset-bottom));
-    width: calc(100vw - 24px);
-    padding: 16px;
-    border-radius: 24px;
+  .top-left { top: max(12px, env(safe-area-inset-top)); left: 10px; }
+  .top-right { top: max(12px, env(safe-area-inset-top)); right: 10px; }
+  .top-center {
+    top: max(60px, calc(env(safe-area-inset-top) + 48px));
+    left: 10px;
+    right: 10px;
+    transform: none;
+    max-width: calc(100vw - 20px);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    justify-content: flex-start;
+    padding-bottom: 2px;
+  }
+  .top-center::-webkit-scrollbar,
+  .static-filter-row::-webkit-scrollbar {
+    display: none;
+  }
+  .discoveries-sky-toggle {
+    padding: 6px 11px;
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+  #hud,
+  body.static-pages #hud {
+    bottom: max(10px, env(safe-area-inset-bottom));
+    width: calc(100vw - 20px);
+    padding: 12px 13px;
+    border-radius: 20px;
   }
   #hud-count { font-size: 24px; line-height: 28px; }
+  .static-dock {
+    gap: 8px;
+  }
+  .static-dock-headline {
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+  .static-dock-subline {
+    display: none;
+  }
+  .static-dock-jumps {
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .static-filter-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .static-filter-chip,
+  .static-chip-btn {
+    flex-shrink: 0;
+    font-size: 11.5px;
+    padding: 5px 10px;
+  }
+  .static-conf-row {
+    margin-left: 0;
+    flex-shrink: 0;
+  }
+  .popout-backdrop {
+    padding: max(10px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
+    align-items: flex-end;
+  }
+  .popout-card,
+  .about-modal {
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 16px 15px !important;
+    border-radius: 22px !important;
+    max-height: calc(100dvh - 20px) !important;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .popout-name {
+    font-size: 21px;
+  }
+  .popout-sub {
+    font-size: 13px;
+  }
+  .detail-reported-bar {
+    font-size: 11.5px;
+    padding: 7px 10px;
+  }
+  .detail-reported-verified {
+    margin-left: 0;
+  }
+  .detail-facts-grid {
+    grid-template-columns: 1fr;
+    gap: 7px;
+  }
+  .detail-filmstrip {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .popout-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .popout-actions .btn {
+    width: 100%;
+    justify-content: center;
+  }
   #tile-card,
   #star-card {
-    left: 12px !important;
-    right: 12px !important;
-    bottom: 12px !important;
+    left: 10px !important;
+    right: 10px !important;
+    bottom: 10px !important;
     top: auto !important;
     width: auto;
     max-height: 76dvh;
+    overflow-y: auto;
   }
-  #planet-sheet {
-    left: 12px;
-    right: 12px;
+  #planet-sheet,
+  #discoveries-sheet {
+    left: 10px;
+    right: 10px;
     top: auto;
-    bottom: 12px;
+    bottom: 10px;
     width: auto;
-    max-height: 85dvh;
+    max-height: 82dvh;
+    border-radius: 22px;
+  }
+  .sky-type-bar {
+    top: max(106px, calc(env(safe-area-inset-top) + 94px));
+    max-width: calc(100vw - 20px);
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    justify-content: flex-start;
   }
 }
 
