@@ -275,7 +275,10 @@ test('committed contributions/ proof packets match inventory/community_inventory
   // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
   // prior to CI minting (where `totalPlanetCandidates` combined HIGH + LOW sparse candidates).
   if (typeof inv.totalLowConfidence === 'number') {
-    const isLegacyDetV6 = inv.detectionVersion && inv.detectionVersion !== 'det-v7-zero-rescan-vetoes';
+    const isLegacyDetV6 =
+      inv.detectionVersion &&
+      inv.detectionVersion !== 'det-v7-zero-rescan-vetoes' &&
+      inv.detectionVersion !== 'det-v8-three-tier-evidence';
     const legacyTwoPointIds = new Set();
     if (isLegacyDetV6) {
       for (const [relShard, invSec] of invSectorByPath.entries()) {
@@ -518,4 +521,27 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   const highC = classifyForHobbyist(makeTransitPkt(16), null, 'gbtds_f1_wfi01');
   assert.equal(highC.confidence, 'HIGH');
   assert.equal(highC.isPlanetCandidate, true, '16-epoch vetted candidate must cross HIGH discovery boundary');
+
+  // Phase 1 3-tier confidence: MEDIUM preserved on >=16 ep, <16 ep cannot spoof MEDIUM, VETOED excluded!
+  const medC = classifyForHobbyist(
+    { ...makeTransitPkt(16), confidence: 'MEDIUM', confidenceReasons: ['ODD_EVEN_AMBIGUOUS'] },
+    null,
+    'gbtds_f1_wfi01'
+  );
+  assert.equal(medC.confidence, 'MEDIUM');
+  assert.equal(medC.isPlanetCandidate, false);
+  assert.equal(medC.isMediumConfidencePlanet, true);
+  assert.deepEqual(medC.confidenceReasons, ['ODD_EVEN_AMBIGUOUS']);
+
+  const spoofMed = classifyForHobbyist({ ...makeTransitPkt(7), confidence: 'MEDIUM' }, null, 'gbtds_f1_wfi01');
+  assert.equal(spoofMed.confidence, 'LOW', '7-epoch packet must NEVER spoof MEDIUM confidence');
+  assert.equal(spoofMed.isPlanetCandidate, false);
+
+  const vetoedC = classifyForHobbyist(
+    { ...makeTransitPkt(16), confidence: 'VETOED', vettingStatus: 'PSF_MISMATCH' },
+    null,
+    'gbtds_f1_wfi01'
+  );
+  assert.equal(vetoedC.confidence, 'VETOED');
+  assert.equal(vetoedC.isPlanetCandidate, false);
 });

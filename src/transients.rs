@@ -1863,8 +1863,17 @@ pub fn link_movers_from_archive(
         let mut pts = Vec::with_capacity(matched.len());
         let mut snrs = Vec::with_capacity(matched.len());
         let mut all_wcs = true;
+        let mut clean_stamps = 0usize;
+        let mut bad_stamps = 0usize;
         for &(fc, jc) in &matched {
             let d = &epochs_data[fc].detections[jc];
+            if d.stamp_9x9.len() == 81 {
+                if stamp_is_column_or_spike_artifact(&d.stamp_9x9) {
+                    bad_stamps += 1;
+                } else {
+                    clean_stamps += 1;
+                }
+            }
             // Strictly trust ONLY the verified `TRANSIENT_FLAG_HAS_WCS` bit (never accept
             // arbitrary nonzero coordinates without explicit WCS provenance!).
             let pt_has_wcs = (d.flags & TRANSIENT_FLAG_HAS_WCS) != 0
@@ -1910,6 +1919,10 @@ pub fn link_movers_from_archive(
         {
             continue;
         }
+        // Reject tracks whose only retained cutouts are proven column/spike artifacts.
+        if bad_stamps > 0 && clean_stamps == 0 {
+            continue;
+        }
         for &k in &matched {
             used.insert(k);
         }
@@ -1917,6 +1930,14 @@ pub fn link_movers_from_archive(
         let med_snr = snrs[snrs.len() / 2];
         let mid_pt = &pts[pts.len() / 2];
         let spd = fvx.hypot(fvy);
+        let conf_dec = crate::confidence::evaluate_mover_confidence(
+            pts.len(),
+            all_wcs,
+            rms,
+            disp_px,
+            med_snr,
+            clean_stamps,
+        );
         track_has_wcs.push(all_wcs);
         tracks.push(MovingObjectTrack {
             track_id: tracks.len() + 1,
@@ -1935,6 +1956,11 @@ pub fn link_movers_from_archive(
             mid_y: (my * 100.0).round() / 100.0,
             mid_ra_deg: if all_wcs { mid_pt.ra_deg } else { 0.0 },
             mid_dec_deg: if all_wcs { mid_pt.dec_deg } else { 0.0 },
+            has_wcs: Some(all_wcs),
+            clean_stamp_count: Some(clean_stamps),
+            confidence: Some(conf_dec.confidence_label().to_string()),
+            confidence_reasons: conf_dec.reason_strings(),
+            confidence_policy_version: Some(conf_dec.policy_version),
             points: pts,
         });
     }
@@ -2008,6 +2034,16 @@ pub struct NewSourceTransient {
     pub ref_flux: f64,
     pub near_extended_host: bool,
     pub blank_sky: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_det_placements: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_stamp_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stamp_9x9: Vec<f32>,
 }
@@ -2156,6 +2192,7 @@ pub fn find_new_source_transients(
         blank_sky: bool,
         all_wcs: bool,
         best_stamp: Vec<f32>,
+        clean_stamp_count: usize,
         has_bad_stamp: bool,
     }
 
@@ -2220,8 +2257,9 @@ pub fn find_new_source_transients(
                     matched_ci = Some(ci);
                 }
             }
-            let det_stamp_bad =
-                d.stamp_9x9.len() == 81 && stamp_is_column_or_spike_artifact(&d.stamp_9x9);
+            let det_stamp_has = d.stamp_9x9.len() == 81;
+            let det_stamp_bad = det_stamp_has && stamp_is_column_or_spike_artifact(&d.stamp_9x9);
+            let det_stamp_clean = det_stamp_has && !det_stamp_bad;
             if let Some(ci) = matched_ci {
                 let cl = &mut clusters[ci];
                 cl.sx += dx;
@@ -2239,13 +2277,16 @@ pub fn find_new_source_transients(
                 cl.near_ext |= near_ext;
                 cl.blank_sky &= is_blank;
                 cl.all_wcs &= det_has_wcs;
+                if det_stamp_clean {
+                    cl.clean_stamp_count += 1;
+                }
                 cl.has_bad_stamp |= det_stamp_bad;
                 if d.snr as f64 > cl.peak_snr {
                     cl.peak_snr = d.snr as f64;
-                    if d.stamp_9x9.len() == 81 {
+                    if det_stamp_has {
                         cl.best_stamp = d.stamp_9x9.clone();
                     }
-                } else if cl.best_stamp.len() != 81 && d.stamp_9x9.len() == 81 {
+                } else if cl.best_stamp.len() != 81 && det_stamp_has {
                     cl.best_stamp = d.stamp_9x9.clone();
                 }
             } else {
@@ -2267,6 +2308,7 @@ pub fn find_new_source_transients(
                     blank_sky: is_blank,
                     all_wcs: det_has_wcs,
                     best_stamp: d.stamp_9x9.clone(),
+                    clean_stamp_count: usize::from(det_stamp_clean),
                     has_bad_stamp: det_stamp_bad,
                 });
             }
@@ -2286,23 +2328,22 @@ pub fn find_new_source_transients(
         if stamp_is_column_or_spike_artifact(&cl.best_stamp) {
             continue;
         }
+        // Count distinct detector placements (>= 0.45 px separation on detector).
+        let mut distinct_det: Vec<(f64, f64)> = Vec::new();
+        for &(dx_p, dy_p) in &cl.det_pts {
+            if !distinct_det
+                .iter()
+                .any(|&(ux, uy)| (dx_p - ux).powi(2) + (dy_p - uy).powi(2) < 0.45 * 0.45)
+            {
+                distinct_det.push((dx_p, dy_p));
+            }
+        }
+        let distinct_det_placements = distinct_det.len();
         // On dithered Roman visits, a genuine sky-fixed transient MUST appear at >= 2 distinct
         // detector placements (>= 0.45 px apart on the detector); a cluster pinned to one single
         // detector pixel across repeated dithers is a detector defect!
-        if det_idx.has_dithering {
-            let mut max_det_d2 = 0.0f64;
-            for i in 0..cl.det_pts.len() {
-                for j in (i + 1)..cl.det_pts.len() {
-                    let d2 = (cl.det_pts[i].0 - cl.det_pts[j].0).powi(2)
-                        + (cl.det_pts[i].1 - cl.det_pts[j].1).powi(2);
-                    if d2 > max_det_d2 {
-                        max_det_d2 = d2;
-                    }
-                }
-            }
-            if max_det_d2 < 0.45 * 0.45 {
-                continue;
-            }
+        if det_idx.has_dithering && distinct_det_placements < 2 {
+            continue;
         }
         let n = cl.xs.len() as f64;
         let mx = cl.sx / n;
@@ -2320,6 +2361,16 @@ pub fn find_new_source_transients(
         }
         cl.fluxes.sort_by(|a, b| a.total_cmp(b));
         cl.ref_fluxes.sort_by(|a, b| a.total_cmp(b));
+        let med_ref_flux = cl.ref_fluxes[cl.ref_fluxes.len() / 2];
+        let conf_dec = crate::confidence::evaluate_new_source_confidence(
+            cl.epochs.len(),
+            distinct_det_placements,
+            cl.all_wcs,
+            pos_std,
+            cl.peak_snr,
+            cl.clean_stamp_count,
+            med_ref_flux,
+        );
         let first_ei = cl.epochs[0];
         let last_ei = *cl.epochs.last().unwrap();
         transients.push(NewSourceTransient {
@@ -2358,9 +2409,14 @@ pub fn find_new_source_transients(
             last_time_utc: mid_isos[last_ei].clone(),
             peak_snr: (cl.peak_snr * 10.0).round() / 10.0,
             median_flux: (cl.fluxes[cl.fluxes.len() / 2] * 10.0).round() / 10.0,
-            ref_flux: (cl.ref_fluxes[cl.ref_fluxes.len() / 2] * 10.0).round() / 10.0,
+            ref_flux: (med_ref_flux * 10.0).round() / 10.0,
             near_extended_host: cl.near_ext,
             blank_sky: cl.blank_sky,
+            distinct_det_placements: Some(distinct_det_placements),
+            clean_stamp_count: Some(cl.clean_stamp_count),
+            confidence: Some(conf_dec.confidence_label().to_string()),
+            confidence_reasons: conf_dec.reason_strings(),
+            confidence_policy_version: Some(conf_dec.policy_version),
             stamp_9x9: cl.best_stamp,
         });
     }

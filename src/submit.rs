@@ -271,6 +271,7 @@ pub fn evaluate_submission_guardrails(
     // `BLENDED_BINARY` and `EPOCH_SYSTEMATIC` vetoes can NEVER be bypassed in crowded fields
     // or when `analysis/proof_packets.json` is absent. Fail closed if vetting is unavailable!
     let mut effective_vetting = "ARCHIVE_VETTING_UNAVAILABLE".to_string();
+    let mut effective_confidence = "UNKNOWN".to_string();
     if val.valid
         && manifest
             .epochs
@@ -289,6 +290,7 @@ pub fn evaluate_submission_guardrails(
         if let Ok((_sum, packets)) = reanalyze_archive(&archive, &re_cfg) {
             if let Some(pkt) = packets.iter().find(|p| p.star_id == dossier.star_id) {
                 effective_vetting = pkt.vetting_status.clone();
+                effective_confidence = pkt.confidence.clone().unwrap_or_else(|| "LOW".to_string());
             }
         }
     }
@@ -397,6 +399,20 @@ pub fn evaluate_submission_guardrails(
             "Passed centroid, archive-wide blend, and epoch-systematic vetoes".into()
         } else {
             format!("Signal rejected by automated vetting ({effective_vetting})")
+        },
+    });
+
+    // 5b. Observational confidence == HIGH (never export MEDIUM/LOW/VETOED candidates to portals)
+    let confidence_ok = effective_confidence.eq_ignore_ascii_case("HIGH");
+    checks.push(GuardrailCheck {
+        name: "confidence_high".into(),
+        passed: confidence_ok,
+        measured: effective_confidence.clone(),
+        threshold: "HIGH".into(),
+        detail: if confidence_ok {
+            "Passed authoritative det-v8 HIGH observational confidence boundary".into()
+        } else {
+            format!("Candidate is rated {effective_confidence}; only HIGH-confidence discoveries qualify for external submission")
         },
     });
 

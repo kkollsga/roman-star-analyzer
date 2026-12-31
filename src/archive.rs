@@ -102,7 +102,7 @@ impl ApertureChoice {
 /// Current offline planet/variability detection & vetting version stamped into inventories.
 /// Advancing this version triggers zero-redownload fleet reanalysis (`reanalyze-inventory`)
 /// across all verified `RCE3` shards without touching NASA STScI S3!
-pub const DETECTION_ALGORITHM_VERSION: &str = "det-v7-zero-rescan-vetoes";
+pub const DETECTION_ALGORITHM_VERSION: &str = "det-v8-three-tier-evidence";
 
 /// Legacy per-chip star catalog cap retained for backwards verification of existing 10k shards.
 pub const CANONICAL_MAX_STARS: usize = 10_000;

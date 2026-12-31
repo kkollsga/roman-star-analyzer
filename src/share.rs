@@ -268,7 +268,10 @@ pub fn classify_sector_priority_counts(
         if vsx_known || gaia_var {
             continue;
         }
-        let pass = p.vetting_status == "PASS";
+        let conf_str = p.confidence.as_deref().unwrap_or("");
+        let is_vetoed = conf_str.eq_ignore_ascii_case("VETOED")
+            || conf_str.eq_ignore_ascii_case("INSUFFICIENT");
+        let pass = p.vetting_status == "PASS" && !is_vetoed;
         let is_planet = matches!(
             p.classification.as_str(),
             "transit_candidate" | "microlensing_planet_candidate" | "microlensing_candidate"
@@ -314,10 +317,14 @@ pub struct InventoryDiscovery {
     pub evidence_badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub novelty_status: Option<String>,
-    /// Observational confidence tier (`"HIGH"` crosses the >=16-epoch discovery boundary;
-    /// `"LOW"` is retained for priority follow-up infill rather than dropped or counted as a discovery).
+    /// Observational confidence tier (`"HIGH"`, `"MEDIUM"`, or `"LOW"`) emitted by
+    /// `src/confidence.rs`. Hard-vetoed packets are excluded from inventory publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_policy_version: Option<u32>,
     pub ra_deg: f64,
     pub dec_deg: f64,
     pub median_ab_mag: f32,
@@ -347,6 +354,12 @@ pub struct InventoryMover {
     pub discovery_group: String,
     pub evidence_badge: String,
     pub novelty_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbital_regime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +392,12 @@ pub struct InventoryTransient {
     pub discovery_group: String,
     pub evidence_badge: String,
     pub novelty_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_policy_version: Option<u32>,
     pub contributor: String,
 }
 
@@ -406,12 +425,23 @@ pub struct CommunityInventory {
     pub total_stars_tracked: usize,
     pub total_planet_candidates: usize,
     pub total_known_systems: usize,
+    /// Number of vetted follow-up candidates retained at `MEDIUM` observational confidence
+    /// (physically real but cadence-limited or model-ambiguous; excluded from headline `HIGH` counts).
+    #[serde(default)]
+    pub total_medium_confidence: usize,
     /// Number of sparse-epoch vetted signals retained at `LOW` confidence for priority follow-up
     /// (not dropped, and excluded from headline discovery counts until reaching >=16 epochs).
     #[serde(default)]
     pub total_low_confidence: usize,
+    /// Headline `HIGH`-confidence counts per discovery group (mirrors `group_counts_high`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_counts_high: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_counts_medium: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_counts_low: BTreeMap<String, usize>,
     pub contributors: Vec<String>,
     pub sectors: Vec<InventorySector>,
     pub discoveries: Vec<InventoryDiscovery>,
@@ -2279,9 +2309,13 @@ fn build_community_inventory_inner(
                     );
                 let is_single_lens =
                     is_vetted_pass && !is_known && p.classification == "microlensing_candidate";
-                // Ledger completeness across ALL 7 groups: include every vetted PASS signal
-                // (Groups 1, 3, 4, 5, 6, 7), known systems, AND explicitly vetoed blended binaries
-                // (Group 5, NEVER promoted to planet_candidate!).
+                // Exclude hard-vetoed (`VETOED`) and `INSUFFICIENT` packets so proven instrumental
+                // artifacts NEVER leak into HIGH, MEDIUM, or LOW inventory watchlists!
+                if p.confidence.as_deref().is_some_and(|c| {
+                    c.eq_ignore_ascii_case("VETOED") || c.eq_ignore_ascii_case("INSUFFICIENT")
+                }) {
+                    continue;
+                }
                 if p.classification == "quiet_star" && !is_known {
                     continue;
                 }
@@ -2355,16 +2389,23 @@ fn build_community_inventory_inner(
                 } else {
                     dq_clean_count
                 };
-                let confidence = if matches!(tier, "confirmed_planet" | "known_system_redetected") {
-                    "HIGH".to_string()
-                } else if p.vetting_status != "PASS"
-                    || p.confidence
-                        .as_deref()
-                        .is_some_and(|c| c.eq_ignore_ascii_case("LOW"))
+                // Single authoritative Rust observational confidence (NEVER inflated by catalog
+                // novelty or consensus provenance!).
+                let confidence = match p
+                    .confidence
+                    .as_deref()
+                    .and_then(crate::confidence::Confidence::parse)
                 {
-                    "LOW".to_string()
-                } else {
-                    crate::planet::confidence_tier_for_epochs(clean_epochs).to_string()
+                    Some(c) => c.as_str().to_string(),
+                    None => {
+                        if clean_epochs < crate::confidence::STELLAR_HIGH_MEDIUM_MIN_EPOCHS {
+                            "LOW".to_string()
+                        } else if p.vetting_status == "PASS" {
+                            "HIGH".to_string()
+                        } else {
+                            "LOW".to_string()
+                        }
+                    }
                 };
                 let id = format!("{region_id}:{sector_id}:{}", p.star_id);
                 discoveries_by_id.insert(
@@ -2382,6 +2423,8 @@ fn build_community_inventory_inner(
                         evidence_badge: Some(badge.as_str().to_string()),
                         novelty_status: Some(novelty.as_str().to_string()),
                         confidence: Some(confidence),
+                        confidence_reasons: p.confidence_reasons,
+                        confidence_policy_version: p.confidence_policy_version,
                         ra_deg: p.ra_deg.unwrap_or(0.0),
                         dec_deg: p.dec_deg.unwrap_or(0.0),
                         median_ab_mag: p.median_ab_mag,
@@ -2436,6 +2479,36 @@ fn build_community_inventory_inner(
                                 }
                             })
                             .collect();
+                        let (mover_conf, mover_reasons, mover_pv) = match tr
+                            .confidence
+                            .as_deref()
+                            .and_then(crate::confidence::Confidence::parse)
+                        {
+                            Some(c) => (
+                                c.as_str().to_string(),
+                                tr.confidence_reasons.clone(),
+                                tr.confidence_policy_version
+                                    .unwrap_or(crate::confidence::CONFIDENCE_POLICY_VERSION),
+                            ),
+                            None => {
+                                let dec = crate::confidence::evaluate_mover_confidence(
+                                    tr.matched_frames,
+                                    tr.has_wcs.unwrap_or(sky_pts.len() >= 2),
+                                    tr.linear_rms_px,
+                                    tr.total_displacement_px,
+                                    tr.median_snr,
+                                    tr.clean_stamp_count.unwrap_or(0),
+                                );
+                                (
+                                    dec.confidence_label().to_string(),
+                                    dec.reason_strings(),
+                                    dec.policy_version,
+                                )
+                            }
+                        };
+                        if mover_conf == "VETOED" || mover_conf == "INSUFFICIENT" {
+                            continue;
+                        }
                         if sky_pts.len() >= 2 {
                             mover_sky_pts_by_id.insert(mid.clone(), sky_pts);
                         }
@@ -2468,6 +2541,9 @@ fn build_community_inventory_inner(
                                     crate::planet::NoveltyStatus::UnverifiedCatalogSkipped
                                         .as_str()
                                         .to_string(),
+                                confidence: Some(mover_conf),
+                                confidence_reasons: mover_reasons,
+                                confidence_policy_version: Some(mover_pv),
                                 orbital_regime: Some(regime.to_string()),
                                 threat_class: Some(threat.to_string()),
                                 linked_sectors: Vec::new(),
@@ -2505,6 +2581,38 @@ fn build_community_inventory_inner(
                         } else {
                             crate::planet::NoveltyStatus::UnverifiedCatalogSkipped
                         };
+                        let (tr_conf, tr_reasons, tr_pv) = match cand
+                            .confidence
+                            .as_deref()
+                            .and_then(crate::confidence::Confidence::parse)
+                        {
+                            Some(c) => (
+                                c.as_str().to_string(),
+                                cand.confidence_reasons.clone(),
+                                cand.confidence_policy_version
+                                    .unwrap_or(crate::confidence::CONFIDENCE_POLICY_VERSION),
+                            ),
+                            None => {
+                                let dec = crate::confidence::evaluate_new_source_confidence(
+                                    cand.matched_epochs,
+                                    cand.distinct_det_placements.unwrap_or(2),
+                                    cand.has_wcs,
+                                    cand.pos_std_px,
+                                    cand.peak_snr,
+                                    cand.clean_stamp_count
+                                        .unwrap_or(usize::from(cand.stamp_9x9.len() == 81)),
+                                    cand.ref_flux,
+                                );
+                                (
+                                    dec.confidence_label().to_string(),
+                                    dec.reason_strings(),
+                                    dec.policy_version,
+                                )
+                            }
+                        };
+                        if tr_conf == "VETOED" || tr_conf == "INSUFFICIENT" {
+                            continue;
+                        }
                         let tid =
                             format!("{region_id}:{sector_id}:transient:{}", cand.transient_id);
                         transients_by_id.insert(
@@ -2525,6 +2633,9 @@ fn build_community_inventory_inner(
                                 discovery_group: cand.discovery_group,
                                 evidence_badge: cand.evidence_badge,
                                 novelty_status: novelty.as_str().to_string(),
+                                confidence: Some(tr_conf),
+                                confidence_reasons: tr_reasons,
+                                confidence_policy_version: Some(tr_pv),
                                 contributor: contributor.clone(),
                             },
                         );
@@ -2539,52 +2650,81 @@ fn build_community_inventory_inner(
     let movers: Vec<InventoryMover> =
         coalesce_cross_detector_movers(movers_by_id, &mover_sky_pts_by_id);
     let transients: Vec<InventoryTransient> = transients_by_id.into_values().collect();
-    let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let is_high_confidence = |d: &InventoryDiscovery| -> bool {
-        d.tier == "confirmed_planet"
-            || d.tier == "known_system_redetected"
-            || (d.epoch_count >= crate::planet::DISCOVERY_CONFIDENCE_MIN_EPOCHS
-                && !d
-                    .confidence
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("LOW")))
-    };
+    let mut group_counts_high: BTreeMap<String, usize> = BTreeMap::new();
+    let mut group_counts_medium: BTreeMap<String, usize> = BTreeMap::new();
+    let mut group_counts_low: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_medium_confidence = 0usize;
     let mut total_low_confidence = 0usize;
-    for d in &discoveries {
-        if is_high_confidence(d) {
-            let g = d
-                .discovery_group
-                .clone()
-                .unwrap_or_else(|| "unexplained_signal".to_string());
-            *group_counts.entry(g).or_insert(0) += 1;
-        } else {
-            total_low_confidence += 1;
+
+    let tally_group = |conf: Option<&str>,
+                       grp: String,
+                       g_hi: &mut BTreeMap<String, usize>,
+                       g_med: &mut BTreeMap<String, usize>,
+                       g_lo: &mut BTreeMap<String, usize>,
+                       n_med: &mut usize,
+                       n_lo: &mut usize| {
+        match conf.and_then(crate::confidence::Confidence::parse) {
+            Some(crate::confidence::Confidence::High) => {
+                *g_hi.entry(grp).or_insert(0) += 1;
+            }
+            Some(crate::confidence::Confidence::Medium) => {
+                *g_med.entry(grp).or_insert(0) += 1;
+                *n_med += 1;
+            }
+            _ => {
+                *g_lo.entry(grp).or_insert(0) += 1;
+                *n_lo += 1;
+            }
         }
+    };
+
+    for d in &discoveries {
+        let g = d
+            .discovery_group
+            .clone()
+            .unwrap_or_else(|| "unexplained_signal".to_string());
+        tally_group(
+            d.confidence.as_deref(),
+            g,
+            &mut group_counts_high,
+            &mut group_counts_medium,
+            &mut group_counts_low,
+            &mut total_medium_confidence,
+            &mut total_low_confidence,
+        );
     }
-    if !movers.is_empty() {
-        *group_counts
-            .entry(
-                crate::planet::DiscoveryGroup::SolarSystemMover
-                    .as_str()
-                    .to_string(),
-            )
-            .or_insert(0) += movers.len();
+    for m in &movers {
+        tally_group(
+            m.confidence.as_deref(),
+            m.discovery_group.clone(),
+            &mut group_counts_high,
+            &mut group_counts_medium,
+            &mut group_counts_low,
+            &mut total_medium_confidence,
+            &mut total_low_confidence,
+        );
     }
-    if !transients.is_empty() {
-        *group_counts
-            .entry(
-                crate::planet::DiscoveryGroup::ExplosionTransient
-                    .as_str()
-                    .to_string(),
-            )
-            .or_insert(0) += transients.len();
+    for t in &transients {
+        tally_group(
+            t.confidence.as_deref(),
+            t.discovery_group.clone(),
+            &mut group_counts_high,
+            &mut group_counts_medium,
+            &mut group_counts_low,
+            &mut total_medium_confidence,
+            &mut total_low_confidence,
+        );
     }
+    let group_counts = group_counts_high.clone();
     let total_epochs: usize = sectors.iter().map(|s| s.epochs_count).sum();
     let total_stars_tracked: usize = sectors.iter().map(|s| s.master_stars_count).sum();
     let total_planet_candidates = discoveries
         .iter()
         .filter(|d| {
-            is_high_confidence(d) && (d.tier == "planet_candidate" || d.tier == "confirmed_planet")
+            d.confidence
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("HIGH"))
+                && (d.tier == "planet_candidate" || d.tier == "confirmed_planet")
         })
         .count();
     let total_known_systems = discoveries
@@ -2616,8 +2756,12 @@ fn build_community_inventory_inner(
         total_stars_tracked,
         total_planet_candidates,
         total_known_systems,
+        total_medium_confidence,
         total_low_confidence,
         group_counts,
+        group_counts_high,
+        group_counts_medium,
+        group_counts_low,
         contributors: all_contributors.into_iter().collect(),
         sectors,
         discoveries,
@@ -2950,6 +3094,14 @@ fn coalesce_cross_detector_movers(
                 / total_det.max(1) as f32;
             let jspd = jvx.hypot(jvy);
             let (regime, threat) = crate::transients::classify_mover_regime_and_threat(jspd);
+            let merged_conf = crate::confidence::evaluate_mover_confidence(
+                total_det,
+                true,
+                jrms / 0.11,
+                jdisp / 0.11,
+                weighted_snr as f64,
+                0,
+            );
             ex.mover.detections = total_det;
             ex.mover.speed_arcsec_hr = (jspd * 100.0).round() / 100.0;
             ex.mover.total_disp_arcsec = (jdisp * 100.0).round() / 100.0;
@@ -2962,6 +3114,9 @@ fn coalesce_cross_detector_movers(
             ex.mover.end_dec_deg = (last.2 * 1e6).round() / 1e6;
             ex.mover.orbital_regime = Some(regime.to_string());
             ex.mover.threat_class = Some(threat.to_string());
+            ex.mover.confidence = Some(merged_conf.confidence_label().to_string());
+            ex.mover.confidence_reasons = merged_conf.reason_strings();
+            ex.mover.confidence_policy_version = Some(merged_conf.policy_version);
             ex.pts = combined;
             ex.t_min = ex.pts[0].0;
             ex.t_max = ex.pts.last().unwrap().0;

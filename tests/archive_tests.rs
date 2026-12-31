@@ -2298,8 +2298,8 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
     assert_eq!(p5.vetting_status, "EPOCH_SYSTEMATIC");
     assert_eq!(
         p5.confidence.as_deref(),
-        Some("LOW"),
-        "EPOCH_SYSTEMATIC veto MUST reset packet confidence to LOW"
+        Some("VETOED"),
+        "EPOCH_SYSTEMATIC hard veto MUST assign VETOED disposition so it never leaks into HIGH/MEDIUM/LOW"
     );
 
     let _ = fs::remove_dir_all(&dir);

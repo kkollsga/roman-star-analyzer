@@ -733,6 +733,23 @@ const NOVELTY_LABELS = {
   UNVERIFIED_CATALOG_SKIPPED: 'Catalog Skipped',
 };
 
+const CONFIDENCE_REASON_LABELS = {
+  CADENCE_LIMITED_2PT: '2-pt cadence',
+  ODD_EVEN_AMBIGUOUS: 'Odd/even check',
+  LENS_VS_HARMONIC: 'Lens vs variable',
+  INCOMPLETE_BASELINE: 'Partial baseline',
+  CROWDED_FIELD: 'Crowded field',
+  SINGLE_ECLIPSE_ONLY: 'Single eclipse',
+  INCOMPLETE_PERIOD: 'Partial period',
+  MODERATE_SIGNAL_SNR: 'Moderate SNR',
+  MODERATE_MOVER_QUALITY: 'Short/faint arc',
+  MODERATE_TRANSIENT_SUPPORT: 'Needs epochs',
+  UNRESOLVED_MODEL: 'Model open',
+  SPARSE_COVERAGE: 'Sparse (<16 ep)',
+  MINIMAL_DETECTIONS_3: '3 detections',
+  MISSING_WCS: 'No WCS',
+};
+
 function renderDiscoveriesLedger() {
   if (!discoveriesBody) return;
   const data = state.discoveriesData;
@@ -742,21 +759,30 @@ function renderDiscoveriesLedger() {
   }
 
   const s = data.summary || {};
-  const gc = s.groupCounts || {};
+  const gc = s.groupCountsHigh || s.groupCounts || {};
+  const gcMed = s.groupCountsMedium || {};
+  const gcLow = s.groupCountsLow || {};
   const sys = data.localSystem || {};
   const t = data.timings || {};
   const list = Array.isArray(data.discoveries) ? data.discoveries : [];
-  const isHighConf = (d) => String(d.confidence || '').toUpperCase() !== 'LOW';
-  const highList = list.filter(isHighConf);
-  const lowList = list.filter((d) => !isHighConf(d));
+  const normConf = (d) => {
+    const c = String(d.confidence || '').toUpperCase();
+    if (c === 'HIGH' || c === 'MEDIUM' || c === 'LOW') return c;
+    return 'HIGH';
+  };
+  const highList = list.filter((d) => normConf(d) === 'HIGH');
+  const medList = list.filter((d) => normConf(d) === 'MEDIUM');
+  const lowList = list.filter((d) => normConf(d) === 'LOW');
 
   const filtered = list.filter((d) => {
-    if (state.discoveriesFilter === 'low_confidence') return !isHighConf(d);
-    if (state.discoveriesFilter === 'all') return isHighConf(d);
+    const c = normConf(d);
+    if (state.discoveriesFilter === 'medium_confidence') return c === 'MEDIUM';
+    if (state.discoveriesFilter === 'low_confidence') return c === 'LOW';
+    if (state.discoveriesFilter === 'all') return c === 'HIGH';
     if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
-    if (state.discoveriesFilter === 'planet_candidate') return isHighConf(d) && d.tier === 'planet_candidate';
-    if (state.discoveriesFilter === 'confirmed_planet') return d.tier === 'confirmed_planet';
-    return isHighConf(d) && (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
+    if (state.discoveriesFilter === 'planet_candidate') return c === 'HIGH' && d.tier === 'planet_candidate';
+    if (state.discoveriesFilter === 'confirmed_planet') return c === 'HIGH' && d.tier === 'confirmed_planet';
+    return (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
   });
 
   discoveriesBody.innerHTML = '';
@@ -770,21 +796,21 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(sysPill);
 
-  // Summary counters (strictly separating HIGH-confidence Discoveries from LOW-confidence watchlist!)
+  // Summary counters (strictly separating HIGH Discoveries, MEDIUM Follow-up, and LOW Watchlist!)
   const statsGrid = document.createElement('div');
   statsGrid.className = 'research-stats-grid';
   statsGrid.innerHTML = `
-    <div class="research-stat-box ${s.confirmedPlanets > 0 ? 'win' : ''}">
-      <span class="research-stat-val">${s.confirmedPlanets || 0}</span>
-      <span class="research-stat-lbl">Confirmed planets</span>
-    </div>
     <div class="research-stat-box accent">
       <span class="research-stat-val">${s.highConfidenceDiscoveries ?? highList.length}</span>
-      <span class="research-stat-lbl">Discoveries (≥16 ep)</span>
+      <span class="research-stat-lbl">HIGH · Discoveries</span>
+    </div>
+    <div class="research-stat-box">
+      <span class="research-stat-val">${s.mediumConfidenceCount ?? medList.length}</span>
+      <span class="research-stat-lbl">MEDIUM · Follow-up</span>
     </div>
     <div class="research-stat-box">
       <span class="research-stat-val">${s.lowConfidenceCount ?? lowList.length}</span>
-      <span class="research-stat-lbl">Low conf · Needs data</span>
+      <span class="research-stat-lbl">LOW · Needs data</span>
     </div>
   `;
   discoveriesBody.appendChild(statsGrid);
@@ -798,19 +824,30 @@ function renderDiscoveriesLedger() {
   `;
   discoveriesBody.appendChild(tilesNote);
 
-  // 7-Group Discovery Filter Chips (HIGH confidence) + Low-Confidence Watchlist + My system
+  const fmtGrpCount = (key) => {
+    const h = gc[key] || 0;
+    const m = gcMed[key] || 0;
+    const l = gcLow[key] || 0;
+    const parts = [`${h}H`];
+    if (m > 0) parts.push(`${m}M`);
+    if (l > 0) parts.push(`${l}L`);
+    return parts.join('·');
+  };
+
+  // 3-Tier Confidence + 7-Group Discovery Filter Chips
   const tabs = document.createElement('div');
   tabs.className = 'ledger-tabs';
   const tabDefs = [
-    { id: 'all', label: `Discoveries (${highList.length})` },
-    { id: 'low_confidence', label: `Low confidence (${lowList.length})` },
-    { id: 'planet_or_lens', label: `Planets & Lenses (${gc.planet_or_lens || 0})` },
-    { id: 'solar_system_mover', label: `Asteroids (${gc.solar_system_mover || 0})` },
-    { id: 'explosion_transient', label: `Supernovae & Transients (${gc.explosion_transient || 0})` },
-    { id: 'stellar_flare', label: `Flares (${gc.stellar_flare || 0})` },
-    { id: 'eclipsing_binary', label: `Eclipsing Binaries (${gc.eclipsing_binary || 0})` },
-    { id: 'pulsating_rotating_variable', label: `Variables (${gc.pulsating_rotating_variable || 0})` },
-    { id: 'unexplained_signal', label: `Unexplained (${gc.unexplained_signal || 0})` },
+    { id: 'all', label: `HIGH (${highList.length})` },
+    { id: 'medium_confidence', label: `MEDIUM Follow-up (${medList.length})` },
+    { id: 'low_confidence', label: `LOW Watchlist (${lowList.length})` },
+    { id: 'planet_or_lens', label: `Planets & Lenses (${fmtGrpCount('planet_or_lens')})` },
+    { id: 'solar_system_mover', label: `Asteroids (${fmtGrpCount('solar_system_mover')})` },
+    { id: 'explosion_transient', label: `Supernovae & Transients (${fmtGrpCount('explosion_transient')})` },
+    { id: 'stellar_flare', label: `Flares (${fmtGrpCount('stellar_flare')})` },
+    { id: 'eclipsing_binary', label: `Eclipsing Binaries (${fmtGrpCount('eclipsing_binary')})` },
+    { id: 'pulsating_rotating_variable', label: `Variables (${fmtGrpCount('pulsating_rotating_variable')})` },
+    { id: 'unexplained_signal', label: `Unexplained (${fmtGrpCount('unexplained_signal')})` },
     { id: 'local', label: `My system (${s.localDiscoveries || 0})` },
   ];
   for (const td of tabDefs) {
@@ -844,13 +881,19 @@ function renderDiscoveriesLedger() {
     const grpKey = entry.discoveryGroup || 'unexplained_signal';
     const grpMeta = DISCOVERY_GROUP_META[grpKey] || DISCOVERY_GROUP_META.unexplained_signal;
     const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
-    const isLow = !isHighConf(entry);
+    const conf = normConf(entry);
     btn.className = `ledger-entry ${isWin ? 'win' : grpMeta.cls}`;
     const evidenceText = EVIDENCE_BADGE_LABELS[entry.evidenceBadge] || grpMeta.short;
     const noveltyText = NOVELTY_LABELS[entry.noveltyStatus] || (isWin ? '✓ Known' : '✦ Candidate');
-    const confPill = isLow
-      ? `<span class="ledger-pill">LOW CONF · ${entry.epochCount || 0}/16 ep · Needs data</span>`
+    const reasons = Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [];
+    const reasonText = reasons.length > 0
+      ? reasons.slice(0, 2).map((r) => CONFIDENCE_REASON_LABELS[r] || r).join(' · ')
       : '';
+    const confPill = conf === 'HIGH'
+      ? `<span class="ledger-pill">HIGH CONF</span>`
+      : conf === 'MEDIUM'
+        ? `<span class="ledger-pill">${escapeHtml(`MEDIUM · ${reasonText || 'Follow-up'}`)}</span>`
+        : `<span class="ledger-pill">${escapeHtml(`LOW · ${reasonText || `${entry.epochCount || 0}/16 ep · Needs data`}`)}</span>`;
     const isMover = grpKey === 'solar_system_mover' || entry.tier === 'solar_system_mover';
     const regimePill = isMover && entry.orbitalRegime
       ? `<span class="ledger-pill regime">${escapeHtml(entry.orbitalRegime)}</span>`

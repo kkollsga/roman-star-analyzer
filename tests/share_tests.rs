@@ -1883,7 +1883,7 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
             let recs: Vec<RawStarEpoch> = (0..12)
                 .map(|id| {
                     let sc = if with_transit && id == 5 && (4..7).contains(&ei) {
-                        0.97
+                        0.965
                     } else {
                         1.0
                     };
@@ -2466,8 +2466,12 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
             total_stars_tracked: sectors.len() * 10_000,
             total_planet_candidates: 0,
             total_known_systems: 0,
+            total_medium_confidence: 0,
             total_low_confidence: 0,
             group_counts: BTreeMap::new(),
+            group_counts_high: BTreeMap::new(),
+            group_counts_medium: BTreeMap::new(),
+            group_counts_low: BTreeMap::new(),
             contributors: vec!["rokyholler".into()],
             sectors,
             discoveries: Vec::new(),

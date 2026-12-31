@@ -703,6 +703,11 @@ fn moving_seed_pairs_work_on_lmc_2min_cadence_and_ades_uses_code_289() {
             mid_y: 2000.0,
             mid_ra_deg: 266.41,
             mid_dec_deg: -29.02,
+            has_wcs: Some(true),
+            clean_stamp_count: Some(2),
+            confidence: Some("MEDIUM".into()),
+            confidence_reasons: vec!["MODERATE_MOVER_QUALITY".into()],
+            confidence_policy_version: Some(1),
             points: (0..5)
                 .map(|i| MovingTrackPoint {
                     frame_index: i,

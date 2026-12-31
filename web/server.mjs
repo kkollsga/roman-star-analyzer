@@ -577,24 +577,28 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
 }
 
 function deriveConfidenceTier({ confidence, epochCount, tier, isNewSourceTransient }) {
-  if (
-    tier === 'confirmed_planet' ||
-    tier === 'known_system_redetected' ||
+  const norm = typeof confidence === 'string' ? confidence.trim().toUpperCase() : '';
+  if (norm === 'VETOED' || norm === 'INSUFFICIENT') {
+    return norm;
+  }
+  const isTransientChannel =
     tier === 'solar_system_mover' ||
-    (tier === 'explosion_transient' && isNewSourceTransient === true)
-  ) {
+    (tier === 'explosion_transient' && isNewSourceTransient === true);
+  if (isTransientChannel) {
+    if (norm === 'HIGH' || norm === 'MEDIUM' || norm === 'LOW') return norm;
     return 'HIGH';
   }
-  const explicitLow = typeof confidence === 'string' && confidence.trim().toUpperCase() === 'LOW';
-  if (explicitLow) return 'LOW';
-  if (epochCount !== null && epochCount !== undefined && epochCount !== '') {
-    const ep = Number(epochCount);
-    if (Number.isFinite(ep)) {
-      return ep >= DISCOVERY_CONFIDENCE_MIN_EPOCHS ? 'HIGH' : 'LOW';
-    }
+  if (norm === 'LOW') return 'LOW';
+  const hasEp = epochCount !== null && epochCount !== undefined && epochCount !== '';
+  const ep = hasEp ? Number(epochCount) : NaN;
+  if (Number.isFinite(ep) && ep < DISCOVERY_CONFIDENCE_MIN_EPOCHS) {
+    // Hard anti-spoof boundary: <16 clean stellar exposures can NEVER be promoted to HIGH or MEDIUM!
+    return 'LOW';
   }
-  if (typeof confidence === 'string' && confidence.trim()) {
-    return confidence.trim().toUpperCase() === 'HIGH' ? 'HIGH' : 'LOW';
+  if (norm === 'MEDIUM') return 'MEDIUM';
+  if (norm === 'HIGH') return 'HIGH';
+  if (Number.isFinite(ep)) {
+    return ep >= DISCOVERY_CONFIDENCE_MIN_EPOCHS ? 'HIGH' : 'LOW';
   }
   return 'LOW';
 }
@@ -650,11 +654,16 @@ function loadOrInitDiscoveriesDb() {
       const isHighValueNonPlanet =
         c.algoMetrics?.vettingStatus === 'PASS' &&
         (c.discoveryGroup === 'explosion_transient' || c.discoveryGroup === 'stellar_flare');
+      const isMediumConfidenceWatch =
+        c.algoMetrics?.vettingStatus === 'PASS' &&
+        c.confidence === 'MEDIUM' &&
+        (c.isMediumConfidencePlanet || c.discoveryGroup === 'planet_or_lens');
       const isLowConfidenceWatch =
         c.algoMetrics?.vettingStatus === 'PASS' && c.confidence === 'LOW' && c.isLowConfidencePlanet;
       if (
         !c.isPlanetCandidate &&
         !isHighValueNonPlanet &&
+        !isMediumConfidenceWatch &&
         !isLowConfidenceWatch &&
         c.detectionTier !== 'known_system_redetected' &&
         c.detectionTier !== 'confirmed_planet'
@@ -684,7 +693,7 @@ function loadOrInitDiscoveriesDb() {
 
       const tier = c.detectionTier === 'confirmed_planet'
         ? 'confirmed_planet'
-        : (c.isPlanetCandidate || isLowConfidenceWatch)
+        : (c.isPlanetCandidate || isMediumConfidenceWatch || isLowConfidenceWatch)
           ? 'planet_candidate'
           : c.discoveryGroup === 'explosion_transient'
             ? 'explosion_transient'
@@ -734,6 +743,7 @@ function loadOrInitDiscoveriesDb() {
         evidenceBadge: sevenMeta.evidenceBadge,
         noveltyStatus: sevenMeta.noveltyStatus,
         confidence: entryConfidence,
+        confidenceReasons: Array.isArray(c.confidenceReasons) ? c.confidenceReasons : [],
         signalBadge: c.signalBadge,
         regionId: region.id,
         regionName: region.name,
@@ -801,6 +811,7 @@ function loadOrInitDiscoveriesDb() {
             (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
           ),
         }),
+        confidenceReasons: Array.isArray(d.confidenceReasons) ? d.confidenceReasons : [],
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
         regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -844,7 +855,13 @@ function loadOrInitDiscoveriesDb() {
         discoveryGroup: m.discoveryGroup || 'solar_system_mover',
         evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
         noveltyStatus: m.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
-        confidence: 'HIGH',
+        confidence: deriveConfidenceTier({
+          confidence: m.confidence,
+          epochCount: m.detections,
+          tier: 'solar_system_mover',
+          isNewSourceTransient: false,
+        }),
+        confidenceReasons: Array.isArray(m.confidenceReasons) ? m.confidenceReasons : [],
         speedArcsecHr: Number(m.speedArcsecHr || 0),
         orbitalRegime: moverClass.orbitalRegime,
         threatClass: moverClass.threatClass,
@@ -900,7 +917,13 @@ function loadOrInitDiscoveriesDb() {
         epochCount: tr.nDetections,
         isNewSource: tr.isNewSource === true,
         isInventoryTransient: true,
-        confidence: 'HIGH',
+        confidence: deriveConfidenceTier({
+          confidence: tr.confidence,
+          epochCount: tr.nDetections,
+          tier: 'explosion_transient',
+          isNewSourceTransient: true,
+        }),
+        confidenceReasons: Array.isArray(tr.confidenceReasons) ? tr.confidenceReasons : [],
         spanHours: sectorSpan.get(tr.sectorId) ?? null,
         trustTier: 'verified_community',
         discoveredBy: {
@@ -993,7 +1016,7 @@ function loadOrInitDiscoveriesDb() {
 }
 
 function summarizeDiscoveriesDb(db) {
-  const isHigh = (d) =>
+  const confOf = (d) =>
     deriveConfidenceTier({
       confidence: d.confidence,
       epochCount: d.epochCount,
@@ -1001,18 +1024,27 @@ function summarizeDiscoveriesDb(db) {
       isNewSourceTransient: Boolean(
         (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
       ),
-    }) === 'HIGH';
-  const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
-  const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
-  const knownSystemsRedetected = db.discoveries.filter((d) => d.tier === 'known_system_redetected').length;
-  const lowConfidenceCount = db.discoveries.filter((d) => !isHigh(d)).length;
-  const highConfidenceDiscoveries = db.discoveries.length - lowConfidenceCount;
-  const localDiscoveries = db.discoveries.filter((d) => d.discoveredBy?.isLocalSystem).length;
-  const groupCounts = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
-  for (const d of db.discoveries) {
-    if (!isHigh(d)) continue;
+    });
+  const eligible = db.discoveries.filter((d) => {
+    const c = confOf(d);
+    return c === 'HIGH' || c === 'MEDIUM' || c === 'LOW';
+  });
+  const confirmedPlanets = eligible.filter((d) => d.tier === 'confirmed_planet' && confOf(d) === 'HIGH').length;
+  const planetCandidates = eligible.filter((d) => confOf(d) === 'HIGH' && d.tier === 'planet_candidate').length;
+  const knownSystemsRedetected = eligible.filter((d) => d.tier === 'known_system_redetected').length;
+  const highConfidenceDiscoveries = eligible.filter((d) => confOf(d) === 'HIGH').length;
+  const mediumConfidenceCount = eligible.filter((d) => confOf(d) === 'MEDIUM').length;
+  const lowConfidenceCount = eligible.filter((d) => confOf(d) === 'LOW').length;
+  const localDiscoveries = eligible.filter((d) => d.discoveredBy?.isLocalSystem).length;
+  const groupCountsHigh = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
+  const groupCountsMedium = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
+  const groupCountsLow = Object.fromEntries(SEVEN_GROUP_KEYS.map((k) => [k, 0]));
+  for (const d of eligible) {
     const g = d.discoveryGroup || deriveSevenGroupMeta(d).discoveryGroup;
-    groupCounts[g] = (groupCounts[g] || 0) + 1;
+    const c = confOf(d);
+    if (c === 'HIGH') groupCountsHigh[g] = (groupCountsHigh[g] || 0) + 1;
+    else if (c === 'MEDIUM') groupCountsMedium[g] = (groupCountsMedium[g] || 0) + 1;
+    else groupCountsLow[g] = (groupCountsLow[g] || 0) + 1;
   }
   const tiles = Object.values(db.scannedTiles || {});
   const romanTilesScanned = tiles.filter((t) => t.status === 'roman_multi_epoch').length;
@@ -1021,12 +1053,16 @@ function summarizeDiscoveriesDb(db) {
     confirmedPlanets,
     planetCandidates,
     knownSystemsRedetected,
-    lowConfidenceCount,
     highConfidenceDiscoveries,
+    mediumConfidenceCount,
+    lowConfidenceCount,
     discoveryConfidenceMinEpochs: DISCOVERY_CONFIDENCE_MIN_EPOCHS,
-    totalDiscoveries: db.discoveries.length,
+    totalDiscoveries: eligible.length,
     localDiscoveries,
-    groupCounts,
+    groupCounts: { ...groupCountsHigh },
+    groupCountsHigh,
+    groupCountsMedium,
+    groupCountsLow,
     tilesScannedTotal: tiles.length,
     romanTilesScanned,
     singleEpochChecked,
@@ -1321,8 +1357,10 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     tier: effectiveConfidenceTier,
     isNewSourceTransient: false,
   });
+  const confidenceReasons = Array.isArray(pkt.confidenceReasons) ? pkt.confidenceReasons : [];
   const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
-  const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence !== 'HIGH';
+  const isMediumConfidencePlanet = passesPhysicalPlanetCheck && confidence === 'MEDIUM';
+  const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence === 'LOW';
 
   // Pick honest fitted curve ONLY when model matches the signal kind cleanly
   let modelCurve = null;
@@ -1462,8 +1500,10 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     friendlyName,
     detectionTier,
     isPlanetCandidate,
+    isMediumConfidencePlanet,
     isLowConfidencePlanet,
     confidence,
+    confidenceReasons,
     rawClassification: cls,
     discoveryGroup: pktSeven.discoveryGroup,
     evidenceBadge: pktSeven.evidenceBadge,
@@ -1527,13 +1567,16 @@ export function loadRegionCandidates(region) {
     if (Array.isArray(packets)) {
       for (const pkt of packets) {
         if (pkt.vettingStatus && pkt.vettingStatus !== 'PASS') continue;
+        const pConf = String(pkt.confidence || '').trim().toUpperCase();
+        if (pConf === 'VETOED' || pConf === 'INSUFFICIENT') continue;
         items.push(classifyForHobbyist(pkt, regByStar.get(pkt.starId), dir));
       }
     }
   }
   items.sort((a, b) => b.priority - a.priority);
-  const confirmedPlanetCount = items.filter((i) => i.detectionTier === 'confirmed_planet').length;
+  const confirmedPlanetCount = items.filter((i) => i.detectionTier === 'confirmed_planet' && i.confidence === 'HIGH').length;
   const planetCandidateCount = items.filter((i) => i.isPlanetCandidate).length;
+  const mediumConfidencePlanetCount = items.filter((i) => i.isMediumConfidencePlanet).length;
   const lowConfidencePlanetCount = items.filter((i) => i.isLowConfidencePlanet).length;
   const knownRedetectedCount = items.filter((i) => i.detectionTier === 'known_system_redetected').length;
   const candidateCount = items.filter((i) => i.detectionTier === 'candidate').length;
@@ -1544,6 +1587,7 @@ export function loadRegionCandidates(region) {
     totalSignals: items.length,
     confirmedPlanetCount,
     planetCandidateCount,
+    mediumConfidencePlanetCount,
     lowConfidencePlanetCount,
     knownRedetectedCount,
     candidateCount,
@@ -3065,6 +3109,7 @@ function mergeCommunityInventoryIntoDb(inv) {
           (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
         ),
       }),
+      confidenceReasons: Array.isArray(d.confidenceReasons) ? d.confidenceReasons : [],
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,
       regionName: d.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
@@ -3115,7 +3160,13 @@ function mergeCommunityInventoryIntoDb(inv) {
       discoveryGroup: m.discoveryGroup || 'solar_system_mover',
       evidenceBadge: m.evidenceBadge || 'MOVING_TRACK_ADES',
       noveltyStatus: m.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
-      confidence: 'HIGH',
+      confidence: deriveConfidenceTier({
+        confidence: m.confidence,
+        epochCount: m.detections,
+        tier: 'solar_system_mover',
+        isNewSourceTransient: false,
+      }),
+      confidenceReasons: Array.isArray(m.confidenceReasons) ? m.confidenceReasons : [],
       speedArcsecHr: Number(m.speedArcsecHr || 0),
       orbitalRegime: moverClass.orbitalRegime,
       threatClass: moverClass.threatClass,
@@ -3175,7 +3226,13 @@ function mergeCommunityInventoryIntoDb(inv) {
       epochCount: tr.nDetections,
       isNewSource: tr.isNewSource === true,
       isInventoryTransient: true,
-      confidence: 'HIGH',
+      confidence: deriveConfidenceTier({
+        confidence: tr.confidence,
+        epochCount: tr.nDetections,
+        tier: 'explosion_transient',
+        isNewSourceTransient: true,
+      }),
+      confidenceReasons: Array.isArray(tr.confidenceReasons) ? tr.confidenceReasons : [],
       trustTier: 'verified_community',
       discoveredBy: prev?.discoveredBy || {
         host: tr.contributor || 'community',

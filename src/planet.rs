@@ -255,6 +255,18 @@ pub struct PeriodicFit {
     pub model_rel_flux: Vec<f32>,
 }
 
+/// Preserved model-ambiguity evidence for genuine physical signals that did not satisfy
+/// strict HIGH-confidence separation (e.g., lens vs 2-harmonic variable, or visit-edge flare).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FitAmbiguity {
+    pub kind: String,
+    pub reason: String,
+    pub delta_chi2: f64,
+    pub competitor_margin: f64,
+    pub detail: String,
+}
+
 /// Combined planetary & astrophysical model evaluation attached to a Proof Packet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,6 +279,8 @@ pub struct PlanetAnalysis {
     pub flare: Option<FlareFit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<PeriodicFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambiguity: Option<FitAmbiguity>,
     pub valid_epochs_used: usize,
     pub summary_note: String,
     pub model_caveat: String,
@@ -290,6 +304,7 @@ pub fn analyze_light_curve(
             microlensing: None,
             flare: None,
             periodic: None,
+            ambiguity: None,
             valid_epochs_used: 0,
             summary_note: "Too few epochs for planetary model fitting.".to_string(),
             model_caveat: "No model evaluated.".to_string(),
@@ -313,6 +328,7 @@ pub fn analyze_light_curve(
             microlensing: None,
             flare: None,
             periodic: None,
+            ambiguity: None,
             valid_epochs_used,
             summary_note: "Too few clean valid epochs for planetary model fitting.".to_string(),
             model_caveat: "Masked invalid/DQ-flagged epochs excluded.".to_string(),
@@ -320,14 +336,23 @@ pub fn analyze_light_curve(
     }
 
     let transit = fit_transit_bls(hours, rel_flux, rel_err, &valid_mask, assumed_host_r_sun);
-    let microlensing =
-        fit_paczynski_microlensing(hours, rel_flux, rel_err, &valid_mask, assumed_host_m_sun);
+    let mut ml_amb: Option<FitAmbiguity> = None;
+    let microlensing = fit_paczynski_microlensing_impl(
+        hours,
+        rel_flux,
+        rel_err,
+        &valid_mask,
+        assumed_host_m_sun,
+        Some(&mut ml_amb),
+    );
+    let mut fl_amb: Option<FitAmbiguity> = None;
     let flare = if microlensing.is_none() {
-        fit_fred_stellar_flare(hours, rel_flux, rel_err, &valid_mask)
+        fit_fred_stellar_flare_impl(hours, rel_flux, rel_err, &valid_mask, Some(&mut fl_amb))
     } else {
         None
     };
     let periodic = fit_periodic_wave(hours, rel_flux, rel_err, &valid_mask);
+    let ambiguity = ml_amb.or(fl_amb);
 
     let summary_note = match (&transit, &microlensing, &flare, &periodic) {
         (Some(tr), _, _, _) if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" => format!(
@@ -379,6 +404,7 @@ pub fn analyze_light_curve(
         microlensing,
         flare,
         periodic,
+        ambiguity,
         valid_epochs_used,
         summary_note,
         model_caveat: format!(
@@ -1191,6 +1217,17 @@ pub fn fit_paczynski_microlensing(
     valid: &[bool],
     assumed_host_m_sun: f64,
 ) -> Option<MicrolensingFit> {
+    fit_paczynski_microlensing_impl(hours, rel_flux, rel_err, valid, assumed_host_m_sun, None)
+}
+
+fn fit_paczynski_microlensing_impl(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+    assumed_host_m_sun: f64,
+    out_ambiguity: Option<&mut Option<FitAmbiguity>>,
+) -> Option<MicrolensingFit> {
     let n = hours.len();
     if n < 6 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
         return None;
@@ -1805,7 +1842,20 @@ pub fn fit_paczynski_microlensing(
         // Two-harmonic variable competition (`P` up to `3 * span`, Astra P1 #7):
         // rejects wide ambiguous pulsators/ellipsoidals (e.g. LMC11 #9858 where Δχ²_2harm ≈ 0.9)
         // while preserving genuine shallow high-u0 Rubin-Szapudi & compact FSPL microlensing!
+        // Retain explicit `FitAmbiguity` so `src/confidence.rs` can surface genuine follow-up
+        // brightenings at MEDIUM without claiming a planetary/FFP lens.
         if d_f2 < 4.0 {
+            if let Some(slot) = out_ambiguity {
+                *slot = Some(FitAmbiguity {
+                    kind: "microlensing_vs_harmonic".to_string(),
+                    reason: "LENS_VS_HARMONIC".to_string(),
+                    delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
+                    competitor_margin: (d_f2 * 10.0).round() / 10.0,
+                    detail: format!(
+                        "Smooth FSPL brightening (Δχ²={delta_chi2:.1}, FWHM={fwhm_hr:.2}h) matches 2-harmonic variable within Δχ²={d_f2:.1}"
+                    ),
+                });
+            }
             return None;
         }
     }
@@ -1932,6 +1982,16 @@ pub fn fit_fred_stellar_flare(
     rel_flux: &[f32],
     rel_err: &[f32],
     valid: &[bool],
+) -> Option<FlareFit> {
+    fit_fred_stellar_flare_impl(hours, rel_flux, rel_err, valid, None)
+}
+
+fn fit_fred_stellar_flare_impl(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+    out_ambiguity: Option<&mut Option<FitAmbiguity>>,
 ) -> Option<FlareFit> {
     let n = hours.len();
     if n < 6 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
@@ -2208,11 +2268,6 @@ pub fn fit_fred_stellar_flare(
     if base_resids.len() < min_flare_base {
         return None;
     }
-    // High-coverage flares (`m >= 16`) must be bracketed by >= 2 clean baseline points on BOTH
-    // sides of the peak (Astra P1 #7: rejects truncated rises/decays like F6/06 #2887 & F5/08 #3020).
-    if m >= 16 && (pre_base_cnt < 2 || post_base_cnt < 2) {
-        return None;
-    }
     let red_pool = if base_resids.len() >= 8 {
         &base_resids
     } else {
@@ -2231,6 +2286,24 @@ pub fn fit_fred_stellar_flare(
         (rem.iter().sum::<f64>() / (rem.len() as f64).sqrt()) / beta
     };
     if l1o_snr < 4.0 {
+        return None;
+    }
+    // High-coverage flares (`m >= 16`) must be bracketed by >= 2 clean baseline points on BOTH
+    // sides of the peak (Astra P1 #7: rejects truncated rises/decays like F6/06 #2887 & F5/08 #3020),
+    // while retaining `FitAmbiguity(INCOMPLETE_BASELINE)` so PSF-confirmed brightenings surface in MEDIUM!
+    if m >= 16 && (pre_base_cnt < 2 || post_base_cnt < 2) {
+        if let Some(slot) = out_ambiguity {
+            *slot = Some(FitAmbiguity {
+                kind: "incomplete_flare".to_string(),
+                reason: "INCOMPLETE_BASELINE".to_string(),
+                delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
+                competitor_margin: (l1o_snr * 10.0).round() / 10.0,
+                detail: format!(
+                    "Brightening (+{:.1}%, Δχ²={delta_chi2:.1}) has incomplete baseline (pre={pre_base_cnt}, post={post_base_cnt})",
+                    (best_amp / best_base) * 100.0
+                ),
+            });
+        }
         return None;
     }
 

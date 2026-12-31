@@ -1,0 +1,508 @@
+use roman_star_analyzer::archive::{
+    ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile, RawStarEpoch, RomanArchive,
+    ARCHIVE_SCHEMA_VERSION,
+};
+use roman_star_analyzer::confidence::{
+    evaluate_mover_confidence, evaluate_new_source_confidence, evaluate_stellar_confidence,
+    Confidence, Disposition, ReasonCode, StellarConfidenceInput, CONFIDENCE_POLICY_VERSION,
+};
+use roman_star_analyzer::planet::{DiscoveryGroup, PlanetAnalysis, TransitFit};
+use roman_star_analyzer::share::{build_community_inventory, VerificationReceipt};
+use roman_star_analyzer::timeseries::{reanalyze_archive, Affine2D, ReanalyzeConfig};
+use roman_star_analyzer::transients::{
+    Rctd1Detection, Rctd1Epoch, TRANSIENT_FLAG_BLANK_SKY, TRANSIENT_FLAG_HAS_WCS,
+};
+use std::fs;
+
+fn round_psf_stamp() -> Vec<f32> {
+    let mut s = vec![0.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let d2 = ((r as f32 - 4.0).powi(2) + (c as f32 - 4.0).powi(2)) / (2.0 * 0.9 * 0.9);
+            s[r * 9 + c] = 100.0 * (-d2).exp();
+        }
+    }
+    s
+}
+
+#[test]
+fn confidence_engine_three_tier_boundaries_and_hard_vetoes() {
+    // 1. Hard-vetoed transit -> VETOED (never HIGH, MEDIUM, or LOW)
+    let strong_tr = PlanetAnalysis {
+        transit: Some(TransitFit {
+            period_hr: Some(6.0),
+            t_mid_hr: 2.0,
+            duration_hr: 0.8,
+            depth: 0.02,
+            rp_over_rs: 0.141,
+            est_radius_earth: 15.0,
+            est_radius_jupiter: 1.34,
+            est_mass_earth: 300.0,
+            est_mass_jupiter: 0.94,
+            assumed_host_r_sun: 1.0,
+            bls_snr: 12.0,
+            beta_red: 1.0,
+            valid_in_transit: 5,
+            odd_even_ratio: Some(1.02),
+            sec_eclipse_snr: 0.5,
+            regime: "jupiter".into(),
+            model_rel_flux: vec![1.0; 20],
+        }),
+        valid_epochs_used: 20,
+        ..Default::default()
+    };
+    let veto_dec = evaluate_stellar_confidence(&StellarConfidenceInput {
+        discovery_group: DiscoveryGroup::PlanetOrLens,
+        classification: "transit_candidate",
+        vetting_status: "PSF_MISMATCH",
+        clean_epochs: 20,
+        amp_mag: 0.02,
+        max_dip_sigma: 8.0,
+        max_spike_sigma: 1.0,
+        planet_analysis: &strong_tr,
+        psf_confirmed: false,
+        dia_confirmed: false,
+        psf_available: true,
+        hard_vetoes: vec![ReasonCode::PsfContradicted],
+        ambiguity_reasons: Vec::new(),
+    });
+    assert_eq!(veto_dec.disposition, Disposition::Vetoed);
+    assert_eq!(veto_dec.confidence_label(), "VETOED");
+    assert_eq!(veto_dec.policy_version, CONFIDENCE_POLICY_VERSION);
+
+    // 2. Clean 20-epoch transit with PSF confirmation -> HIGH
+    let high_dec = evaluate_stellar_confidence(&StellarConfidenceInput {
+        discovery_group: DiscoveryGroup::PlanetOrLens,
+        classification: "transit_candidate",
+        vetting_status: "PASS",
+        clean_epochs: 20,
+        amp_mag: 0.02,
+        max_dip_sigma: 8.0,
+        max_spike_sigma: 1.0,
+        planet_analysis: &strong_tr,
+        psf_confirmed: true,
+        dia_confirmed: true,
+        psf_available: true,
+        hard_vetoes: Vec::new(),
+        ambiguity_reasons: Vec::new(),
+    });
+    assert_eq!(
+        high_dec.disposition,
+        Disposition::Eligible(Confidence::High)
+    );
+
+    // 3. Odd/even ambiguous 20-epoch transit -> MEDIUM (ODD_EVEN_AMBIGUOUS)
+    let mut oe_tr = strong_tr.clone();
+    oe_tr.transit.as_mut().unwrap().odd_even_ratio = Some(1.65);
+    let med_oe = evaluate_stellar_confidence(&StellarConfidenceInput {
+        discovery_group: DiscoveryGroup::PlanetOrLens,
+        classification: "transit_candidate",
+        vetting_status: "PASS",
+        clean_epochs: 20,
+        amp_mag: 0.02,
+        max_dip_sigma: 8.0,
+        max_spike_sigma: 1.0,
+        planet_analysis: &oe_tr,
+        psf_confirmed: true,
+        dia_confirmed: false,
+        psf_available: true,
+        hard_vetoes: Vec::new(),
+        ambiguity_reasons: Vec::new(),
+    });
+    assert_eq!(
+        med_oe.disposition,
+        Disposition::Eligible(Confidence::Medium)
+    );
+    assert!(med_oe.reasons.contains(&ReasonCode::OddEvenAmbiguous));
+
+    // 4. Sparse 10-epoch clean transit -> LOW (SPARSE_COVERAGE)
+    let low_sparse = evaluate_stellar_confidence(&StellarConfidenceInput {
+        discovery_group: DiscoveryGroup::PlanetOrLens,
+        classification: "transit_candidate",
+        vetting_status: "PASS",
+        clean_epochs: 10,
+        amp_mag: 0.02,
+        max_dip_sigma: 8.0,
+        max_spike_sigma: 1.0,
+        planet_analysis: &strong_tr,
+        psf_confirmed: true,
+        dia_confirmed: false,
+        psf_available: true,
+        hard_vetoes: Vec::new(),
+        ambiguity_reasons: Vec::new(),
+    });
+    assert_eq!(
+        low_sparse.disposition,
+        Disposition::Eligible(Confidence::Low)
+    );
+    assert!(low_sparse.reasons.contains(&ReasonCode::SparseCoverage));
+
+    // 5. Unexplained signal never reaches HIGH (caps at MEDIUM >= 6σ, LOW < 6σ)
+    let unexp_med = evaluate_stellar_confidence(&StellarConfidenceInput {
+        discovery_group: DiscoveryGroup::UnexplainedSignal,
+        classification: "variable_star",
+        vetting_status: "PASS",
+        clean_epochs: 24,
+        amp_mag: 0.15,
+        max_dip_sigma: 7.5,
+        max_spike_sigma: 1.2,
+        planet_analysis: &PlanetAnalysis {
+            valid_epochs_used: 24,
+            ..Default::default()
+        },
+        psf_confirmed: true,
+        dia_confirmed: false,
+        psf_available: true,
+        hard_vetoes: Vec::new(),
+        ambiguity_reasons: Vec::new(),
+    });
+    assert_eq!(
+        unexp_med.disposition,
+        Disposition::Eligible(Confidence::Medium)
+    );
+
+    // 6. Movers: 8-frame clean WCS fast asteroid -> HIGH; 5-frame -> MEDIUM; no WCS -> LOW
+    assert_eq!(
+        evaluate_mover_confidence(8, true, 0.55, 180.0, 22.0, 4).disposition,
+        Disposition::Eligible(Confidence::High)
+    );
+    assert_eq!(
+        evaluate_mover_confidence(5, true, 0.60, 40.0, 12.0, 2).disposition,
+        Disposition::Eligible(Confidence::Medium)
+    );
+    assert_eq!(
+        evaluate_mover_confidence(8, false, 0.50, 180.0, 22.0, 4).disposition,
+        Disposition::Eligible(Confidence::Low)
+    );
+
+    // 7. New sources: 6-ep dithered blank-sky -> HIGH; 4-ep crowded -> MEDIUM; 3-ep -> LOW; 0 stamps -> INSUFFICIENT
+    assert_eq!(
+        evaluate_new_source_confidence(6, 3, true, 0.12, 15.0, 3, 0.2).disposition,
+        Disposition::Eligible(Confidence::High)
+    );
+    let crowded_ns = evaluate_new_source_confidence(6, 3, true, 0.15, 12.0, 3, 4.5);
+    assert_eq!(
+        crowded_ns.disposition,
+        Disposition::Eligible(Confidence::Medium)
+    );
+    assert!(crowded_ns.reasons.contains(&ReasonCode::CrowdedField));
+    assert_eq!(
+        evaluate_new_source_confidence(3, 2, true, 0.15, 9.0, 2, 0.1).disposition,
+        Disposition::Eligible(Confidence::Low)
+    );
+    assert_eq!(
+        evaluate_new_source_confidence(6, 3, true, 0.12, 15.0, 0, 0.1).disposition,
+        Disposition::InsufficientEvidence
+    );
+}
+
+#[test]
+fn det_v8_preserves_medium_followups_excludes_vetoed_and_fails_closed_on_corrupt_rctd1() {
+    let dir = std::env::temp_dir().join(format!(
+        "roman_det_v8_phase1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let shard_dir = dir.join("gbtds_f1_wfi01").join("alice");
+    let arc = RomanArchive::open_or_create(&shard_dir).unwrap();
+
+    let n_stars = 70usize;
+    let n_epochs = 20usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 200.0 + (id % 10) as f64 * 120.0,
+            y_ref: 200.0 + (id / 10) as f64 * 120.0,
+            ra_deg: Some(266.4 + id as f64 * 0.001),
+            dec_deg: Some(-29.0 + id as f64 * 0.001),
+            ref_flux_r15: 900.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 90.0,
+            fwhm_px: 2.0,
+            sharpness: 0.35,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_dig = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        extraction_profile: profile.clone(),
+        profile_digest: profile.digest(),
+        catalog_digest: cat_dig,
+        snapshot_digest: String::new(),
+        master_obs_id: "r0105402002001001001_0001_wfi01_f146_cal".into(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        ra_v1: Some(266.4),
+        dec_v1: Some(-29.0),
+        total_detected_ref_stars: n_stars,
+        master_stars_count: n_stars,
+        stamp_size: 15,
+        stamps_archived: false,
+        transients_archived: true,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        raw_bytes_ingested_total: 20_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    let stamp = round_psf_stamp();
+    for ei in 0..n_epochs {
+        let obs_id = format!("r0105402002001001{:03}_0001_wfi01_f146_cal", ei + 1);
+        let hrs = ei as f64 * 0.5;
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| {
+                // Star 0: clean 2-point PSF+DIA confirmed dip -> MEDIUM (CADENCE_LIMITED_2PT)
+                // Star 1: PSF-contradicted 3-point dip -> VETOED (PSF_CONTRADICTED)
+                // Star 2: clean 3-point PSF+DIA confirmed transit -> HIGH
+                // Star 3: chip-wide positive spike artifact on epochs 10..12 -> VETOED (CHIP_SYSTEMATIC)
+                let (mult_r25, mult_psf, mult_dia) = if id == 0 && (ei == 6 || ei == 7) {
+                    (0.96, 0.96, 0.96)
+                } else if id == 1 && (4..7).contains(&ei) {
+                    (0.96, 1.0, 1.0)
+                } else if id == 2 && (13..16).contains(&ei) {
+                    (0.96, 0.96, 0.96)
+                } else if id == 3 && (10..13).contains(&ei) {
+                    (1.06, 1.06, 1.06)
+                } else if (20..35).contains(&id) && (10..13).contains(&ei) {
+                    // 15/70 (> 21%) of quiet stars spike +5% on epochs 10..12 -> chip-wide spike systematic!
+                    (1.05, 1.05, 1.05)
+                } else {
+                    (1.0, 1.0, 1.0)
+                };
+                RawStarEpoch {
+                    flux_r15: 900.0 * mult_r25,
+                    flux_r25: 1000.0 * mult_r25,
+                    flux_r35: 1050.0 * mult_r25,
+                    err_r15: 1.0,
+                    err_r25: 1.0,
+                    err_r35: 1.0,
+                    sky_bg: 1.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 980.0 * mult_psf,
+                    err_psf: 1.0,
+                    flux_dia: 980.0 * mult_dia,
+                    err_dia: 1.0,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+
+        // Inject a 6-epoch dithered clean blank-sky supernova (epochs 2..8 -> HIGH)
+        // and a 4-epoch crowded-field stationary source (epochs 14..18, ref_flux=4.0 -> MEDIUM)
+        let mut dets = Vec::new();
+        if (2..8).contains(&ei) {
+            dets.push(Rctd1Detection {
+                x_ref: 1800.0,
+                y_ref: 1800.0,
+                ra_deg: 266.45,
+                dec_deg: -28.95,
+                flux: 420.0,
+                snr: 18.0,
+                ref_flux: 0.1,
+                peak_conc: 0.30,
+                roundness: 0.02,
+                neg_dipole_ratio: 0.04,
+                nearest_star_sep_px: 30.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: stamp.clone(),
+            });
+        }
+        if (14..18).contains(&ei) {
+            dets.push(Rctd1Detection {
+                x_ref: 2400.0,
+                y_ref: 2400.0,
+                ra_deg: 266.47,
+                dec_deg: -28.93,
+                flux: 220.0,
+                snr: 11.0,
+                ref_flux: 4.0,
+                peak_conc: 0.29,
+                roundness: 0.03,
+                neg_dipole_ratio: 0.05,
+                nearest_star_sep_px: 20.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: stamp.clone(),
+            });
+        }
+        let mut cat_pref = [0u8; 16];
+        cat_pref.copy_from_slice(&manifest.catalog_digest.as_bytes()[..16]);
+        let mid_iso = format!("2026-10-01T{:02}:{:02}:30Z", (ei / 2) % 24, (ei % 2) * 30);
+        let mjd_mid =
+            roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap() / 86400.0 + 40587.0;
+        let rctd = Rctd1Epoch {
+            mjd_mid,
+            sky_sigma: 1.0,
+            p_t: 1.0,
+            catalog_digest_prefix: cat_pref,
+            detections: dets,
+        };
+        let (tf, tsha) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+        let dither = (ei % 4) as f64 * 2.5;
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+            ),
+            start_time: format!("2026-10-01T{:02}:{:02}:00Z", (ei / 2) % 24, (ei % 2) * 30),
+            mid_time: Some(mid_iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: hrs,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: Some(tf),
+            transient_sha256: Some(tsha),
+            transient_count: Some(rctd.detections.len()),
+            affine: Affine2D {
+                a0: dither,
+                a1: 1.0,
+                a2: 0.0,
+                b0: -dither,
+                b1: 0.0,
+                b2: 1.0,
+            },
+            shift_x: dither,
+            shift_y: -dither,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 1.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+    let receipt = VerificationReceipt {
+        schema_version: 1,
+        sector_id: "gbtds_f1_wfi01".into(),
+        contributor: "alice".into(),
+        profile_digest: manifest.profile_digest.clone(),
+        catalog_digest: manifest.catalog_digest.clone(),
+        snapshot_digest: manifest.snapshot_digest.clone(),
+        trust_tier: "ci_replay_verified".into(),
+        epochs_replayed: 1,
+        all_exact_payload_match: true,
+        replay_passed: true,
+        verified_at: "2026-12-31T00:00:00Z".into(),
+    };
+    fs::write(
+        shard_dir.join("verification.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    let (_sum, pkts) = reanalyze_archive(&arc, &ReanalyzeConfig::default()).unwrap();
+    let p0 = pkts
+        .iter()
+        .find(|p| p.star_id == 0)
+        .expect("2-pt PSF dip #0");
+    assert_eq!(p0.vetting_status, "PASS");
+    assert_eq!(p0.confidence.as_deref(), Some("MEDIUM"));
+    assert!(p0
+        .confidence_reasons
+        .contains(&"CADENCE_LIMITED_2PT".to_string()));
+
+    let p1 = pkts
+        .iter()
+        .find(|p| p.star_id == 1)
+        .expect("PSF mismatch #1");
+    assert_eq!(p1.vetting_status, "PSF_MISMATCH");
+    assert_eq!(p1.confidence.as_deref(), Some("VETOED"));
+
+    let p2 = pkts
+        .iter()
+        .find(|p| p.star_id == 2)
+        .expect("Clean 3-pt transit #2");
+    assert_eq!(p2.vetting_status, "PASS");
+    assert_eq!(p2.confidence.as_deref(), Some("HIGH"));
+
+    let p3 = pkts.iter().find(|p| p.star_id == 3).expect("Chip spike #3");
+    assert_eq!(p3.vetting_status, "EPOCH_SYSTEMATIC");
+    assert_eq!(p3.confidence.as_deref(), Some("VETOED"));
+
+    // Inventory MUST publish HIGH #2, MEDIUM #0, exclude VETOED #1 & #3, and separate
+    // 6-ep dithered SN (HIGH) from 4-ep crowded SN (MEDIUM)!
+    let inv = build_community_inventory(std::slice::from_ref(&dir), &dir.join("inv.json")).unwrap();
+    assert!(
+        inv.skipped_shards.is_empty(),
+        "Unexpected skipped shards: {:?}",
+        inv.skipped_shards
+    );
+    assert!(
+        inv.discoveries
+            .iter()
+            .any(|d| d.star_id == 2 && d.confidence.as_deref() == Some("HIGH")),
+        "Expected HIGH star #2, got discoveries={:?}",
+        inv.discoveries
+    );
+    assert!(inv
+        .discoveries
+        .iter()
+        .any(|d| d.star_id == 0 && d.confidence.as_deref() == Some("MEDIUM")));
+    assert!(!inv
+        .discoveries
+        .iter()
+        .any(|d| d.star_id == 1 || d.star_id == 3));
+    assert_eq!(inv.total_planet_candidates, 1);
+    assert_eq!(
+        inv.group_counts_high.get("planet_or_lens").copied(),
+        Some(1)
+    );
+    assert_eq!(
+        inv.group_counts_medium.get("planet_or_lens").copied(),
+        Some(1)
+    );
+    assert_eq!(
+        inv.group_counts_high.get("explosion_transient").copied(),
+        Some(1)
+    );
+    assert_eq!(
+        inv.group_counts_medium.get("explosion_transient").copied(),
+        Some(1)
+    );
+
+    // Fail-closed transient reanalysis: corrupting an RCTD1 file MUST error instead of silently succeeding!
+    let first_tf = manifest.epochs[0].transient_file.as_ref().unwrap();
+    fs::write(shard_dir.join(first_tf), b"CORRUPT_RCTD1").unwrap();
+    assert!(
+        reanalyze_archive(&arc, &ReanalyzeConfig::default()).is_err(),
+        "Corrupted RCTD1 transient file must fail closed during reanalyze_archive"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

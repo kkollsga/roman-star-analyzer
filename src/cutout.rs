@@ -1586,6 +1586,16 @@ pub struct MovingObjectTrack {
     pub mid_y: f64,
     pub mid_ra_deg: f64,
     pub mid_dec_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_wcs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_stamp_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_policy_version: Option<u32>,
     pub points: Vec<MovingTrackPoint>,
 }
 
@@ -2281,6 +2291,8 @@ pub fn find_moving_objects(
         }
         let spd = fvx.hypot(fvy);
         let (mid_ra, mid_dec) = ref_wcs.pixel_to_sky(mx, my);
+        let conf_dec =
+            crate::confidence::evaluate_mover_confidence(pts.len(), true, rms, disp_px, med_snr, 0);
         tracks.push(MovingObjectTrack {
             track_id: tracks.len() + 1,
             matched_frames: pts.len(),
@@ -2298,6 +2310,11 @@ pub fn find_moving_objects(
             mid_y: (my * 100.0).round() / 100.0,
             mid_ra_deg: (mid_ra * 1e6).round() / 1e6,
             mid_dec_deg: (mid_dec * 1e6).round() / 1e6,
+            has_wcs: Some(true),
+            clean_stamp_count: None,
+            confidence: Some(conf_dec.confidence_label().to_string()),
+            confidence_reasons: conf_dec.reason_strings(),
+            confidence_policy_version: Some(conf_dec.policy_version),
             points: pts,
         });
     }

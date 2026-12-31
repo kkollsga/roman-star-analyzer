@@ -472,15 +472,28 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
         1
     );
     // 8-epoch stellar nova star #5 is recorded in `discoveries` with LOW confidence (< 16 clean
-    // epochs, Astra P0 #4 coverage-vs-confidence separation), while the blank-sky multi-epoch
-    // `NEW_SOURCE_TRANSIENT` is counted in `group_counts["explosion_transient"]`!
+    // epochs), while the 5-epoch undithered blank-sky `NEW_SOURCE_TRANSIENT` is accurately rated
+    // MEDIUM (`MODERATE_TRANSIENT_SUPPORT`) rather than overclaimed as HIGH!
+    assert_eq!(
+        inv.transients[0].confidence.as_deref(),
+        Some("MEDIUM"),
+        "5-epoch undithered blank-sky new source must be rated MEDIUM"
+    );
+    assert_eq!(
+        inv.group_counts_medium
+            .get("explosion_transient")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "5-epoch blank-sky new source must be counted in group_counts_medium[explosion_transient]"
+    );
     assert_eq!(
         inv.group_counts
             .get("explosion_transient")
             .copied()
             .unwrap_or(0),
-        1,
-        "Blank-sky new source must be counted in HIGH group_counts[explosion_transient]"
+        0,
+        "5-epoch undithered new source must not be inflated into HIGH group_counts"
     );
     assert!(
         inv.discoveries.iter().any(|d| d.star_id == 5
