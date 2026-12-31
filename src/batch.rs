@@ -928,6 +928,50 @@ fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             }
         }
     }
+    let src_transients = seed_dir.join("transients");
+    if src_transients.is_dir() {
+        fs::create_dir_all(dst_dir.join("transients"))?;
+        if let Ok(rd) = fs::read_dir(&src_transients) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(md) = fs::symlink_metadata(&p) {
+                    if !md.file_type().is_symlink() && md.is_file() {
+                        if let Some(name) = p.file_name() {
+                            fs::copy(&p, dst_dir.join("transients").join(name))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Preserve local reference caches when seeding from an unstripped local archive so
+    // split `--deepen` runs don't even have to re-download the master/bootstrap frames.
+    for cache_name in ["_master_dia.rcm1.lz4", "_ref_diff.rcr1.lz4"] {
+        let src_cache = seed_dir.join(cache_name);
+        if let Ok(md) = fs::symlink_metadata(&src_cache) {
+            if !md.file_type().is_symlink() && md.is_file() {
+                let _ = fs::copy(&src_cache, dst_dir.join(cache_name));
+            }
+        }
+    }
+    let src_boot = seed_dir.join(".ref_bootstrap");
+    if let Ok(md) = fs::symlink_metadata(&src_boot) {
+        if !md.file_type().is_symlink() && md.is_dir() {
+            let _ = fs::create_dir_all(dst_dir.join(".ref_bootstrap"));
+            if let Ok(rd) = fs::read_dir(&src_boot) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if let Ok(fmd) = fs::symlink_metadata(&p) {
+                        if !fmd.file_type().is_symlink() && fmd.is_file() {
+                            if let Some(name) = p.file_name() {
+                                let _ = fs::copy(&p, dst_dir.join(".ref_bootstrap").join(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let src_cand_stamps = seed_dir.join("analysis").join("candidate_stamps.json");
     if src_cand_stamps.is_file() {
         fs::create_dir_all(dst_dir.join("analysis"))?;

@@ -643,6 +643,7 @@ pub fn ingest_l2_series(
             transients_archived: false,
             ref_frame_digest: None,
             master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
             raw_bytes_ingested_total: 0,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -672,6 +673,7 @@ pub fn ingest_l2_series(
     let mut master_obs_cache: Option<Vec<RawStarEpoch>> = None;
     let mut bootstrap_aligned_frames: Vec<Vec<f32>> = Vec::new();
     let mut bootstrap_aligned_valids: Vec<Vec<u8>> = Vec::new();
+    let mut bootstrap_obs_ids: Vec<String> = Vec::new();
 
     // Separate local caches:
     // 1. `_master_dia.rcm1.lz4`: ORIGINAL un-sky-subtracted master frame for bit-identical stellar DIA
@@ -679,6 +681,41 @@ pub fn ingest_l2_series(
     // 2. `_ref_diff.rcr1.lz4`: Sky-subtracted median+MAD reference EXCLUSIVELY for `RCTD1` transients,
     //    verified against `manifest.ref_frame_digest`, with persistent `.ref_bootstrap/` across short runs!
     if !manifest.master_obs_id.is_empty() && !catalog.is_empty() {
+        // Restore cached master photometry directly from the archive so differential zeropointing
+        // in split/infill runs matches single-pass runs bit-for-bit without needing raw `.asdf`!
+        if let Some(m_ep) = manifest
+            .epochs
+            .iter()
+            .find(|e| e.obs_id == manifest.master_obs_id)
+        {
+            if let Ok(m_recs) = archive.load_epoch_records(&m_ep.epoch_file) {
+                if m_recs.len() == catalog.len() {
+                    master_obs_cache = Some(m_recs);
+                }
+            }
+        }
+        // Pin the existing 5-frame bootstrap set BEFORE any new interleaved `--deepen` exposures
+        // are appended and sorted chronologically into `manifest.epochs`!
+        if manifest.ref_diff_bootstrap_obs_ids.is_none() {
+            let existing_others: Vec<String> = manifest
+                .epochs
+                .iter()
+                .filter(|e| e.alignment_accepted && e.obs_id != manifest.master_obs_id)
+                .take(4)
+                .map(|e| e.obs_id.clone())
+                .collect();
+            if existing_others.len() == 4
+                && manifest
+                    .epochs
+                    .iter()
+                    .any(|e| e.obs_id == manifest.master_obs_id && e.alignment_accepted)
+            {
+                let mut pinned = Vec::with_capacity(5);
+                pinned.push(manifest.master_obs_id.clone());
+                pinned.extend(existing_others);
+                manifest.ref_diff_bootstrap_obs_ids = Some(pinned);
+            }
+        }
         if let Some(ref exp_mdia_digest) = manifest.master_dia_digest {
             if let Ok(mdia) =
                 crate::transients::MasterDiaRef::load_checked(archive_dir, Some(exp_mdia_digest))
@@ -710,35 +747,68 @@ pub fn ingest_l2_series(
                         rdf.width,
                         rdf.height,
                     );
+                    let bids = crate::transients::load_bootstrap_obs_ids(archive_dir);
                     bootstrap_aligned_frames = bf;
                     bootstrap_aligned_valids = bv;
+                    if bids.len() == bootstrap_aligned_frames.len() {
+                        bootstrap_obs_ids = bids;
+                    } else if !bootstrap_aligned_frames.is_empty() {
+                        bootstrap_obs_ids = manifest
+                            .epochs
+                            .iter()
+                            .filter(|e| e.alignment_accepted)
+                            .take(bootstrap_aligned_frames.len())
+                            .map(|e| e.obs_id.clone())
+                            .collect();
+                    }
                 }
                 ref_diff_cache = Some(rdf);
             }
         }
-        if ref_frame_cache.is_none() {
+        if ref_frame_cache.is_none() || ref_diff_cache.is_none() {
             let raw_master = archive_dir
                 .join("raw")
                 .join(format!("{}.asdf", manifest.master_obs_id));
-            if raw_master.exists() {
-                if let Ok(m_img) = load_science_image(&raw_master) {
-                    let (m_clean, m_valid, m_bg) =
-                        preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
-                    let (m_obs, _) = extract_multi_aperture_epoch(
-                        &m_clean,
-                        &m_valid,
-                        m_img.err.as_deref(),
-                        m_img.dq.as_deref(),
-                        m_img.width,
-                        m_img.height,
-                        m_bg,
-                        &catalog,
-                        Affine2D::identity(),
-                        None,
-                        false,
-                    );
-                    let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
-                    let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+            let master_loaded: Option<AsdfScienceImage> = if raw_master.exists() {
+                load_science_image(&raw_master).ok()
+            } else if let Some(m_ep) = manifest
+                .epochs
+                .iter()
+                .find(|e| e.obs_id == manifest.master_obs_id)
+            {
+                // Hydrated remote seed (e.g. `batch run --deepen` from `out/blob_cache`) lacks
+                // local `_master_dia.rcm1.lz4` / `_ref_diff.rcr1.lz4` caches: stream the master
+                // exposure transiently into `tmp_dir` (RAII-deleted immediately) to guarantee
+                // 100% bit-identical DIA and `RCTD1` transient parity on appended epochs!
+                if let Ok(mut m_dl) = materialize_source(&m_ep.source_uri, &tmp_dir, 9999) {
+                    let loaded = load_science_image(&m_dl.local_path).ok();
+                    m_dl.cleanup_now();
+                    loaded
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(m_img) = master_loaded {
+                let (m_clean, m_valid, m_bg) =
+                    preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
+                let (m_obs, _) = extract_multi_aperture_epoch(
+                    &m_clean,
+                    &m_valid,
+                    m_img.err.as_deref(),
+                    m_img.dq.as_deref(),
+                    m_img.width,
+                    m_img.height,
+                    m_bg,
+                    &catalog,
+                    Affine2D::identity(),
+                    None,
+                    false,
+                );
+                let ref_local_bgs: Vec<f32> = m_obs.iter().map(|r| r.sky_bg).collect();
+                let ref_flux_psf: Vec<f32> = m_obs.iter().map(|r| r.flux_psf).collect();
+                if ref_frame_cache.is_none() {
                     let mdia = crate::transients::MasterDiaRef {
                         width: m_img.width,
                         height: m_img.height,
@@ -752,48 +822,122 @@ pub fn ingest_l2_series(
                     if let Ok(mdig) = mdia.save(archive_dir) {
                         manifest.master_dia_digest = Some(mdig);
                     }
-                    if ref_diff_cache.is_none() {
-                        let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
-                        let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
-                            &dumo_clean,
-                            &dumo_valid,
+                    ref_frame_cache = Some((
+                        m_clean,
+                        m_valid,
+                        ref_local_bgs.clone(),
+                        ref_flux_psf.clone(),
+                        m_img.width,
+                        m_img.height,
+                    ));
+                }
+                if master_obs_cache.is_none() {
+                    master_obs_cache = Some(m_obs);
+                }
+                if ref_diff_cache.is_none() {
+                    let (dumo_clean, dumo_valid, dumo_bg) = preprocess_l2_frame(&m_img, true);
+                    let (aligned0, aligned_v0) = crate::transients::warp_frame_to_ref(
+                        &dumo_clean,
+                        &dumo_valid,
+                        m_img.width,
+                        m_img.height,
+                        dumo_bg,
+                        Affine2D::identity(),
+                    );
+                    // Reconstruct exact 5-frame median `RefDiffFrame` from the seed's pinned
+                    // bootstrap epochs when >= 4 accepted non-master epochs already exist!
+                    let boot_other_eps: Vec<ArchiveEpochEntry> = if let Some(ref pinned) =
+                        manifest.ref_diff_bootstrap_obs_ids
+                    {
+                        pinned
+                            .iter()
+                            .skip(1)
+                            .filter_map(|id| {
+                                manifest
+                                    .epochs
+                                    .iter()
+                                    .find(|e| e.obs_id == *id && e.alignment_accepted)
+                                    .cloned()
+                            })
+                            .collect()
+                    } else {
+                        manifest
+                            .epochs
+                            .iter()
+                            .filter(|e| e.alignment_accepted && e.obs_id != manifest.master_obs_id)
+                            .take(4)
+                            .cloned()
+                            .collect()
+                    };
+                    let mut boot_f = vec![aligned0.clone()];
+                    let mut boot_v = vec![aligned_v0.clone()];
+                    let mut boot_ids = vec![manifest.master_obs_id.clone()];
+                    for (bi, bep) in boot_other_eps.iter().enumerate() {
+                        if let Ok(mut bdl) =
+                            materialize_source(&bep.source_uri, &tmp_dir, 9000 + bi)
+                        {
+                            if let Ok(bimg) = load_science_image(&bdl.local_path) {
+                                if bimg.width == m_img.width && bimg.height == m_img.height {
+                                    let (bc, bv, bbg) = preprocess_l2_frame(&bimg, true);
+                                    let (bal, bval) = crate::transients::warp_frame_to_ref(
+                                        &bc,
+                                        &bv,
+                                        bimg.width,
+                                        bimg.height,
+                                        bbg,
+                                        bep.affine,
+                                    );
+                                    boot_f.push(bal);
+                                    boot_v.push(bval);
+                                    boot_ids.push(bep.obs_id.clone());
+                                }
+                            }
+                            bdl.cleanup_now();
+                        }
+                    }
+                    if boot_f.len() == 5 {
+                        let rdf = crate::transients::build_median_ref_diff(
                             m_img.width,
                             m_img.height,
-                            dumo_bg,
-                            Affine2D::identity(),
+                            &boot_f,
+                            &boot_v,
+                            ref_local_bgs,
+                            ref_flux_psf,
                         );
-                        let _ = crate::transients::save_bootstrap_frame(
-                            archive_dir,
-                            0,
-                            m_img.width,
-                            m_img.height,
-                            &aligned0,
-                            &aligned_v0,
-                        );
-                        bootstrap_aligned_frames = vec![aligned0.clone()];
-                        bootstrap_aligned_valids = vec![aligned_v0.clone()];
+                        if let Ok(rdig) = rdf.save(archive_dir) {
+                            manifest.ref_frame_digest = Some(rdig);
+                        }
+                        manifest.ref_diff_bootstrap_obs_ids = Some(boot_ids);
+                        crate::transients::clear_bootstrap_frames(archive_dir);
+                        ref_diff_cache = Some(rdf);
+                    } else {
+                        for (slot, (bf, bv)) in boot_f.iter().zip(boot_v.iter()).enumerate() {
+                            let _ = crate::transients::save_bootstrap_frame(
+                                archive_dir,
+                                slot,
+                                m_img.width,
+                                m_img.height,
+                                bf,
+                                bv,
+                            );
+                        }
+                        let _ = crate::transients::save_bootstrap_obs_ids(archive_dir, &boot_ids);
+                        bootstrap_aligned_frames = boot_f;
+                        bootstrap_aligned_valids = boot_v;
+                        bootstrap_obs_ids = boot_ids;
                         let rdf = crate::transients::build_median_ref_diff(
                             m_img.width,
                             m_img.height,
                             &[aligned0],
                             &[aligned_v0],
-                            ref_local_bgs.clone(),
-                            ref_flux_psf.clone(),
+                            ref_local_bgs,
+                            ref_flux_psf,
                         );
                         if let Ok(rdig) = rdf.save(archive_dir) {
                             manifest.ref_frame_digest = Some(rdig);
                         }
                         ref_diff_cache = Some(rdf);
                     }
-                    ref_frame_cache = Some((
-                        m_clean,
-                        m_valid,
-                        ref_local_bgs,
-                        ref_flux_psf,
-                        m_img.width,
-                        m_img.height,
-                    ));
-                    master_obs_cache = Some(m_obs);
                 }
             }
         }
@@ -1010,6 +1154,8 @@ pub fn ingest_l2_series(
             );
             bootstrap_aligned_frames.push(aligned0.clone());
             bootstrap_aligned_valids.push(aligned_v0.clone());
+            bootstrap_obs_ids = vec![obs_id.clone()];
+            let _ = crate::transients::save_bootstrap_obs_ids(archive_dir, &bootstrap_obs_ids);
             let rdf = crate::transients::build_median_ref_diff(
                 img.width,
                 img.height,
@@ -1056,6 +1202,8 @@ pub fn ingest_l2_series(
                 );
                 bootstrap_aligned_frames.push(al_f);
                 bootstrap_aligned_valids.push(al_v);
+                bootstrap_obs_ids.push(obs_id.clone());
+                let _ = crate::transients::save_bootstrap_obs_ids(archive_dir, &bootstrap_obs_ids);
                 if bootstrap_aligned_frames.len() == 5 {
                     if let Some(prev_rdf) = ref_diff_cache.take() {
                         let med_rdf = crate::transients::build_median_ref_diff(
@@ -1069,12 +1217,16 @@ pub fn ingest_l2_series(
                         if let Ok(rdig) = med_rdf.save(archive_dir) {
                             manifest.ref_frame_digest = Some(rdig);
                         }
+                        if bootstrap_obs_ids.len() == 5 {
+                            manifest.ref_diff_bootstrap_obs_ids = Some(bootstrap_obs_ids.clone());
+                        }
                         ref_diff_cache = Some(med_rdf);
                     }
                     bootstrap_aligned_frames.clear();
                     bootstrap_aligned_frames.shrink_to_fit();
                     bootstrap_aligned_valids.clear();
                     bootstrap_aligned_valids.shrink_to_fit();
+                    bootstrap_obs_ids.clear();
                     crate::transients::clear_bootstrap_frames(archive_dir);
                 }
             }
@@ -1110,6 +1262,9 @@ pub fn ingest_l2_series(
                 ApertureChoice::R25,
             )
         };
+
+        let zp_r25_est = (zp_r25 as f64 * 10000.0).round() / 10000.0;
+        let zp_scale_canonical = (1.0 / zp_r25_est.max(0.5)) as f32;
 
         let (epoch_file, payload_sha256, artifact_sha256) =
             archive.save_epoch_records(&obs_id, &raw_obs)?;
@@ -1147,7 +1302,7 @@ pub fn ingest_l2_series(
                             &al_f,
                             &al_v,
                             rdf,
-                            1.0 / zp_r25.max(0.5),
+                            zp_scale_canonical,
                             mjd_mid,
                             affine,
                             img.wcs.as_ref(),
@@ -1199,7 +1354,7 @@ pub fn ingest_l2_series(
             matched_align_stars: matched_n,
             alignment_accepted,
             global_sky_bg: bg_global,
-            zeropoint_r25_est: (zp_r25 as f64 * 10000.0).round() / 10000.0,
+            zeropoint_r25_est: zp_r25_est,
         });
         normalize_epoch_chronology(&mut manifest);
         archive.save_manifest(&mut manifest)?;
@@ -1388,6 +1543,7 @@ pub fn verify_archive_with_replay(
     // Load master reference frame once if any chosen non-master epoch recorded genuine DIA (`FLAG_HAS_DIA`)
     // OR archived `RCTD1` transients, so scientific replay authenticates `flux_psf`, `flux_dia`, AND `RCTD1`!
     let mut replay_ref_cache: Option<RefFrameCache> = None;
+    let mut replay_master_obs: Option<Vec<RawStarEpoch>> = None;
     let mut replay_ref_diff_1: Option<crate::transients::RefDiffFrame> = None;
     let mut replay_ref_diff_5: Option<crate::transients::RefDiffFrame> = None;
     let needs_transient_replay = chosen
@@ -1447,12 +1603,32 @@ pub fn verify_archive_with_replay(
                         ));
                         let mut boot_f = vec![al0];
                         let mut boot_v = vec![av0];
-                        let accepted_others: Vec<_> = manifest
-                            .epochs
-                            .iter()
-                            .filter(|e| e.alignment_accepted && e.obs_id != manifest.master_obs_id)
-                            .take(4)
-                            .collect();
+                        let accepted_others: Vec<_> =
+                            if let Some(ref pinned) = manifest.ref_diff_bootstrap_obs_ids {
+                                if pinned.len() == 5 && pinned[0] == manifest.master_obs_id {
+                                    pinned
+                                        .iter()
+                                        .skip(1)
+                                        .filter_map(|id| {
+                                            manifest
+                                                .epochs
+                                                .iter()
+                                                .find(|e| e.obs_id == *id && e.alignment_accepted)
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                manifest
+                                    .epochs
+                                    .iter()
+                                    .filter(|e| {
+                                        e.alignment_accepted && e.obs_id != manifest.master_obs_id
+                                    })
+                                    .take(4)
+                                    .collect()
+                            };
                         if accepted_others.len() == 4 {
                             for (bi, bep) in accepted_others.iter().enumerate() {
                                 if let Ok(mut bdl) =
@@ -1490,6 +1666,7 @@ pub fn verify_archive_with_replay(
                         }
                     }
                     replay_ref_cache = Some((mc, mv, rbgs, rpsf, m_img.width, m_img.height));
+                    replay_master_obs = Some(m_obs);
                 }
                 if m_dl.is_temp {
                     let _ = fs::remove_file(&m_dl.local_path);
@@ -1692,15 +1869,32 @@ pub fn verify_archive_with_replay(
                         let (al_f, al_v) = crate::transients::warp_frame_to_ref(
                             &dumo_c, &dumo_v, img.width, img.height, dumo_bg, affine,
                         );
-                        let zp_scale = (1.0 / ep.zeropoint_r25_est.max(0.5)) as f32;
+                        let zp_r25_exact = compute_differential_zeropoint(
+                            &catalog,
+                            replay_master_obs.as_deref(),
+                            &replayed,
+                            ApertureChoice::R25,
+                        );
+                        if replay_master_obs.is_some()
+                            && (!ep.zeropoint_r25_est.is_finite()
+                                || (ep.zeropoint_r25_est - zp_r25_exact as f64).abs() > 0.05)
+                        {
+                            transients_ok = false;
+                        }
+                        let zp_scale_est = (1.0 / ep.zeropoint_r25_est.max(0.5)) as f32;
+                        let zp_scale_exact = 1.0 / zp_r25_exact.max(0.5);
                         let exp_mjd = exp_mjd_opt.unwrap_or(sub_rctd.mjd_mid);
                         // Independently reconstruct full `RCTD1` detections (positions, fluxes,
                         // SNRs, and GWCS sky coordinates derived strictly from replayed `img.wcs`!)
-                        let check_against_ref = |rdf: &crate::transients::RefDiffFrame| -> bool {
+                        // Uncapped `usize::MAX` prevents borderline #2000/#2001 SNR ties from
+                        // falsely evicting a genuine archived detection across architectures.
+                        let check_against_ref = |rdf: &crate::transients::RefDiffFrame,
+                                                 zp_scale: f32|
+                         -> bool {
                             if rdf.width != img.width || rdf.height != img.height {
                                 return false;
                             }
-                            let recon = crate::transients::extract_diff_transients(
+                            let recon = crate::transients::extract_diff_transients_with_limit(
                                 &al_f,
                                 &al_v,
                                 rdf,
@@ -1710,6 +1904,7 @@ pub fn verify_archive_with_replay(
                                 img.wcs.as_ref(),
                                 &catalog,
                                 &manifest.catalog_digest,
+                                usize::MAX,
                             );
                             for det in &sub_rctd.detections {
                                 // Derive WCS availability strictly from the replayed exposure!
@@ -1774,10 +1969,19 @@ pub fn verify_archive_with_replay(
                             }
                             true
                         };
-                        let ok5 = replay_ref_diff_5.as_ref().is_some_and(check_against_ref);
-                        let ok1 = replay_ref_diff_1.as_ref().is_some_and(check_against_ref);
-                        if !ok5 && !ok1 {
-                            transients_ok = false;
+                        if transients_ok {
+                            let ok_for_ref = |rdf_opt: Option<&crate::transients::RefDiffFrame>| {
+                                rdf_opt.is_some_and(|rdf| {
+                                    check_against_ref(rdf, zp_scale_est)
+                                        || ((zp_scale_exact - zp_scale_est).abs() > 1e-7
+                                            && check_against_ref(rdf, zp_scale_exact))
+                                })
+                            };
+                            let ok5 = ok_for_ref(replay_ref_diff_5.as_ref());
+                            let ok1 = ok_for_ref(replay_ref_diff_1.as_ref());
+                            if !ok5 && !ok1 {
+                                transients_ok = false;
+                            }
                         }
                     }
                 }

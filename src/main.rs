@@ -524,9 +524,9 @@ enum Commands {
         #[arg(long)]
         sector_id: Option<String>,
 
-        /// Region identifier (`milky-way-heart` or `lmc`)
-        #[arg(long, default_value = "milky-way-heart")]
-        region_id: String,
+        /// Region identifier (inferred from sector ID when omitted: `lmc` for `lmc_*`, else `milky-way-heart`)
+        #[arg(long)]
+        region_id: Option<String>,
 
         /// Optional Milky Way grid X coordinate (0-19)
         #[arg(long)]
@@ -2275,12 +2275,19 @@ fn main() {
                     .unwrap_or("sector")
                     .to_string()
             });
+            let rid = region_id.unwrap_or_else(|| {
+                if sid.starts_with("lmc_") {
+                    "lmc".to_string()
+                } else {
+                    "milky-way-heart".to_string()
+                }
+            });
             let meta = roman_star_analyzer::share::export_contribution_shard_with_options(
                 &archive,
                 &out,
                 &contributor,
                 &sid,
-                &region_id,
+                &rid,
                 tile_gx,
                 tile_gy,
                 force,

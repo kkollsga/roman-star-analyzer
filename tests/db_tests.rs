@@ -259,6 +259,7 @@ fn rcts2_streaming_pack_preserves_psf_dia_and_sub_mmag_precision() {
         transients_archived: false,
         ref_frame_digest: None,
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 100_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,

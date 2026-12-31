@@ -700,6 +700,43 @@ pub fn load_bootstrap_frames(
     (frames, valids)
 }
 
+pub fn save_bootstrap_obs_ids(archive_root: &Path, obs_ids: &[String]) -> io::Result<()> {
+    let boot_dir = archive_root.join(".ref_bootstrap");
+    if let Ok(md) = fs::symlink_metadata(&boot_dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to write bootstrap obsIds into symlink/non-directory",
+            ));
+        }
+    } else {
+        fs::create_dir(&boot_dir)?;
+    }
+    let bytes = serde_json::to_vec(obs_ids).map_err(io::Error::other)?;
+    safe_atomic_write_in_dir(&boot_dir, "obs_ids.json", &bytes)
+}
+
+pub fn load_bootstrap_obs_ids(archive_root: &Path) -> Vec<String> {
+    let boot_dir = archive_root.join(".ref_bootstrap");
+    let Ok(md) = fs::symlink_metadata(&boot_dir) else {
+        return Vec::new();
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Vec::new();
+    }
+    let p = boot_dir.join("obs_ids.json");
+    let Ok(fmd) = fs::symlink_metadata(&p) else {
+        return Vec::new();
+    };
+    if fmd.file_type().is_symlink() || !fmd.is_file() || fmd.len() > 65_536 {
+        return Vec::new();
+    }
+    fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+}
+
 pub fn clear_bootstrap_frames(archive_root: &Path) {
     let boot_dir = archive_root.join(".ref_bootstrap");
     if let Ok(md) = fs::symlink_metadata(&boot_dir) {
@@ -1083,6 +1120,36 @@ pub fn extract_diff_transients(
     catalog: &[ArchiveStar],
     catalog_digest: &str,
 ) -> Rctd1Epoch {
+    extract_diff_transients_with_limit(
+        aligned,
+        aligned_valid,
+        ref_frame,
+        p_t,
+        mjd_mid,
+        affine,
+        wcs,
+        catalog,
+        catalog_digest,
+        RCTD1_MAX_DETECTIONS,
+    )
+}
+
+/// Same difference-image transient extractor with a configurable detection cap.
+/// Replay verification passes `usize::MAX` so borderline #2000/#2001 SNR ties across
+/// architectures or zeropoint rounding never falsely evict a genuine archived detection.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_diff_transients_with_limit(
+    aligned: &[f32],
+    aligned_valid: &[u8],
+    ref_frame: &RefDiffFrame,
+    p_t: f32,
+    mjd_mid: f64,
+    affine: Affine2D,
+    wcs: Option<&AsdfWcs>,
+    catalog: &[ArchiveStar],
+    catalog_digest: &str,
+    max_detections: usize,
+) -> Rctd1Epoch {
     let w = ref_frame.width;
     let h = ref_frame.height;
     let n_px = w * h;
@@ -1257,9 +1324,11 @@ pub fn extract_diff_transients(
         }
     }
 
-    // Keep top RCTD1_MAX_DETECTIONS by SNR and attach 9x9 difference stamps to top RCTD1_MAX_STAMPS
+    // Keep top max_detections by SNR and attach 9x9 difference stamps to top RCTD1_MAX_STAMPS
     dets.sort_by(|a, b| b.snr.total_cmp(&a.snr));
-    dets.truncate(RCTD1_MAX_DETECTIONS);
+    if max_detections < dets.len() {
+        dets.truncate(max_detections);
+    }
     let half = (RCTD1_STAMP_SIZE / 2) as isize;
     for det in dets.iter_mut().take(RCTD1_MAX_STAMPS) {
         let cx = det.x_ref.round() as isize;

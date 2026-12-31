@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "sectorId": "lmc_1018_wfi06",
-  "regionId": "milky-way-heart",
+  "regionId": "lmc",
   "contributor": "kkollsga",
   "exportedDateUtc": "2026-12-31",
   "profileVersion": "roman-l2-v4-mjy-rce3",
@@ -14,5 +14,7 @@
   "masterStarsCount": 10000,
   "timeSpanHours": 21.0743,
   "claimsPlanetCandidate": true,
-  "totalBytes": 5808672
+  "totalBytes": 5808672,
+  "tileGx": 15,
+  "tileGy": 16
 }

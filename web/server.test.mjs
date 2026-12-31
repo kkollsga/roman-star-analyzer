@@ -228,25 +228,32 @@ test('committed contributions/ proof packets match inventory/community_inventory
   const inv = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'), 'utf8')
   );
-  // Load ONLY verified committed contributions/ shards included in `inv.sectors`
-  // (excluding unverified or stale-receipt shards that build_community_inventory rightly skips!)
-  const verifiedShardPaths = new Set((inv.sectors || []).map((s) => String(s.shardPath || '')));
+  // Load ONLY verified committed contributions/ shards included in `inv.sectors` whose
+  // `snapshotDigest` matches the committed inventory (newly pushed shards awaiting post-merge
+  // `mint-inventory.yml` receipt minting have a newer snapshotDigest than `community_inventory.json`).
+  const invSectorByPath = new Map((inv.sectors || []).map((s) => [String(s.shardPath || ''), s]));
   const contribRoot = path.join(REPO_ROOT, 'contributions');
   const regions = [
     { id: 'milky-way-heart', name: 'The heart of the Milky Way', archives: [] },
     { id: 'lmc', name: 'Large Magellanic Cloud', archives: [] },
   ];
-  for (const sec of fs.readdirSync(contribRoot)) {
-    const secPath = path.join(contribRoot, sec);
-    if (!fs.statSync(secPath).isDirectory()) continue;
-    for (const handle of fs.readdirSync(secPath)) {
-      const shardDir = path.join(secPath, handle);
-      if (!fs.existsSync(path.join(shardDir, 'manifest.json'))) continue;
-      const relShard = path.relative(REPO_ROOT, shardDir).split(path.sep).join('/');
-      if (verifiedShardPaths.size > 0 && !verifiedShardPaths.has(relShard)) continue;
-      const target = sec.startsWith('lmc') ? regions[1] : regions[0];
-      target.archives.push(shardDir);
+  let expectedMatchedPlanetCandidates = 0;
+  let allInvSectorsMatched = true;
+  for (const [relShard, invSec] of invSectorByPath.entries()) {
+    const shardDir = path.join(REPO_ROOT, relShard);
+    const manPath = path.join(shardDir, 'manifest.json');
+    if (!fs.existsSync(manPath)) {
+      allInvSectorsMatched = false;
+      continue;
     }
+    const man = JSON.parse(fs.readFileSync(manPath, 'utf8'));
+    if (invSec.snapshotDigest && man.snapshotDigest !== invSec.snapshotDigest) {
+      allInvSectorsMatched = false;
+      continue;
+    }
+    const target = String(invSec.regionId || '').startsWith('lmc') ? regions[1] : regions[0];
+    target.archives.push(shardDir);
+    expectedMatchedPlanetCandidates += Number(invSec.p1ActiveCandidates || 0);
   }
   const totalDisplayedPlanetCandidates = regions.reduce(
     (sum, r) => sum + loadRegionCandidates(r).planetCandidateCount,
@@ -259,17 +266,20 @@ test('committed contributions/ proof packets match inventory/community_inventory
   // Support both post-confidence-boundary inventories (which emit `totalLowConfidence` and count
   // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
   // prior to CI minting (where `totalPlanetCandidates` combined HIGH + LOW sparse candidates).
+  const expectedTotal = allInvSectorsMatched
+    ? inv.totalPlanetCandidates
+    : expectedMatchedPlanetCandidates;
   if (typeof inv.totalLowConfidence === 'number') {
     assert.equal(
       totalDisplayedPlanetCandidates,
-      inv.totalPlanetCandidates,
-      `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${inv.totalPlanetCandidates}`
+      expectedTotal,
+      `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${expectedTotal}`
     );
   } else {
     assert.equal(
       totalDisplayedPlanetCandidates + totalDisplayedLowConf,
-      inv.totalPlanetCandidates,
-      `Explorer displayed ${totalDisplayedPlanetCandidates + totalDisplayedLowConf} total candidates vs legacy inventory ${inv.totalPlanetCandidates}`
+      expectedTotal,
+      `Explorer displayed ${totalDisplayedPlanetCandidates + totalDisplayedLowConf} total candidates vs legacy inventory ${expectedTotal}`
     );
   }
 });

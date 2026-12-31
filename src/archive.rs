@@ -479,6 +479,11 @@ pub struct ArchiveManifest {
     pub ref_frame_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_dia_digest: Option<String>,
+    /// Exact 5 `obs_id`s (`[master, b1, b2, b3, b4]`) used to build the 5-frame median
+    /// `RefDiffFrame` for `RCTD1` transient extraction. Persisted so chronological sorting after
+    /// interleaved `--deepen` infill never changes which 5 frames replay reconstructs!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_diff_bootstrap_obs_ids: Option<Vec<String>>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -635,6 +640,8 @@ pub struct ArchiveStatusReport {
     pub ref_frame_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_dia_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_diff_bootstrap_obs_ids: Option<Vec<String>>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -1382,6 +1389,37 @@ impl RomanArchive {
             }
         }
 
+        if let Some(ref boot_ids) = manifest.ref_diff_bootstrap_obs_ids {
+            if boot_ids.len() != 5 {
+                errors.push(format!(
+                    "refDiffBootstrapObsIds must have exactly 5 entries (got {})",
+                    boot_ids.len()
+                ));
+            } else {
+                if boot_ids[0] != manifest.master_obs_id {
+                    errors.push(format!(
+                        "refDiffBootstrapObsIds[0] '{}' does not match masterObsId '{}'",
+                        boot_ids[0], manifest.master_obs_id
+                    ));
+                }
+                let mut seen_boot = HashSet::new();
+                for bid in boot_ids {
+                    if !seen_boot.insert(bid.as_str()) {
+                        errors.push(format!("refDiffBootstrapObsIds contains duplicate '{bid}'"));
+                    }
+                    let valid_ep = manifest
+                        .epochs
+                        .iter()
+                        .any(|e| e.obs_id == *bid && e.alignment_accepted);
+                    if !valid_ep {
+                        errors.push(format!(
+                            "refDiffBootstrapObsIds entry '{bid}' is not an accepted epoch in manifest"
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(ValidationReport {
             archive_dir: self.root.display().to_string(),
             schema_version: manifest.schema_version,
@@ -1429,6 +1467,7 @@ impl RomanArchive {
             transients_archived: m.transients_archived,
             ref_frame_digest: m.ref_frame_digest,
             master_dia_digest: m.master_dia_digest,
+            ref_diff_bootstrap_obs_ids: m.ref_diff_bootstrap_obs_ids,
             raw_bytes_ingested_total: m.raw_bytes_ingested_total,
             archive_bytes_total: m.archive_bytes_total,
             compression_ratio,

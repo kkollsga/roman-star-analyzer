@@ -154,6 +154,7 @@ fn rctd1_and_ref_diff_roundtrip_and_tamper_detection() {
         transients_archived: true,
         ref_frame_digest: Some(rf_digest),
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 1000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -269,6 +270,7 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
         transients_archived: true,
         ref_frame_digest: None,
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 8000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -598,6 +600,7 @@ fn link_visits_flare_periodic_and_tns_cache_work() {
             transients_archived: false,
             ref_frame_digest: None,
             master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
             raw_bytes_ingested_total: 1000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -733,6 +736,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
             transients_archived: true,
             ref_frame_digest: None,
             master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
             raw_bytes_ingested_total: 4000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -995,6 +999,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
             transients_archived: false,
             ref_frame_digest: None,
             master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
             raw_bytes_ingested_total: 1000,
             archive_bytes_total: 0,
             compression_ratio: 0.0,
@@ -1146,6 +1151,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         transients_archived: true,
         ref_frame_digest: None,
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 8000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1279,6 +1285,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         transients_archived: true,
         ref_frame_digest: None,
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 4000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1408,9 +1415,8 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     }
     let b_cat = border_arc.save_catalog(&b_stars).unwrap();
     let mut b_cp = [0u8; 16];
-    for (i, ch) in b_cat.as_bytes().chunks(2).take(16).enumerate() {
-        b_cp[i] = u8::from_str_radix(std::str::from_utf8(ch).unwrap(), 16).unwrap_or(0);
-    }
+    let b_cb = b_cat.as_bytes();
+    b_cp[..b_cb.len().min(16)].copy_from_slice(&b_cb[..b_cb.len().min(16)]);
     let b_prof = ExtractionProfile::default();
     let mut b_man = ArchiveManifest {
         schema_version: ARCHIVE_SCHEMA_VERSION,
@@ -1433,6 +1439,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
         transients_archived: true,
         ref_frame_digest: None,
         master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
         raw_bytes_ingested_total: 6000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1440,10 +1447,13 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     };
     for ei in 0..6usize {
         let obs_id = format!("r0105402002001002001_{ei:04}_wfi01_f146_cal");
+        let mid_str = format!("2026-09-29T20:{:02}:28Z", ei * 10);
+        let mjd_mid =
+            roman_star_analyzer::cutout::parse_iso_seconds(&mid_str).unwrap() / 86400.0 + 40587.0;
         let recs = vec![RawStarEpoch::default(); b_stars.len()];
         let (ef, psha, asha) = border_arc.save_epoch_records(&obs_id, &recs).unwrap();
         let rctd = Rctd1Epoch {
-            mjd_mid: 61312.8 + ei as f64 * (0.5 / 24.0),
+            mjd_mid,
             sky_sigma: 1.0,
             p_t: 6.0,
             catalog_digest_prefix: b_cp,
@@ -1468,7 +1478,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
             obs_id,
             source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{ei:04}_wfi01_f146_cal.asdf"),
             start_time: format!("2026-09-29T20:{:02}:00Z", ei * 10),
-            mid_time: Some(format!("2026-09-29T20:{:02}:28Z", ei * 10)),
+            mid_time: Some(mid_str),
             exp_time_s: Some(56.0),
             hours_since_start: ei as f64 * 0.5,
             filter: Some("F146".into()),
@@ -1502,6 +1512,50 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     assert!(
         b_rep.tracks.is_empty(),
         "Border track at x=20 (all coords < 512) MUST be rejected by WFI border guard!"
+    );
+
+    // Regression: `refDiffBootstrapObsIds` structural validation in `RomanArchive::validate()`
+    let mut valid_boot = vec![b_man.master_obs_id.clone()];
+    for ep in &b_man.epochs {
+        if ep.obs_id != b_man.master_obs_id && valid_boot.len() < 5 {
+            valid_boot.push(ep.obs_id.clone());
+        }
+    }
+    b_man.ref_diff_bootstrap_obs_ids = Some(valid_boot.clone());
+    border_arc.save_manifest(&mut b_man).unwrap();
+    let v_ok = border_arc.validate().unwrap();
+    assert!(
+        v_ok.valid,
+        "Valid 5-entry refDiffBootstrapObsIds starting with masterObsId must validate: {:?}",
+        v_ok.errors
+    );
+
+    // Wrong length (4 instead of 5) must fail validation
+    b_man.ref_diff_bootstrap_obs_ids = Some(valid_boot[..4].to_vec());
+    border_arc.save_manifest(&mut b_man).unwrap();
+    assert!(
+        !border_arc.validate().unwrap().valid,
+        "4-entry refDiffBootstrapObsIds must fail validation"
+    );
+
+    // Duplicate entry must fail validation
+    let mut dup_boot = valid_boot.clone();
+    dup_boot[4] = dup_boot[1].clone();
+    b_man.ref_diff_bootstrap_obs_ids = Some(dup_boot);
+    border_arc.save_manifest(&mut b_man).unwrap();
+    assert!(
+        !border_arc.validate().unwrap().valid,
+        "Duplicate refDiffBootstrapObsIds must fail validation"
+    );
+
+    // Wrong master at index 0 must fail validation
+    let mut bad_master = valid_boot.clone();
+    bad_master.swap(0, 1);
+    b_man.ref_diff_bootstrap_obs_ids = Some(bad_master);
+    border_arc.save_manifest(&mut b_man).unwrap();
+    assert!(
+        !border_arc.validate().unwrap().valid,
+        "refDiffBootstrapObsIds[0] != masterObsId must fail validation"
     );
 
     let _ = fs::remove_dir_all(&root);
