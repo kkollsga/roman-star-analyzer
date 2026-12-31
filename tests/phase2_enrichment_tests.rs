@@ -4,14 +4,17 @@ use roman_star_analyzer::archive::{
     PROFILE_VERSION_V5,
 };
 use roman_star_analyzer::io::asdf::inspect_asdf;
-use roman_star_analyzer::share::{check_shard_size_limits, export_contribution_shard_with_options};
+use roman_star_analyzer::share::{
+    build_community_inventory, check_shard_size_limits, export_contribution_shard_with_options,
+    VerificationReceipt,
+};
 use roman_star_analyzer::timeseries::{
     ingest_l2_series, verify_archive_with_replay, Affine2D, IngestConfig,
 };
 use roman_star_analyzer::transients::{
-    extract_saturated_cores, find_new_source_transients, select_smart_stamp_indices,
-    Rctd1Detection, Rctd1Epoch, RCTD1_MAX_STAMPS, TRANSIENT_FLAG_BLANK_SKY, TRANSIENT_FLAG_HAS_WCS,
-    TRANSIENT_FLAG_NEAR_EXTENDED,
+    extract_saturated_cores, find_new_source_transients, link_movers_from_archive,
+    select_smart_stamp_indices, Rctd1Detection, Rctd1Epoch, RCTD1_MAX_STAMPS,
+    TRANSIENT_FLAG_BLANK_SKY, TRANSIENT_FLAG_HAS_WCS, TRANSIENT_FLAG_NEAR_EXTENDED,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -307,6 +310,178 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
             !r.replay_passed,
             "Wrong transient_ref_frames MUST fail strict V4 replay"
         );
+    }
+
+    // Adversarial V4 Attack 6 (Astra P0 #1): Profile downgrade v5 -> v4 while retaining Phase 2 fields!
+    let copy_down = root.join("tamper_downgrade");
+    copy_dir_recursive(&arc_dir, &copy_down);
+    {
+        let a_t = RomanArchive::open_existing(&copy_down).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        mt.extraction_profile = ExtractionProfile::for_options(CANONICAL_MAX_STARS, false);
+        mt.profile_digest = mt.extraction_profile.digest();
+        a_t.save_manifest(&mut mt).unwrap();
+        let v = a_t.validate().unwrap();
+        assert!(
+            !v.valid,
+            "Downgrading v5 -> v4 while keeping Phase 2 fields MUST fail validation"
+        );
+    }
+
+    // Adversarial V4 Attack 7 (Astra P0 #2): Entire transient channel omitted on non-master epoch!
+    let copy_drop_ch = root.join("tamper_drop_channel");
+    copy_dir_recursive(&arc_dir, &copy_drop_ch);
+    {
+        let a_t = RomanArchive::open_existing(&copy_drop_ch).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let ep5 = &mut mt.epochs[5];
+        ep5.transient_file = None;
+        ep5.transient_sha256 = None;
+        ep5.transient_count = None;
+        ep5.transient_total_detected = None;
+        ep5.transient_min_retained_snr = None;
+        ep5.transient_ref_frames = None;
+        a_t.save_manifest(&mut mt).unwrap();
+        let v = a_t.validate().unwrap();
+        assert!(
+            !v.valid,
+            "Omitting entire transient channel on a V5 non-master epoch MUST fail validation"
+        );
+    }
+
+    // Adversarial V4 Attack 8 (Astra P0 #3): High-SNR omission keeping original total & min_snr!
+    let copy_sneaky_omit = root.join("tamper_sneaky_omit");
+    copy_dir_recursive(&arc_dir, &copy_sneaky_omit);
+    {
+        let a_t = RomanArchive::open_existing(&copy_sneaky_omit).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let ep5 = &mut mt.epochs[5];
+        let mut rctd = a_t
+            .load_epoch_transients(ep5.transient_file.as_deref().unwrap())
+            .unwrap();
+        rctd.detections.clear();
+        let (tf, tsha) = a_t.save_epoch_transients(&ep5.obs_id, &rctd).unwrap();
+        ep5.transient_file = Some(tf);
+        ep5.transient_sha256 = Some(tsha);
+        ep5.transient_count = Some(0);
+        // Keep original transient_total_detected & transient_min_retained_snr!
+        a_t.save_manifest(&mut mt).unwrap();
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.replay_passed,
+            "High-SNR omission with retained total/min_snr MUST fail strict V4 replay"
+        );
+    }
+
+    // Adversarial V4 Attack 9 (Astra P0 #4): Manifest epoch reordering MUST NOT steer --replay 1!
+    let copy_reord = root.join("tamper_reorder");
+    copy_dir_recursive(&arc_dir, &copy_reord);
+    {
+        let a_t = RomanArchive::open_existing(&copy_reord).unwrap();
+        let r1_before = verify_archive_with_replay(&a_t, 1).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        mt.epochs.reverse();
+        a_t.save_manifest(&mut mt).unwrap();
+        let r1_after = verify_archive_with_replay(&a_t, 1).unwrap();
+        assert_eq!(
+            r1_before.replays[0].obs_id, r1_after.replays[0].obs_id,
+            "Reordering manifest.epochs MUST NOT steer --replay 1 challenge selection"
+        );
+    }
+
+    // Adversarial V4 Attack 10 (Astra P1 #6): Subtle +1% / +0.05 perturbation across all 81 stamp pixels!
+    let copy_subtle = root.join("tamper_subtle_stamp");
+    copy_dir_recursive(&arc_dir, &copy_subtle);
+    {
+        let a_t = RomanArchive::open_existing(&copy_subtle).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let ep5 = &mut mt.epochs[5];
+        let mut rctd = a_t
+            .load_epoch_transients(ep5.transient_file.as_deref().unwrap())
+            .unwrap();
+        for px in &mut rctd.detections[0].stamp_9x9 {
+            if px.abs() > 1.0 {
+                *px += 0.01 * px.abs();
+            } else {
+                *px += 0.05;
+            }
+        }
+        let (tf, tsha) = a_t.save_epoch_transients(&ep5.obs_id, &rctd).unwrap();
+        ep5.transient_file = Some(tf);
+        ep5.transient_sha256 = Some(tsha);
+        a_t.save_manifest(&mut mt).unwrap();
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.replay_passed,
+            "Subtle +1%/+0.05 stamp perturbation MUST fail strict binary16 V4 replay"
+        );
+    }
+
+    // Adversarial V4 Attack 11 (Astra P1 #7): Flipping transient_ref_frames on an empty epoch (1 <-> 5)!
+    let copy_empty_rf = root.join("tamper_empty_rf");
+    copy_dir_recursive(&arc_dir, &copy_empty_rf);
+    {
+        let a_t = RomanArchive::open_existing(&copy_empty_rf).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        assert_eq!(mt.epochs[1].transient_count, Some(0));
+        assert_eq!(mt.epochs[1].transient_ref_frames, Some(1));
+        mt.epochs[1].transient_ref_frames = Some(5);
+        a_t.save_manifest(&mut mt).unwrap();
+        let v = a_t.validate().unwrap();
+        assert!(
+            !v.valid,
+            "Flipping transient_ref_frames 1 -> 5 on empty bootstrap epoch MUST fail provenance validation"
+        );
+    }
+
+    // Adversarial V4 Attack 12 (Astra P1 #8): Sub-rounding perturbations MUST change snapshot_digest!
+    {
+        let orig_dig = m.snapshot_digest.clone();
+        let mut m2 = m.clone();
+        m2.epochs[0].spacecraft_pos_km.as_mut().unwrap()[0] += 0.0001;
+        assert_ne!(
+            m2.compute_snapshot_digest(),
+            orig_dig,
+            "0.0001 km perturbation must change V4 digest"
+        );
+        let mut m3 = m.clone();
+        m3.epochs[0].spacecraft_vel_kms.as_mut().unwrap()[0] += 1e-7;
+        assert_ne!(
+            m3.compute_snapshot_digest(),
+            orig_dig,
+            "1e-7 km/s perturbation must change V4 digest"
+        );
+        let mut m4 = m.clone();
+        m4.saturated_cores.as_mut().unwrap()[0].centroid_x += 0.001;
+        assert_ne!(
+            m4.compute_snapshot_digest(),
+            orig_dig,
+            "0.001 px core centroid perturbation must change V4 digest"
+        );
+        let mut m5 = m.clone();
+        *m5.epochs[0].median_fwhm_px.as_mut().unwrap() += 1e-6;
+        assert_ne!(
+            m5.compute_snapshot_digest(),
+            orig_dig,
+            "1e-6 FWHM perturbation must change V4 digest"
+        );
+    }
+
+    // Adversarial V4 Attack 13 (Astra P1 #9): Nested meta.unrelated.meta.ephemeris & inline comments!
+    {
+        let p_bad_yaml = root.join("nested_meta_ephemeris.asdf");
+        let tricky_yaml = "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    unrelated:\n      meta:\n        ephemeris: {frame: BAD, type: BAD, time: BAD, spatial_x: 99, velocity_z: 42}\n    ephemeris:\n      ephemeris_reference_frame: ICRS # inline comment\n      time: '2026-10-01T00:00:30Z'\n      type: DEFINITIVE # comment\n      spatial_x: 1.0\n      spatial_y: 2.0\n      spatial_z: 3.0\n      velocity_x: 4.0\n      velocity_y: 5.0\n      velocity_z: 6.0\n...\n";
+        let mut bytes = tricky_yaml.as_bytes().to_vec();
+        bytes.extend_from_slice(&[0xD3, b'B', b'L', b'K']);
+        bytes.extend_from_slice(&48u16.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 48]);
+        fs::write(&p_bad_yaml, bytes).unwrap();
+        let meta = inspect_asdf(&p_bad_yaml).unwrap();
+        assert_eq!(meta.ephemeris_reference_frame.as_deref(), Some("ICRS"));
+        assert_eq!(meta.ephemeris_type.as_deref(), Some("DEFINITIVE"));
+        assert_eq!(meta.ephemeris_time.as_deref(), Some("2026-10-01T00:00:30Z"));
+        assert_eq!(meta.spacecraft_xyz_km, Some([1.0, 2.0, 3.0]));
+        assert_eq!(meta.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
     }
 
     let _ = fs::remove_dir_all(&root);
@@ -654,6 +829,218 @@ fn phase2_smart_256_stamp_prioritization_saturated_core_masking_and_post_export_
     }
     let v3_dig = legacy_m.compute_snapshot_digest();
     assert_ne!(v3_dig, manifest.snapshot_digest);
+
+    // 5. Bonus #1: Empty snapshot_digest on schema_version >= 2 MUST fail validate()!
+    {
+        let mut raw_m: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(arc_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        raw_m["snapshotDigest"] = serde_json::Value::String(String::new());
+        fs::write(
+            arc_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&raw_m).unwrap(),
+        )
+        .unwrap();
+        let v_empty = arc.validate().unwrap();
+        assert!(
+            !v_empty.valid,
+            "Empty snapshotDigest on schema_version >= 2 MUST fail validate()"
+        );
+    }
+
+    // 6. Bonus #2: V5-only inventory MUST advertise PROFILE_VERSION_V5 & matching digest!
+    {
+        let contrib_root = root.join("v5_only_contribs");
+        let shard_dst = contrib_root.join("gbtds_f1_wfi01").join("alice");
+        copy_dir_recursive(&export_dir, &shard_dst);
+        let shard_arc = RomanArchive::open_existing(&shard_dst).unwrap();
+        let sm = shard_arc.load_manifest().unwrap();
+        let receipt = VerificationReceipt {
+            schema_version: 1,
+            sector_id: "gbtds_f1_wfi01".into(),
+            contributor: "alice".into(),
+            verified_at: "2026-10-01T12:00:00Z".into(),
+            trust_tier: "ci_replay_verified".into(),
+            snapshot_digest: sm.snapshot_digest.clone(),
+            profile_digest: sm.profile_digest.clone(),
+            catalog_digest: sm.catalog_digest.clone(),
+            epochs_replayed: sm.epochs.len(),
+            all_exact_payload_match: true,
+            replay_passed: true,
+        };
+        fs::write(
+            shard_dst.join("verification.json"),
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        let inv_out = root.join("v5_only_inventory.json");
+        let inv = build_community_inventory(&[shard_dst], &inv_out).unwrap();
+        assert_eq!(
+            inv.profile_version, PROFILE_VERSION_V5,
+            "V5-only inventory must advertise roman-l2-v5-mjy-rce3"
+        );
+        assert_eq!(inv.profile_digest, sm.profile_digest);
+    }
+
+    // 7. Astra P1 #10: Saturated-core halo masking MUST filter intermediate mover detections too!
+    {
+        let mov_dir = root.join("mover_halo_arc");
+        let mov_arc = RomanArchive::open_or_create(&mov_dir).unwrap();
+        let cat_dig = mov_arc.save_catalog(&cat).unwrap();
+        let mut mov_m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "test".into(),
+            extraction_profile: profile.clone(),
+            profile_digest: profile.digest(),
+            catalog_digest: cat_dig,
+            snapshot_digest: String::new(),
+            master_obs_id: "r0105402002001002000_0001_wfi01_f146_cal".into(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            ra_v1: Some(266.4),
+            dec_v1: Some(-29.0),
+            total_detected_ref_stars: 1,
+            master_stars_count: 1,
+            stamp_size: 15,
+            stamps_archived: false,
+            transients_archived: true,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            saturated_cores: Some(vec![SaturatedCoreFootprint {
+                centroid_x: 600.0,
+                centroid_y: 500.0,
+                r_eq_px: 20.0,
+                area_px: 1256,
+                bbox: [580, 480, 620, 520],
+                cause: "saturated".into(),
+                edge_touch: false,
+            }]),
+            raw_bytes_ingested_total: 8000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        let mut mpref = [0u8; 16];
+        mpref.copy_from_slice(&mov_m.catalog_digest.as_bytes()[..16]);
+        // 8-frame synthetic asteroid moving linearly from x=480 to x=690 at y=500 (30 px/hr).
+        // Frame 4 lands directly on the saturated core at x=600, y=500 (dist=0 <= 1.15*20+4=27 px)!
+        for ei in 0..8usize {
+            let obs_id = format!("r0105402002001002{:03}_0001_wfi01_f146_cal", ei);
+            let recs = vec![RawStarEpoch {
+                flux_r15: 900.0,
+                flux_r25: 1000.0,
+                flux_r35: 1050.0,
+                err_r15: 1.0,
+                err_r25: 1.0,
+                err_r35: 1.0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35,
+                ..Default::default()
+            }];
+            let (ef, psha, asha) = mov_arc.save_epoch_records(&obs_id, &recs).unwrap();
+            let mid_iso = format!("2026-10-01T0{ei}:00:30Z");
+            let mjd_mid = roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap()
+                / 86400.0
+                + 40587.0;
+            let x_pos = 480.0 + ei as f32 * 30.0;
+            let y_pos = 500.0f32;
+            let rctd = Rctd1Epoch {
+                mjd_mid,
+                sky_sigma: 1.0,
+                p_t: 1.0,
+                catalog_digest_prefix: mpref,
+                detections: vec![Rctd1Detection {
+                    x_ref: x_pos,
+                    y_ref: y_pos,
+                    ra_deg: 266.4 + (x_pos as f64 - 500.0) * 0.11 / 3600.0,
+                    dec_deg: -29.0,
+                    flux: 300.0,
+                    snr: 22.0,
+                    ref_flux: 0.0,
+                    peak_conc: 0.3,
+                    roundness: 0.0,
+                    neg_dipole_ratio: 0.04,
+                    nearest_star_sep_px: 30.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                    stamp_9x9: stamp.clone(),
+                }],
+            };
+            let (tf, tsha) = mov_arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+            mov_m.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                ),
+                start_time: format!("2026-10-01T0{ei}:00:00Z"),
+                mid_time: Some(mid_iso),
+                exp_time_s: Some(60.0),
+                hours_since_start: ei as f64,
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(1.0),
+                raw_bytes: 1000,
+                input_sha256: format!("{:064x}", ei + 100),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: Some(tf),
+                transient_sha256: Some(tsha),
+                transient_count: Some(1),
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: 1,
+                alignment_accepted: true,
+                global_sky_bg: 1.0,
+                zeropoint_r25_est: 1.0,
+                spacecraft_pos_km: None,
+                spacecraft_vel_kms: None,
+                ephemeris_reference_frame: None,
+                ephemeris_time: None,
+                ephemeris_type: None,
+                median_fwhm_px: None,
+                sky_rms: None,
+                transient_total_detected: Some(1),
+                transient_min_retained_snr: Some(22.0),
+                transient_ref_frames: Some(if ei < 4 { 1 } else { 5 }),
+            });
+        }
+        mov_m.ref_diff_bootstrap_obs_ids = Some(
+            mov_m.epochs[0..5]
+                .iter()
+                .map(|e| e.obs_id.clone())
+                .collect(),
+        );
+        mov_arc.save_manifest(&mut mov_m).unwrap();
+        let (mov_rep, _) = link_movers_from_archive(&mov_arc, 4, 2.0, 200.0, false).unwrap();
+        assert_eq!(
+            mov_rep.tracks.len(),
+            1,
+            "8-frame asteroid passing across a saturated core must still link from clean frames"
+        );
+        assert_eq!(
+            mov_rep.tracks[0].matched_frames, 7,
+            "Intermediate frame 4 inside saturated core halo (600,500) MUST be excluded (7/8 clean frames)"
+        );
+        assert!(
+            mov_rep.tracks[0]
+                .points
+                .iter()
+                .all(|d| (d.x - 600.0).hypot(d.y - 500.0) > 27.0),
+            "No linked mover detection may lie inside the saturated core halo"
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

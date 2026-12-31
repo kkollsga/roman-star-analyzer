@@ -1619,8 +1619,17 @@ pub fn verify_archive_with_replay(
         });
     }
 
-    // Post-commitment challenge selection derived deterministically from `snapshot_digest`!
+    // Post-commitment challenge selection derived deterministically from `snapshot_digest`
+    // over CANONICALLY sorted epochs so reordering `manifest.epochs` can NEVER steer `--replay`!
     let mut indices: Vec<usize> = (0..manifest.epochs.len()).collect();
+    indices.sort_unstable_by(|&a, &b| {
+        let ea = &manifest.epochs[a];
+        let eb = &manifest.epochs[b];
+        ea.obs_id
+            .cmp(&eb.obs_id)
+            .then(ea.input_sha256.cmp(&eb.input_sha256))
+            .then(ea.payload_sha256.cmp(&eb.payload_sha256))
+    });
     let seed_u64 = u64::from_str_radix(
         &manifest.snapshot_digest[..manifest.snapshot_digest.len().min(16)],
         16,
@@ -1654,10 +1663,12 @@ pub fn verify_archive_with_replay(
     let mut replay_master_obs: Option<Vec<RawStarEpoch>> = None;
     let mut replay_ref_diff_1: Option<crate::transients::RefDiffFrame> = None;
     let mut replay_ref_diff_5: Option<crate::transients::RefDiffFrame> = None;
+    let is_v5_manifest = manifest.extraction_profile.is_v5() || manifest.has_v5_enrichments();
     let needs_transient_replay = chosen
         .iter()
         .any(|&ei| manifest.epochs[ei].transient_file.is_some());
-    let needs_master_ref = needs_transient_replay
+    let needs_master_ref = is_v5_manifest
+        || needs_transient_replay
         || chosen.iter().any(|&ei| {
             let ep = &manifest.epochs[ei];
             ep.obs_id != manifest.master_obs_id
@@ -1666,6 +1677,7 @@ pub fn verify_archive_with_replay(
                     .map(|recs| recs.iter().any(|r| r.has_dia()))
                     .unwrap_or(false)
         });
+    let mut master_cores_verified = !is_v5_manifest;
     if needs_master_ref {
         if let Some(m_ep) = manifest
             .epochs
@@ -1676,14 +1688,16 @@ pub fn verify_archive_with_replay(
                 if let Ok(m_img) = load_science_image(&m_dl.local_path) {
                     let (mc, mv, mbg) =
                         preprocess_l2_frame(&m_img, manifest.extraction_profile.use_dumo);
-                    if manifest.extraction_profile.is_v5() {
+                    if is_v5_manifest {
                         let exp_cores = crate::transients::extract_saturated_cores(
                             &mv,
                             m_img.dq.as_deref(),
                             m_img.width,
                             m_img.height,
                         );
-                        if manifest.saturated_cores.as_deref() != Some(exp_cores.as_slice()) {
+                        if manifest.saturated_cores.as_deref() == Some(exp_cores.as_slice()) {
+                            master_cores_verified = true;
+                        } else {
                             all_pass = false;
                         }
                     }
@@ -1949,8 +1963,8 @@ pub fn verify_archive_with_replay(
 
         // Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`): strictly authenticate ephemeris,
         // seeing (`median_fwhm_px`), `sky_rms`, and master `saturated_cores` against replayed STScI!
-        let is_v5_replay = manifest.extraction_profile.is_v5();
-        let mut v5_telemetry_ok = true;
+        let is_v5_replay = is_v5_manifest;
+        let mut v5_telemetry_ok = !is_v5_replay || master_cores_verified;
         if is_v5_replay {
             let check_vec3 = |sub: Option<[f64; 3]>, exp: Option<[f64; 3]>, tol: f64| -> bool {
                 match (sub, exp) {
@@ -1999,7 +2013,8 @@ pub fn verify_archive_with_replay(
 
         // Independently authenticate archived `RCTD1` transient detections against replayed raw
         // STScI pixels, exposure midpoint UTC, catalog digest prefix, and GWCS sky coordinates!
-        let mut transients_ok = true;
+        let mut transients_ok =
+            !(is_v5_replay && !is_master && ep.alignment_accepted && ep.transient_file.is_none());
         if let Some(ref tf) = ep.transient_file {
             match archive.load_epoch_transients(tf) {
                 Err(_) => transients_ok = false,
@@ -2094,6 +2109,9 @@ pub fn verify_archive_with_replay(
                             };
                             if is_v5_replay {
                                 // Complete bounded detection count & completeness telemetry checks
+                                if ep.transient_count != Some(sub_rctd.detections.len()) {
+                                    return false;
+                                }
                                 if let Some(rtot) = recon_total {
                                     let tot_tol = (rtot / 100).max(2);
                                     if ep
@@ -2107,16 +2125,23 @@ pub fn verify_archive_with_replay(
                                         return false;
                                     }
                                 }
-                                let min_snr_ok =
-                                    match (ep.transient_min_retained_snr, recon_min_snr) {
-                                        (None, None) => true,
-                                        (Some(a), Some(b)) => {
-                                            (a - b).abs() <= (0.5f32).max(0.10 * b.abs())
-                                        }
-                                        _ => false,
-                                    };
-                                if !min_snr_ok {
-                                    return false;
+                                if sub_rctd.detections.is_empty() {
+                                    if ep.transient_min_retained_snr.is_some() {
+                                        return false;
+                                    }
+                                } else {
+                                    let last_snr = sub_rctd.detections.last().unwrap().snr;
+                                    let min_snr_ok =
+                                        match (ep.transient_min_retained_snr, recon_min_snr) {
+                                            (Some(a), Some(b)) => {
+                                                (a - last_snr).abs() <= 0.05
+                                                    && (a - b).abs() <= (0.5f32).max(0.10 * b.abs())
+                                            }
+                                            _ => false,
+                                        };
+                                    if !min_snr_ok {
+                                        return false;
+                                    }
                                 }
                             }
                             let mut recon_matched = vec![false; recon.detections.len()];
@@ -2205,11 +2230,17 @@ pub fn verify_archive_with_replay(
                                         for (&sv, &rv) in
                                             det.stamp_9x9.iter().zip(rdet.stamp_9x9.iter())
                                         {
-                                            let rv_q = crate::archive::f16_bits_to_f32(
-                                                crate::archive::f32_to_f16_bits(rv),
-                                            );
-                                            let tol = (0.10f32).max(0.05 * rv_q.abs());
-                                            if !sv.is_finite() || (sv - rv_q).abs() > tol {
+                                            let sv_bits = crate::archive::f32_to_f16_bits(sv);
+                                            let rv_bits = crate::archive::f32_to_f16_bits(rv);
+                                            let rv_q = crate::archive::f16_bits_to_f32(rv_bits);
+                                            // Strict binary16 quantization check: allow at most 1-2
+                                            // binary16 ULPs (~0.1%) for cross-CPU FMA rounding,
+                                            // rejecting any deliberate pixel alteration!
+                                            let f16_step = (rv_q.abs() / 512.0).max(1e-4);
+                                            if !sv.is_finite()
+                                                || (sv_bits != rv_bits
+                                                    && (sv - rv_q).abs() > f16_step)
+                                            {
                                                 return false;
                                             }
                                         }
@@ -2217,9 +2248,18 @@ pub fn verify_archive_with_replay(
                                 }
                             }
                             if is_v5_replay {
-                                // Prevent selective omission: no high-margin reconstructed
-                                // detection may be silently dropped from `sub_rctd.detections`!
-                                let floor_snr = recon_min_snr.unwrap_or(6.0) + 1.0;
+                                // Prevent selective omission:
+                                // - Untruncated (`recon_total <= RCTD1_MAX_DETECTIONS`): EVERY
+                                //   reconstructed detection `>= 6.5σ` MUST be present!
+                                // - Truncated (`recon_total > RCTD1_MAX_DETECTIONS`): every
+                                //   reconstructed detection above `min_retained_snr + 1.0` MUST be present!
+                                let is_truncated = recon_total
+                                    .is_some_and(|rt| rt > crate::transients::RCTD1_MAX_DETECTIONS);
+                                let floor_snr = if is_truncated {
+                                    recon_min_snr.unwrap_or(6.0) + 1.0
+                                } else {
+                                    6.5
+                                };
                                 for (ri, rdet) in recon.detections.iter().enumerate() {
                                     if !recon_matched[ri] && rdet.snr >= floor_snr {
                                         return false;
@@ -2237,20 +2277,26 @@ pub fn verify_archive_with_replay(
                                 })
                             };
                             if is_v5_replay {
-                                // Unique per-epoch reference choice: NO dual-reference fallback!
-                                match ep.transient_ref_frames {
-                                    Some(5) => {
-                                        if !ok_for_ref(replay_ref_diff_5.as_ref()) {
+                                // Independently derive expected reference-frame provenance from
+                                // `refDiffBootstrapObsIds` AND verify against that exact reference!
+                                let exp_rf = manifest.expected_v5_transient_ref_frames(&ep.obs_id);
+                                if ep.transient_ref_frames != Some(exp_rf) {
+                                    transients_ok = false;
+                                } else {
+                                    match exp_rf {
+                                        5 => {
+                                            if !ok_for_ref(replay_ref_diff_5.as_ref()) {
+                                                transients_ok = false;
+                                            }
+                                        }
+                                        1 => {
+                                            if !ok_for_ref(replay_ref_diff_1.as_ref()) {
+                                                transients_ok = false;
+                                            }
+                                        }
+                                        _ => {
                                             transients_ok = false;
                                         }
-                                    }
-                                    Some(1) => {
-                                        if !ok_for_ref(replay_ref_diff_1.as_ref()) {
-                                            transients_ok = false;
-                                        }
-                                    }
-                                    _ => {
-                                        transients_ok = false;
                                     }
                                 }
                             } else {

@@ -2067,7 +2067,15 @@ pub fn link_movers_from_archive(
                     }
                     let mut best: Option<(usize, f64)> = None;
                     for (jc, dc) in ep_c.detections.iter().enumerate() {
-                        if det_idx.det_recurs_3plus[fc][jc] {
+                        if det_idx.det_recurs_3plus[fc][jc]
+                            || inside_saturated_core_halo(
+                                sat_cores,
+                                dc.x_ref as f64,
+                                dc.y_ref as f64,
+                                1.15,
+                                4.0,
+                            )
+                        {
                             continue;
                         }
                         let d2 = (dc.x_ref as f64 - px).powi(2) + (dc.y_ref as f64 - py).powi(2);

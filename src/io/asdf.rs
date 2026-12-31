@@ -1037,6 +1037,8 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut wcs = None;
     let mut arrays = Vec::new();
     let mut in_exposure_block: Option<usize> = None;
+    let mut in_roman_block: Option<usize> = None;
+    let mut roman_child_indent: Option<usize> = None;
     let mut in_meta_block: Option<usize> = None;
     let mut meta_child_indent: Option<usize> = None;
     let mut in_ephemeris_block: Option<usize> = None;
@@ -1051,8 +1053,23 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
                 in_exposure_block = None;
             }
         }
+        if let Some(rom_ind) = in_roman_block {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= rom_ind {
+                in_roman_block = None;
+                roman_child_indent = None;
+                in_meta_block = None;
+                meta_child_indent = None;
+                in_ephemeris_block = None;
+                in_ephemeris_flow = false;
+            } else if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && roman_child_indent.is_none()
+            {
+                roman_child_indent = Some(indent);
+            }
+        }
         if let Some(meta_ind) = in_meta_block {
-            if !trimmed.is_empty() && indent <= meta_ind {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= meta_ind {
                 in_meta_block = None;
                 meta_child_indent = None;
                 in_ephemeris_block = None;
@@ -1065,11 +1082,25 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             }
         }
         if let Some(eph_ind) = in_ephemeris_block {
-            if !in_ephemeris_flow && !trimmed.is_empty() && indent <= eph_ind {
+            if !in_ephemeris_flow
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && indent <= eph_ind
+            {
                 in_ephemeris_block = None;
             }
         }
-        if trimmed == "meta:" {
+        if trimmed.starts_with("roman:") {
+            in_roman_block = Some(indent);
+            roman_child_indent = None;
+        }
+        // Only enter top-level `meta:` (either direct child of `roman:` or root `meta:` when
+        // no `roman:` wrapper exists), NEVER nested `meta.unrelated.meta:`!
+        if trimmed == "meta:"
+            && in_meta_block.is_none()
+            && ((in_roman_block.is_some() && roman_child_indent == Some(indent))
+                || (in_roman_block.is_none() && indent == 0))
+        {
             in_meta_block = Some(indent);
             meta_child_indent = None;
         }
@@ -1323,13 +1354,16 @@ fn extract_yaml_str(trimmed: &str, key_with_colon: &str) -> Option<String> {
         }
     }
     let after = trimmed[idx + key_with_colon.len()..].trim();
-    let tok = after
-        .split([',', '}'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches('\'')
-        .trim_matches('"');
+    let tok = if let Some(rest) = after.strip_prefix('\'') {
+        rest.split('\'').next().unwrap_or("").trim()
+    } else if let Some(rest) = after.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else {
+        let raw = after.split([',', '}']).next().unwrap_or("");
+        // Strip unquoted YAML inline comments (`# ...`)
+        let no_comment = raw.split('#').next().unwrap_or("");
+        no_comment.trim()
+    };
     if tok.is_empty() || tok.starts_with('[') || tok.starts_with('{') || tok.starts_with('!') {
         return None;
     }

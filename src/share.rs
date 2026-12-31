@@ -2749,11 +2749,30 @@ fn build_community_inventory_inner(
         )));
     }
 
+    let v5_10k_digest =
+        ExtractionProfile::for_options_v5(crate::archive::CANONICAL_MAX_STARS, false).digest();
+    let v5_uncapped_digest =
+        ExtractionProfile::for_options_v5(crate::archive::UNCAPPED_MAX_STARS, false).digest();
+    let v5_dumo_digest =
+        ExtractionProfile::for_options_v5(crate::archive::UNCAPPED_MAX_STARS, true).digest();
+    let all_v5 = !sectors.is_empty()
+        && sectors.iter().all(|s| {
+            s.profile_digest == v5_10k_digest
+                || s.profile_digest == v5_uncapped_digest
+                || s.profile_digest == v5_dumo_digest
+        });
+    let (inv_profile_version, inv_profile_digest) = if all_v5 {
+        let first_dig = sectors[0].profile_digest.clone();
+        (crate::archive::PROFILE_VERSION_V5.to_string(), first_dig)
+    } else {
+        (canonical_profile.algorithm_version, canonical_digest)
+    };
+
     let inv = CommunityInventory {
         schema_version: 2,
         repo: "kkollsga/roman-star-analyzer".to_string(),
-        profile_version: canonical_profile.algorithm_version,
-        profile_digest: canonical_digest,
+        profile_version: inv_profile_version,
+        profile_digest: inv_profile_digest,
         detection_version: DETECTION_ALGORITHM_VERSION.to_string(),
         updated_at: utc_iso_now(),
         total_sectors: sectors.len(),

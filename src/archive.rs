@@ -584,6 +584,43 @@ impl ArchiveManifest {
         self.epochs.iter().map(|e| e.obs_id.clone()).collect()
     }
 
+    /// Returns `true` if the manifest carries ANY Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`)
+    /// enrichment field (saturated cores, per-epoch ephemeris, seeing, `skyRms`, completeness,
+    /// or `transientRefFrames`).
+    pub fn has_v5_enrichments(&self) -> bool {
+        self.saturated_cores.is_some()
+            || self.epochs.iter().any(|e| {
+                e.spacecraft_pos_km.is_some()
+                    || e.spacecraft_vel_kms.is_some()
+                    || e.ephemeris_reference_frame.is_some()
+                    || e.ephemeris_time.is_some()
+                    || e.ephemeris_type.is_some()
+                    || e.median_fwhm_px.is_some()
+                    || e.sky_rms.is_some()
+                    || e.transient_total_detected.is_some()
+                    || e.transient_min_retained_snr.is_some()
+                    || e.transient_ref_frames.is_some()
+            })
+    }
+
+    /// Independently determines the unique expected `transientRefFrames` (`1` or `5`) for an
+    /// accepted non-master `v5` epoch directly from `refDiffBootstrapObsIds`:
+    /// - When `< 5` accepted epochs exist (`refDiffBootstrapObsIds == None`): always `1`.
+    /// - When 5 bootstrap epochs `[master, b1, b2, b3, b4]` exist: `b1, b2, b3` were ingested
+    ///   against the 1-frame master ref (`1`), while `b4` (which completes the 5-frame median
+    ///   prior to transient extraction) and all subsequent epochs use the 5-frame median (`5`).
+    pub fn expected_v5_transient_ref_frames(&self, obs_id: &str) -> u32 {
+        if let Some(ref boot_ids) = self.ref_diff_bootstrap_obs_ids {
+            if boot_ids.len() == 5 {
+                if boot_ids[1..4].iter().any(|b| b == obs_id) {
+                    return 1;
+                }
+                return 5;
+            }
+        }
+        1
+    }
+
     pub fn time_span_hours(&self) -> f64 {
         match (self.epochs.first(), self.epochs.last()) {
             (Some(a), Some(b)) => {
@@ -601,20 +638,15 @@ impl ArchiveManifest {
     /// Archives carrying `RCTD1` transient artifacts or midpoint/exposure timing upgrade to
     /// `ROMAN-SNAPSHOT-V3`, cryptographically binding every epoch's timing and transient hash/count!
     pub fn compute_snapshot_digest(&self) -> String {
-        let uses_v4 = self.extraction_profile.is_v5()
-            || self.saturated_cores.is_some()
-            || self.epochs.iter().any(|e| {
-                e.spacecraft_pos_km.is_some()
-                    || e.spacecraft_vel_kms.is_some()
-                    || e.ephemeris_reference_frame.is_some()
-                    || e.ephemeris_time.is_some()
-                    || e.ephemeris_type.is_some()
-                    || e.median_fwhm_px.is_some()
-                    || e.sky_rms.is_some()
-                    || e.transient_total_detected.is_some()
-                    || e.transient_min_retained_snr.is_some()
-                    || e.transient_ref_frames.is_some()
-            });
+        let f64_bits_hex = |v: f64| -> String {
+            let norm = if v == 0.0 { 0.0f64 } else { v };
+            format!("{:016x}", norm.to_bits())
+        };
+        let f32_bits_hex = |v: f32| -> String {
+            let norm = if v == 0.0 { 0.0f32 } else { v };
+            format!("{:08x}", norm.to_bits())
+        };
+        let uses_v4 = self.extraction_profile.is_v5() || self.has_v5_enrichments();
         let uses_v3 = !uses_v4
             && (self.transients_archived
                 || self.ref_diff_bootstrap_obs_ids.is_some()
@@ -693,10 +725,10 @@ impl ArchiveManifest {
                     for c in sc_sorted {
                         h.update(
                             format!(
-                                "{:.2}|{:.2}|{:.2}|{}|{},{},{},{}|{}|{}\n",
-                                c.centroid_x,
-                                c.centroid_y,
-                                c.r_eq_px,
+                                "{}|{}|{}|{}|{},{},{},{}|{}|{}\n",
+                                f64_bits_hex(c.centroid_x),
+                                f64_bits_hex(c.centroid_y),
+                                f64_bits_hex(c.r_eq_px),
                                 c.area_px,
                                 c.bbox[0],
                                 c.bbox[1],
@@ -749,11 +781,27 @@ impl ArchiveManifest {
                 if uses_v4 {
                     h.update(b"|");
                     if let Some(pos) = e.spacecraft_pos_km {
-                        h.update(format!("{:.3},{:.3},{:.3}", pos[0], pos[1], pos[2]).as_bytes());
+                        h.update(
+                            format!(
+                                "{},{},{}",
+                                f64_bits_hex(pos[0]),
+                                f64_bits_hex(pos[1]),
+                                f64_bits_hex(pos[2])
+                            )
+                            .as_bytes(),
+                        );
                     }
                     h.update(b"|");
                     if let Some(vel) = e.spacecraft_vel_kms {
-                        h.update(format!("{:.6},{:.6},{:.6}", vel[0], vel[1], vel[2]).as_bytes());
+                        h.update(
+                            format!(
+                                "{},{},{}",
+                                f64_bits_hex(vel[0]),
+                                f64_bits_hex(vel[1]),
+                                f64_bits_hex(vel[2])
+                            )
+                            .as_bytes(),
+                        );
                     }
                     h.update(b"|");
                     if let Some(ref rf) = e.ephemeris_reference_frame {
@@ -769,11 +817,11 @@ impl ArchiveManifest {
                     }
                     h.update(b"|");
                     if let Some(fw) = e.median_fwhm_px {
-                        h.update(format!("{fw:.3}").as_bytes());
+                        h.update(f32_bits_hex(fw).as_bytes());
                     }
                     h.update(b"|");
                     if let Some(sr) = e.sky_rms {
-                        h.update(format!("{sr:.5}").as_bytes());
+                        h.update(f32_bits_hex(sr).as_bytes());
                     }
                     h.update(b"|");
                     if let Some(tot) = e.transient_total_detected {
@@ -781,7 +829,7 @@ impl ArchiveManifest {
                     }
                     h.update(b"|");
                     if let Some(msnr) = e.transient_min_retained_snr {
-                        h.update(format!("{msnr:.2}").as_bytes());
+                        h.update(f32_bits_hex(msnr).as_bytes());
                     }
                     h.update(b"|");
                     if let Some(rf_n) = e.transient_ref_frames {
@@ -1466,23 +1514,29 @@ impl RomanArchive {
             }
         };
 
-        // 2. Verify profile_digest & snapshot_digest (v2).
+        // 2. Verify profile_digest & snapshot_digest (v2+).
         let actual_prof = manifest.extraction_profile.digest();
-        let profile_digest_ok =
-            manifest.profile_digest.is_empty() || actual_prof == manifest.profile_digest;
+        let profile_digest_ok = if manifest.extraction_profile.is_v5() {
+            !manifest.profile_digest.is_empty() && actual_prof == manifest.profile_digest
+        } else {
+            manifest.profile_digest.is_empty() || actual_prof == manifest.profile_digest
+        };
         if !profile_digest_ok {
             errors.push(format!(
-                "profile_digest mismatch: manifest={} actual={}",
+                "profile_digest mismatch or missing: manifest={} actual={}",
                 manifest.profile_digest, actual_prof
             ));
         }
 
         let actual_snap = manifest.compute_snapshot_digest();
-        let snapshot_digest_ok =
-            manifest.snapshot_digest.is_empty() || actual_snap == manifest.snapshot_digest;
+        let snapshot_digest_ok = if manifest.schema_version >= 2 {
+            !manifest.snapshot_digest.is_empty() && actual_snap == manifest.snapshot_digest
+        } else {
+            manifest.snapshot_digest.is_empty() || actual_snap == manifest.snapshot_digest
+        };
         if !snapshot_digest_ok {
             errors.push(format!(
-                "snapshot_digest mismatch: manifest={} actual={}",
+                "snapshot_digest mismatch or missing: manifest={} actual={}",
                 manifest.snapshot_digest, actual_snap
             ));
         }
@@ -1701,7 +1755,42 @@ impl RomanArchive {
             }
         }
 
-        // Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`) structural & finite-value checks
+        // Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`) profile consistency & structural checks:
+        // Reject profile downgrades where Phase 2 enrichments appear on a non-v5 manifest!
+        let is_v5 = manifest.extraction_profile.is_v5();
+        if !is_v5 && manifest.has_v5_enrichments() {
+            errors.push(
+                "Manifest contains Phase 2 (V4) enrichment fields but declares non-v5 extraction profile"
+                    .to_string(),
+            );
+        }
+        if is_v5 && manifest.saturated_cores.is_none() {
+            errors.push("V5 manifest is missing required saturatedCores field".to_string());
+        }
+        let accepted_non_master_v5 = manifest
+            .epochs
+            .iter()
+            .filter(|e| e.alignment_accepted && e.obs_id != manifest.master_obs_id)
+            .count();
+        if is_v5 && accepted_non_master_v5 > 0 && !manifest.transients_archived {
+            errors.push(
+                "V5 manifest with accepted non-master epochs must set transientsArchived=true"
+                    .to_string(),
+            );
+        }
+        if is_v5
+            && manifest
+                .epochs
+                .iter()
+                .filter(|e| e.alignment_accepted)
+                .count()
+                >= 5
+            && manifest.ref_diff_bootstrap_obs_ids.is_none()
+        {
+            errors.push(
+                "V5 manifest with >= 5 accepted epochs must pin refDiffBootstrapObsIds".to_string(),
+            );
+        }
         if let Some(ref cores) = manifest.saturated_cores {
             if cores.len() > 256 {
                 errors.push(format!(
@@ -1723,6 +1812,40 @@ impl RomanArchive {
             }
         }
         for ep in &manifest.epochs {
+            if is_v5 && ep.alignment_accepted && ep.obs_id != manifest.master_obs_id {
+                if ep.transient_file.is_none()
+                    || ep.transient_sha256.is_none()
+                    || ep.transient_count.is_none()
+                    || ep.transient_total_detected.is_none()
+                    || ep.transient_ref_frames.is_none()
+                {
+                    errors.push(format!(
+                        "V5 accepted non-master epoch {} is missing required transient channel fields",
+                        ep.obs_id
+                    ));
+                }
+                let exp_rf = manifest.expected_v5_transient_ref_frames(&ep.obs_id);
+                if ep.transient_ref_frames != Some(exp_rf) {
+                    errors.push(format!(
+                        "V5 epoch {} transientRefFrames {:?} disagrees with bootstrap provenance (expected {})",
+                        ep.obs_id, ep.transient_ref_frames, exp_rf
+                    ));
+                }
+                if ep.transient_count == Some(0) && ep.transient_min_retained_snr.is_some() {
+                    errors.push(format!(
+                        "V5 epoch {} has transientMinRetainedSnr despite transientCount=0",
+                        ep.obs_id
+                    ));
+                }
+                if ep.transient_count.is_some_and(|c| c > 0)
+                    && ep.transient_min_retained_snr.is_none()
+                {
+                    errors.push(format!(
+                        "V5 epoch {} is missing transientMinRetainedSnr despite non-empty detections",
+                        ep.obs_id
+                    ));
+                }
+            }
             if let Some(pos) = ep.spacecraft_pos_km {
                 if !pos.iter().all(|v| v.is_finite()) {
                     errors.push(format!("Epoch {} non-finite spacecraftPosKm", ep.obs_id));
