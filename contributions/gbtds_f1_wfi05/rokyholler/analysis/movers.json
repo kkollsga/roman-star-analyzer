@@ -60,6 +60,29 @@
       "cleanStampCount": 22,
       "confidence": "HIGH",
       "confidencePolicyVersion": 1,
+      "morphology": {
+        "axisRatio": 1.556,
+        "trailAngleDeg": 166.51,
+        "fwhmMajorPx": 3.5,
+        "fwhmMinorPx": 2.248,
+        "trailed": false
+      },
+      "orbitReadiness": {
+        "readyForOrbitFit": false,
+        "hasMidTime": true,
+        "hasObserverState": false,
+        "hasReferenceFrame": false,
+        "hasAstrometricRms": true,
+        "hasMultiTrackletArc": false,
+        "arcHours": 4.923,
+        "trackletCount": 1,
+        "missingRequirements": [
+          "missing_observer_state_vector",
+          "missing_ephemeris_reference_frame",
+          "insufficient_arc_or_single_tracklet"
+        ],
+        "threatStatusPolicy": "Unassessed · Needs Orbit (external orbit determination required before NEO/PHA classification)"
+      },
       "points": [
         {
           "frameIndex": 3,
