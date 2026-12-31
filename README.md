@@ -4,13 +4,88 @@
 [![Verify Contributions](https://github.com/kkollsga/roman-star-analyzer/actions/workflows/verify-contribution.yml/badge.svg)](https://github.com/kkollsga/roman-star-analyzer/actions/workflows/verify-contribution.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Explore the Milky Way and hunt for real exoplanets in public NASA Nancy Grace Roman Space Telescope data — right from your laptop.**
+**Explore the Milky Way and hunt for real exoplanets, asteroids, stellar flares, and supernovae in public NASA Nancy Grace Roman Space Telescope data — right from your laptop.**
 
 `roman-star-analyzer` is a fast, scientifically vetted Rust + WebGL2 toolkit built for **citizen scientists, astronomy hobbyists, and researchers** who want to get in on the action with NASA's Roman Space Telescope public archive (`s3://stpubdata/roman/public/`).
 
-- **Zero-clutter Interactive Milky Way Explorer (Node.js only — zero build needed!):** Launch directly from a fresh clone with **25 verified Roman sectors (`250,000` tracked stars)** bundled in `contributions/`, fly across 100 famous Milky Way stars in 60 FPS WebGL2, and switch to **Planet Discovery Mode** to inspect real Roman light curves and vetting metrics.
-- **Real NASA Science (No Simulated Planets):** Streams real 207–330 MB Roman L2 `.asdf` exposures directly from STScI S3, compresses them `120×–450×` into calibrated `RCE3` shards (`roman-l2-v4-mjy-rce3`, `MJy/sr`, `r15/r25/r35` apertures + 2D PSF + 4-basis Alard-Lupton/Bramich DIA), immediately deletes raw files via RAII guards, and cross-matches signals live against **ESA Gaia DR3** (with proper-motion propagation), **AAVSO VSX**, **2MASS IR**, and the **NASA Exoplanet Archive**.
+- **Zero-clutter Interactive Milky Way Explorer (Node.js only — zero build needed!):** Launch directly from a fresh clone with **118 community-scanned Roman sectors (`1,180,000` tracked stars — `96.3%` of the Galactic Bulge + `77.8%` of the LMC)** bundled in `contributions/`, fly across 100 famous Milky Way stars in 60 FPS WebGL2, and switch to **Planet Discovery Mode** to inspect real Roman light curves, difference images, and Ensemble QC controls.
+- **7-Group Multi-Channel Discovery Engine (No Simulated Planets):** Streams real 207–330 MB Roman L2 `.asdf` exposures directly from STScI S3, compresses them `120×–450×` into calibrated `RCE3` + `RCTD1` transient shards (`roman-l2-v4-mjy-rce3`, `MJy/sr`, `r15/r25/r35` apertures + 2D PSF + 4-basis Alard-Lupton/Bramich DIA), immediately deletes raw files via RAII guards, and cross-matches signals live against **ESA Gaia DR3** (with proper-motion propagation), **AAVSO VSX**, **2MASS IR**, **TNS**, **NASA JPL Horizons**, and the **NASA Exoplanet Archive**.
 - **Safe Opt-In Progress Sharing & Auto-Updating Inventory:** Plan, run (resumable), and share verified 5+ sector batches via Pull Request — verified automatically against NASA's real STScI S3 files by zero-trust GitHub Actions CI — while your local Explorer stays in sync automatically via HTTP `ETag`.
+
+---
+
+## Live Discovery Overview & Video Showcase
+
+> **Live Survey Coverage** *(tracked in [`inventory/community_inventory.json`](inventory/community_inventory.json) · updated automatically after every verified PR)*:
+> **118 sectors** (`104/108` Galactic Bulge = **96.3%** · `14/18` LMC = **77.8%**) · **1,180,000 stars analyzed** (`610,000` deep `≥ 16`-epoch stars) · **3 contributors** (`kkollsga`, `rokyholler`, `thaumoscientific`)
+
+Click any preview card below to watch the Full-HD MP4 video (hosted on [GitHub Releases `showcase-media-v1`](https://github.com/kkollsga/roman-star-analyzer/releases/tag/showcase-media-v1) so `git clone` stays fast):
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/00_explorer_scan_experience.mp4">
+        <img src="docs/media/poster_00_explorer.jpg" alt="Milky Way Explorer Walkthrough" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/00_explorer_scan_experience.mp4">Interactive Milky Way Explorer Tour (HD Video)</a></strong><br />
+      <sub>Live Roman Starlight Theater · Ensemble QC · HIGH vs LOW Discovery Database</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/01_HIGH_asteroid_gbtds_f1_wfi05_track1.mp4">
+        <img src="docs/media/poster_01_asteroid.jpg" alt="Confirmed Asteroid (28949) 2000 WV100" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/01_HIGH_asteroid_gbtds_f1_wfi05_track1.mp4">Confirmed Asteroid: (28949) 2000 WV100 (HD Video)</a></strong><br />
+      <sub><code>HIGH</code> · Outer Main-Belt (~15 km) · Matched to <strong>0.183″ (1.6 px)</strong> via NASA JPL Roman <code>-211</code> · Non-NEO Safe</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/02_HIGH_flare_gbtds_f2_wfi17_star9634.mp4">
+        <img src="docs/media/poster_02_flare.jpg" alt="35-Epoch Stellar Flare gbtds_f2_wfi17 Star 9634" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/02_HIGH_flare_gbtds_f2_wfi17_star9634.mp4">35-Epoch Stellar Flare · Bulge Field 2 (HD Video)</a></strong><br />
+      <sub><code>HIGH</code> · <code>gbtds_f2_wfi17</code> Star #9634 · FRED Flare <code>Δχ² = 394.7</code> (+12.6σ) · QC Flat ±0.38%</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/07_HIGH_binary_gbtds_f3_wfi05_star2131.mp4">
+        <img src="docs/media/poster_07_binary.jpg" alt="35-Epoch Eclipsing Binary gbtds_f3_wfi05 Star 2131" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/07_HIGH_binary_gbtds_f3_wfi05_star2131.mp4">35-Epoch Eclipsing Binary · Bulge Field 3 (HD Video)</a></strong><br />
+      <sub><code>HIGH</code> · <code>gbtds_f3_wfi05</code> Star #2131 · Deep Multi-Exposure Eclipse</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/04_HIGH_variable_gbtds_f1_wfi03_star6424.mp4">
+        <img src="docs/media/poster_04_variable.jpg" alt="28-Epoch Pulsating Variable gbtds_f1_wfi03 Star 6424" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/04_HIGH_variable_gbtds_f1_wfi03_star6424.mp4">Pulsating Variable Star · Bulge Field 1 (HD Video)</a></strong><br />
+      <sub><code>HIGH</code> · <code>gbtds_f1_wfi03</code> Star #6424 · Smooth Periodic Pulsation (28 clean exposures)</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/09_LOW_transit_lmc_1018_wfi08_star1528.mp4">
+        <img src="docs/media/poster_09_transit.jpg" alt="Watchlist Transit Candidate lmc_1018_wfi08 Star 1528" width="420" />
+      </a><br />
+      <strong>▶ <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/09_LOW_transit_lmc_1018_wfi08_star1528.mp4">Transit Watchlist Candidate · LMC (HD Video)</a></strong><br />
+      <sub><code>LOW CONF</code> (needs ≥ 16 epochs) · <code>lmc_1018_wfi08</code> Star #1528 · Also see <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/10_LOW_microlensing_gbtds_f3_wfi06_star8762.mp4">Microlensing Watchlist Video</a> &amp; <a href="https://github.com/kkollsga/roman-star-analyzer/releases/download/showcase-media-v1/06_HIGH_unexplained_gbtds_f2_wfi15_star6722.mp4">Unexplained Signal Video</a></sub>
+    </td>
+  </tr>
+</table>
+
+### 7 Discovery Groups & Confidence Tiers
+To keep the scientific ledger honest, every signal is classified into one of **7 discovery groups** and separated by an authoritative **16-clean-epoch confidence boundary**:
+- **`HIGH` Confidence (`≥ 16` clean epochs, or multi-epoch vetted mover):** Recorded directly in the main Discovery Ledger (`610,000` deep stars across `61` deep sectors).
+- **`LOW` Confidence (`7–15` clean epochs):** Preserved in the Follow-Up Watchlist rather than discarded, ready to promote or reject as additional NASA Roman epochs are deepened.
+
+| Discovery Group | Evidence Types | Example Highlight |
+|---|---|---|
+| **1. Exoplanets & Microlensing** | BLS transits, uniform-disk FSPL microlensing | 35-ep Bulge transit candidates (`gbtds_f3_wfi09`, `f5_wfi10`, `f5_wfi13`) + LMC/Bulge watchlist |
+| **2. Solar System Movers** | `RCTD1` linear track linking + JPL Horizons (`-211`) | Confirmed Outer Main-Belt asteroid **`(28949) 2000 WV100`** (`0.183″` match) |
+| **3. Explosions & New Sources** | Blank-sky & extended-host stationary transients + TNS | Eruptive outburst / nova & supernova search across Bulge & LMC |
+| **4. Stellar Flares** | Fast-rise exponential-decay (FRED) with periodic veto | 35-ep flare **`gbtds_f2_wfi17` Star #9634** (`+12.6σ`) & `f2_wfi09` Star #6755 |
+| **5. Eclipsing Binaries** | Deep / V-shaped / blended multi-epoch eclipses | 35-ep eclipsing binary **`gbtds_f3_wfi05` Star #2131** |
+| **6. Pulsating & Rotating Variables** | Periodic wave / RR Lyrae / δ Scuti variability | **`gbtds_f1_wfi03` Star #6424** & `f2_wfi17` Star #580 |
+| **7. Unexplained Signals** | Vetted non-periodic brightenings & anomalies | **`gbtds_f2_wfi15` Star #6722** |
 
 ---
 
