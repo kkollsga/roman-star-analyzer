@@ -662,7 +662,9 @@ test('GET /api/discoveries/detail serves stellar & mover details and sky overlay
     const moverPayload = await moverRes.json();
     assert.equal(moverPayload.ok, true);
     assert.equal(moverPayload.detail.discoveryGroup, 'solar_system_mover');
-    assert.ok(String(moverPayload.detail.threatClass || '').includes('Unassessed'));
+    assert.equal(moverPayload.detail.threatClass, 'Unassessed · Needs Orbit');
+    assert.equal(moverPayload.detail.lightCurve.length, 0, 'Mover detail must not fabricate stellar lightCurve points');
+    assert.ok(Array.isArray(moverPayload.detail.trackPoints) && moverPayload.detail.trackPoints.length >= 2, 'Mover detail must provide astrometric trackPoints');
   }
 
   const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'index.html'), 'utf8');
@@ -674,6 +676,7 @@ test('GET /api/discoveries/detail serves stellar & mover details and sky overlay
     'app.js must wire sky discovery pins, hit-testing, and click-to-detail'
   );
   assert.ok(theaterSrc.includes('openStandaloneDetail'), 'theater.js must expose openStandaloneDetail');
+  assert.ok(theaterSrc.includes('buildMoverTrajectorySvg'), 'theater.js must render astrometric sky trajectory for movers');
 });
 
 test('Unified frontend supports read-only GitHub Pages mode with zero double coding', () => {
@@ -681,10 +684,14 @@ test('Unified frontend supports read-only GitHub Pages mode with zero double cod
   const pubJs = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'app.js'), 'utf8');
   const pubCss = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'styles.css'), 'utf8');
   const builder = fs.readFileSync(path.join(REPO_ROOT, 'web', 'build-pages.mjs'), 'utf8');
+  const deployWf = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'deploy-pages.yml'), 'utf8');
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'web', 'pages')), false, 'web/pages/ must not exist (single unified frontend in web/public/)');
   assert.ok(pubJs.includes('window.__ROMAN_STATIC_PAGES__'), 'app.js must support static GitHub Pages mode');
+  assert.ok(pubJs.includes("document.querySelectorAll('[data-requires-backend=\"true\"]').forEach((el) => el.remove())"), 'app.js must strip backend DOM nodes in static Pages mode');
+  assert.ok(pubJs.includes("key === 'r' && !IS_STATIC_PAGES"), 'app.js must block R replay shortcut in static Pages mode');
   assert.ok(pubCss.includes('body.static-pages [data-requires-backend="true"]'), 'styles.css must hide backend scan controls in static-pages mode');
   assert.ok(pubHtml.includes('id="about-backdrop"'), 'index.html must include shared About Roman survey modal');
   assert.ok(pubHtml.includes('id="popout-reported-bar"'), 'index.html must include designated Reported by bar in detail view');
   assert.ok(builder.includes("path.join(REPO_ROOT, 'web', 'public')"), 'build-pages.mjs must build directly from web/public/');
+  assert.ok(deployWf.includes('workflow_run:'), 'deploy-pages.yml must trigger after Mint completes so fresh minted inventory deploys');
 });

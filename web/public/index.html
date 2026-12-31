@@ -390,7 +390,7 @@
   </aside>
 
   <!-- Full-Screen Per-Tile Planet Scan — The Starlight Theater -->
-  <section id="theater-view" aria-label="Planet Scan Starlight Theater" hidden>
+  <section id="theater-view" aria-label="Planet Scan Starlight Theater" hidden data-requires-backend="true">
     <div id="theater-backdrop"></div>
 
     <header class="theater-topbar">
@@ -636,7 +636,7 @@
 
             <div class="plot-card qc-strip-card">
               <div class="plot-head">
-                <span class="plot-title">Telescope QC Control (Average of Nearby Quiet Stars)</span>
+                <span id="detail-qc-title" class="plot-title">Telescope QC Control (Average of Nearby Quiet Stars)</span>
                 <span id="detail-qc-badge" class="qc-badge-pass">QC PASS</span>
               </div>
               <div id="detail-qc-stage" class="qc-strip-stage"></div>
@@ -714,7 +714,7 @@
   </div>
 
   <!-- Sagittarius A* Supermassive Black Hole Special View Overlay -->
-  <section id="sgra-overlay" class="sgra-overlay" role="dialog" aria-modal="true" aria-label="Sagittarius A* Supermassive Black Hole High-Resolution Roman View" hidden>
+  <section id="sgra-overlay" class="sgra-overlay" role="dialog" aria-modal="true" aria-label="Sagittarius A* Supermassive Black Hole High-Resolution Roman View" hidden data-requires-backend="true">
     <div class="sgra-shell glass">
       <header class="sgra-header">
         <div class="sgra-title-wrap">

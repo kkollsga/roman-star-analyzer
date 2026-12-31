@@ -556,23 +556,19 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
       threatClass: 'Unassessed · Needs Orbit',
     };
   }
-  let regime, threat;
+  let regime;
   if (s < 8.0) {
     regime = 'Slow / Outer-Belt Rate';
-    threat = 'Unassessed · Needs Orbit';
   } else if (s <= 55.0) {
     regime = 'Main-Belt-Like Rate';
-    threat = 'Unassessed · Needs Orbit';
   } else if (s <= 110.0) {
     regime = 'Elevated Rate';
-    threat = 'Unassessed · Follow-up';
   } else {
     regime = 'Fast Rate · Possible NEO';
-    threat = 'Watch · Needs Orbit';
   }
   return {
     orbitalRegime: regime,
-    threatClass: threat,
+    threatClass: 'Unassessed · Needs Orbit',
   };
 }
 
@@ -2151,18 +2147,12 @@ const server = http.createServer((req, res) => {
           : null;
         if (track) {
           const pts = Array.isArray(track.points) ? track.points : [];
-          const medSnr = Math.max(1, Number(track.medianSnr || 10));
-          const lightCurve = pts.map((p, idx) => ({
+          const trackPoints = pts.map((p, idx) => ({
             epoch: idx + 1,
-            hours: Number(p.hours || 0),
-            relFlux: Math.round(((Number(p.peakSnr || medSnr) / medSnr)) * 10000) / 10000,
-            relErr: 0.05,
-            dxPx: 0,
-            dyPx: 0,
-            clean: true,
+            hours: Math.round(Number(p.hours || 0) * 1000) / 1000,
             raDeg: Number(p.raDeg || 0),
             decDeg: Number(p.decDeg || 0),
-            peakSnr: Number(p.peakSnr || 0),
+            peakSnr: Math.round(Number(p.peakSnr || 0) * 10) / 10,
           }));
           detail = {
             id: entry.id,
@@ -2180,7 +2170,7 @@ const server = http.createServer((req, res) => {
             noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
             signalBadge: entry.signalBadge || `${track.speedArcsecPerHour}"/hr · ${track.matchedFrames} pts`,
             orbitalRegime: entry.orbitalRegime || 'Main-Belt-Like Rate',
-            threatClass: entry.threatClass || 'Unassessed · Needs Orbit',
+            threatClass: 'Unassessed · Needs Orbit',
             speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
             orbitReadiness: track.orbitReadiness || null,
             morphology: track.morphology || null,
@@ -2203,7 +2193,8 @@ const server = http.createServer((req, res) => {
               moverSpeedArcsecHr: Number(track.speedArcsecPerHour || 0),
               moverDispArcsec: Number(track.totalDisplacementArcsec || 0),
             },
-            lightCurve,
+            trackPoints,
+            lightCurve: [],
             comparisonCurves: [],
             stampSize: 9,
             stamp: [],
@@ -3332,6 +3323,50 @@ function getCommunityInventoryStatus() {
   const defaultOpenPasses = Math.ceil((REGION_SURVEY_MANIFEST['milky-way-heart']?.targetEpochsPerSector || 35) / 7);
   const remainingPasses7ep =
     startedRemainingPasses + openSectors * defaultOpenPasses;
+  const incompleteSectors = sectors
+    .filter((s) => Number(s.epochsCount || 0) < 35)
+    .map((s) => ({ sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: 35 }));
+  const bulgeEpochs = sectors
+    .filter((s) => String(s.sectorId || '').startsWith('gbtds_'))
+    .reduce((a, s) => a + Number(s.epochsCount || 0), 0);
+  const lmcEpochs = sectors
+    .filter((s) => String(s.sectorId || '').startsWith('lmc_'))
+    .reduce((a, s) => a + Number(s.epochsCount || 0), 0);
+  const contribMap = new Map();
+  const ensureContrib = (handle) => {
+    const h = String(handle || '').trim();
+    if (!h) return null;
+    if (!contribMap.has(h)) {
+      contribMap.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, totalDiscoveries: 0 });
+    }
+    return contribMap.get(h);
+  };
+  for (const h of Array.isArray(inv?.contributors) ? inv.contributors : []) ensureContrib(h);
+  for (const s of sectors) {
+    for (const h of Array.isArray(s.contributors) ? s.contributors : []) {
+      const rec = ensureContrib(h);
+      if (rec) rec.sectorsCount += 1;
+    }
+  }
+  const countDisc = (arr, isTransient) => {
+    for (const item of Array.isArray(arr) ? arr : []) {
+      const rec = ensureContrib(item.contributor);
+      if (!rec) continue;
+      const conf = String(item.confidence || '').trim().toUpperCase();
+      if (conf === 'VETOED' || conf === 'INSUFFICIENT') continue;
+      const eff = (conf === 'HIGH' || conf === 'MEDIUM' || conf === 'LOW') ? conf : (isTransient ? 'MEDIUM' : 'LOW');
+      rec.totalDiscoveries += 1;
+      if (eff === 'HIGH') rec.highCount += 1;
+      else if (eff === 'MEDIUM') rec.mediumCount += 1;
+      else if (eff === 'LOW') rec.lowCount += 1;
+    }
+  };
+  countDisc(inv?.discoveries, false);
+  countDisc(inv?.movers, true);
+  countDisc(inv?.transients, true);
+  const contributorStats = [...contribMap.values()].sort(
+    (a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount || a.handle.localeCompare(b.handle)
+  );
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,
@@ -3341,12 +3376,15 @@ function getCommunityInventoryStatus() {
     totalSectors: startedSectors,
     startedSectors,
     completeSectors,
+    incompleteSectors,
     partialSectors,
     openSectors,
     sectorsNeedingWork: openSectors + partialSectors,
     priorityFollowupCount: priorityFollowupSectors.length,
     priorityFollowupSectors,
     totalEpochs,
+    bulgeEpochs,
+    lmcEpochs,
     totalAvailableEpochs: CANONICAL_AVAILABLE_EPOCHS_TOTAL,
     remainingEpochs,
     remainingPasses7ep,
@@ -3355,6 +3393,7 @@ function getCommunityInventoryStatus() {
     totalPlanetCandidates: Number(inv?.totalPlanetCandidates || 0),
     totalKnownSystems: Number(inv?.totalKnownSystems || 0),
     contributors: Array.isArray(inv?.contributors) ? inv.contributors : [],
+    contributorStats,
     sectors,
     sync: lastInventorySyncState,
   };

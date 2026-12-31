@@ -120,6 +120,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const detailMainPlotTitleEl = document.getElementById('detail-main-plot-title');
   const detailMainPlotLegendEl = document.getElementById('detail-main-plot-legend');
   const detailMainPlotStageEl = document.getElementById('detail-main-plot-stage');
+  const detailQcTitleEl = document.getElementById('detail-qc-title');
   const detailQcBadgeEl = document.getElementById('detail-qc-badge');
   const detailQcStageEl = document.getElementById('detail-qc-stage');
   const detailCentroidBadgeEl = document.getElementById('detail-centroid-badge');
@@ -1389,7 +1390,112 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
   }
 
+  function buildMoverTrajectorySvg(item) {
+    const pts = Array.isArray(item?.trackPoints) ? item.trackPoints : [];
+    if (pts.length < 2) {
+      return '<div style="padding:26px 16px;text-align:center;color:#989DA8;font-size:13px;">Insufficient astrometric track points for trajectory plot.</div>';
+    }
+    const W = 500, H = 206;
+    const padL = 54, padR = 22, padT = 18, padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const ra0 = Number(pts[0].raDeg || 0);
+    const dec0 = Number(pts[0].decDeg || 0);
+    const cosDec = Math.cos((dec0 * Math.PI) / 180) || 1;
+    const skyPts = pts.map((p, idx) => ({
+      idx,
+      hours: Number(p.hours || 0),
+      draArcsec: (Number(p.raDeg || ra0) - ra0) * cosDec * 3600,
+      ddecArcsec: (Number(p.decDeg || dec0) - dec0) * 3600,
+      snr: Number(p.peakSnr || 0),
+    }));
+    const xs = skyPts.map((p) => p.draArcsec);
+    const ys = skyPts.map((p) => p.ddecArcsec);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const spanX = Math.max(1, maxX - minX);
+    const spanY = Math.max(1, maxY - minY);
+    const mapX = (v) => padL + ((v - minX) / spanX) * plotW;
+    const mapY = (v) => padT + plotH - ((v - minY) / spanY) * plotH;
+
+    const pathStr = skyPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.draArcsec).toFixed(1)} ${mapY(p.ddecArcsec).toFixed(1)}`).join(' ');
+    const dots = skyPts.map((p, i) => {
+      const cx = mapX(p.draArcsec).toFixed(1);
+      const cy = mapY(p.ddecArcsec).toFixed(1);
+      const isEdge = i === 0 || i === skyPts.length - 1;
+      const lbl = isEdge ? `<text x="${cx}" y="${(Number(cy) - 9).toFixed(1)}" text-anchor="middle" fill="#FFF0D6" font-size="9.5">T+${p.hours.toFixed(1)}h</text>` : '';
+      return `<circle cx="${cx}" cy="${cy}" r="${isEdge ? 4.8 : 3.6}" fill="${isEdge ? '#FFB85C' : '#FFF0D6'}" stroke="#06080D" stroke-width="1.1" />${lbl}`;
+    }).join('');
+
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" />
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" />
+        <path d="${pathStr}" fill="none" stroke="#FFB85C" stroke-width="2.2" stroke-dasharray="4 3" />
+        ${dots}
+        <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#989DA8" font-size="9.5">${maxY >= 0 ? '+' : ''}${maxY.toFixed(1)}"</text>
+        <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="9.5">${minY >= 0 ? '+' : ''}${minY.toFixed(1)}"</text>
+        <text x="${padL}" y="${H - 8}" fill="#989DA8" font-size="9.5">ΔRA ${minX >= 0 ? '+' : ''}${minX.toFixed(1)}"</text>
+        <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#989DA8" font-size="9.5">Astrometric Sky Motion (${skyPts.length} detections · ΔRA cos δ vs ΔDec)</text>
+        <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="#989DA8" font-size="9.5">${maxX >= 0 ? '+' : ''}${maxX.toFixed(1)}"</text>
+      </svg>
+    `;
+  }
+
+  function buildMoverSnrSvg(item) {
+    const pts = Array.isArray(item?.trackPoints) ? item.trackPoints : [];
+    if (pts.length === 0) {
+      return '<div style="padding:12px;text-align:center;color:#7888a3;font-size:12px;">No per-epoch detection SNR points available.</div>';
+    }
+    const W = 500, H = 74;
+    const padL = 48, padR = 16, padT = 12, padB = 18;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxSnr = Math.max(10, ...pts.map((p) => Number(p.peakSnr || 0))) * 1.12;
+    const minT = Number(pts[0].hours || 0);
+    const maxT = Math.max(minT + 0.01, Number(pts[pts.length - 1].hours || 0));
+    const mapX = (h) => padL + ((h - minT) / (maxT - minT)) * plotW;
+    const bars = pts.map((p) => {
+      const snr = Math.max(0, Number(p.peakSnr || 0));
+      const x = mapX(Number(p.hours || 0));
+      const bh = Math.max(3, (snr / maxSnr) * plotH);
+      const y = padT + plotH - bh;
+      return `<rect x="${(x - 5).toFixed(1)}" y="${y.toFixed(1)}" width="10" height="${bh.toFixed(1)}" rx="2.5" fill="rgba(255,184,92,0.85)" />`;
+    }).join('');
+    return `
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" />
+        ${bars}
+        <text x="${padL - 6}" y="${padT + 8}" text-anchor="end" fill="#989DA8" font-size="9">${maxSnr.toFixed(0)}σ</text>
+        <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#989DA8" font-size="9">0σ</text>
+        <text x="${(padL + plotW * 0.5).toFixed(1)}" y="${H - 4}" text-anchor="middle" fill="#989DA8" font-size="9">Difference-image detection SNR per epoch (no stationary star comparison curve)</text>
+      </svg>
+    `;
+  }
+
   function renderDetailFrame(item, visitIdx, clockHoursOverride = null) {
+    const isMover = item?.kind === 'mover' || item?.discoveryGroup === 'solar_system_mover' || item?.detectionTier === 'solar_system_mover';
+    if (isMover) {
+      const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
+      paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
+      if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'MOVER · NO FIXED STAMP';
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
+      if (detailClockEl) detailClockEl.textContent = `${item.epochCount || (item.trackPoints || []).length} detections`;
+      detailLoopEpochEl.textContent = item.signalBadge || `${Number(item.speedArcsecHr || 0).toFixed(1)}"/hr`;
+      detailLoopFluxEl.textContent = `Median SNR: ${item.algoMetrics?.medianSnr ?? '—'}`;
+      detailLoopShiftEl.textContent = `Linear RMS: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+      if (detailCadenceSvg) detailCadenceSvg.innerHTML = '';
+      if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = 'Moving Object Sky Trajectory (ICRS ΔRA vs ΔDec)';
+      if (detailMainPlotLegendEl) detailMainPlotLegendEl.textContent = `${Number(item.speedArcsecHr || 0).toFixed(2)}"/hr · ${item.epochCount || 0} detections`;
+      if (detailMainPlotStageEl) detailMainPlotStageEl.innerHTML = buildMoverTrajectorySvg(item);
+      if (detailQcTitleEl) detailQcTitleEl.textContent = 'Detection SNR Per Epoch (Difference Frames)';
+      if (detailQcBadgeEl) detailQcBadgeEl.textContent = 'DETECTION SNR · NO STELLAR QC';
+      if (detailQcStageEl) detailQcStageEl.innerHTML = buildMoverSnrSvg(item);
+      return;
+    }
     const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
     if (visits.length === 0) {
       const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
@@ -1640,6 +1746,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function renderDetailPlotsWithQc(item, _visitIdx, visitObj) {
     if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = 'Target Star Light Curve (Roman F146)';
+    if (detailQcTitleEl) detailQcTitleEl.textContent = 'Telescope QC Control (Average of Nearby Quiet Stars)';
     if (detailMainPlotLegendEl) {
       detailMainPlotLegendEl.innerHTML = '<span><i class="pleg-dot"></i>Visit-combined</span><span><i class="pleg-model"></i>Model</span>';
     }

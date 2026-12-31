@@ -949,14 +949,26 @@ async function openAboutModal() {
     await refreshDiscoveriesLedger();
   }
   const inv = state.config.communityInventory || {};
-  const s = state.discoveriesData?.summary || state.config.discoverySummary || {};
   const totalEp = Number(inv.totalEpochs ?? 0);
   const availEp = Number(inv.totalAvailableEpochs ?? 4410);
   const remEp = Math.max(0, availEp - totalEp);
   const benchPct = availEp > 0 ? Math.round((totalEp / availEp) * 1000) / 10 : 0;
-  const stsciTotal = 108 * 35 + 18 * 864; // 19,332 public F146 time-series exposures
+  const bulgeTotal = 108 * 35; // 3,780 public Bulge Group-02 F146 exposures
+  const lmcFullTotal = 18 * 864; // 15,552 full-depth LMC F146 exposures
+  const stsciTotal = bulgeTotal + lmcFullTotal; // 19,332 total public F146 time-series exposures
   const stsciPct = Math.round((totalEp / stsciTotal) * 1000) / 10;
-  const stsciRem = Math.max(0, stsciTotal - totalEp);
+  const bulgeEp = Number.isFinite(inv.bulgeEpochs)
+    ? Number(inv.bulgeEpochs)
+    : (Array.isArray(inv.sectors)
+        ? inv.sectors.filter((x) => String(x.sectorId || '').startsWith('gbtds_')).reduce((a, x) => a + Number(x.epochsCount || 0), 0)
+        : 0);
+  const lmcEp = Number.isFinite(inv.lmcEpochs)
+    ? Number(inv.lmcEpochs)
+    : (Array.isArray(inv.sectors)
+        ? inv.sectors.filter((x) => String(x.sectorId || '').startsWith('lmc_')).reduce((a, x) => a + Number(x.epochsCount || 0), 0)
+        : Math.max(0, totalEp - bulgeEp));
+  const bulgeRem = Math.max(0, bulgeTotal - bulgeEp);
+  const lmcRem = Math.max(0, lmcFullTotal - lmcEp);
   const flightFrames = 740000;
   const flightPct = Math.round((totalEp / flightFrames) * 10000) / 100;
   const completeSec = Number(inv.completeSectors ?? 0);
@@ -974,7 +986,7 @@ async function openAboutModal() {
         <span class="cov-eyebrow">Public STScI S3 F146 Archive</span>
         <span class="cov-pct">${stsciPct}%</span>
         <div class="cov-bar"><div class="cov-bar-fill" style="width:${Math.min(100, stsciPct)}%"></div></div>
-        <span class="cov-detail"><strong>${totalEp.toLocaleString()} / ${stsciTotal.toLocaleString()}</strong> total public F146 time-series exposures (Bulge 3,780 + full-depth LMC 15,552).</span>
+        <span class="cov-detail"><strong>${totalEp.toLocaleString()} / ${stsciTotal.toLocaleString()}</strong> total public F146 time-series exposures (Bulge ${bulgeEp.toLocaleString()}/${bulgeTotal.toLocaleString()} + full-depth LMC ${lmcEp.toLocaleString()}/${lmcFullTotal.toLocaleString()}).</span>
       </div>
       <div class="cov-card">
         <span class="cov-eyebrow">5-Year Flight Mission Scale</span>
@@ -987,28 +999,47 @@ async function openAboutModal() {
 
   if (aboutRemainingText) {
     const remList = Array.isArray(inv.incompleteSectors) ? inv.incompleteSectors : [];
-    aboutRemainingText.innerHTML = remList.length > 0
-      ? `We have <strong>${remList.length} sectors</strong> left to reach 100% of our 126-sector community benchmark (${remEp.toLocaleString()} exposures remaining: ${remList.slice(0, 8).map((r) => `${escapeHtml(r.sectorId)} (${r.epochsCount}/${r.targetEpochs || 35})`).join(', ')}${remList.length > 8 ? '…' : ''}). Beyond that, <strong>${stsciRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) are waiting on NASA STScI S3 before Roman's real flight data arrives.`
-      : `All <strong>${totalSec} / ${totalSec}</strong> sectors of our community benchmark are complete! Beyond that, <strong>${stsciRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) remain available on NASA STScI S3.`;
+    const incompleteCount = remList.length > 0 ? remList.length : Math.max(0, totalSec - completeSec);
+    const listPreview = remList.length > 0
+      ? `: ${remList.slice(0, 8).map((r) => `${escapeHtml(r.sectorId)} (${r.epochsCount}/${r.targetEpochs || 35})`).join(', ')}${remList.length > 8 ? '…' : ''}`
+      : '';
+    const beyondPart = bulgeRem > 0
+      ? `Across the full public STScI F146 archive, <strong>${bulgeRem.toLocaleString()} Bulge Group-02 exposures</strong> and <strong>${lmcRem.toLocaleString()} deeper LMC exposures</strong> — plus additional infrared filters (F087–F213) — remain available before Roman's real flight data arrives.`
+      : `Beyond our 126-sector benchmark, <strong>${lmcRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) remain available on NASA STScI S3 before Roman's real flight data arrives.`;
+    aboutRemainingText.innerHTML = (incompleteCount > 0 || remEp > 0)
+      ? `We have <strong>${incompleteCount} ${incompleteCount === 1 ? 'sector' : 'sectors'}</strong> left to reach 100% of our 126-sector community benchmark (${remEp.toLocaleString()} exposures remaining${listPreview}). ${beyondPart}`
+      : `All <strong>${totalSec} / ${totalSec}</strong> sectors of our community benchmark are complete! ${beyondPart}`;
   }
 
   if (aboutContributorsList) {
-    // Build contributor rollup from summary or live discoveries list
     let stats = Array.isArray(inv.contributorStats) ? inv.contributorStats : [];
-    if (!stats.length && Array.isArray(state.discoveriesData?.discoveries)) {
+    if (!stats.length) {
       const m = new Map();
-      for (const d of state.discoveriesData.discoveries) {
-        const h = String(d.reportedBy || d.discoveredBy?.host || '').trim();
-        if (!h || h.includes('.local')) continue;
-        if (!m.has(h)) m.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, _secs: new Set() });
-        const rec = m.get(h);
+      const ensure = (h) => {
+        const clean = String(h || '').trim();
+        if (!clean || clean.includes('.local')) return null;
+        if (!m.has(clean)) m.set(clean, { handle: clean, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, _secs: new Set() });
+        return m.get(clean);
+      };
+      for (const h of Array.isArray(inv.contributors) ? inv.contributors : []) ensure(h);
+      for (const sec of Array.isArray(inv.sectors) ? inv.sectors : []) {
+        for (const h of Array.isArray(sec.contributors) ? sec.contributors : []) {
+          const rec = ensure(h);
+          if (rec && sec.sectorId) rec._secs.add(sec.sectorId);
+        }
+      }
+      for (const d of Array.isArray(state.discoveriesData?.discoveries) ? state.discoveriesData.discoveries : []) {
+        const rec = ensure(d.reportedBy || d.discoveredBy?.host);
+        if (!rec) continue;
         if (d.archiveName) rec._secs.add(d.archiveName);
         const c = String(d.confidence || '').toUpperCase();
         if (c === 'HIGH') rec.highCount++;
         else if (c === 'MEDIUM') rec.mediumCount++;
         else if (c === 'LOW') rec.lowCount++;
       }
-      stats = [...m.values()].map((r) => ({ ...r, sectorsCount: r._secs.size })).sort((a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount);
+      stats = [...m.values()]
+        .map((r) => ({ ...r, sectorsCount: r._secs.size }))
+        .sort((a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount || a.handle.localeCompare(b.handle));
     }
     aboutContributorsList.innerHTML = stats.length
       ? stats.map((c) => {
@@ -1560,6 +1591,7 @@ function loadPresavedInstant() {
 }
 
 function startReplayScan() {
+  if (IS_STATIC_PAGES) return;
   if (!state.presavedData) return;
   stopActiveScans();
   resetVisualScanState();
@@ -1596,6 +1628,7 @@ function scheduleReplayTick() {
 }
 
 function startLiveRustScan() {
+  if (IS_STATIC_PAGES) return;
   stopActiveScans();
   if (!state.config.hasLiveScan) {
     startReplayScan();
@@ -3737,11 +3770,11 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     toggleFullscreen();
   } else if (e.key === ' ') {
-    if (state.mode === 'scanning' || state.mode === 'paused') {
+    if (!IS_STATIC_PAGES && (state.mode === 'scanning' || state.mode === 'paused')) {
       e.preventDefault();
       togglePauseResume();
     }
-  } else if (key === 'r' && state.presavedData) {
+  } else if (key === 'r' && !IS_STATIC_PAGES && state.presavedData) {
     e.preventDefault();
     startReplayScan();
   } else if (e.key === '+' || e.key === '=') {
@@ -3873,7 +3906,9 @@ async function boot() {
   syncDiscoveriesToggleUi();
 
   if (IS_STATIC_PAGES) {
-    // In GitHub Pages read-only mode, turn discoveries ON by default and frame the Galactic Bulge discovery field!
+    // Strip every backend-only scan/theater/SgrA DOM subtree so nothing leaks into the browser accessibility tree!
+    document.querySelectorAll('[data-requires-backend="true"]').forEach((el) => el.remove());
+    // In GitHub Pages read-only mode, turn discoveries ON by default (Planets & Lenses) and frame the Galactic Bulge discovery field!
     await refreshDiscoveriesLedger();
     state.showDiscoveriesOnSky = true;
     syncDiscoveriesToggleUi();

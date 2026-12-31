@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
     paths:
-      - 'inventory/community_inventory.json'
-      - 'contributions/**'
       - 'web/public/**'
       - 'web/build-pages.mjs'
       - 'web/data/**'
       - '.github/workflows/deploy-pages.yml'
+  workflow_run:
+    workflows: ['Mint Receipts & Reanalyze Community Inventory']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -24,10 +26,13 @@ concurrency:
 jobs:
   build:
     name: Build Static Discovery Viewer
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout main (latest minted inventory)
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

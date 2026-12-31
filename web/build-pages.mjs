@@ -46,8 +46,8 @@ function deriveMoverRegime(speedArcsecHr, existingRegime = null, existingThreat 
   if (spd < 5) return { orbitalRegime: 'Outer Solar System / KBO-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
   if (spd < 15) return { orbitalRegime: 'Trojan / Outer Belt Rate', threatClass: 'Unassessed · Needs Orbit' };
   if (spd < 55) return { orbitalRegime: 'Main-Belt-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
-  if (spd < 150) return { orbitalRegime: 'Fast Rate · Possible NEO', threatClass: 'Unassessed · Follow-up' };
-  return { orbitalRegime: 'Very Fast Rate · Possible Close NEO', threatClass: 'Unassessed · Priority Follow-up' };
+  if (spd < 150) return { orbitalRegime: 'Fast Rate · Possible NEO', threatClass: 'Unassessed · Needs Orbit' };
+  return { orbitalRegime: 'Very Fast Rate · Possible Close NEO', threatClass: 'Unassessed · Needs Orbit' };
 }
 
 function normalizeConfidence(raw, epochCount, isTransientChannel) {
@@ -205,15 +205,9 @@ function compactPacketDetail(pkt, regEntry, entry) {
 
 function compactMoverDetail(track, movReport, entry) {
   const pts = Array.isArray(track.points) ? track.points : [];
-  const medSnr = Math.max(1, Number(track.medianSnr || 10));
-  const lightCurve = pts.map((p, idx) => ({
+  const trackPoints = pts.map((p, idx) => ({
     epoch: idx + 1,
     hours: Math.round(Number(p.hours || 0) * 1000) / 1000,
-    relFlux: Math.round((Number(p.peakSnr || medSnr) / medSnr) * 10000) / 10000,
-    relFluxErr: 0.05,
-    dxPx: 0,
-    dyPx: 0,
-    clean: true,
     raDeg: Number(p.raDeg || 0),
     decDeg: Number(p.decDeg || 0),
     peakSnr: Math.round(Number(p.peakSnr || 0) * 10) / 10,
@@ -236,7 +230,7 @@ function compactMoverDetail(track, movReport, entry) {
     reportedBy: entry.reportedBy,
     trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime,
-    threatClass: entry.threatClass,
+    threatClass: 'Unassessed · Needs Orbit',
     speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
     orbitReadiness: track.orbitReadiness || null,
     morphology: track.morphology || null,
@@ -259,7 +253,8 @@ function compactMoverDetail(track, movReport, entry) {
       moverSpeedArcsecHr: Math.round(Number(track.speedArcsecPerHour || 0) * 100) / 100,
       moverDispArcsec: Math.round(Number(track.totalDisplacementArcsec || 0) * 10) / 10,
     },
-    lightCurve,
+    trackPoints,
+    lightCurve: [],
     comparisonCurves: [],
     stampSize: 9,
     stamp: [],
@@ -628,6 +623,7 @@ function main() {
     }
     return contribMap.get(h);
   };
+  for (const h of Array.isArray(inv.contributors) ? inv.contributors : []) ensureContrib(h);
   for (const s of sectors) {
     for (const h of Array.isArray(s.contributors) ? s.contributors : []) {
       const rec = ensureContrib(h);
@@ -718,6 +714,8 @@ function main() {
       completeSectors,
       incompleteSectors,
       totalEpochs: Number(inv.totalEpochs || 0),
+      bulgeEpochs: bulgeSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
+      lmcEpochs: lmcSectors.reduce((a, s) => a + Number(s.epochsCount || 0), 0),
       totalAvailableEpochs,
       remainingEpochs: Math.max(0, totalAvailableEpochs - Number(inv.totalEpochs || 0)),
       totalStarsTracked: Number(inv.totalStarsTracked || 0),
