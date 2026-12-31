@@ -2519,10 +2519,15 @@ function formatDiscoverySkyLabel(entry, st) {
     .replace(/^gbtds_/i, '')
     .replace(/^lmc_1018_/i, 'LMC ');
   if (compact && grp === 'solar_system_mover') {
-    const detMatch = baseName.match(/\(([^)]+)\)/);
-    const numMatch = baseName.match(/#(\d+)/);
-    if (detMatch) {
-      baseName = numMatch && numMatch[1] !== '1' ? `${detMatch[1]} #${numMatch[1]}` : detMatch[1];
+    const astMatch = baseName.match(/^Asteroid\s+#(\d+)/i);
+    if (astMatch) {
+      baseName = `Asteroid #${astMatch[1]}`;
+    } else {
+      const detMatch = baseName.match(/\(([^)]+)\)/);
+      const numMatch = baseName.match(/#(\d+)/);
+      if (detMatch) {
+        baseName = numMatch && numMatch[1] !== '1' ? `${detMatch[1]} #${numMatch[1]}` : detMatch[1];
+      }
     }
   }
   const maxLen = compact ? 15 : 22;

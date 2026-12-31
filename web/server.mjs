@@ -862,7 +862,19 @@ function loadOrInitDiscoveriesDb() {
         dirty = true;
       }
     }
-    for (const m of invLocal.movers || []) {
+    const confOrder = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+    const sortedLocalMovers = [...(invLocal.movers || [])].sort((a, b) => {
+      const ca = confOrder[deriveConfidenceTier({ confidence: a.confidence, epochCount: a.detections, tier: 'solar_system_mover', isNewSourceTransient: false })] ?? 2;
+      const cb = confOrder[deriveConfidenceTier({ confidence: b.confidence, epochCount: b.detections, tier: 'solar_system_mover', isNewSourceTransient: false })] ?? 2;
+      if (ca !== cb) return ca - cb;
+      const dd = Number(b.detections || 0) - Number(a.detections || 0);
+      if (dd !== 0) return dd;
+      const ds = String(a.sectorId || '').localeCompare(String(b.sectorId || ''));
+      if (ds !== 0) return ds;
+      return Number(a.trackId || 0) - Number(b.trackId || 0);
+    });
+    let seededAsteroidNum = 0;
+    for (const m of sortedLocalMovers) {
       if (!m?.id) continue;
       const mConf = deriveConfidenceTier({
         confidence: m.confidence,
@@ -871,6 +883,7 @@ function loadOrInitDiscoveriesDb() {
         isNewSourceTransient: false,
       });
       if (mConf === 'VETOED' || mConf === 'INSUFFICIENT') continue;
+      seededAsteroidNum += 1;
       invActiveIds.add(m.id);
       const prev = existingById.get(m.id);
       const mHasOrbit = hasOrbitProvenance(m);
@@ -886,7 +899,7 @@ function loadOrInitDiscoveriesDb() {
       const seededMover = {
         id: m.id,
         starId: m.trackId,
-        name: `Mover #${m.trackId} (${detLabel})`,
+        name: `Asteroid #${seededAsteroidNum} (${detLabel})`,
         candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
         tier: 'solar_system_mover',
         classification: 'solar_system_mover',
@@ -3733,7 +3746,19 @@ function mergeCommunityInventoryIntoDb(inv) {
       dirty = true;
     }
   }
-  for (const m of inv.movers || []) {
+  const mergeConfOrder = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+  const sortedMergeMovers = [...(inv.movers || [])].sort((a, b) => {
+    const ca = mergeConfOrder[deriveConfidenceTier({ confidence: a.confidence, epochCount: a.detections, tier: 'solar_system_mover', isNewSourceTransient: false })] ?? 2;
+    const cb = mergeConfOrder[deriveConfidenceTier({ confidence: b.confidence, epochCount: b.detections, tier: 'solar_system_mover', isNewSourceTransient: false })] ?? 2;
+    if (ca !== cb) return ca - cb;
+    const dd = Number(b.detections || 0) - Number(a.detections || 0);
+    if (dd !== 0) return dd;
+    const ds = String(a.sectorId || '').localeCompare(String(b.sectorId || ''));
+    if (ds !== 0) return ds;
+    return Number(a.trackId || 0) - Number(b.trackId || 0);
+  });
+  let mergedAsteroidNum = 0;
+  for (const m of sortedMergeMovers) {
     if (!m?.id) continue;
     const mConf = deriveConfidenceTier({
       confidence: m.confidence,
@@ -3742,6 +3767,7 @@ function mergeCommunityInventoryIntoDb(inv) {
       isNewSourceTransient: false,
     });
     if (mConf === 'VETOED' || mConf === 'INSUFFICIENT') continue;
+    mergedAsteroidNum += 1;
     activeCommunityIds.add(m.id);
     const prev = existingById.get(m.id);
     const mHasOrbit = hasOrbitProvenance(m);
@@ -3757,7 +3783,7 @@ function mergeCommunityInventoryIntoDb(inv) {
     const updated = {
       id: m.id,
       starId: m.trackId,
-      name: `Mover #${m.trackId} (${detLabel})`,
+      name: `Asteroid #${mergedAsteroidNum} (${detLabel})`,
       candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
       tier: 'solar_system_mover',
       classification: 'solar_system_mover',

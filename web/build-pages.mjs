@@ -12,6 +12,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -489,10 +490,17 @@ function main() {
 
   // 1. Copy SINGLE-SOURCE unified frontend from web/public/ (zero double coding!)
   const pubDir = path.join(REPO_ROOT, 'web', 'public');
+  const assetHash = crypto
+    .createHash('sha1')
+    .update(fs.readFileSync(path.join(pubDir, 'app.js')))
+    .update(fs.readFileSync(path.join(pubDir, 'styles.css')))
+    .update(fs.readFileSync(path.join(pubDir, 'theater.js')))
+    .digest('hex')
+    .slice(0, 8);
   let html = fs.readFileSync(path.join(pubDir, 'index.html'), 'utf8');
   html = html
-    .replace('href="/styles.css"', 'href="./styles.css"')
-    .replace('src="/app.js"', 'src="./app.js"')
+    .replace('href="/styles.css"', `href="./styles.css?v=${assetHash}"`)
+    .replace('src="/app.js"', `src="./app.js?v=${assetHash}"`)
     .replace(
       '</head>',
       '  <script>window.__ROMAN_STATIC_PAGES__ = true;</script>\n</head>'
@@ -565,10 +573,24 @@ function main() {
     });
   }
 
-  for (const m of inv.movers || []) {
+  const confRankMover = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+  const sortedMovers = [...(inv.movers || [])].sort((a, b) => {
+    const ca = confRankMover[normalizeConfidence(a.confidence, a.detections, true)] ?? 2;
+    const cb = confRankMover[normalizeConfidence(b.confidence, b.detections, true)] ?? 2;
+    if (ca !== cb) return ca - cb;
+    const da = Number(b.detections || 0) - Number(a.detections || 0);
+    if (da !== 0) return da;
+    const sa = String(a.sectorId || '').localeCompare(String(b.sectorId || ''));
+    if (sa !== 0) return sa;
+    return Number(a.trackId || 0) - Number(b.trackId || 0);
+  });
+  let globalAsteroidNum = 0;
+
+  for (const m of sortedMovers) {
     const sec = sectorById.get(String(m.sectorId || '')) || {};
     const conf = normalizeConfidence(m.confidence, m.detections, true);
     if (conf === 'VETOED' || conf === 'INSUFFICIENT') continue;
+    globalAsteroidNum += 1;
     const regionId = m.regionId || sec.regionId || (String(m.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
@@ -593,7 +615,7 @@ function main() {
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
       tile: { gx: tileGx, gy: tileGy },
       starId: m.trackId,
-      name: `Mover #${m.trackId} (${detLabel})`,
+      name: `Asteroid #${globalAsteroidNum} (${detLabel})`,
       candidateId: `MOVER-${m.sectorId}-${m.trackId}`,
       tier: 'solar_system_mover',
       classification: 'solar_system_mover',
