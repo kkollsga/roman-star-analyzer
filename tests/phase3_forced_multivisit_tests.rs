@@ -496,12 +496,17 @@ fn phase3_nvisit_multiband_ra_wrap_rotated_footprint_and_sensitivity() {
         "All 49 steady stars across RA 0/360 seam must match"
     );
     assert!(
-        (rep.inter_visit_zp_ratio - 1.25).abs() < 0.01,
-        "Expected F146 ZP ratio 1.25, got {}",
+        rep.inter_visit_zp_ratio
+            .is_some_and(|z| (z - 1.25).abs() < 0.01),
+        "Expected F146 ZP ratio Some(1.25), got {:?}",
         rep.inter_visit_zp_ratio
     );
     assert_eq!(rep.band_zeropoints.len(), 1);
     assert_eq!(rep.band_zeropoints[0].filter, "F146");
+    assert!(rep.band_zeropoints[0].calibrated);
+    assert!(rep.band_zeropoints[0]
+        .zp_ratio
+        .is_some_and(|z| (z - 1.25).abs() < 0.01));
 
     // Only the true bright SN near RA 359.9997° must survive (faint star & out-of-footprint star rejected!)
     assert_eq!(
@@ -952,6 +957,26 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
             err.to_string().contains("SHA-256 mismatch"),
             "Swapped historical ASDF during forced backfill must fail closed with SHA-256 mismatch, got: {err}"
         );
+        // Retrying while the historical ASDF is STILL swapped MUST continue to fail closed!
+        let err_retry = ingest_l2_series(&tamper_paths[3..6], &arc_tamper, &cfg_f).unwrap_err();
+        assert!(
+            err_retry.to_string().contains("SHA-256 mismatch"),
+            "Duplicate-only retry while ASDF remains swapped must STILL fail closed, got: {err_retry}"
+        );
+        // Restoring the genuine historical ASDF and retrying MUST recover the full 6-epoch forced curve!
+        fs::copy(&paths[1], &tamper_paths[1]).unwrap();
+        ingest_l2_series(&tamper_paths[3..6], &arc_tamper, &cfg_f).unwrap();
+        let ns_rec: NewSourceSearchReport = serde_json::from_slice(
+            &fs::read(arc_tamper.join("analysis/new_sources.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ns_rec.transients[0].forced_light_curve.len(),
+            6,
+            "Restoring original historical ASDF and retrying must recover complete 6-epoch forced curve"
+        );
+        assert!(ns_rec.transients[0].forced_light_curve[1].valid);
+        assert!(!ns_rec.transients[0].forced_light_curve[1].detected);
     }
 
     // 1d. Missing historical ASDF between split ingests MUST emit explicit `valid: false` entry!
@@ -1186,6 +1211,13 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
         !rep_uncal.multi_visit_sources[0].same_filter_validated,
         "Uncalibrated zeropoint MUST NOT fabricate sameFilterValidated=true"
     );
+    assert_eq!(
+        rep_uncal.inter_visit_zp_ratio, None,
+        "Uncalibrated zeropoint MUST report interVisitZpRatio = null, never unity 1.0"
+    );
+    assert_eq!(rep_uncal.band_zeropoints.len(), 1);
+    assert!(!rep_uncal.band_zeropoints[0].calibrated);
+    assert_eq!(rep_uncal.band_zeropoints[0].zp_ratio, None);
 
     // 2c. Exact unrounded ZP: true ZP = 1000/1250.0625 = 0.79996 (rounds to 0.8000!).
     //     Candidate flux 200 -> true normalized flux = 159.992 < 160 -> MUST BE SUPPRESSED!

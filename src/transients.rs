@@ -3580,6 +3580,12 @@ impl ForcedSpool {
                     let exact_centroid = (prev_tr.x_ref - tr.x_ref).abs() <= 1e-6
                         && (prev_tr.y_ref - tr.y_ref).abs() <= 1e-6;
                     for pt in &prev_tr.forced_light_curve {
+                        if !pt.valid
+                            && pt.photometry_source == "local_advisory_forced_r25_unavailable"
+                        {
+                            // Retry backfilling previously unavailable epochs if inputs were restored.
+                            continue;
+                        }
                         if let Some(m_ep) = ep_meta.get(pt.obs_id.as_str()) {
                             let mut kept = pt.clone();
                             kept.mid_time_utc = m_ep
@@ -3743,7 +3749,10 @@ pub struct BandZeropointPair {
     pub visit_a: String,
     pub visit_b: String,
     pub matched_stars: usize,
-    pub zp_ratio: f64,
+    #[serde(default)]
+    pub calibrated: bool,
+    #[serde(default)]
+    pub zp_ratio: Option<f64>,
 }
 
 /// One visit/band observation in a deduplicated N-visit multi-band light curve.
@@ -3787,7 +3796,8 @@ pub struct MultiVisitSourceLightCurve {
 pub struct CrossVisitLinkReport {
     pub visit_archives: Vec<String>,
     pub matched_star_pairs: usize,
-    pub inter_visit_zp_ratio: f64,
+    #[serde(default)]
+    pub inter_visit_zp_ratio: Option<f64>,
     pub cross_visit_new_sources: Vec<CrossVisitNewSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visits: Vec<VisitSummary>,
@@ -4183,7 +4193,7 @@ pub fn link_visits_cross_match(
     });
 
     let mut primary_matched_pairs = 0usize;
-    let mut primary_inter_zp = 1.0f64;
+    let mut primary_inter_zp: Option<f64> = None;
     let mut band_zeropoints: Vec<BandZeropointPair> = Vec::new();
     let mut new_sources: Vec<CrossVisitNewSource> = Vec::new();
 
@@ -4239,9 +4249,7 @@ pub fn link_visits_cross_match(
             } else {
                 Some(zp_ratios[zp_ratios.len() / 2])
             };
-            let zp = zp_raw
-                .map(|z| (z * 10000.0).round() / 10000.0)
-                .unwrap_or(1.0);
+            let zp_reported = zp_raw.map(|z| (z * 10000.0).round() / 10000.0);
 
             // Pass 2: Evaluate unmatched sources using Visit A's exact unrounded photometric flux
             // scale (`sb.ref_flux_r25 * z_exact`). If no high-SNR matched steady stars calibrated
@@ -4283,7 +4291,7 @@ pub fn link_visits_cross_match(
 
             if vi == 0 && vj == 1 {
                 primary_matched_pairs = matched_pairs;
-                primary_inter_zp = zp;
+                primary_inter_zp = zp_reported;
             }
             if same_filter && matched_pairs > 0 {
                 band_zeropoints.push(BandZeropointPair {
@@ -4291,7 +4299,8 @@ pub fn link_visits_cross_match(
                     visit_a: va.label.clone(),
                     visit_b: vb.label.clone(),
                     matched_stars: matched_pairs,
-                    zp_ratio: zp,
+                    calibrated: zp_reported.is_some(),
+                    zp_ratio: zp_reported,
                 });
             }
         }

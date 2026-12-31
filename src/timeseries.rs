@@ -1547,16 +1547,6 @@ pub fn ingest_l2_series(
     if !cfg.run_analysis || accepted_count < 2 {
         return Ok((None, Vec::new(), newly_ingested, skipped_dup));
     }
-    if newly_ingested == 0 && archive.analysis_dir().join("run_summary.json").exists() {
-        let prev_bytes = fs::read(archive.analysis_dir().join("run_summary.json"))?;
-        if let Ok(mut prev) = serde_json::from_slice::<TimeSeriesSummary>(&prev_bytes) {
-            prev.epochs_newly_ingested = 0;
-            prev.epochs_skipped_duplicate = skipped_dup;
-            prev.elapsed_sec = (t_start.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-            return Ok((Some(prev), Vec::new(), 0, skipped_dup));
-        }
-    }
-
     let prev_new_sources: Option<crate::transients::NewSourceSearchReport> =
         if cfg.forced_new_sources {
             fs::read(archive.analysis_dir().join("new_sources.json"))
@@ -1565,6 +1555,29 @@ pub fn ingest_l2_series(
         } else {
             None
         };
+    let needs_forced_backfill = cfg.forced_new_sources
+        && match prev_new_sources.as_ref() {
+            None => manifest.transients_archived,
+            Some(ns) => ns.transients.iter().any(|tr| {
+                tr.forced_light_curve.len() < accepted_count
+                    || tr.forced_light_curve.iter().any(|pt| {
+                        !pt.valid && pt.photometry_source == "local_advisory_forced_r25_unavailable"
+                    })
+            }),
+        };
+
+    if newly_ingested == 0
+        && !needs_forced_backfill
+        && archive.analysis_dir().join("run_summary.json").exists()
+    {
+        let prev_bytes = fs::read(archive.analysis_dir().join("run_summary.json"))?;
+        if let Ok(mut prev) = serde_json::from_slice::<TimeSeriesSummary>(&prev_bytes) {
+            prev.epochs_newly_ingested = 0;
+            prev.epochs_skipped_duplicate = skipped_dup;
+            prev.elapsed_sec = (t_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+            return Ok((Some(prev), Vec::new(), 0, skipped_dup));
+        }
+    }
 
     let (mut summary, mut packets) = reanalyze_archive(&archive, &cfg.reanalyze)?;
 
