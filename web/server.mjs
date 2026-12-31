@@ -2014,7 +2014,28 @@ const server = http.createServer((req, res) => {
       );
 
       if (matchingEntries.length > 0) {
-        const archiveDir = matchingEntries[0].dir;
+        const isRunnableEntry = (entry) => {
+          const dir = entry.dir;
+          const thin =
+            fs.existsSync(path.join(dir, 'blob_ref.json')) &&
+            !fs.existsSync(path.join(dir, 'catalog.rcc1'));
+          if (!thin) return fs.existsSync(path.join(dir, 'manifest.json'));
+          const man = safeReadJson(path.join(dir, 'manifest.json'));
+          const ver = safeReadJson(path.join(dir, 'verification.json'));
+          const bref = safeReadJson(path.join(dir, 'blob_ref.json'));
+          return Boolean(
+            man &&
+              ver &&
+              bref &&
+              ver.replayPassed &&
+              ver.snapshotDigest &&
+              ver.snapshotDigest === man.snapshotDigest &&
+              bref.snapshotDigest === man.snapshotDigest &&
+              bref.catalogDigest === man.catalogDigest
+          );
+        };
+        const selectedEntry = matchingEntries.find(isRunnableEntry) || matchingEntries[0];
+        const archiveDir = selectedEntry.dir;
         const isThinShard =
           fs.existsSync(path.join(archiveDir, 'blob_ref.json')) &&
           !fs.existsSync(path.join(archiveDir, 'catalog.rcc1'));

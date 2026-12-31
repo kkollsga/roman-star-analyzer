@@ -929,15 +929,17 @@ fn copy_seed_archive_clean(seed_dir: &Path, dst_dir: &Path) -> io::Result<()> {
         }
     }
     let src_transients = seed_dir.join("transients");
-    if src_transients.is_dir() {
-        fs::create_dir_all(dst_dir.join("transients"))?;
-        if let Ok(rd) = fs::read_dir(&src_transients) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if let Ok(md) = fs::symlink_metadata(&p) {
-                    if !md.file_type().is_symlink() && md.is_file() {
-                        if let Some(name) = p.file_name() {
-                            fs::copy(&p, dst_dir.join("transients").join(name))?;
+    if let Ok(tmd) = fs::symlink_metadata(&src_transients) {
+        if !tmd.file_type().is_symlink() && tmd.is_dir() {
+            fs::create_dir_all(dst_dir.join("transients"))?;
+            if let Ok(rd) = fs::read_dir(&src_transients) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if let Ok(md) = fs::symlink_metadata(&p) {
+                        if !md.file_type().is_symlink() && md.is_file() {
+                            if let Some(name) = p.file_name() {
+                                fs::copy(&p, dst_dir.join("transients").join(name))?;
+                            }
                         }
                     }
                 }

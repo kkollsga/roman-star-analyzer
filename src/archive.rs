@@ -513,6 +513,7 @@ impl ArchiveManifest {
     /// `ROMAN-SNAPSHOT-V3`, cryptographically binding every epoch's timing and transient hash/count!
     pub fn compute_snapshot_digest(&self) -> String {
         let uses_v3 = self.transients_archived
+            || self.ref_diff_bootstrap_obs_ids.is_some()
             || self.epochs.iter().any(|e| {
                 e.transient_file.is_some()
                     || e.transient_sha256.is_some()
@@ -561,6 +562,16 @@ impl ArchiveManifest {
             } else {
                 b"transients:0\n"
             });
+            if let Some(ref boot_ids) = self.ref_diff_bootstrap_obs_ids {
+                h.update(b"boot:");
+                for (bi, bid) in boot_ids.iter().enumerate() {
+                    if bi > 0 {
+                        h.update(b"|");
+                    }
+                    h.update(bid.as_bytes());
+                }
+                h.update(b"\n");
+            }
 
             let mut sorted: Vec<&ArchiveEpochEntry> = self.epochs.iter().collect();
             sorted.sort_unstable_by(|a, b| {

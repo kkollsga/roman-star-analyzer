@@ -237,7 +237,8 @@ test('committed contributions/ proof packets match inventory/community_inventory
     { id: 'milky-way-heart', name: 'The heart of the Milky Way', archives: [] },
     { id: 'lmc', name: 'Large Magellanic Cloud', archives: [] },
   ];
-  let expectedMatchedPlanetCandidates = 0;
+  const matchedSectorIds = new Set();
+  let expectedMatchedLegacyP1 = 0;
   let allInvSectorsMatched = true;
   for (const [relShard, invSec] of invSectorByPath.entries()) {
     const shardDir = path.join(REPO_ROOT, relShard);
@@ -253,7 +254,14 @@ test('committed contributions/ proof packets match inventory/community_inventory
     }
     const target = String(invSec.regionId || '').startsWith('lmc') ? regions[1] : regions[0];
     target.archives.push(shardDir);
-    expectedMatchedPlanetCandidates += Number(invSec.p1ActiveCandidates || 0);
+    matchedSectorIds.add(String(invSec.sectorId || ''));
+    expectedMatchedLegacyP1 += Number(invSec.p1ActiveCandidates || 0);
+  }
+  if ((inv.sectors || []).length > 0) {
+    assert.ok(
+      matchedSectorIds.size > 0,
+      'Expected at least one committed sector to match inventory snapshotDigest'
+    );
   }
   const totalDisplayedPlanetCandidates = regions.reduce(
     (sum, r) => sum + loadRegionCandidates(r).planetCandidateCount,
@@ -266,16 +274,27 @@ test('committed contributions/ proof packets match inventory/community_inventory
   // Support both post-confidence-boundary inventories (which emit `totalLowConfidence` and count
   // only >=16-epoch HIGH-confidence discoveries in `totalPlanetCandidates`) and legacy inventories
   // prior to CI minting (where `totalPlanetCandidates` combined HIGH + LOW sparse candidates).
-  const expectedTotal = allInvSectorsMatched
-    ? inv.totalPlanetCandidates
-    : expectedMatchedPlanetCandidates;
   if (typeof inv.totalLowConfidence === 'number') {
+    const expectedMatchedHighPlanets = (inv.discoveries || []).filter(
+      (d) =>
+        matchedSectorIds.has(String(d.sectorId || '')) &&
+        d.confidence === 'HIGH' &&
+        (d.discoveryGroup === 'planet_or_lens' ||
+          d.classification === 'transit_candidate' ||
+          d.classification === 'microlensing_candidate')
+    ).length;
+    const expectedTotal = allInvSectorsMatched
+      ? inv.totalPlanetCandidates
+      : expectedMatchedHighPlanets;
     assert.equal(
       totalDisplayedPlanetCandidates,
       expectedTotal,
       `Explorer displayed ${totalDisplayedPlanetCandidates} high-confidence candidates vs inventory ${expectedTotal}`
     );
   } else {
+    const expectedTotal = allInvSectorsMatched
+      ? inv.totalPlanetCandidates
+      : expectedMatchedLegacyP1;
     assert.equal(
       totalDisplayedPlanetCandidates + totalDisplayedLowConf,
       expectedTotal,

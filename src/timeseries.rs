@@ -750,16 +750,24 @@ pub fn ingest_l2_series(
                     let bids = crate::transients::load_bootstrap_obs_ids(archive_dir);
                     bootstrap_aligned_frames = bf;
                     bootstrap_aligned_valids = bv;
-                    if bids.len() == bootstrap_aligned_frames.len() {
+                    if bids.len() == bootstrap_aligned_frames.len()
+                        && bids.first().map(|s| s.as_str()) == Some(manifest.master_obs_id.as_str())
+                    {
                         bootstrap_obs_ids = bids;
                     } else if !bootstrap_aligned_frames.is_empty() {
-                        bootstrap_obs_ids = manifest
-                            .epochs
-                            .iter()
-                            .filter(|e| e.alignment_accepted)
-                            .take(bootstrap_aligned_frames.len())
-                            .map(|e| e.obs_id.clone())
-                            .collect();
+                        let mut fallback_ids = Vec::with_capacity(bootstrap_aligned_frames.len());
+                        fallback_ids.push(manifest.master_obs_id.clone());
+                        fallback_ids.extend(
+                            manifest
+                                .epochs
+                                .iter()
+                                .filter(|e| {
+                                    e.alignment_accepted && e.obs_id != manifest.master_obs_id
+                                })
+                                .take(bootstrap_aligned_frames.len().saturating_sub(1))
+                                .map(|e| e.obs_id.clone()),
+                        );
+                        bootstrap_obs_ids = fallback_ids;
                     }
                 }
                 ref_diff_cache = Some(rdf);
