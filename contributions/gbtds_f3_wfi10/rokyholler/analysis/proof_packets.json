@@ -4,7 +4,7 @@
     "classification": "transit_candidate",
     "discoveryGroup": "unexplained_signal",
     "evidenceBadge": "UNCLASSIFIED_DIMMING",
-    "confidence": "HIGH",
+    "confidence": "LOW",
     "vettingStatus": "EPOCH_SYSTEMATIC",
     "apertureUsed": "r25",
     "catalogDigest": "552d8126f32206ce978530295feb2db7969a35f09c82b11bdaa9b3aef6fa2177",

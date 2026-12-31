@@ -2,28 +2,5 @@
   "detector": "WFI13",
   "filter": "F146",
   "framesScanned": 20,
-  "transients": [
-    {
-      "transientId": 1,
-      "discoveryGroup": "explosion_transient",
-      "evidenceBadge": "NEW_SOURCE_TRANSIENT",
-      "hasWcs": true,
-      "raDeg": 80.547131,
-      "decDeg": -69.741051,
-      "xRef": 3516.55,
-      "yRef": 3919.24,
-      "posStdPx": 0.287,
-      "matchedEpochs": 3,
-      "totalEpochs": 20,
-      "firstObsId": "r0101802001001001195_0001_wfi13_f146_cal",
-      "lastObsId": "r0101802001001003087_0001_wfi13_f146_cal",
-      "firstTimeUtc": "2026-11-30T05:45:25.723Z",
-      "lastTimeUtc": "2026-11-30T16:22:51.228Z",
-      "peakSnr": 8.6,
-      "medianFlux": 3.1,
-      "refFlux": 0.2,
-      "nearExtendedHost": false,
-      "blankSky": true
-    }
-  ]
+  "transients": []
 }
