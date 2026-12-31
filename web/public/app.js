@@ -75,9 +75,29 @@ const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)
 // ---------------------------------------------------------------------------
 const skyStage = document.getElementById('sky-stage');
 const skyCanvas = document.getElementById('sky-canvas');
+const hiresCanvas = document.getElementById('hires-canvas');
+const hiresCtx = hiresCanvas ? hiresCanvas.getContext('2d') : null;
 const overlayCanvas = document.getElementById('overlay-canvas');
 const overlayCtx = overlayCanvas.getContext('2d');
 const skyScrim = document.getElementById('sky-scrim');
+const hudEl = document.getElementById('hud');
+const skyCreditBtn = document.getElementById('sky-credit');
+
+const moverObsCard = document.getElementById('mover-obs-card');
+const moverObsKicker = document.getElementById('mover-obs-kicker');
+const moverObsCloseBtn = document.getElementById('mover-obs-close-btn');
+const moverObsTitle = document.getElementById('mover-obs-title');
+const moverObsSub = document.getElementById('mover-obs-sub');
+const moverObsTime = document.getElementById('mover-obs-time');
+const moverObsElapsed = document.getElementById('mover-obs-elapsed');
+const moverObsCoords = document.getElementById('mover-obs-coords');
+const moverObsSnr = document.getElementById('mover-obs-snr');
+const moverObsDet = document.getElementById('mover-obs-det');
+const moverObsReporter = document.getElementById('mover-obs-reporter');
+const moverObsDetailBtn = document.getElementById('mover-obs-detail-btn');
+const moverObsZoomBtn = document.getElementById('mover-obs-zoom-btn');
+const moverObsPrevBtn = document.getElementById('mover-obs-prev-btn');
+const moverObsNextBtn = document.getElementById('mover-obs-next-btn');
 
 const skyMenuBtn = document.getElementById('sky-menu-btn');
 const skyMenu = document.getElementById('sky-menu');
@@ -204,13 +224,16 @@ const state = {
   hoveredDiscoveryId: null,
   selectedDiscoveryId: null,
   renderedDiscoveryPins: [],
+  renderedMoverObsMarkers: [],
+  hoveredMoverObs: null, // { entryId, obsIndex }
+  selectedMoverObs: null, // { entry, obsIndex }
   mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
   scanKind: 'replay', // 'live' | 'replay'
   starDbLoaded: false,
 
   // Image & Grid
-  imgWidth: 2400,
-  imgHeight: 2654,
+  imgWidth: 3047,
+  imgHeight: 3370,
   imageLoaded: false,
   presavedData: null,
 
@@ -249,8 +272,8 @@ const state = {
     u: 0.5,
     v: 0.55, // Frame slightly toward the glowing Milky Way core & dust lanes
     scale: 1.0,
-    minScale: 0.85,
-    maxScale: 12.0,
+    minScale: 0.72,
+    maxScale: 48.0,
   },
   camAnim: null, // { fromU, fromV, fromScale, toU, toV, toScale, start, duration }
 
@@ -498,18 +521,38 @@ function screenToWorld(sx, sy) {
 function clampCamera() {
   state.cam.scale = Math.max(state.cam.minScale, Math.min(state.cam.maxScale, state.cam.scale));
   const pxScale = getPxScale();
-  const halfU = (state.vw * 0.5) / (state.imgWidth * pxScale);
-  const halfV = (state.vh * 0.5) / (state.imgHeight * pxScale);
+  const imgWpx = Math.max(1, state.imgWidth * pxScale);
+  const imgHpx = Math.max(1, state.imgHeight * pxScale);
+  const halfU = (state.vw * 0.5) / imgWpx;
+  const halfV = (state.vh * 0.5) / imgHpx;
 
-  if (halfU >= 0.5) {
+  // Pixel-accurate overscroll margins so users can pan the full Milky Way clear of the top chrome & bottom HUD/dock
+  const hudRect = hudEl ? hudEl.getBoundingClientRect() : null;
+  const hudH = (hudRect && hudRect.height > 20) ? hudRect.height : (state.vw <= 640 ? 185 : 138);
+  const topMarginPx = state.vw <= 640 ? 118 : 82;
+  const bottomMarginPx = Math.min(state.vh * 0.45, hudH + 38);
+  const sideMarginPx = Math.min(state.vw * 0.16, 68);
+
+  const padSideU = sideMarginPx / imgWpx;
+  const padTopV = topMarginPx / imgHpx;
+  const padBottomV = bottomMarginPx / imgHpx;
+
+  const minU = halfU - padSideU;
+  const maxU = 1.0 - halfU + padSideU;
+  if (minU >= maxU) {
     state.cam.u = 0.5;
   } else {
-    state.cam.u = Math.max(halfU - 0.04, Math.min(1.0 - halfU + 0.04, state.cam.u));
+    state.cam.u = Math.max(minU, Math.min(maxU, state.cam.u));
   }
-  if (halfV >= 0.5) {
-    state.cam.v = 0.5;
+
+  const minV = halfV - padTopV;
+  const maxV = 1.0 - halfV + padBottomV;
+  if (minV >= maxV) {
+    // Even when zoomed all the way out, let the user shift vertically so the lower edge clears the bottom dock
+    const shiftDown = Math.max(0, (bottomMarginPx - topMarginPx) * 0.5) / imgHpx;
+    state.cam.v = Math.max(0.5 - padTopV * 0.5, Math.min(0.5 + shiftDown + padBottomV * 0.65, state.cam.v));
   } else {
-    state.cam.v = Math.max(halfV - 0.04, Math.min(1.0 - halfV + 0.04, state.cam.v));
+    state.cam.v = Math.max(minV, Math.min(maxV, state.cam.v));
   }
 }
 
@@ -1923,6 +1966,9 @@ function renderFrame(now) {
   // 4. Draw Layer 1 (Sky + GPU Progressive Bloom)
   drawSkyPass();
 
+  // 4b. Draw Layer 1b (On-Demand Native STScI 10.5-Gigapixel DeepZoom High-Res Tiles when zoomed in)
+  drawHiResTilesPass();
+
   // 5. Draw Layer 2 & 3 (Strict Single-Tile Star Burst + Famous Stars + Tile Selection)
   if (drawOverlayPass(now)) {
     keepAnimating = true;
@@ -1984,6 +2030,199 @@ function drawSkyPass() {
     }
     ctx.restore();
   }
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand STScI 10.5-Gigapixel DeepZoom High-Res Tile Streamer (Levels 13-17)
+// Streams 256x256 native tiles directly from STScI as you zoom past base JPEG resolution.
+// ---------------------------------------------------------------------------
+const STSCI_DZI = {
+  width: 97501,
+  height: 107819,
+  tileSize: 256,
+  overlap: 1,
+  minLevel: 13,
+  maxLevel: 17,
+  baseUrl: 'https://stsci-opo.org/STScI-01M8S7KHFSSGZG3Y26GBBRKDS8/manifest_files',
+};
+
+const hiResTileCache = new Map(); // key "L/c_r" -> { status: 'loading'|'ready'|'error', img, lastUsed }
+let hiResInFlight = 0;
+const HIRES_MAX_CACHE = 260;
+const HIRES_MAX_INFLIGHT = 12;
+
+function dziLevelSize(level) {
+  const shift = STSCI_DZI.maxLevel - level;
+  const div = Math.pow(2, shift);
+  return {
+    w: Math.ceil(STSCI_DZI.width / div),
+    h: Math.ceil(STSCI_DZI.height / div),
+  };
+}
+
+function pruneHiResCache() {
+  if (hiResTileCache.size <= HIRES_MAX_CACHE) return;
+  const entries = [...hiResTileCache.entries()]
+    .filter(([, v]) => v.status !== 'loading')
+    .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  const toDrop = hiResTileCache.size - HIRES_MAX_CACHE + 24;
+  for (let i = 0; i < Math.min(toDrop, entries.length); i++) {
+    hiResTileCache.delete(entries[i][0]);
+  }
+}
+
+function requestHiResTile(level, col, row, now) {
+  const key = `${level}/${col}_${row}`;
+  const existing = hiResTileCache.get(key);
+  if (existing) {
+    existing.lastUsed = now;
+    return existing;
+  }
+  if (hiResInFlight >= HIRES_MAX_INFLIGHT) return null;
+  const rec = { status: 'loading', img: null, lastUsed: now };
+  hiResTileCache.set(key, rec);
+  hiResInFlight += 1;
+
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => {
+    hiResInFlight = Math.max(0, hiResInFlight - 1);
+    rec.status = 'ready';
+    rec.img = img;
+    rec.lastUsed = performance.now();
+    pruneHiResCache();
+    requestRender();
+  };
+  img.onerror = () => {
+    hiResInFlight = Math.max(0, hiResInFlight - 1);
+    rec.status = 'error';
+  };
+  img.src = `${STSCI_DZI.baseUrl}/${level}/${col}_${row}.jpg`;
+  return rec;
+}
+
+function drawDziTile(ctx, level, col, row, lw, lh, img) {
+  const x0 = col * STSCI_DZI.tileSize;
+  const y0 = row * STSCI_DZI.tileSize;
+  const x1 = Math.min(lw, x0 + STSCI_DZI.tileSize);
+  const y1 = Math.min(lh, y0 + STSCI_DZI.tileSize);
+  const sx = col > 0 ? STSCI_DZI.overlap : 0;
+  const sy = row > 0 ? STSCI_DZI.overlap : 0;
+  const sw = x1 - x0;
+  const sh = y1 - y0;
+  if (sw <= 0 || sh <= 0) return;
+
+  const p0 = worldToScreen(x0 / lw, y0 / lh);
+  const p1 = worldToScreen(x1 / lw, y1 / lh);
+  ctx.drawImage(img, sx, sy, sw, sh, p0.x, p0.y, (p1.x - p0.x) + 0.6, (p1.y - p0.y) + 0.6);
+}
+
+function drawHiResTilesPass() {
+  if (!hiresCtx || !hiresCanvas) return;
+  hiresCtx.save();
+  hiresCtx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+  hiresCtx.clearRect(0, 0, state.vw, state.vh);
+
+  // Only stream DeepZoom tiles when fully revealed and zoomed past base JPEG pixel resolution
+  const canShowHiRes = state.imageLoaded && (IS_STATIC_PAGES || state.mode === 'complete');
+  if (!canShowHiRes) {
+    hiresCtx.restore();
+    return;
+  }
+
+  const pxScale = getPxScale();
+  const effectiveDpr = Math.min(state.dpr, 1.35);
+  const screenImgWidthPx = state.imgWidth * pxScale * effectiveDpr;
+  if (screenImgWidthPx <= state.imgWidth * 1.12) {
+    hiresCtx.restore();
+    return;
+  }
+
+  const rawLevel = Math.ceil(STSCI_DZI.maxLevel - Math.log2(STSCI_DZI.width / Math.max(1, screenImgWidthPx)));
+  const level = Math.max(STSCI_DZI.minLevel, Math.min(STSCI_DZI.maxLevel, rawLevel));
+  const { w: lw, h: lh } = dziLevelSize(level);
+
+  const tl = screenToWorld(0, 0);
+  const br = screenToWorld(state.vw, state.vh);
+  const uMin = Math.max(0, Math.min(1, tl.u));
+  const uMax = Math.max(0, Math.min(1, br.u));
+  const vMin = Math.max(0, Math.min(1, tl.v));
+  const vMax = Math.max(0, Math.min(1, br.v));
+  if (uMax <= uMin || vMax <= vMin) {
+    hiresCtx.restore();
+    return;
+  }
+
+  // In Planet Discovery mode, clip crisp tiles strictly to vivid surveyed Roman cells so unscanned sky stays dimmed
+  if (state.appMode === 'planets') {
+    const tiles = (Array.isArray(state.config.planetSurveyedTiles) && state.config.planetSurveyedTiles.length > 0)
+      ? state.config.planetSurveyedTiles
+      : [{ gx: 10, gy: 17 }];
+    hiresCtx.beginPath();
+    for (const t of tiles) {
+      const tp0 = worldToScreen(t.gx / GRID_COLS, t.gy / GRID_ROWS);
+      const tp1 = worldToScreen((t.gx + 1) / GRID_COLS, (t.gy + 1) / GRID_ROWS);
+      hiresCtx.rect(tp0.x, tp0.y, tp1.x - tp0.x, tp1.y - tp0.y);
+    }
+    hiresCtx.clip();
+  }
+
+  const now = performance.now();
+  const colsTotal = Math.ceil(lw / STSCI_DZI.tileSize);
+  const rowsTotal = Math.ceil(lh / STSCI_DZI.tileSize);
+  const c0 = Math.max(0, Math.floor((uMin * lw) / STSCI_DZI.tileSize));
+  const c1 = Math.min(colsTotal - 1, Math.floor((uMax * lw) / STSCI_DZI.tileSize));
+  const r0 = Math.max(0, Math.floor((vMin * lh) / STSCI_DZI.tileSize));
+  const r1 = Math.min(rowsTotal - 1, Math.floor((vMax * lh) / STSCI_DZI.tileSize));
+
+  // Match the vivid WebGL2 revealed grading cleanly so tiles blend seamlessly over milkyway_core.jpg
+  hiresCtx.imageSmoothingEnabled = true;
+  hiresCtx.filter = 'saturate(118%)';
+
+  // Draw already-cached parent-level tiles first so zoom transitions never flash back to blurry base
+  if (level > STSCI_DZI.minLevel) {
+    const pLevel = level - 1;
+    const { w: pw, h: ph } = dziLevelSize(pLevel);
+    const pc0 = Math.max(0, Math.floor((uMin * pw) / STSCI_DZI.tileSize));
+    const pc1 = Math.min(Math.ceil(pw / STSCI_DZI.tileSize) - 1, Math.floor((uMax * pw) / STSCI_DZI.tileSize));
+    const pr0 = Math.max(0, Math.floor((vMin * ph) / STSCI_DZI.tileSize));
+    const pr1 = Math.min(Math.ceil(ph / STSCI_DZI.tileSize) - 1, Math.floor((vMax * ph) / STSCI_DZI.tileSize));
+    for (let pr = pr0; pr <= pr1; pr++) {
+      for (let pc = pc0; pc <= pc1; pc++) {
+        const rec = hiResTileCache.get(`${pLevel}/${pc}_${pr}`);
+        if (rec && rec.status === 'ready' && rec.img) {
+          rec.lastUsed = now;
+          drawDziTile(hiresCtx, pLevel, pc, pr, pw, ph, rec.img);
+        }
+      }
+    }
+  }
+
+  // Prioritize center-of-viewport tiles first when issuing new requests
+  const needed = [];
+  const centerC = (c0 + c1) * 0.5;
+  const centerR = (r0 + r1) * 0.5;
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      const rec = hiResTileCache.get(`${level}/${c}_${r}`);
+      if (rec && rec.status === 'ready' && rec.img) {
+        rec.lastUsed = now;
+        drawDziTile(hiresCtx, level, c, r, lw, lh, rec.img);
+      } else if (!rec) {
+        needed.push({ c, r, d2: (c - centerC) ** 2 + (r - centerR) ** 2 });
+      }
+    }
+  }
+
+  if (needed.length > 0) {
+    needed.sort((a, b) => a.d2 - b.d2);
+    for (const item of needed) {
+      if (hiResInFlight >= HIRES_MAX_INFLIGHT) break;
+      requestHiResTile(level, item.c, item.r, now);
+    }
+  }
+
+  hiresCtx.restore();
 }
 
 function drawOverlayPass(now) {
@@ -2191,6 +2430,7 @@ function drawOverlayPass(now) {
     }
   } else {
     state.renderedDiscoveryPins = [];
+    state.renderedMoverObsMarkers = [];
   }
 
   ctx.restore();
@@ -2238,13 +2478,13 @@ function getSkyOverlayDiscoveries() {
   });
 }
 
-function projectDiscoveryToSkyUv(entry) {
-  const regionId = entry.regionId === 'lmc' ? 'lmc' : 'milky-way-heart';
-  const bounds = SKY_REGION_COORD_BOUNDS[regionId];
-  const gx = Number.isFinite(entry.tile?.gx) ? entry.tile.gx : bounds.gx;
-  const gy = Number.isFinite(entry.tile?.gy) ? entry.tile.gy : bounds.gy;
-  const ra = Number(entry.raDeg);
-  const dec = Number(entry.decDeg);
+function projectRaDecToSkyUv(regionId, tileGx, tileGy, raDeg, decDeg, fallbackId = '') {
+  const rId = regionId === 'lmc' ? 'lmc' : 'milky-way-heart';
+  const bounds = SKY_REGION_COORD_BOUNDS[rId];
+  const gx = Number.isFinite(tileGx) ? tileGx : bounds.gx;
+  const gy = Number.isFinite(tileGy) ? tileGy : bounds.gy;
+  const ra = Number(raDeg);
+  const dec = Number(decDeg);
   let fx;
   let fy;
   if (Number.isFinite(ra) && Number.isFinite(dec) && ra !== 0 && dec !== 0) {
@@ -2254,13 +2494,17 @@ function projectDiscoveryToSkyUv(entry) {
     fx = 0.08 + (1 - raNorm) * 0.84;
     fy = 0.08 + (1 - decNorm) * 0.84;
   } else {
-    fx = 0.12 + hashString01(entry.id, 31) * 0.76;
-    fy = 0.12 + hashString01(entry.id, 97) * 0.76;
+    fx = 0.12 + hashString01(fallbackId, 31) * 0.76;
+    fy = 0.12 + hashString01(fallbackId, 97) * 0.76;
   }
   return {
     u: (gx + fx) / GRID_COLS,
     v: (gy + fy) / GRID_ROWS,
   };
+}
+
+function projectDiscoveryToSkyUv(entry) {
+  return projectRaDecToSkyUv(entry.regionId, entry.tile?.gx, entry.tile?.gy, entry.raDeg, entry.decDeg, entry.id);
 }
 
 function formatDiscoverySkyLabel(entry, st) {
@@ -2271,7 +2515,12 @@ function formatDiscoverySkyLabel(entry, st) {
     .replace(/^lmc_1018_/i, 'LMC ');
   const shortName = baseName.length > 22 ? `${baseName.slice(0, 21)}…` : baseName;
   if (grp === 'solar_system_mover' && Number.isFinite(entry.speedArcsecHr) && entry.speedArcsecHr > 0) {
-    return `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr`;
+    const nObs = Array.isArray(entry.trackPoints) && entry.trackPoints.length >= 2
+      ? entry.trackPoints.length
+      : Number(entry.epochCount || 0);
+    return nObs > 0
+      ? `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr (${nObs} obs)`
+      : `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr`;
   }
   if (Number.isFinite(entry.fluxChangePct) && entry.fluxChangePct > 0) {
     const sign = entry.isDip ? '−' : '+';
@@ -2283,23 +2532,44 @@ function formatDiscoverySkyLabel(entry, st) {
 function drawDiscoveryPinsOnSky(ctx, now) {
   const entries = getSkyOverlayDiscoveries();
   const rendered = [];
+  const obsMarkers = [];
   if (entries.length === 0) {
     state.renderedDiscoveryPins = rendered;
+    state.renderedMoverObsMarkers = obsMarkers;
     return false;
   }
 
   // Sort by scientific priority so top discoveries get pins on top and first pick of label slots
   const confRank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
   const sorted = entries.map((entry) => {
-    const uv = projectDiscoveryToSkyUv(entry);
-    const pt = worldToScreen(uv.u, uv.v);
     const grp = entry.discoveryGroup || 'unexplained_signal';
+    const isMover = grp === 'solar_system_mover';
+    const trackScreenPts = [];
+    if (isMover && Array.isArray(entry.trackPoints) && entry.trackPoints.length >= 2) {
+      for (let idx = 0; idx < entry.trackPoints.length; idx++) {
+        const tp = entry.trackPoints[idx];
+        const tuv = projectRaDecToSkyUv(entry.regionId, entry.tile?.gx, entry.tile?.gy, tp.raDeg, tp.decDeg, `${entry.id}:${idx}`);
+        const spt = worldToScreen(tuv.u, tuv.v);
+        trackScreenPts.push({ x: spt.x, y: spt.y, u: tuv.u, v: tuv.v, obs: tp, obsIndex: idx });
+      }
+    }
+    const anchorPt = trackScreenPts.length >= 2
+      ? trackScreenPts[Math.floor(trackScreenPts.length / 2)]
+      : (() => {
+          const uv = projectDiscoveryToSkyUv(entry);
+          return worldToScreen(uv.u, uv.v);
+        })();
     const st = DISCOVERY_PIN_STYLE[grp] || DISCOVERY_PIN_STYLE.unexplained_signal;
     const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
-    const isHovered = entry.id === state.hoveredDiscoveryId;
-    const isSelected = entry.id === state.selectedDiscoveryId;
-    return { entry, pt, st, isWin, isHovered, isSelected };
-  }).filter(({ pt }) => pt.x >= -40 && pt.x <= state.vw + 40 && pt.y >= -40 && pt.y <= state.vh + 40);
+    const isHovered = entry.id === state.hoveredDiscoveryId || state.hoveredMoverObs?.entryId === entry.id;
+    const isSelected = entry.id === state.selectedDiscoveryId || state.selectedMoverObs?.entry?.id === entry.id;
+    return { entry, pt: anchorPt, trackScreenPts, st, isWin, isMover, isHovered, isSelected };
+  }).filter(({ pt, trackScreenPts }) => {
+    if (trackScreenPts.length >= 2) {
+      return trackScreenPts.some((p) => p.x >= -40 && p.x <= state.vw + 40 && p.y >= -40 && p.y <= state.vh + 40);
+    }
+    return pt.x >= -40 && pt.x <= state.vw + 40 && pt.y >= -40 && pt.y <= state.vh + 40;
+  });
 
   sorted.sort((a, b) => {
     if (a.isHovered !== b.isHovered) return a.isHovered ? -1 : 1;
@@ -2309,17 +2579,107 @@ function drawDiscoveryPinsOnSky(ctx, now) {
     const cb = confRank[String(b.entry.confidence || 'LOW').toUpperCase()] ?? 2;
     if (ca !== cb) return ca - cb;
     if (a.st.prio !== b.st.prio) return a.st.prio - b.st.prio;
-    return Number(b.entry.fluxChangePct || 0) - Number(a.entry.fluxChangePct || 0);
+    return Number(b.entry.fluxChangePct || b.entry.epochCount || 0) - Number(a.entry.fluxChangePct || a.entry.epochCount || 0);
   });
 
-  // First pass: paint all visible discovery markers (lowest priority first so highest sit on top)
+  // First pass: paint all visible discovery markers & asteroid trajectories (lowest priority first so highest sit on top)
   const pulse = 0.55 + 0.45 * Math.sin(now * 0.004);
   for (let i = sorted.length - 1; i >= 0; i--) {
-    const { entry, pt, st, isWin, isHovered, isSelected } = sorted[i];
+    const { entry, pt, trackScreenPts, st, isWin, isMover, isHovered, isSelected } = sorted[i];
     const col = isWin ? '#7CE2B2' : st.color;
     const isFocused = isHovered || isSelected;
-    const isMover = entry.discoveryGroup === 'solar_system_mover';
+    const isHigh = String(entry.confidence || '').toUpperCase() === 'HIGH';
     const isPriority = st.prio <= 4 || isWin;
+
+    // Asteroids / Solar System Movers: plot as a trajectory line with individual clickable markers per observation!
+    if (isMover && trackScreenPts.length >= 2) {
+      ctx.save();
+      const lineAlpha = isFocused ? 1.0 : isHigh ? 0.96 : 0.74;
+      ctx.globalAlpha = lineAlpha;
+
+      // Dark contrast backing for trajectory line
+      ctx.beginPath();
+      ctx.moveTo(trackScreenPts[0].x, trackScreenPts[0].y);
+      for (let k = 1; k < trackScreenPts.length; k++) {
+        ctx.lineTo(trackScreenPts[k].x, trackScreenPts[k].y);
+      }
+      ctx.strokeStyle = 'rgba(7, 9, 13, 0.85)';
+      ctx.lineWidth = isFocused ? 5.2 : isHigh ? 4.2 : 3.0;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      // Glowing amber trajectory stroke
+      ctx.strokeStyle = isFocused ? '#FFF0D6' : isHigh ? '#FFB85C' : 'rgba(255, 184, 92, 0.85)';
+      ctx.lineWidth = isFocused ? 2.6 : isHigh ? 2.2 : 1.5;
+      ctx.stroke();
+
+      // Subtle directional arrowhead at the final observation when track is visibly elongated
+      const firstPt = trackScreenPts[0];
+      const lastPt = trackScreenPts[trackScreenPts.length - 1];
+      const spanPx = Math.hypot(lastPt.x - firstPt.x, lastPt.y - firstPt.y);
+      if (spanPx >= 14) {
+        const prevPt = trackScreenPts[trackScreenPts.length - 2];
+        const ang = Math.atan2(lastPt.y - prevPt.y, lastPt.x - prevPt.x);
+        const headLen = isFocused ? 9 : 7;
+        ctx.beginPath();
+        ctx.moveTo(lastPt.x, lastPt.y);
+        ctx.lineTo(lastPt.x - headLen * Math.cos(ang - 0.45), lastPt.y - headLen * Math.sin(ang - 0.45));
+        ctx.lineTo(lastPt.x - headLen * Math.cos(ang + 0.45), lastPt.y - headLen * Math.sin(ang + 0.45));
+        ctx.closePath();
+        ctx.fillStyle = isFocused ? '#FFF0D6' : '#FFB85C';
+        ctx.fill();
+      }
+
+      // Individual clickable observation marker for every observation along the trajectory
+      for (let k = 0; k < trackScreenPts.length; k++) {
+        const tp = trackScreenPts[k];
+        const isFirst = k === 0;
+        const isLast = k === trackScreenPts.length - 1;
+        const isObsSelected = state.selectedMoverObs?.entry?.id === entry.id && state.selectedMoverObs?.obsIndex === k;
+        const isObsHovered = state.hoveredMoverObs?.entryId === entry.id && state.hoveredMoverObs?.obsIndex === k;
+        const dotR = isObsSelected || isObsHovered
+          ? 5.2
+          : (isFirst || isLast)
+            ? (isFocused || isHigh ? 4.0 : 3.2)
+            : (isFocused || isHigh ? 3.2 : 2.5);
+
+        if (isObsSelected || isObsHovered) {
+          ctx.beginPath();
+          ctx.arc(tp.x, tp.y, dotR + 4.5, 0, Math.PI * 2);
+          ctx.strokeStyle = '#FFF0D6';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, dotR, 0, Math.PI * 2);
+        ctx.fillStyle = isObsSelected || isObsHovered
+          ? '#FFFFFF'
+          : isFirst
+            ? '#0B0E16'
+            : isLast
+              ? '#FFF0D6'
+              : '#FFB85C';
+        ctx.fill();
+        ctx.strokeStyle = isFirst ? '#FFB85C' : 'rgba(7, 9, 13, 0.92)';
+        ctx.lineWidth = isFirst ? 1.8 : 1.25;
+        ctx.stroke();
+
+        obsMarkers.push({
+          entry,
+          obs: tp.obs,
+          obsIndex: k,
+          x: tp.x,
+          y: tp.y,
+          prio: isHigh ? 0 : 1,
+        });
+      }
+
+      ctx.restore();
+      continue;
+    }
+
     const baseR = isFocused ? 6.5 : isPriority ? 4.6 : 3.2;
 
     ctx.save();
@@ -2362,7 +2722,7 @@ function drawDiscoveryPinsOnSky(ctx, now) {
     ctx.restore();
   }
 
-  // Second pass: collision-avoided frosted-glass callout labels with leader lines
+  // Second pass: ONLY ONE collision-avoided frosted-glass callout label per discovery / asteroid
   const s = state.cam.scale;
   const maxLabels = s >= 6 ? 26 : s >= 3.2 ? 18 : s >= 1.8 ? 12 : 8;
   const placedBoxes = [];
@@ -2386,8 +2746,8 @@ function drawDiscoveryPinsOnSky(ctx, now) {
   ];
 
   // Reserve screen regions for top controls, bottom HUD, and open right-hand ledger
-  const minY = 74;
-  const maxY = state.vh - 154;
+  const minY = state.vw <= 640 ? 116 : 74;
+  const maxY = state.vh - (state.vw <= 640 ? 196 : 154);
   const maxX = state.discoveriesOpen ? Math.max(320, state.vw - 440) : state.vw - 24;
 
   for (const item of sorted) {
@@ -2430,7 +2790,7 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         const anchorX = Math.max(labelBox.x0 + 4, Math.min(labelBox.x1 - 4, pt.x));
         const anchorY = Math.max(labelBox.y0 + 4, Math.min(labelBox.y1 - 4, pt.y));
 
-        // Subtle leader line connecting marker to callout pill
+        // Subtle leader line connecting marker/track midpoint to single callout pill
         ctx.beginPath();
         ctx.moveTo(pt.x, pt.y);
         ctx.lineTo(anchorX, anchorY);
@@ -2464,19 +2824,37 @@ function drawDiscoveryPinsOnSky(ctx, now) {
 
   ctx.restore();
   state.renderedDiscoveryPins = rendered;
+  state.renderedMoverObsMarkers = obsMarkers;
   return true;
 }
 
 function hitTestDiscoveryPin(sx, sy) {
-  if (!state.showDiscoveriesOnSky || !state.renderedDiscoveryPins.length) return null;
+  if (!state.showDiscoveriesOnSky) return null;
   // 1. Check label pills first (highest priority entries are earlier in renderedDiscoveryPins)
   for (const pin of state.renderedDiscoveryPins) {
     const b = pin.labelBox;
     if (b && sx >= b.x0 - 2 && sx <= b.x1 + 2 && sy >= b.y0 - 2 && sy <= b.y1 + 2) {
-      return pin.entry;
+      return { kind: 'entry', entry: pin.entry };
     }
   }
-  // 2. Check marker pins by distance (prioritizing closest / highest-priority within 16px)
+  // 2. Check individual asteroid observation markers (returns specific tapped observation!)
+  if (state.renderedMoverObsMarkers.length > 0) {
+    let bestObs = null;
+    let bestObsScore = 15 * 15;
+    for (const m of state.renderedMoverObsMarkers) {
+      const dx = m.x - sx;
+      const dy = m.y - sy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestObsScore) {
+        bestObsScore = d2;
+        bestObs = m;
+      }
+    }
+    if (bestObs) {
+      return { kind: 'obs', entry: bestObs.entry, obs: bestObs.obs, obsIndex: bestObs.obsIndex };
+    }
+  }
+  // 3. Check marker pins by distance (prioritizing closest / highest-priority within 16px)
   let best = null;
   let bestDist2 = 16 * 16;
   for (const pin of state.renderedDiscoveryPins) {
@@ -2488,7 +2866,7 @@ function hitTestDiscoveryPin(sx, sy) {
       best = pin.entry;
     }
   }
-  return best;
+  return best ? { kind: 'entry', entry: best } : null;
 }
 
 function getMaxVisibleTier() {
@@ -2835,9 +3213,56 @@ function browseFamousStar(delta) {
   openFamousStar(unlocked[nextIdx], true);
 }
 
+function openMoverObservationCard(entry, obsIndex, anchorX, anchorY) {
+  if (!moverObsCard || !entry || !Array.isArray(entry.trackPoints) || entry.trackPoints.length === 0) return;
+  closeTileInspector();
+  closeStarCard();
+  hideUnprocessedTip();
+  closeSkyMenu();
+
+  const total = entry.trackPoints.length;
+  const idx = ((obsIndex % total) + total) % total;
+  const obs = entry.trackPoints[idx];
+  state.selectedMoverObs = { entry, obsIndex: idx };
+  state.selectedDiscoveryId = entry.id;
+
+  const spdStr = Number.isFinite(entry.speedArcsecHr) ? `${Number(entry.speedArcsecHr).toFixed(1)}"/hr` : 'Moving';
+  const conf = String(entry.confidence || 'MEDIUM').toUpperCase();
+  const reporter = String(entry.reportedBy || entry.discoveredBy?.host || 'community').trim();
+
+  if (moverObsKicker) moverObsKicker.innerHTML = `<span>☄</span> Observation ${idx + 1} of ${total}`;
+  if (moverObsTitle) moverObsTitle.textContent = entry.name || 'Asteroid Track';
+  if (moverObsSub) moverObsSub.textContent = `${spdStr} · ${conf} CONF · ${entry.threatClass || 'Unassessed · Needs Orbit'}`;
+  if (moverObsTime) moverObsTime.textContent = obs.startTime ? obs.startTime.replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : `Epoch ${obs.epoch || idx + 1}`;
+  if (moverObsElapsed) moverObsElapsed.textContent = `T + ${Number(obs.hours || 0).toFixed(2)} h`;
+  if (moverObsCoords) moverObsCoords.textContent = `${Number(obs.raDeg || 0).toFixed(5)}°, ${Number(obs.decDeg || 0).toFixed(5)}°`;
+  if (moverObsSnr) moverObsSnr.textContent = Number.isFinite(obs.peakSnr) ? `SNR ${Number(obs.peakSnr).toFixed(1)}` : '—';
+  if (moverObsDet) moverObsDet.textContent = obs.detector || entry.archiveName || 'WFI';
+  if (moverObsReporter) {
+    if (/^[A-Za-z0-9_-]{1,39}$/.test(reporter)) {
+      moverObsReporter.innerHTML = `<a class="ledger-reported-link" href="https://github.com/${encodeURIComponent(reporter)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(reporter)} ↗</a>`;
+    } else {
+      moverObsReporter.textContent = reporter;
+    }
+  }
+
+  const uv = projectRaDecToSkyUv(entry.regionId, entry.tile?.gx, entry.tile?.gy, obs.raDeg, obs.decDeg, entry.id);
+  const pt = worldToScreen(uv.u, uv.v);
+  positionPopoverBeside(moverObsCard, anchorX ?? pt.x, anchorY ?? pt.y, 332, 410);
+  moverObsCard.classList.add('open');
+  requestRender();
+}
+
+function closeMoverObsCard() {
+  moverObsCard?.classList.remove('open');
+  state.selectedMoverObs = null;
+  requestRender();
+}
+
 function closeInspectors() {
   closeTileInspector();
   closeStarCard();
+  closeMoverObsCard();
   hideUnprocessedTip();
 }
 
@@ -3391,13 +3816,18 @@ skyStage.addEventListener('pointermove', (e) => {
 
   // Hover detection: discovery markers & labels first (when toggled ON), then famous star pins
   const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
-  const newHoverDisc = hitDisc ? hitDisc.id : null;
+  const newHoverDisc = hitDisc?.kind === 'entry' ? hitDisc.entry.id : (hitDisc?.kind === 'obs' ? hitDisc.entry.id : null);
+  const newHoverObs = hitDisc?.kind === 'obs' ? { entryId: hitDisc.entry.id, obsIndex: hitDisc.obsIndex } : null;
   const hitStar = hitDisc ? null : hitTestFamousStar(e.clientX, e.clientY);
   const newHoverStar = hitStar ? hitStar.id : null;
-  if (newHoverDisc !== state.hoveredDiscoveryId || newHoverStar !== state.hoveredStarId) {
+  const obsChanged =
+    (newHoverObs?.entryId || null) !== (state.hoveredMoverObs?.entryId || null) ||
+    (newHoverObs?.obsIndex ?? -1) !== (state.hoveredMoverObs?.obsIndex ?? -1);
+  if (newHoverDisc !== state.hoveredDiscoveryId || obsChanged || newHoverStar !== state.hoveredStarId) {
     state.hoveredDiscoveryId = newHoverDisc;
+    state.hoveredMoverObs = newHoverObs;
     state.hoveredStarId = newHoverStar;
-    skyStage.style.cursor = (newHoverDisc || newHoverStar) ? 'pointer' : 'grab';
+    skyStage.style.cursor = (newHoverDisc || newHoverObs || newHoverStar) ? 'pointer' : 'grab';
     requestRender();
   }
 });
@@ -3436,7 +3866,11 @@ skyStage.addEventListener('pointerup', (e) => {
   // 0. Check marked & labeled discovery hit first when discoveries overlay is ON
   const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
   if (hitDisc) {
-    openDiscoveryDetailFromSky(hitDisc);
+    if (hitDisc.kind === 'obs') {
+      openMoverObservationCard(hitDisc.entry, hitDisc.obsIndex, e.clientX, e.clientY);
+    } else {
+      openDiscoveryDetailFromSky(hitDisc.entry);
+    }
     return;
   }
 
@@ -3776,6 +4210,32 @@ tileZoomBtn.addEventListener('click', () => {
 starCloseBtn.addEventListener('click', closeStarCard);
 starPrevBtn.addEventListener('click', () => browseFamousStar(-1));
 starNextBtn.addEventListener('click', () => browseFamousStar(1));
+
+moverObsCloseBtn?.addEventListener('click', closeMoverObsCard);
+moverObsPrevBtn?.addEventListener('click', () => {
+  if (!state.selectedMoverObs) return;
+  openMoverObservationCard(state.selectedMoverObs.entry, state.selectedMoverObs.obsIndex - 1);
+});
+moverObsNextBtn?.addEventListener('click', () => {
+  if (!state.selectedMoverObs) return;
+  openMoverObservationCard(state.selectedMoverObs.entry, state.selectedMoverObs.obsIndex + 1);
+});
+moverObsDetailBtn?.addEventListener('click', () => {
+  const entry = state.selectedMoverObs?.entry;
+  closeMoverObsCard();
+  if (entry) openDiscoveryDetailFromSky(entry);
+});
+moverObsZoomBtn?.addEventListener('click', () => {
+  const sel = state.selectedMoverObs;
+  if (!sel?.entry) return;
+  const pts = sel.entry.trackPoints || [];
+  const mid = pts[Math.floor(pts.length / 2)] || pts[0];
+  if (mid) {
+    const uv = projectRaDecToSkyUv(sel.entry.regionId, sel.entry.tile?.gx, sel.entry.tile?.gy, mid.raDeg, mid.decDeg, sel.entry.id);
+    animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale * 1.8, 18.0), 680);
+  }
+});
+skyCreditBtn?.addEventListener('click', openAboutModal);
 starPlanetBtn.addEventListener('click', () => {
   const star = state.famousStars.find((s) => s.id === state.selectedStarId);
   if (!star) return;
@@ -3848,6 +4308,7 @@ document.addEventListener('keydown', (e) => {
     else if (skyMenu.classList.contains('open')) closeSkyMenu();
     else if (state.planetOpen) closePlanetSheet();
     else if (starCard.classList.contains('open')) closeStarCard();
+    else if (moverObsCard?.classList.contains('open')) closeMoverObsCard();
     else if (tileCard.classList.contains('open')) closeTileInspector();
     else if (unprocessedTip.classList.contains('open')) hideUnprocessedTip();
   } else if (e.key === 'ArrowRight' && starCard.classList.contains('open')) {
@@ -3869,6 +4330,10 @@ function handleResize() {
 
   skyCanvas.width = Math.round(state.vw * state.dpr);
   skyCanvas.height = Math.round(state.vh * state.dpr);
+  if (hiresCanvas) {
+    hiresCanvas.width = Math.round(state.vw * state.dpr);
+    hiresCanvas.height = Math.round(state.vh * state.dpr);
+  }
   overlayCanvas.width = Math.round(state.vw * state.dpr);
   overlayCanvas.height = Math.round(state.vh * state.dpr);
 

@@ -83,6 +83,7 @@ html, body {
 }
 
 #sky-canvas,
+#hires-canvas,
 #overlay-canvas {
   position: absolute;
   inset: 0;
@@ -91,6 +92,7 @@ html, body {
   display: block;
 }
 
+#hires-canvas,
 #overlay-canvas {
   pointer-events: none;
 }
@@ -4622,6 +4624,77 @@ body.theater-mode .theater-panel {
   }
 }
 
+/* Asteroid Observation Marker Popover Card */
+#mover-obs-card {
+  position: fixed;
+  z-index: 34;
+  width: 332px;
+  padding: 18px 20px;
+  border-radius: var(--radius-card);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px) scale(0.97);
+  transition: opacity 220ms var(--ease-out), transform 260ms var(--ease-out);
+}
+
+#mover-obs-card.open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+
+.mover-obs-head h2 {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.mover-obs-sub {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: #FFB85C;
+}
+
+/* Lower-right restrained sky credit line (no NASA insignia per 14 CFR Part 1221) */
+.sky-credit {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(6px, env(safe-area-inset-bottom));
+  z-index: 18;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(8, 11, 17, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: rgba(204, 212, 224, 0.78);
+  font-family: var(--font);
+  font-size: 10px;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 160ms ease, background 160ms ease, border-color 160ms ease;
+}
+
+.sky-credit:hover {
+  color: #F5F5F7;
+  background: rgba(18, 23, 34, 0.85);
+  border-color: rgba(244, 217, 172, 0.35);
+}
+
+.sky-credit-short {
+  display: none;
+}
+
+body.static-pages #hud {
+  bottom: max(32px, calc(env(safe-area-inset-bottom) + 28px));
+}
+
 /* Reduced motion & mobile responsiveness */
 @media (max-width: 640px) {
   .top-left { top: max(12px, env(safe-area-inset-top)); left: 10px; }
@@ -4731,7 +4804,8 @@ body.theater-mode .theater-panel {
     justify-content: center;
   }
   #tile-card,
-  #star-card {
+  #star-card,
+  #mover-obs-card {
     left: 10px !important;
     right: 10px !important;
     bottom: 10px !important;
@@ -4740,6 +4814,16 @@ body.theater-mode .theater-panel {
     max-height: 76dvh;
     overflow-y: auto;
   }
+  .sky-credit {
+    right: 10px;
+    bottom: auto;
+    top: max(106px, calc(env(safe-area-inset-top) + 94px));
+    height: auto;
+    font-size: 9.5px;
+    padding: 3px 8px;
+  }
+  .sky-credit-full { display: none; }
+  .sky-credit-short { display: inline; }
   #planet-sheet,
   #discoveries-sheet {
     left: 10px;

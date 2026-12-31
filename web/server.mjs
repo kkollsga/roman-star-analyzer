@@ -880,10 +880,13 @@ function loadOrInitDiscoveriesDb() {
         m.threatClass,
         mHasOrbit
       );
+      const linkedSectors = Array.isArray(m.linkedSectors) ? m.linkedSectors : [];
+      const linkedDetectors = Array.isArray(m.linkedDetectors) ? m.linkedDetectors : [];
+      const detLabel = linkedDetectors.length > 1 ? linkedDetectors.join('+') : (m.detector || 'WFI');
       const seededMover = {
         id: m.id,
         starId: m.trackId,
-        name: `Mover #${m.trackId} (${m.detector || 'WFI'})`,
+        name: `Mover #${m.trackId} (${detLabel})`,
         candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
         tier: 'solar_system_mover',
         classification: 'solar_system_mover',
@@ -893,6 +896,9 @@ function loadOrInitDiscoveriesDb() {
         confidence: mConf,
         confidenceReasons: Array.isArray(m.confidenceReasons) ? m.confidenceReasons : [],
         speedArcsecHr: Number(m.speedArcsecHr || 0),
+        totalDispArcsec: Number(m.totalDispArcsec || 0),
+        linkedSectors,
+        linkedDetectors,
         orbitalRegime: moverClass.orbitalRegime,
         threatClass: moverClass.threatClass,
         ...(m.orbitVerified === true ? { orbitVerified: true } : {}),
@@ -903,8 +909,8 @@ function loadOrInitDiscoveriesDb() {
         regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
         archiveName: m.sectorId,
         tile: m.regionId === 'lmc' ? { gx: 15, gy: 16 } : { gx: 10, gy: 17 },
-        raDeg: m.startRaDeg,
-        decDeg: m.startDecDeg,
+        raDeg: Number.isFinite(m.startRaDeg) && Number.isFinite(m.endRaDeg) ? (Number(m.startRaDeg) + Number(m.endRaDeg)) * 0.5 : m.startRaDeg,
+        decDeg: Number.isFinite(m.startDecDeg) && Number.isFinite(m.endDecDeg) ? (Number(m.startDecDeg) + Number(m.endDecDeg)) * 0.5 : m.startDecDeg,
         medianAbMag: null,
         fluxChangePct: null,
         isDip: false,
@@ -2139,73 +2145,153 @@ const server = http.createServer((req, res) => {
     const isMover = entry.discoveryGroup === 'solar_system_mover' || entry.tier === 'solar_system_mover';
     const isTransient = entry.discoveryGroup === 'explosion_transient' || entry.tier === 'explosion_transient';
 
-    for (const dir of candidateDirs) {
-      if (isMover) {
-        const mov = safeReadJson(path.join(dir, 'analysis', 'movers.json'));
-        const track = Array.isArray(mov?.tracks)
-          ? mov.tracks.find((tr) => Number(tr.trackId) === Number(entry.starId))
-          : null;
-        if (track) {
-          const pts = Array.isArray(track.points) ? track.points : [];
-          const trackPoints = pts.map((p, idx) => ({
-            epoch: idx + 1,
-            hours: Math.round(Number(p.hours || 0) * 1000) / 1000,
-            raDeg: Number(p.raDeg || 0),
-            decDeg: Number(p.decDeg || 0),
-            peakSnr: Math.round(Number(p.peakSnr || 0) * 10) / 10,
-          }));
-          detail = {
-            id: entry.id,
-            starId: entry.starId,
-            archiveName: entry.archiveName,
-            hasNativeCutout: false,
-            candidateId: entry.candidateId || entry.name,
-            friendlyName: entry.name,
-            detectionTier: 'solar_system_mover',
-            isPlanetCandidate: false,
-            confidence: entry.confidence || 'MEDIUM',
-            confidenceReasons: Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [],
-            discoveryGroup: 'solar_system_mover',
-            evidenceBadge: entry.evidenceBadge || 'MOVING_TRACK_ADES',
-            noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
-            signalBadge: `${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr · ${track.matchedFrames} pts`,
-            orbitalRegime: entry.orbitalRegime || 'Main-Belt-Like Rate',
-            threatClass: 'Unassessed · Needs Orbit',
-            speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
-            orbitReadiness: track.orbitReadiness || null,
-            morphology: track.morphology || null,
-            catalogLabel: 'MPC Code 289 (Roman L2) · Orbit unassessed',
-            headline: `Moving Solar System object · ${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr across ${track.matchedFrames} exposures`,
-            summary: `Linked linear trajectory spanning ${Number(track.totalDisplacementArcsec || 0).toFixed(1)}" with ${Number(track.linearRmsPx || 0).toFixed(3)} px RMS.`,
-            kind: 'mover',
-            isDip: false,
-            peakPctChange: 0,
-            amplitudePct: 0,
-            epochCount: Number(track.matchedFrames || entry.epochCount || 0),
-            spanHours: Number(entry.spanHours || mov.baselineHours || 0),
-            raDeg: Number(track.midRaDeg || entry.raDeg || 0),
-            decDeg: Number(track.midDecDeg || entry.decDeg || 0),
-            medianAbMag: null,
-            algoMetrics: {
-              medianSnr: Number(track.medianSnr || 0),
-              centroidShiftPx: Number(track.linearRmsPx || 0),
-              vettingStatus: 'PASS',
-              moverSpeedArcsecHr: Number(track.speedArcsecPerHour || 0),
-              moverDispArcsec: Number(track.totalDisplacementArcsec || 0),
-            },
-            trackPoints,
-            lightCurve: [],
-            comparisonCurves: [],
-            stampSize: 9,
-            stamp: [],
-            stampRef: [],
-            stampMin: [],
-            stampMax: [],
-            stampDiff: [],
-            epochStamps: [],
-          };
+    const loadStitchedMoverPoints = (moverEntry, allRegions) => {
+      const sectorsToCheck = [];
+      if (Array.isArray(moverEntry.linkedSectors)) {
+        for (const s of moverEntry.linkedSectors) {
+          if (s && !sectorsToCheck.includes(String(s))) sectorsToCheck.push(String(s));
+        }
+      }
+      const primarySec = String(moverEntry.archiveName || moverEntry.sectorId || '');
+      if (primarySec && !sectorsToCheck.includes(primarySec)) sectorsToCheck.unshift(primarySec);
+
+      const ownerHostLow = String(moverEntry.discoveredBy?.host || '').trim().toLowerCase();
+      const rawPoints = [];
+      let primaryTrack = null;
+      let primaryMov = null;
+
+      for (let si = 0; si < sectorsToCheck.length; si++) {
+        const sid = sectorsToCheck[si];
+        const dirs = [];
+        for (const reg of allRegions) {
+          for (const dir of reg.archives || []) {
+            const base = path.basename(dir);
+            const parent = path.basename(path.dirname(dir));
+            if (base === sid || parent === sid) dirs.push(dir);
+          }
+        }
+        dirs.sort((a, b) => {
+          const am = ownerHostLow && path.basename(a).toLowerCase() === ownerHostLow ? 1 : 0;
+          const bm = ownerHostLow && path.basename(b).toLowerCase() === ownerHostLow ? 1 : 0;
+          return bm - am;
+        });
+        for (const dir of dirs) {
+          const mov = safeReadJson(path.join(dir, 'analysis', 'movers.json'));
+          const tracks = Array.isArray(mov?.tracks) ? mov.tracks : [];
+          const tr = si === 0
+            ? tracks.find((t) => Number(t.trackId) === Number(moverEntry.starId))
+            : tracks.find((t) => Number(t.trackId) === 1) || tracks[0];
+          if (!tr) continue;
+          if (si === 0) {
+            primaryTrack = tr;
+            primaryMov = mov;
+          }
+          const det = mov?.detector || sid.split('_').pop()?.toUpperCase() || 'WFI';
+          for (const p of Array.isArray(tr.points) ? tr.points : []) {
+            const ra = Number(p.raDeg);
+            const dec = Number(p.decDeg);
+            if (!Number.isFinite(ra) || !Number.isFinite(dec)) continue;
+            rawPoints.push({
+              startTime: p.startTime ? String(p.startTime) : null,
+              rawHours: Number(p.hours || 0),
+              raDeg: Math.round(ra * 1e6) / 1e6,
+              decDeg: Math.round(dec * 1e6) / 1e6,
+              peakSnr: Math.round(Number(p.peakSnr || 0) * 10) / 10,
+              detector: det,
+            });
+          }
           break;
         }
+      }
+
+      rawPoints.sort((a, b) => {
+        const ta = a.startTime ? Date.parse(a.startTime) : NaN;
+        const tb = b.startTime ? Date.parse(b.startTime) : NaN;
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return a.rawHours - b.rawHours;
+      });
+      const t0Ms = rawPoints.length && rawPoints[0].startTime ? Date.parse(rawPoints[0].startTime) : NaN;
+      const h0 = rawPoints.length ? rawPoints[0].rawHours : 0;
+      const trackPoints = rawPoints.map((p, idx) => {
+        const tMs = p.startTime ? Date.parse(p.startTime) : NaN;
+        const hours = Number.isFinite(t0Ms) && Number.isFinite(tMs)
+          ? Math.round(((tMs - t0Ms) / 3600000) * 1000) / 1000
+          : Math.round((p.rawHours - h0) * 1000) / 1000;
+        return {
+          epoch: idx + 1,
+          hours,
+          startTime: p.startTime,
+          raDeg: p.raDeg,
+          decDeg: p.decDeg,
+          peakSnr: p.peakSnr,
+          detector: p.detector,
+        };
+      });
+      return { trackPoints, primaryTrack, primaryMov };
+    };
+
+    if (isMover) {
+      const { trackPoints, primaryTrack: track, primaryMov: mov } = loadStitchedMoverPoints(entry, regions);
+      if (track) {
+        const detCount = trackPoints.length || Number(track.matchedFrames || entry.epochCount || 0);
+        const speed = Number(entry.speedArcsecHr || track.speedArcsecPerHour || 0);
+        const dispArcsec = Number(entry.totalDispArcsec || track.totalDisplacementArcsec || 0);
+        detail = {
+          id: entry.id,
+          starId: entry.starId,
+          archiveName: entry.archiveName,
+          hasNativeCutout: false,
+          candidateId: entry.candidateId || entry.name,
+          friendlyName: entry.name,
+          detectionTier: 'solar_system_mover',
+          isPlanetCandidate: false,
+          confidence: entry.confidence || 'MEDIUM',
+          confidenceReasons: Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [],
+          discoveryGroup: 'solar_system_mover',
+          evidenceBadge: entry.evidenceBadge || 'MOVING_TRACK_ADES',
+          noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
+          signalBadge: `${speed.toFixed(1)}"/hr · ${detCount} pts`,
+          orbitalRegime: entry.orbitalRegime || 'Main-Belt-Like Rate',
+          threatClass: 'Unassessed · Needs Orbit',
+          speedArcsecHr: speed,
+          orbitReadiness: track.orbitReadiness || null,
+          morphology: track.morphology || null,
+          catalogLabel: 'MPC Code 289 (Roman L2) · Orbit unassessed',
+          headline: `Moving Solar System object · ${speed.toFixed(1)}"/hr across ${detCount} exposures`,
+          summary: `Linked linear trajectory spanning ${dispArcsec.toFixed(1)}" with ${Number(track.linearRmsPx || 0).toFixed(3)} px RMS.`,
+          kind: 'mover',
+          isDip: false,
+          peakPctChange: 0,
+          amplitudePct: 0,
+          epochCount: detCount,
+          spanHours: Number(entry.spanHours || mov?.baselineHours || 0),
+          raDeg: Number(entry.raDeg || track.midRaDeg || 0),
+          decDeg: Number(entry.decDeg || track.midDecDeg || 0),
+          medianAbMag: null,
+          algoMetrics: {
+            medianSnr: Number(track.medianSnr || 0),
+            centroidShiftPx: Number(track.linearRmsPx || 0),
+            vettingStatus: 'PASS',
+            moverSpeedArcsecHr: speed,
+            moverDispArcsec: dispArcsec,
+          },
+          trackPoints,
+          lightCurve: [],
+          comparisonCurves: [],
+          stampSize: 9,
+          stamp: [],
+          stampRef: [],
+          stampMin: [],
+          stampMax: [],
+          stampDiff: [],
+          epochStamps: [],
+        };
+      }
+    }
+
+    for (const dir of candidateDirs) {
+      if (isMover) {
+        break;
       } else if (isTransient) {
         const ns = safeReadJson(path.join(dir, 'analysis', 'new_sources.json'));
         const tr = Array.isArray(ns?.transients)
@@ -2398,12 +2484,110 @@ const server = http.createServer((req, res) => {
       });
       return c === 'HIGH' || c === 'MEDIUM' || c === 'LOW';
     });
+    // Attach stitched mover trackPoints so local Explorer plots the exact same sky trajectories & observation markers as GitHub Pages
+    const moverRegionsCache = eligibleDiscoveries.some(
+      (d) => d.discoveryGroup === 'solar_system_mover' || d.tier === 'solar_system_mover'
+    )
+      ? discoverPlanetRegions()
+      : null;
+    const moversJsonCache = new Map();
+    const readSectorMover = (sid, ownerHostLow) => {
+      const key = `${sid}::${ownerHostLow}`;
+      if (moversJsonCache.has(key)) return moversJsonCache.get(key);
+      const dirs = [];
+      for (const reg of moverRegionsCache || []) {
+        for (const dir of reg.archives || []) {
+          const base = path.basename(dir);
+          const parent = path.basename(path.dirname(dir));
+          if (base === sid || parent === sid) dirs.push(dir);
+        }
+      }
+      dirs.sort((a, b) => {
+        const am = ownerHostLow && path.basename(a).toLowerCase() === ownerHostLow ? 1 : 0;
+        const bm = ownerHostLow && path.basename(b).toLowerCase() === ownerHostLow ? 1 : 0;
+        return bm - am;
+      });
+      let resMov = null;
+      for (const dir of dirs) {
+        const m = safeReadJson(path.join(dir, 'analysis', 'movers.json'));
+        if (m) { resMov = m; break; }
+      }
+      moversJsonCache.set(key, resMov);
+      return resMov;
+    };
+    const enrichedDiscoveries = eligibleDiscoveries.map((d) => {
+      if (d.discoveryGroup !== 'solar_system_mover' && d.tier !== 'solar_system_mover') return d;
+      if (Array.isArray(d.trackPoints) && d.trackPoints.length >= 2) return d;
+      const sectorsToCheck = [];
+      if (Array.isArray(d.linkedSectors)) {
+        for (const s of d.linkedSectors) {
+          if (s && !sectorsToCheck.includes(String(s))) sectorsToCheck.push(String(s));
+        }
+      }
+      const primarySec = String(d.archiveName || d.sectorId || '');
+      if (primarySec && !sectorsToCheck.includes(primarySec)) sectorsToCheck.unshift(primarySec);
+      const ownerHostLow = String(d.discoveredBy?.host || '').trim().toLowerCase();
+      const rawPoints = [];
+      for (let si = 0; si < sectorsToCheck.length; si++) {
+        const sid = sectorsToCheck[si];
+        const mov = readSectorMover(sid, ownerHostLow);
+        const tracks = Array.isArray(mov?.tracks) ? mov.tracks : [];
+        const tr = si === 0
+          ? tracks.find((t) => Number(t.trackId) === Number(d.starId))
+          : tracks.find((t) => Number(t.trackId) === 1) || tracks[0];
+        if (!tr) continue;
+        const det = mov?.detector || sid.split('_').pop()?.toUpperCase() || 'WFI';
+        for (const p of Array.isArray(tr.points) ? tr.points : []) {
+          const ra = Number(p.raDeg);
+          const dec = Number(p.decDeg);
+          if (!Number.isFinite(ra) || !Number.isFinite(dec)) continue;
+          rawPoints.push({
+            startTime: p.startTime ? String(p.startTime) : null,
+            rawHours: Number(p.hours || 0),
+            raDeg: Math.round(ra * 1e6) / 1e6,
+            decDeg: Math.round(dec * 1e6) / 1e6,
+            peakSnr: Math.round(Number(p.peakSnr || 0) * 10) / 10,
+            detector: det,
+          });
+        }
+      }
+      if (rawPoints.length < 2) return d;
+      rawPoints.sort((a, b) => {
+        const ta = a.startTime ? Date.parse(a.startTime) : NaN;
+        const tb = b.startTime ? Date.parse(b.startTime) : NaN;
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return a.rawHours - b.rawHours;
+      });
+      const t0Ms = rawPoints[0].startTime ? Date.parse(rawPoints[0].startTime) : NaN;
+      const h0 = rawPoints[0].rawHours;
+      const trackPoints = rawPoints.map((p, idx) => {
+        const tMs = p.startTime ? Date.parse(p.startTime) : NaN;
+        const hours = Number.isFinite(t0Ms) && Number.isFinite(tMs)
+          ? Math.round(((tMs - t0Ms) / 3600000) * 1000) / 1000
+          : Math.round((p.rawHours - h0) * 1000) / 1000;
+        return {
+          epoch: idx + 1,
+          hours,
+          startTime: p.startTime,
+          raDeg: p.raDeg,
+          decDeg: p.decDeg,
+          peakSnr: p.peakSnr,
+          detector: p.detector,
+        };
+      });
+      return {
+        ...d,
+        epochCount: trackPoints.length,
+        signalBadge: `${Number(d.speedArcsecHr || 0).toFixed(1)}"/hr · ${trackPoints.length} pts`,
+        trackPoints,
+      };
+    });
     sendJson(res, 200, {
       localSystem: db.localSystem,
       timings: db.timings,
       summary: summarizeDiscoveriesDb(db),
       scannedTiles: db.scannedTiles,
-      discoveries: eligibleDiscoveries,
+      discoveries: enrichedDiscoveries,
       updatedAt: db.updatedAt,
     });
     return;
@@ -3567,10 +3751,13 @@ function mergeCommunityInventoryIntoDb(inv) {
       m.threatClass,
       mHasOrbit
     );
+    const linkedSectors = Array.isArray(m.linkedSectors) ? m.linkedSectors : [];
+    const linkedDetectors = Array.isArray(m.linkedDetectors) ? m.linkedDetectors : [];
+    const detLabel = linkedDetectors.length > 1 ? linkedDetectors.join('+') : (m.detector || 'WFI');
     const updated = {
       id: m.id,
       starId: m.trackId,
-      name: `Mover #${m.trackId} (${m.detector || 'WFI'})`,
+      name: `Mover #${m.trackId} (${detLabel})`,
       candidateId: `ADES-${m.sectorId}-T${m.trackId}`,
       tier: 'solar_system_mover',
       classification: 'solar_system_mover',
@@ -3585,6 +3772,9 @@ function mergeCommunityInventoryIntoDb(inv) {
       }),
       confidenceReasons: Array.isArray(m.confidenceReasons) ? m.confidenceReasons : [],
       speedArcsecHr: Number(m.speedArcsecHr || 0),
+      totalDispArcsec: Number(m.totalDispArcsec || 0),
+      linkedSectors,
+      linkedDetectors,
       orbitalRegime: moverClass.orbitalRegime,
       threatClass: moverClass.threatClass,
       ...(m.orbitVerified === true ? { orbitVerified: true } : {}),
@@ -3594,8 +3784,8 @@ function mergeCommunityInventoryIntoDb(inv) {
       regionId: m.regionId,
       regionName: m.regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way',
       archiveName: m.sectorId,
-      raDeg: m.startRaDeg,
-      decDeg: m.startDecDeg,
+      raDeg: Number.isFinite(m.startRaDeg) && Number.isFinite(m.endRaDeg) ? (Number(m.startRaDeg) + Number(m.endRaDeg)) * 0.5 : m.startRaDeg,
+      decDeg: Number.isFinite(m.startDecDeg) && Number.isFinite(m.endDecDeg) ? (Number(m.startDecDeg) + Number(m.endDecDeg)) * 0.5 : m.startDecDeg,
       medianAbMag: null,
       epochCount: m.detections,
       trustTier: 'verified_community',

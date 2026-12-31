@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Full-bleed 60 FPS WebGL2 Sky & Overlay Canvas -->
+  <!-- Full-bleed 60 FPS WebGL2 Sky, STScI DeepZoom Hi-Res Tile Layer & Overlay Canvas -->
   <main id="sky-stage" aria-label="Interactive Milky Way sky">
     <canvas id="sky-canvas"></canvas>
+    <canvas id="hires-canvas"></canvas>
     <canvas id="overlay-canvas"></canvas>
   </main>
 
@@ -362,6 +363,42 @@
     </div>
   </aside>
 
+  <!-- Asteroid Observation Marker Popover Card (Tap any dot along an asteroid trajectory) -->
+  <aside id="mover-obs-card" class="glass" role="dialog" aria-label="Asteroid observation details">
+    <div class="card-head">
+      <span id="mover-obs-kicker" class="card-kicker"><span>☄</span> Observation 1 of 19</span>
+      <button id="mover-obs-close-btn" class="icon-btn" type="button" aria-label="Close observation details">
+        <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></svg>
+      </button>
+    </div>
+    <div class="mover-obs-head">
+      <h2 id="mover-obs-title">Mover #1 (WFI10+WFI01)</h2>
+      <div id="mover-obs-sub" class="mover-obs-sub">69.8"/hr · HIGH CONF · Unassessed · Needs Orbit</div>
+    </div>
+    <div class="fact-table">
+      <div class="fact-row"><span class="label">Observation time</span><span id="mover-obs-time" class="value">—</span></div>
+      <div class="fact-row"><span class="label">Elapsed offset</span><span id="mover-obs-elapsed" class="value">—</span></div>
+      <div class="fact-row"><span class="label">Sky position (ICRS)</span><span id="mover-obs-coords" class="value">—</span></div>
+      <div class="fact-row"><span class="label">Detection SNR</span><span id="mover-obs-snr" class="value">—</span></div>
+      <div class="fact-row"><span class="label">Roman detector</span><span id="mover-obs-det" class="value">—</span></div>
+      <div class="fact-row"><span class="label">Reported by</span><span id="mover-obs-reporter" class="value">—</span></div>
+    </div>
+    <div class="card-cta-stack">
+      <button id="mover-obs-detail-btn" class="btn btn-primary full-width" type="button">Full Asteroid Details →</button>
+      <button id="mover-obs-zoom-btn" class="btn btn-subtle full-width" type="button">Zoom to Trajectory</button>
+    </div>
+    <div class="star-nav">
+      <button id="mover-obs-prev-btn" class="link-btn" type="button">← Previous obs</button>
+      <button id="mover-obs-next-btn" class="link-btn" type="button">Next obs →</button>
+    </div>
+  </aside>
+
+  <!-- Restrained Lower-Right Image & Data Attribution (Text credit only; NASA insignia reserved per 14 CFR Part 1221) -->
+  <button id="sky-credit" class="sky-credit chrome" type="button" title="Milky Way mosaic and Roman survey credits">
+    <span class="sky-credit-full">Mosaic: NASA, STScI, Caltech/IPAC · Data: NASA/STScI Roman Preview Archive</span>
+    <span class="sky-credit-short">NASA, STScI, Caltech/IPAC · Roman Archive</span>
+  </button>
+
   <!-- Full Discovery Ledger Floating Right-Hand Sheet (440px) -->
   <aside id="discoveries-sheet" class="glass" role="dialog" aria-label="Full Discovery Database">
     <div class="sheet-header">
@@ -704,6 +741,14 @@
         <h3>Community Contributors (Verified STScI Replay)</h3>
         <p class="about-note">Every discovery carries a designated <strong>Reported by</strong> reference crediting the contributor who processed and submitted that sector.</p>
         <div id="about-contributors-list" class="contrib-grid"></div>
+      </div>
+
+      <div class="about-box">
+        <h3>Image &amp; Data Attribution</h3>
+        <p>
+          <strong>Milky Way Basemap Mosaic (STScI-01M8S7KHFSSGZG3Y26GBBRKDS8):</strong> Image Credits: NASA, STScI, Caltech/IPAC. Image Processing: Alyssa Pagan (STScI), Joseph DePasquale (STScI), Robert L. Hurt (Caltech/IPAC), Dario Fadda (STScI), Maxime Rizzo (NASA-GSFC).<br />
+          <strong>Time-Series Survey Data:</strong> Public NASA / STScI Nancy Grace Roman Space Telescope Preview Archive. Independent open-source citizen-science project — not affiliated with or endorsed by NASA.
+        </p>
       </div>
 
       <div class="popout-actions">
