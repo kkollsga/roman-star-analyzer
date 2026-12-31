@@ -101,7 +101,29 @@ function resolveShardDir(sector) {
   return null;
 }
 
-function compactPacketDetail(pkt, regEntry, entry) {
+function extractEpochStamps(csObj, manifest, pkt) {
+  const starMap = csObj?.stars?.[String(pkt.starId)];
+  if (!starMap || typeof starMap !== 'object') return { stampSize: 15, epochStamps: [] };
+  const stampSize = Number(csObj.stampSize || 15);
+  const nPix = stampSize * stampSize;
+  const allEpochs = Array.isArray(manifest?.epochs) ? manifest.epochs : [];
+  const accEpochs = allEpochs.filter((e) => e && e.alignmentAccepted !== false);
+  const lc = Array.isArray(pkt.lightCurve) ? pkt.lightCurve : [];
+  let anyReal = false;
+  const epochStamps = lc.map((pt, i) => {
+    const idx = Number.isInteger(pt.epochIdx) ? pt.epochIdx : i;
+    const ep = accEpochs[idx] || allEpochs[idx] || accEpochs[i];
+    const fr = ep?.obsId ? starMap[ep.obsId] : null;
+    if (Array.isArray(fr) && fr.length === nPix && fr.some((v) => Math.abs(Number(v || 0)) > 1e-6)) {
+      anyReal = true;
+      return fr.map((v) => Math.round(Number(v || 0) * 10) / 10);
+    }
+    return null;
+  });
+  return { stampSize, epochStamps: anyReal ? epochStamps : [] };
+}
+
+function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null) {
   const rawCurve = Array.isArray(pkt.lightCurve) ? pkt.lightCurve : [];
   const lightCurve = rawCurve.map((pt, idx) => ({
     epoch: idx + 1,
@@ -144,6 +166,7 @@ function compactPacketDetail(pkt, regEntry, entry) {
   const isDip = typeof entry.isDip === 'boolean' ? entry.isDip : (dipPct >= risePct);
   const peakPctChange = entry.fluxChangePct || (isDip ? dipPct : risePct);
   const centroidShift = pkt.eventCentroidShiftPx ?? pkt.centroidRmsPx ?? pkt.centroidShiftPx;
+  const { stampSize: csSize, epochStamps } = extractEpochStamps(csObj, manifest, pkt);
   const hasRealStamp = (arr) => Array.isArray(arr) && arr.length === 225 && arr.some((v) => Math.abs(Number(v || 0)) > 1e-6);
   const refStamp = hasRealStamp(pkt.stampRef) ? pkt.stampRef.map((v) => Math.round(Number(v || 0) * 10) / 10) : [];
   const diffStamp = hasRealStamp(pkt.stampDiff) ? pkt.stampDiff.map((v) => Math.round(Number(v || 0) * 10) / 10) : [];
@@ -193,13 +216,13 @@ function compactPacketDetail(pkt, regEntry, entry) {
     },
     lightCurve,
     comparisonCurves,
-    stampSize: 15,
+    stampSize: csSize || 15,
     stamp: refStamp,
     stampRef: refStamp,
     stampMin: [],
     stampMax: [],
     stampDiff: diffStamp,
-    epochStamps: [],
+    epochStamps,
   };
 }
 
@@ -567,6 +590,8 @@ function main() {
     const packetsRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'proof_packets.json')) : null;
     const packetsList = Array.isArray(packetsRaw) ? packetsRaw : (Array.isArray(packetsRaw?.packets) ? packetsRaw.packets : []);
     const packetByStar = new Map(packetsList.map((p) => [Number(p.starId), p]));
+    const manifestObj = shardDir ? safeReadJson(path.join(shardDir, 'manifest.json')) : null;
+    const csObj = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'candidate_stamps.json')) : null;
     const regRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'candidate_registry.json')) : null;
     const regByStar = new Map((Array.isArray(regRaw?.entries) ? regRaw.entries : []).map((r) => [Number(r.starId), r]));
     const movReport = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'movers.json')) : null;
@@ -586,7 +611,7 @@ function main() {
       } else {
         const pkt = packetByStar.get(Number(entry.starId));
         if (pkt) {
-          detail = compactPacketDetail(pkt, regByStar.get(Number(entry.starId)) || null, entry);
+          detail = compactPacketDetail(pkt, regByStar.get(Number(entry.starId)) || null, entry, csObj, manifestObj);
           if (entry.fluxChangePct === null && Number.isFinite(detail.peakPctChange)) {
             entry.fluxChangePct = detail.peakPctChange;
             entry.isDip = detail.isDip;

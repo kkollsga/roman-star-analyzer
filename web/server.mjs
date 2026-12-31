@@ -2287,6 +2287,31 @@ const server = http.createServer((req, res) => {
             regEntry = registry.entries.find((e) => Number(e.starId) === Number(entry.starId)) || null;
           }
           detail = classifyForHobbyist(pkt, regEntry, dir);
+          // Attach real per-epoch 15x15 Roman F146 pixel frames from analysis/candidate_stamps.json when archived!
+          const csObj = safeReadJson(path.join(dir, 'analysis', 'candidate_stamps.json'));
+          const starMap = csObj?.stars?.[String(pkt.starId)];
+          if (starMap && typeof starMap === 'object') {
+            const stampSz = Number(csObj.stampSize || 15);
+            const nPix = stampSz * stampSz;
+            const allEp = Array.isArray(manifest?.epochs) ? manifest.epochs : [];
+            const accEp = allEp.filter((e) => e && e.alignmentAccepted !== false);
+            const lcPts = Array.isArray(pkt.lightCurve) ? pkt.lightCurve : [];
+            let anyReal = false;
+            const frames = lcPts.map((pt, i) => {
+              const idx = Number.isInteger(pt.epochIdx) ? pt.epochIdx : i;
+              const ep = accEp[idx] || allEp[idx] || accEp[i];
+              const fr = ep?.obsId ? starMap[ep.obsId] : null;
+              if (Array.isArray(fr) && fr.length === nPix && fr.some((v) => Math.abs(Number(v || 0)) > 1e-6)) {
+                anyReal = true;
+                return fr.map((v) => Math.round(Number(v || 0) * 10) / 10);
+              }
+              return null;
+            });
+            if (anyReal) {
+              detail.stampSize = stampSz;
+              detail.epochStamps = frames;
+            }
+          }
           detail.id = entry.id;
           detail.friendlyName = entry.name || detail.friendlyName;
           detail.confidence = entry.confidence || detail.confidence;

@@ -116,6 +116,8 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   const detailCadenceModeBtn = document.getElementById('detail-cadence-mode');
   const detailLoopToggleBtn = document.getElementById('detail-loop-toggle');
   const detailFilmstripEl = document.getElementById('detail-filmstrip');
+  const detailLoopBoxEl = document.querySelector('#planet-popout .detail-loop-box');
+  const detailStripWrapEl = document.querySelector('#planet-popout .detail-strip-wrap');
   const popoutStatusBox = document.getElementById('popout-status-box');
   const detailMainPlotTitleEl = document.getElementById('detail-main-plot-title');
   const detailMainPlotLegendEl = document.getElementById('detail-main-plot-legend');
@@ -1074,6 +1076,20 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     }
 
     buildDetailFilmstrip(item);
+    // Hide the empty pixel-loop & filmstrip stage when a star genuinely has no archived 15x15 pixel cutouts
+    // (avoiding blank "NO EPOCH FRAME" boxes while explaining honestly why photometry-only stars lack raw stamps!)
+    const hasRealFrames = Boolean(t.detailBaselineCache?.hasReal);
+    if (detailLoopBoxEl) detailLoopBoxEl.hidden = !hasRealFrames;
+    if (detailStripWrapEl) detailStripWrapEl.hidden = !hasRealFrames;
+    if (!hasRealFrames && popoutStatusBox && !item.hasNativeCutout) {
+      const note = document.createElement('p');
+      note.style.cssText = 'margin:8px 0 0;font-size:11.5px;color:var(--tertiary);';
+      note.textContent = (tier === 'solar_system_mover' || grp === 'solar_system_mover')
+        ? 'Astrometric trajectory & per-epoch difference-image SNR shown at right (moving targets do not have a fixed single-star cutout).'
+        : 'Full multi-epoch Roman F146 photometry recorded; raw 15×15 pixel cutouts were archived for top-priority targets in the lightweight v4 archive profile.';
+      const box = popoutStatusBox.querySelector('.popout-honest-box');
+      if (box) box.appendChild(note);
+    }
     renderDetailFrame(item, 0);
     syncScanControls();
   }

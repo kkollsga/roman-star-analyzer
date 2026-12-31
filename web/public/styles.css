@@ -3857,6 +3857,11 @@ body.theater-mode .theater-panel {
   gap: 12px;
 }
 
+.detail-loop-box[hidden],
+.detail-strip-wrap[hidden] {
+  display: none !important;
+}
+
 .detail-loop-box {
   border-radius: 20px;
   background: #06080D;
