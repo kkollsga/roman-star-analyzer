@@ -273,7 +273,7 @@ const state = {
     v: 0.55, // Frame slightly toward the glowing Milky Way core & dust lanes
     scale: 1.0,
     minScale: 0.72,
-    maxScale: 48.0,
+    maxScale: 240.0,
   },
   camAnim: null, // { fromU, fromV, fromScale, toU, toV, toScale, start, duration }
 
@@ -2131,7 +2131,7 @@ function drawHiResTilesPass() {
   }
 
   const pxScale = getPxScale();
-  const effectiveDpr = Math.min(state.dpr, 1.35);
+  const effectiveDpr = Math.min(state.dpr, 1.5);
   const screenImgWidthPx = state.imgWidth * pxScale * effectiveDpr;
   if (screenImgWidthPx <= state.imgWidth * 1.12) {
     hiresCtx.restore();
@@ -4072,11 +4072,11 @@ document.getElementById('menu-share-sector-btn')?.addEventListener('click', asyn
 });
 
 document.getElementById('btn-zoom-in').addEventListener('click', () => {
-  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.65, 360);
+  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.8, 340);
 });
 
 document.getElementById('btn-zoom-out').addEventListener('click', () => {
-  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale / 1.65, 360);
+  animateCameraTo(state.cam.u, state.cam.v, state.cam.scale / 1.8, 340);
 });
 
 document.getElementById('btn-reset-view').addEventListener('click', () => {
@@ -4232,7 +4232,7 @@ moverObsZoomBtn?.addEventListener('click', () => {
   const mid = pts[Math.floor(pts.length / 2)] || pts[0];
   if (mid) {
     const uv = projectRaDecToSkyUv(sel.entry.regionId, sel.entry.tile?.gx, sel.entry.tile?.gy, mid.raDeg, mid.decDeg, sel.entry.id);
-    animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale * 1.8, 18.0), 680);
+    animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale * 2.0, 48.0), 680);
   }
 });
 skyCreditBtn?.addEventListener('click', openAboutModal);
