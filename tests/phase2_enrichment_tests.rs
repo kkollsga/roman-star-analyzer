@@ -38,7 +38,7 @@ fn write_synthetic_l2_asdf(
         *e = (d.abs().max(1.0) * 0.01 + 1.0).sqrt();
     }
     let yaml = format!(
-        "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    exposure:\n      start_time: '{start_iso}'\n      mid_time: '{mid_iso}'\n      end_time: '{end_iso}'\n    instrument:\n      detector: WFI01\n      optical_element: F146\n    pointing:\n      ra_v1: 266.4000\n      dec_v1: -29.0000\n    photometry:\n      conversion_megajanskys: 1.0\n      pixel_area: 2.84e-13\n    ephemeris:\n      ephemeris_reference_frame: ICRS\n      time: '{mid_iso}'\n      type: DEFINITIVE\n      spatial_x: {:.3}\n      spatial_y: {:.3}\n      spatial_z: {:.3}\n      velocity_x: {:.6}\n      velocity_y: {:.6}\n      velocity_z: {:.6}\n    wcs: !transform/fitswcs_imaging-1.0.0\n      crpix: [128.0, 128.0]\n      crval: [266.4, -29.0]\n      cdelt: [-0.0000305556, 0.0000305556]\n      pc: [[1.0, 0.0], [0.0, 1.0]]\n  data: !core/ndarray-1.0.0\n    source: 0\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  err: !core/ndarray-1.0.0\n    source: 1\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  dq: !core/ndarray-1.0.0\n    source: 2\n    datatype: uint32\n    byteorder: little\n    shape: [{h}, {w}]\n...\n",
+        "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    exposure:\n      start_time: '{start_iso}'\n      mid_time: '{mid_iso}'\n      end_time: '{end_iso}'\n    instrument:\n      detector: WFI01\n      optical_element: F146\n    pointing:\n      ra_v1: 266.4000\n      dec_v1: -29.0000\n    photometry:\n      conversion_megajanskys: 1.0\n      pixel_area: 2.84e-13\n    ephemeris:\n      ephemeris_reference_frame: ICRS\n      time: '{mid_iso}'\n      type: DEFINITIVE\n      spatial_x: {:.10}\n      spatial_y: {:.10}\n      spatial_z: {:.10}\n      velocity_x: {:.10}\n      velocity_y: {:.10}\n      velocity_z: {:.10}\n    wcs: !transform/fitswcs_imaging-1.0.0\n      crpix: [128.0, 128.0]\n      crval: [266.4, -29.0]\n      cdelt: [-0.0000305556, 0.0000305556]\n      pc: [[1.0, 0.0], [0.0, 1.0]]\n  data: !core/ndarray-1.0.0\n    source: 0\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  err: !core/ndarray-1.0.0\n    source: 1\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  dq: !core/ndarray-1.0.0\n    source: 2\n    datatype: uint32\n    byteorder: little\n    shape: [{h}, {w}]\n...\n",
         pos_km[0], pos_km[1], pos_km[2], vel_kms[0], vel_kms[1], vel_kms[2]
     );
 
@@ -152,7 +152,11 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
         let start_iso = format!("2026-10-01T0{ei}:00:00Z");
         let mid_iso = format!("2026-10-01T0{ei}:00:30Z");
         let end_iso = format!("2026-10-01T0{ei}:01:00Z");
-        let pos_km = [1_500_000.0 + ei as f64 * 12.5, -240_000.0, 85_000.0];
+        let pos_km = [
+            1_500_117.8810493585 + ei as f64 * 12.5,
+            -240_000.0,
+            85_000.0,
+        ];
         let vel_kms = [0.25, -0.18, 0.04];
         let p = root.join(format!(
             "r0105402002001001{:03}_0001_wfi01_f146_cal.asdf",
@@ -467,10 +471,12 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
         );
     }
 
-    // Adversarial V4 Attack 13 (Astra P1 #9): Nested meta.unrelated.meta.ephemeris & inline comments!
+    // Adversarial V4 Attack 13 (Astra P1 #9 + Follow-up YAML hardening):
+    // Nested meta.unrelated.meta.ephemeris, comment lines with keys, numeric inline comments,
+    // and nested block/flow submaps inside `ephemeris:` MUST NOT contaminate direct values!
     {
         let p_bad_yaml = root.join("nested_meta_ephemeris.asdf");
-        let tricky_yaml = "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    unrelated:\n      meta:\n        ephemeris: {frame: BAD, type: BAD, time: BAD, spatial_x: 99, velocity_z: 42}\n    ephemeris:\n      ephemeris_reference_frame: ICRS # inline comment\n      time: '2026-10-01T00:00:30Z'\n      type: DEFINITIVE # comment\n      spatial_x: 1.0\n      spatial_y: 2.0\n      spatial_z: 3.0\n      velocity_x: 4.0\n      velocity_y: 5.0\n      velocity_z: 6.0\n...\n";
+        let tricky_yaml = "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    unrelated:\n      meta:\n        ephemeris: {frame: BAD, type: BAD, time: BAD, spatial_x: 99, velocity_z: 42}\n    ephemeris:\n      # frame: COMMENT_BAD spatial_x: 999\n      other_field: ok # type: COMMENT_BAD\n      nested_block:\n        frame: SUBMAP_BAD\n        spatial_x: 777.0\n      nested_flow: {frame: FLOW_BAD, type: FLOW_BAD, spatial_x: 888.0}\n      ephemeris_reference_frame: ICRS # inline comment\n      time: '2026-10-01T00:00:30Z'\n      type: DEFINITIVE # comment\n      spatial_x: 1500117.8810493585 # km\n      spatial_y: 2.0 # km\n      spatial_z: 3.0\n      velocity_x: 4.0 # km/s\n      velocity_y: 5.0\n      velocity_z: 6.0\n...\n";
         let mut bytes = tricky_yaml.as_bytes().to_vec();
         bytes.extend_from_slice(&[0xD3, b'B', b'L', b'K']);
         bytes.extend_from_slice(&48u16.to_be_bytes());
@@ -480,8 +486,133 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
         assert_eq!(meta.ephemeris_reference_frame.as_deref(), Some("ICRS"));
         assert_eq!(meta.ephemeris_type.as_deref(), Some("DEFINITIVE"));
         assert_eq!(meta.ephemeris_time.as_deref(), Some("2026-10-01T00:00:30Z"));
-        assert_eq!(meta.spacecraft_xyz_km, Some([1.0, 2.0, 3.0]));
+        assert_eq!(
+            meta.spacecraft_xyz_km,
+            Some([1_500_117.8810493585, 2.0, 3.0])
+        );
         assert_eq!(meta.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
+    }
+
+    // Adversarial V4 Attack 14 (Astra P0 #2): Flipping alignment_accepted true -> false to strip
+    // transient detections MUST fail replay!
+    let copy_align_flip = root.join("tamper_align_flip");
+    copy_dir_recursive(&arc_dir, &copy_align_flip);
+    {
+        let a_t = RomanArchive::open_existing(&copy_align_flip).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let ep5 = &mut mt.epochs[5];
+        assert!(ep5.alignment_accepted);
+        ep5.alignment_accepted = false;
+        ep5.transient_file = None;
+        ep5.transient_sha256 = None;
+        ep5.transient_count = None;
+        ep5.transient_total_detected = None;
+        ep5.transient_min_retained_snr = None;
+        ep5.transient_ref_frames = None;
+        a_t.save_manifest(&mut mt).unwrap();
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.replay_passed,
+            "Flipping alignment_accepted true -> false to omit transient detections MUST fail replay"
+        );
+    }
+
+    // Adversarial V4 Attack 15 (Astra P1 bootstrap swap): Swapping boot_ids[1] and boot_ids[4]
+    // together with their transient_ref_frames (1 <-> 5) MUST fail validation!
+    let copy_boot_swap = root.join("tamper_boot_swap");
+    copy_dir_recursive(&arc_dir, &copy_boot_swap);
+    {
+        let a_t = RomanArchive::open_existing(&copy_boot_swap).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let b = mt.ref_diff_bootstrap_obs_ids.as_mut().unwrap();
+        b.swap(1, 4);
+        mt.epochs[1].transient_ref_frames = Some(5);
+        mt.epochs[4].transient_ref_frames = Some(1);
+        a_t.save_manifest(&mut mt).unwrap();
+        let v = a_t.validate().unwrap();
+        assert!(
+            !v.valid,
+            "Swapping refDiffBootstrapObsIds[1] and [4] MUST fail V5 chronological provenance validation"
+        );
+    }
+
+    // Adversarial V4 Attack 16 (Astra P1 affine & expTimeS commitment + replay):
+    let copy_aff_exp = root.join("tamper_affine_exp");
+    copy_dir_recursive(&arc_dir, &copy_aff_exp);
+    {
+        let mut m_aff = m.clone();
+        m_aff.epochs[1].affine.a1 = 2.0;
+        assert_ne!(
+            m_aff.compute_snapshot_digest(),
+            m.snapshot_digest,
+            "Perturbing affine.a1 MUST change V4 snapshotDigest"
+        );
+        let mut m_exp = m.clone();
+        m_exp.epochs[1].exp_time_s = Some(60.0001);
+        assert_ne!(
+            m_exp.compute_snapshot_digest(),
+            m.snapshot_digest,
+            "Perturbing expTimeS by 0.0001s MUST change V4 snapshotDigest"
+        );
+        let a_t = RomanArchive::open_existing(&copy_aff_exp).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        mt.epochs[1].affine.a1 = 2.0;
+        a_t.save_manifest(&mut mt).unwrap();
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.replay_passed,
+            "Tampered affine.a1 MUST fail strict V4 replay"
+        );
+    }
+
+    // Adversarial V4 Attack 17 (Astra P1 RCTD1 sky_sigma & p_t telemetry):
+    let copy_rctd_tel = root.join("tamper_rctd_tel");
+    copy_dir_recursive(&arc_dir, &copy_rctd_tel);
+    {
+        let a_t = RomanArchive::open_existing(&copy_rctd_tel).unwrap();
+        let mut mt = a_t.load_manifest().unwrap();
+        let ep5 = &mut mt.epochs[5];
+        let mut rctd = a_t
+            .load_epoch_transients(ep5.transient_file.as_deref().unwrap())
+            .unwrap();
+        rctd.sky_sigma *= 4.0;
+        rctd.p_t *= 3.0;
+        let (tf, tsha) = a_t.save_epoch_transients(&ep5.obs_id, &rctd).unwrap();
+        ep5.transient_file = Some(tf);
+        ep5.transient_sha256 = Some(tsha);
+        a_t.save_manifest(&mut mt).unwrap();
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.replay_passed,
+            "Tampered RCTD1 sky_sigma / p_t MUST fail strict V4 replay"
+        );
+    }
+
+    // Adversarial V4 Attack 18 (Astra P1 schemaVersion=1 + empty snapshotDigest on V5):
+    let copy_s1 = root.join("tamper_v5_schema1");
+    copy_dir_recursive(&arc_dir, &copy_s1);
+    {
+        let mut raw_m: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(copy_s1.join("manifest.json")).unwrap())
+                .unwrap();
+        raw_m["schemaVersion"] = serde_json::json!(1);
+        raw_m["snapshotDigest"] = serde_json::json!("");
+        fs::write(
+            copy_s1.join("manifest.json"),
+            serde_json::to_string_pretty(&raw_m).unwrap(),
+        )
+        .unwrap();
+        let a_t = RomanArchive::open_existing(&copy_s1).unwrap();
+        let v = a_t.validate().unwrap();
+        assert!(
+            !v.valid,
+            "V5 manifest declaring schemaVersion=1 with empty snapshotDigest MUST fail validation"
+        );
+        let r = verify_archive_with_replay(&a_t, 6).unwrap();
+        assert!(
+            !r.structural_valid && !r.replay_passed,
+            "V5 schemaVersion=1 + empty snapshotDigest MUST fail full verification"
+        );
     }
 
     let _ = fs::remove_dir_all(&root);

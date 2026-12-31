@@ -835,6 +835,30 @@ impl ArchiveManifest {
                     if let Some(rf_n) = e.transient_ref_frames {
                         h.update(rf_n.to_string().as_bytes());
                     }
+                    h.update(b"|");
+                    if let Some(ex) = e.exp_time_s {
+                        h.update(f64_bits_hex(ex).as_bytes());
+                    }
+                    h.update(b"|");
+                    h.update(
+                        format!(
+                            "{},{},{},{},{},{}|{}|{}|{}|{}|{}|{}|{}",
+                            f64_bits_hex(e.affine.a0),
+                            f64_bits_hex(e.affine.a1),
+                            f64_bits_hex(e.affine.a2),
+                            f64_bits_hex(e.affine.b0),
+                            f64_bits_hex(e.affine.b1),
+                            f64_bits_hex(e.affine.b2),
+                            f64_bits_hex(e.shift_x),
+                            f64_bits_hex(e.shift_y),
+                            f64_bits_hex(e.rotation_arcsec),
+                            f64_bits_hex(e.align_rms_px),
+                            e.matched_align_stars,
+                            f32_bits_hex(e.global_sky_bg),
+                            f64_bits_hex(e.zeropoint_r25_est),
+                        )
+                        .as_bytes(),
+                    );
                 }
                 h.update(b"\n");
             }
@@ -1529,7 +1553,10 @@ impl RomanArchive {
         }
 
         let actual_snap = manifest.compute_snapshot_digest();
-        let snapshot_digest_ok = if manifest.schema_version >= 2 {
+        let require_snap_digest = manifest.schema_version >= 2
+            || manifest.extraction_profile.is_v5()
+            || manifest.has_v5_enrichments();
+        let snapshot_digest_ok = if require_snap_digest {
             !manifest.snapshot_digest.is_empty() && actual_snap == manifest.snapshot_digest
         } else {
             manifest.snapshot_digest.is_empty() || actual_snap == manifest.snapshot_digest
@@ -1763,6 +1790,39 @@ impl RomanArchive {
                 "Manifest contains Phase 2 (V4) enrichment fields but declares non-v5 extraction profile"
                     .to_string(),
             );
+        }
+        if is_v5 && manifest.schema_version < ARCHIVE_SCHEMA_VERSION {
+            errors.push(format!(
+                "V5 manifest requires schemaVersion >= {} (got {})",
+                ARCHIVE_SCHEMA_VERSION, manifest.schema_version
+            ));
+        }
+        if is_v5 {
+            if let Some(ref boot_ids) = manifest.ref_diff_bootstrap_obs_ids {
+                if boot_ids.len() == 5 {
+                    let boot_keys: Vec<Option<(&str, &str)>> = boot_ids[1..5]
+                        .iter()
+                        .map(|bid| {
+                            manifest
+                                .epochs
+                                .iter()
+                                .find(|e| e.obs_id == *bid && e.alignment_accepted)
+                                .map(|e| (e.start_time.as_str(), e.obs_id.as_str()))
+                        })
+                        .collect();
+                    if boot_keys.iter().all(Option::is_some) {
+                        for w in boot_keys.windows(2) {
+                            if w[0] >= w[1] {
+                                errors.push(
+                                    "V5 refDiffBootstrapObsIds[1..5] must be strictly ordered chronologically by (startTime, obsId)"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if is_v5 && manifest.saturated_cores.is_none() {
             errors.push("V5 manifest is missing required saturatedCores field".to_string());

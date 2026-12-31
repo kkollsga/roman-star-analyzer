@@ -1820,7 +1820,7 @@ pub fn verify_archive_with_replay(
         let (clean, valid, bg_global) =
             preprocess_l2_frame(&img, manifest.extraction_profile.use_dumo);
         let is_master = ep.obs_id == manifest.master_obs_id;
-        let (affine, _, _, _) = if is_master {
+        let (affine, _, _, align_accepted) = if is_master {
             (Affine2D::identity(), 0.0, catalog.len(), true)
         } else {
             align_epoch_affine(
@@ -1833,6 +1833,7 @@ pub fn verify_archive_with_replay(
                 &manifest.extraction_profile,
             )
         };
+        let alignment_ok = align_accepted == ep.alignment_accepted;
         let sub_has_dia = submitted.iter().any(|r| r.has_dia());
         let ref_slice = if !is_master && sub_has_dia {
             replay_ref_cache
@@ -1981,6 +1982,40 @@ pub fn verify_archive_with_replay(
             {
                 v5_telemetry_ok = false;
             }
+            // Authenticate epoch affine transform and integration time directly against replayed ASDF!
+            let affine_ok = (ep.affine.a0 - affine.a0).abs() <= 0.05
+                && (ep.affine.b0 - affine.b0).abs() <= 0.05
+                && (ep.affine.a1 - affine.a1).abs() <= 1e-4
+                && (ep.affine.a2 - affine.a2).abs() <= 1e-4
+                && (ep.affine.b1 - affine.b1).abs() <= 1e-4
+                && (ep.affine.b2 - affine.b2).abs() <= 1e-4;
+            let replayed_start_for_exp =
+                img.start_time.as_deref().unwrap_or(ep.start_time.as_str());
+            let exp_dur = {
+                let t_s = crate::cutout::parse_iso_seconds(replayed_start_for_exp);
+                let t_e = img
+                    .end_time
+                    .as_deref()
+                    .and_then(crate::cutout::parse_iso_seconds);
+                if img.mid_time.is_some() {
+                    match (t_s, t_e) {
+                        (Some(a), Some(b)) if b > a => Some(((b - a) * 1000.0).round() / 1000.0),
+                        _ => None,
+                    }
+                } else if let (Some(a), Some(b)) = (t_s, t_e) {
+                    Some(((b - a).max(0.0) * 1000.0).round() / 1000.0)
+                } else {
+                    None
+                }
+            };
+            let exp_time_ok = match (ep.exp_time_s, exp_dur) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-6,
+                _ => false,
+            };
+            if !affine_ok || !exp_time_ok {
+                v5_telemetry_ok = false;
+            }
             let exp_fwhm = estimate_epoch_median_fwhm_px(
                 &clean, &valid, img.width, img.height, &catalog, &replayed, affine,
             );
@@ -2108,6 +2143,16 @@ pub fn verify_archive_with_replay(
                                 (ep_r, None, None)
                             };
                             if is_v5_replay {
+                                // Authenticate RCTD1 noise & photometric scaling telemetry!
+                                let sigma_tol = (0.02f32).max(0.03 * recon.sky_sigma.abs());
+                                let pt_tol = (0.02f32).max(0.03 * recon.p_t.abs());
+                                if !sub_rctd.sky_sigma.is_finite()
+                                    || !sub_rctd.p_t.is_finite()
+                                    || (sub_rctd.sky_sigma - recon.sky_sigma).abs() > sigma_tol
+                                    || (sub_rctd.p_t - recon.p_t).abs() > pt_tol
+                                {
+                                    return false;
+                                }
                                 // Complete bounded detection count & completeness telemetry checks
                                 if ep.transient_count != Some(sub_rctd.detections.len()) {
                                     return false;
@@ -2314,6 +2359,7 @@ pub fn verify_archive_with_replay(
 
         let frac_ok = within as f64 / submitted.len().max(1) as f64;
         let scientific_tolerance_pass = input_sha256_match
+            && alignment_ok
             && candidate_stamps_ok
             && v5_telemetry_ok
             && transients_ok
