@@ -2107,6 +2107,264 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/discoveries/detail') {
+    const reqId = (parsed.searchParams.get('id') || '').trim();
+    if (!reqId) {
+      sendJson(res, 400, { error: 'Missing discovery id.' });
+      return;
+    }
+    const db = loadOrInitDiscoveriesDb();
+    const entry = (db.discoveries || []).find((d) => String(d.id) === reqId);
+    if (!entry) {
+      sendJson(res, 404, { error: 'Discovery not found.' });
+      return;
+    }
+
+    const regions = discoverPlanetRegions();
+    const candidateDirs = [];
+    for (const reg of regions) {
+      for (const dir of reg.archives || []) {
+        const base = path.basename(dir);
+        const parent = path.basename(path.dirname(dir));
+        if (base === entry.archiveName || parent === entry.archiveName) {
+          candidateDirs.push(dir);
+        }
+      }
+    }
+    // Prefer contributor directory matching `discoveredBy.host` when multiple shards exist for a sector.
+    const ownerHost = String(entry.discoveredBy?.host || '').trim().toLowerCase();
+    candidateDirs.sort((a, b) => {
+      const aMatch = ownerHost && path.basename(a).toLowerCase() === ownerHost ? 1 : 0;
+      const bMatch = ownerHost && path.basename(b).toLowerCase() === ownerHost ? 1 : 0;
+      return bMatch - aMatch;
+    });
+
+    let detail = null;
+    const isMover = entry.discoveryGroup === 'solar_system_mover' || entry.tier === 'solar_system_mover';
+    const isTransient = entry.discoveryGroup === 'explosion_transient' || entry.tier === 'explosion_transient';
+
+    for (const dir of candidateDirs) {
+      if (isMover) {
+        const mov = safeReadJson(path.join(dir, 'analysis', 'movers.json'));
+        const track = Array.isArray(mov?.tracks)
+          ? mov.tracks.find((tr) => Number(tr.trackId) === Number(entry.starId))
+          : null;
+        if (track) {
+          const pts = Array.isArray(track.points) ? track.points : [];
+          const medSnr = Math.max(1, Number(track.medianSnr || 10));
+          const lightCurve = pts.map((p, idx) => ({
+            epoch: idx + 1,
+            hours: Number(p.hours || 0),
+            relFlux: Math.round(((Number(p.peakSnr || medSnr) / medSnr)) * 10000) / 10000,
+            relErr: 0.05,
+            dxPx: 0,
+            dyPx: 0,
+            clean: true,
+            raDeg: Number(p.raDeg || 0),
+            decDeg: Number(p.decDeg || 0),
+            peakSnr: Number(p.peakSnr || 0),
+          }));
+          detail = {
+            id: entry.id,
+            starId: entry.starId,
+            archiveName: entry.archiveName,
+            hasNativeCutout: false,
+            candidateId: entry.candidateId || entry.name,
+            friendlyName: entry.name,
+            detectionTier: 'solar_system_mover',
+            isPlanetCandidate: false,
+            confidence: entry.confidence || 'MEDIUM',
+            confidenceReasons: Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [],
+            discoveryGroup: 'solar_system_mover',
+            evidenceBadge: entry.evidenceBadge || 'MOVING_TRACK_ADES',
+            noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
+            signalBadge: entry.signalBadge || `${track.speedArcsecPerHour}"/hr · ${track.matchedFrames} pts`,
+            orbitalRegime: entry.orbitalRegime || 'Main-Belt-Like Rate',
+            threatClass: entry.threatClass || 'Unassessed · Needs Orbit',
+            speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
+            orbitReadiness: track.orbitReadiness || null,
+            morphology: track.morphology || null,
+            catalogLabel: 'MPC Code 289 (Roman L2) · Orbit unassessed',
+            headline: `Moving Solar System object · ${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr across ${track.matchedFrames} exposures`,
+            summary: `Linked linear trajectory spanning ${Number(track.totalDisplacementArcsec || 0).toFixed(1)}" with ${Number(track.linearRmsPx || 0).toFixed(3)} px RMS.`,
+            kind: 'mover',
+            isDip: false,
+            peakPctChange: 0,
+            amplitudePct: 0,
+            epochCount: Number(track.matchedFrames || entry.epochCount || 0),
+            spanHours: Number(entry.spanHours || mov.baselineHours || 0),
+            raDeg: Number(track.midRaDeg || entry.raDeg || 0),
+            decDeg: Number(track.midDecDeg || entry.decDeg || 0),
+            medianAbMag: null,
+            algoMetrics: {
+              medianSnr: Number(track.medianSnr || 0),
+              centroidShiftPx: Number(track.linearRmsPx || 0),
+              vettingStatus: 'PASS',
+              moverSpeedArcsecHr: Number(track.speedArcsecPerHour || 0),
+              moverDispArcsec: Number(track.totalDisplacementArcsec || 0),
+            },
+            lightCurve,
+            comparisonCurves: [],
+            stampSize: 9,
+            stamp: [],
+            stampRef: [],
+            stampMin: [],
+            stampMax: [],
+            stampDiff: [],
+            epochStamps: [],
+          };
+          break;
+        }
+      } else if (isTransient) {
+        const ns = safeReadJson(path.join(dir, 'analysis', 'new_sources.json'));
+        const tr = Array.isArray(ns?.transients)
+          ? ns.transients.find((x) => Number(x.transientId) === Number(entry.starId))
+          : null;
+        if (tr) {
+          const flc = Array.isArray(tr.forcedLightCurve) ? tr.forcedLightCurve : [];
+          const peakFlux = Math.max(1, Number(tr.medianFlux || 100));
+          const lightCurve = flc.length > 0
+            ? flc.map((p, idx) => ({
+                epoch: idx + 1,
+                hours: Number(p.hoursSinceStart || 0),
+                relFlux: Math.round((1 + Number(p.fluxR25 || 0) / peakFlux) * 10000) / 10000,
+                relErr: Math.round((Number(p.errR25 || 0) / peakFlux) * 10000) / 10000,
+                dxPx: 0,
+                dyPx: 0,
+                clean: p.valid !== false,
+              }))
+            : [];
+          detail = {
+            id: entry.id,
+            starId: entry.starId,
+            archiveName: entry.archiveName,
+            hasNativeCutout: false,
+            candidateId: entry.candidateId || entry.name,
+            friendlyName: entry.name,
+            detectionTier: 'explosion_transient',
+            isPlanetCandidate: false,
+            confidence: entry.confidence || 'MEDIUM',
+            confidenceReasons: Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [],
+            discoveryGroup: 'explosion_transient',
+            evidenceBadge: entry.evidenceBadge || 'NEW_SOURCE_TRANSIENT',
+            noveltyStatus: entry.noveltyStatus || 'NOVEL_CANDIDATE',
+            signalBadge: entry.signalBadge || 'New-source transient',
+            morphology: tr.morphology || null,
+            catalogLabel: tr.nearExtendedHost ? 'Near extended host galaxy' : 'Blank-sky new source',
+            headline: `Stationary new-source transient · Peak SNR ${Number(tr.peakSnr || 0).toFixed(1)} across ${tr.matchedEpochs} epochs`,
+            summary: `Detected across ${tr.matchedEpochs}/${tr.totalEpochs} exposures with position scatter ${Number(tr.posStdPx || 0).toFixed(3)} px.`,
+            kind: 'brightening',
+            isDip: false,
+            peakPctChange: 100,
+            amplitudePct: 100,
+            epochCount: Number(tr.matchedEpochs || entry.epochCount || 0),
+            spanHours: Number(entry.spanHours || 0),
+            raDeg: Number(tr.raDeg || entry.raDeg || 0),
+            decDeg: Number(tr.decDeg || entry.decDeg || 0),
+            medianAbMag: null,
+            algoMetrics: {
+              medianSnr: Number(tr.peakSnr || 0),
+              centroidShiftPx: Number(tr.posStdPx || 0),
+              vettingStatus: 'PASS',
+            },
+            lightCurve,
+            comparisonCurves: [],
+            stampSize: Array.isArray(tr.stamp9x9) && tr.stamp9x9.length === 81 ? 9 : 15,
+            stamp: Array.isArray(tr.stamp9x9) ? tr.stamp9x9 : [],
+            stampRef: [],
+            stampMin: [],
+            stampMax: [],
+            stampDiff: Array.isArray(tr.stamp9x9) ? tr.stamp9x9 : [],
+            epochStamps: [],
+          };
+          break;
+        }
+      } else {
+        const packets = safeReadJson(path.join(dir, 'analysis', 'proof_packets.json'));
+        const pkt = Array.isArray(packets)
+          ? packets.find((p) => Number(p.starId) === Number(entry.starId))
+          : null;
+        if (pkt) {
+          const manifest = safeReadJson(path.join(dir, 'manifest.json'));
+          const registry = safeReadJson(path.join(dir, 'analysis', 'candidate_registry.json'));
+          let regEntry = null;
+          const regDigestOk =
+            !registry?.catalogDigest ||
+            !manifest?.catalogDigest ||
+            registry.catalogDigest === manifest.catalogDigest;
+          if (regDigestOk && Array.isArray(registry?.entries)) {
+            regEntry = registry.entries.find((e) => Number(e.starId) === Number(entry.starId)) || null;
+          }
+          detail = classifyForHobbyist(pkt, regEntry, dir);
+          detail.id = entry.id;
+          detail.friendlyName = entry.name || detail.friendlyName;
+          detail.confidence = entry.confidence || detail.confidence;
+          detail.confidenceReasons = Array.isArray(entry.confidenceReasons) && entry.confidenceReasons.length > 0
+            ? entry.confidenceReasons
+            : detail.confidenceReasons;
+          detail.discoveryGroup = entry.discoveryGroup || detail.discoveryGroup;
+          detail.evidenceBadge = entry.evidenceBadge || detail.evidenceBadge;
+          detail.noveltyStatus = entry.noveltyStatus || detail.noveltyStatus;
+          detail.regionId = entry.regionId;
+          detail.regionName = entry.regionName;
+          detail.tile = entry.tile;
+          break;
+        }
+      }
+    }
+
+    if (!detail) {
+      // Honest metadata-only fallback if a thin shard has no local proof packet file
+      detail = {
+        id: entry.id,
+        starId: entry.starId,
+        archiveName: entry.archiveName,
+        hasNativeCutout: false,
+        candidateId: entry.candidateId || entry.name,
+        friendlyName: entry.name,
+        detectionTier: entry.tier || 'candidate',
+        isPlanetCandidate: entry.confidence === 'HIGH' && entry.tier === 'planet_candidate',
+        confidence: entry.confidence || 'LOW',
+        confidenceReasons: Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [],
+        discoveryGroup: entry.discoveryGroup || 'unexplained_signal',
+        evidenceBadge: entry.evidenceBadge || 'UNEXPLAINED_SIGNAL',
+        noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
+        orbitalRegime: entry.orbitalRegime || null,
+        threatClass: entry.threatClass || null,
+        speedArcsecHr: entry.speedArcsecHr || null,
+        signalBadge: entry.signalBadge || 'Community-verified discovery',
+        catalogLabel: entry.catalogLabel || entry.candidateId || 'Roman F146 catalog target',
+        headline: `${entry.signalBadge || entry.classification || 'Measured Roman signal'} · ${entry.epochCount || 0} epochs`,
+        summary: `Verified Roman F146 observation in ${entry.regionName || entry.archiveName}.`,
+        kind: entry.isDip ? 'transit' : 'brightening',
+        isDip: Boolean(entry.isDip),
+        peakPctChange: Number(entry.fluxChangePct || 0),
+        amplitudePct: Number(entry.fluxChangePct || 0),
+        epochCount: Number(entry.epochCount || 0),
+        spanHours: Number(entry.spanHours || 0),
+        raDeg: Number(entry.raDeg || 0),
+        decDeg: Number(entry.decDeg || 0),
+        medianAbMag: entry.medianAbMag ?? null,
+        algoMetrics: {
+          centroidShiftPx: entry.centroidShiftPx ?? '—',
+          vettingStatus: 'PASS',
+        },
+        lightCurve: [],
+        comparisonCurves: [],
+        stampSize: 15,
+        stamp: [],
+        stampRef: [],
+        stampMin: [],
+        stampMax: [],
+        stampDiff: [],
+        epochStamps: [],
+      };
+    }
+
+    sendJson(res, 200, { ok: true, entry, detail });
+    return;
+  }
+
   if (pathname === '/api/discoveries') {
     const db = loadOrInitDiscoveriesDb();
     const eligibleDiscoveries = (db.discoveries || []).filter((d) => {

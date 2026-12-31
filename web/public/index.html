@@ -113,6 +113,11 @@
         <span>Sgr A* Black Hole</span>
       </button>
     </div>
+    <button id="btn-toggle-discoveries" class="pill-btn glass discoveries-sky-toggle" type="button" aria-pressed="false" title="Mark and label discoveries directly on the Milky Way sky">
+      <span class="sparkle" aria-hidden="true">✦</span>
+      <span>Discoveries</span>
+      <span id="discoveries-toggle-count" class="discoveries-toggle-count" hidden>0</span>
+    </button>
   </div>
 
   <!-- Top-Right Zoom Controls -->
@@ -509,9 +514,10 @@
         <div id="theater-panel-body" class="theater-panel-body"></div>
       </aside>
     </div>
+  </section>
 
-    <!-- Detailed Candidate View: Looping Isolated Star Image Timeline + Real Analytical Plots -->
-    <div id="planet-popout-backdrop" class="popout-backdrop" hidden>
+  <!-- Detailed Discovery / Candidate View: Looping Isolated Star Image Timeline + Real Analytical Plots -->
+  <div id="planet-popout-backdrop" class="popout-backdrop" hidden>
       <article id="planet-popout" class="popout-card detail-modal glass" role="dialog" aria-label="Roman candidate analytical view">
         <div class="popout-top">
           <div class="popout-top-left">
@@ -601,7 +607,6 @@
         </div>
       </article>
     </div>
-  </section>
 
   <!-- Sagittarius A* Supermassive Black Hole Special View Overlay -->
   <section id="sgra-overlay" class="sgra-overlay" role="dialog" aria-modal="true" aria-label="Sagittarius A* Supermassive Black Hole High-Resolution Roman View" hidden>

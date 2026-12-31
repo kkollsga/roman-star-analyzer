@@ -180,6 +180,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     detailBaselineCache: null,
     detailLastTickMs: 0,
     detailStripCanvases: [],
+    detailOnOpenRegion: null,
 
     // Deep 5-Step Algorithm sub-mode
     activeSignal: null,
@@ -905,6 +906,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     syncDetailCadenceModeBtn(item);
 
     const tier = item.detectionTier || 'candidate';
+    const grp = item.discoveryGroup || '';
+    const conf = String(item.confidence || '').trim().toUpperCase();
+    const confTag = conf ? ` · ${conf} CONF` : '';
+    const reasons = Array.isArray(item.confidenceReasons) ? item.confidenceReasons : [];
+    const reasonNote = reasons.length > 0 ? ` (${reasons.slice(0, 3).join(', ')})` : '';
     const isWin = tier === 'confirmed_planet' || tier === 'known_system_redetected';
     popoutBadge.classList.toggle('win', isWin);
 
@@ -931,22 +937,57 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
           <p>Independently recovered <b>${escapeHtml(item.vsxName || item.friendlyName)}</b> in our Roman F146 stack without prior catalog guidance.</p>
         </div>
       `;
-    } else if (item.isPlanetCandidate) {
-      popoutBadge.textContent = '✦ PLANET CANDIDATE · UNCONFIRMED';
-      popoutHonestTag.textContent = 'Unconfirmed — Follow-up required';
+    } else if (tier === 'solar_system_mover' || grp === 'solar_system_mover') {
+      const threat = item.threatClass || 'Unassessed · Needs Orbit';
+      const regime = item.orbitalRegime || 'Main-Belt-Like Rate';
+      const ready = item.orbitReadiness?.readyForOrbitFit === true;
+      popoutBadge.textContent = `☄ SOLAR SYSTEM MOVER${confTag}`;
+      popoutHonestTag.textContent = `${regime} · ${threat}`;
+      popoutStatusBox.innerHTML = `
+        <div class="popout-honest-box">
+          <strong>Moving Solar System Tracklet (${escapeHtml(threat)})</strong>
+          <p>${escapeHtml(item.summary || `Linked moving object traveling at ${Number(item.speedArcsecHr || 0).toFixed(1)}"/hr across ${item.epochCount || 0} Roman exposures.`)} ${ready ? 'Tracklet meets orbit-readiness criteria for multi-night follow-up.' : 'Additional follow-up arc is required before orbital determination.'}${escapeHtml(reasonNote)}</p>
+        </div>
+      `;
+    } else if (tier === 'explosion_transient' || grp === 'explosion_transient') {
+      popoutBadge.textContent = `✦ NEW-SOURCE TRANSIENT${confTag}`;
+      popoutHonestTag.textContent = conf === 'HIGH' ? 'High-confidence transient candidate' : 'Unconfirmed transient — Follow-up required';
+      popoutStatusBox.innerHTML = `
+        <div class="popout-honest-box">
+          <strong>Stationary New-Source Transient</strong>
+          <p>${escapeHtml(item.summary || `Detected across ${item.epochCount || 0} Roman F146 difference-imaging epochs.`)} Follow-up spectroscopy/imaging is needed to confirm nature (supernova, nova, or outburst).${escapeHtml(reasonNote)}</p>
+        </div>
+      `;
+    } else if (grp === 'stellar_flare') {
+      popoutBadge.textContent = `✦ STELLAR FLARE${confTag}`;
+      popoutHonestTag.textContent = conf === 'HIGH' ? 'FRED stellar flare detection' : `Follow-up recommended${reasonNote}`;
+      popoutStatusBox.innerHTML = `
+        <div class="popout-honest-box">
+          <strong>Impulsive Stellar Flare (FRED)</strong>
+          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} impulsive brightening over ${item.epochCount} Roman exposures (${item.spanHours}h) with steady sub-pixel centroid (${item.algoMetrics?.centroidShiftPx ?? '—'} px).${escapeHtml(reasonNote)}</p>
+        </div>
+      `;
+    } else if (item.isPlanetCandidate || grp === 'planet_or_lens') {
+      popoutBadge.textContent = `✦ PLANET / LENS CANDIDATE${confTag || ' · UNCONFIRMED'}`;
+      popoutHonestTag.textContent = conf === 'HIGH' ? 'Unconfirmed — Follow-up required' : `Follow-up required${reasonNote}`;
       popoutStatusBox.innerHTML = `
         <div class="popout-honest-box">
           <strong>Unconfirmed Planet-Like Candidate</strong>
-          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} excursion over ${item.epochCount} Roman exposures (${item.spanHours}h) with steady sub-pixel centroid (${item.algoMetrics?.centroidShiftPx ?? '—'} px). Follow-up epochs are needed to confirm.</p>
+          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} excursion over ${item.epochCount} Roman exposures (${item.spanHours}h) with steady sub-pixel centroid (${item.algoMetrics?.centroidShiftPx ?? '—'} px). Follow-up epochs are needed to confirm.${escapeHtml(reasonNote)}</p>
         </div>
       `;
     } else {
-      popoutBadge.textContent = '✦ STELLAR VARIATION · UNCONFIRMED';
-      popoutHonestTag.textContent = 'Variable star candidate';
+      const grpTitle = grp === 'eclipsing_binary'
+        ? 'ECLIPSING BINARY'
+        : grp === 'pulsating_rotating_variable'
+          ? 'VARIABLE STAR'
+          : 'STELLAR VARIATION';
+      popoutBadge.textContent = `✦ ${grpTitle}${confTag || ' · UNCONFIRMED'}`;
+      popoutHonestTag.textContent = conf ? `${conf} confidence${reasonNote}` : 'Variable star candidate';
       popoutStatusBox.innerHTML = `
         <div class="popout-honest-box">
           <strong>Uncatalogued Stellar Variation</strong>
-          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} variation across ${item.epochCount} Roman F146 exposures (${item.spanHours}h). Consistent with stellar variability or an eclipsing binary.</p>
+          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} variation across ${item.epochCount} Roman F146 exposures (${item.spanHours}h). Consistent with stellar variability or an eclipsing binary.${escapeHtml(reasonNote)}</p>
         </div>
       `;
     }
@@ -954,18 +995,49 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     popoutName.textContent = item.friendlyName;
     popoutSub.textContent = item.headline;
 
-    const fitMetric = item.kind === 'microlensing' || item.kind === 'brightening'
-      ? `A_max ${item.algoMetrics?.lensAMax ?? '—'} (Δχ² ${item.algoMetrics?.lensDeltaChi2 ?? '—'})`
-      : `BLS SNR ${item.algoMetrics?.blsSnr ?? '—'} (depth ${item.algoMetrics?.blsDepthPct ?? '—'}%)`;
+    if (tier === 'solar_system_mover' || grp === 'solar_system_mover') {
+      const morph = item.morphology;
+      const morphStr = morph && Number.isFinite(morph.axisRatio)
+        ? `Axis ratio ${Number(morph.axisRatio).toFixed(2)} · PA ${Number(morph.positionAngleDeg || 0).toFixed(0)}°`
+        : '—';
+      const orbStr = item.orbitReadiness
+        ? `${item.orbitReadiness.readyForOrbitFit ? 'Ready' : 'Needs arc'} · ${item.orbitReadiness.arcHours?.toFixed?.(2) ?? item.spanHours ?? '—'}h`
+        : 'Unassessed';
+      popoutFacts.innerHTML = `
+        <div class="fact-row"><span class="label">Apparent motion</span><span class="value">${Number(item.speedArcsecHr || item.algoMetrics?.moverSpeedArcsecHr || 0).toFixed(2)}"/hr (${Number(item.algoMetrics?.moverDispArcsec || 0).toFixed(1)}" total)</span></div>
+        <div class="fact-row"><span class="label">Orbital regime</span><span class="value">${escapeHtml(item.orbitalRegime || 'Main-Belt-Like Rate')} · ${escapeHtml(item.threatClass || 'Unassessed · Needs Orbit')}</span></div>
+        <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
+        <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} detections · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
+        <div class="fact-row"><span class="label">Orbit readiness</span><span class="value">${escapeHtml(orbStr)} · Morph: ${escapeHtml(morphStr)}</span></div>
+        <div class="fact-row"><span class="label">Catalog / MPC</span><span class="value">${escapeHtml(item.catalogLabel || 'MPC Code 289 (Roman L2)')}</span></div>
+      `;
+    } else if (tier === 'explosion_transient' || grp === 'explosion_transient') {
+      const morph = item.morphology;
+      const morphStr = morph && Number.isFinite(morph.axisRatio)
+        ? `Axis ratio ${Number(morph.axisRatio).toFixed(2)} · FWHM ${Number(morph.fwhmMajorPx || 0).toFixed(2)} px`
+        : '—';
+      popoutFacts.innerHTML = `
+        <div class="fact-row"><span class="label">Detection SNR</span><span class="value">Peak SNR ${item.algoMetrics?.medianSnr ?? '—'} · ${item.epochCount} matched epochs</span></div>
+        <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
+        <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
+        <div class="fact-row"><span class="label">Stamp morphology</span><span class="value">${escapeHtml(morphStr)}</span></div>
+        <div class="fact-row"><span class="label">Confidence</span><span class="value">${escapeHtml(conf || 'MEDIUM')}${escapeHtml(reasonNote)}</span></div>
+        <div class="fact-row"><span class="label">Environment</span><span class="value">${escapeHtml(item.catalogLabel || 'Roman F146 difference stack')}</span></div>
+      `;
+    } else {
+      const fitMetric = item.kind === 'microlensing' || item.kind === 'brightening'
+        ? `A_max ${item.algoMetrics?.lensAMax ?? '—'} (Δχ² ${item.algoMetrics?.lensDeltaChi2 ?? '—'})`
+        : `BLS SNR ${item.algoMetrics?.blsSnr ?? '—'} (depth ${item.algoMetrics?.blsDepthPct ?? '—'}%)`;
 
-    popoutFacts.innerHTML = `
-      <div class="fact-row"><span class="label">Flux excursion</span><span class="value">${item.peakPctChange || item.amplitudePct}% ${dir} (${magStr})</span></div>
-      <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
-      <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
-      <div class="fact-row"><span class="label">SNR / χ²_ν / η</span><span class="value">${item.algoMetrics?.medianSnr ?? '—'} / ${item.algoMetrics?.varChi2Red ?? '—'} / ${item.algoMetrics?.vonNeumannEta ?? '—'}</span></div>
-      <div class="fact-row"><span class="label">Model fit</span><span class="value">${escapeHtml(fitMetric)}</span></div>
-      <div class="fact-row"><span class="label">Catalog match</span><span class="value">${escapeHtml(item.catalogLabel)}</span></div>
-    `;
+      popoutFacts.innerHTML = `
+        <div class="fact-row"><span class="label">Flux excursion</span><span class="value">${item.peakPctChange || item.amplitudePct}% ${dir} (${magStr})</span></div>
+        <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
+        <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>
+        <div class="fact-row"><span class="label">SNR / χ²_ν / η</span><span class="value">${item.algoMetrics?.medianSnr ?? '—'} / ${item.algoMetrics?.varChi2Red ?? '—'} / ${item.algoMetrics?.vonNeumannEta ?? '—'}</span></div>
+        <div class="fact-row"><span class="label">Model fit</span><span class="value">${escapeHtml(fitMetric)}</span></div>
+        <div class="fact-row"><span class="label">Catalog match</span><span class="value">${escapeHtml(item.catalogLabel)}</span></div>
+      `;
+    }
 
     detailCentroidBadgeEl.textContent = `Δr ${item.algoMetrics?.centroidShiftPx ?? '—'} px · ${item.algoMetrics?.vettingStatus || 'PASS'}`;
 
@@ -986,11 +1058,33 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function closeCandidateDetailView(resumeScan = true) {
     t.detailOpen = false;
+    t.detailOnOpenRegion = null;
     popoutBackdrop.hidden = true;
+    popoutContinueBtn.textContent = 'Continue Scanning';
+    if (popoutInspectBtn) {
+      popoutInspectBtn.hidden = false;
+      popoutInspectBtn.style.display = '';
+    }
+    if (!t.open) {
+      stopLoop();
+      return;
+    }
     if (resumeScan && t.mode === 'scanning') {
       t.scanPaused = false;
       syncScanControls();
     }
+  }
+
+  function openStandaloneDetail(item, onOpenRegion = null) {
+    if (!item) return;
+    t.detailOnOpenRegion = typeof onOpenRegion === 'function' ? onOpenRegion : null;
+    popoutContinueBtn.textContent = t.detailOnOpenRegion ? 'Open Full Region Scan →' : 'Close';
+    if (popoutInspectBtn) {
+      popoutInspectBtn.hidden = !t.open;
+      popoutInspectBtn.style.display = t.open ? '' : 'none';
+    }
+    openCandidateDetailView(item);
+    startLoop();
   }
 
   // Group DQ-clean dithered bursts taken within ~7.2 min (0.12h, covers full 5-dither Roman bursts)
@@ -1276,7 +1370,34 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function renderDetailFrame(item, visitIdx, clockHoursOverride = null) {
     const visits = t.detailVisits?.length ? t.detailVisits : buildDetailVisits(item);
-    if (visits.length === 0) return;
+    if (visits.length === 0) {
+      const baseInfo = t.detailBaselineCache || computeDetailBaseline(item, []);
+      if (Array.isArray(item?.stamp) && item.stamp.length === baseInfo.sz * baseInfo.sz) {
+        const singleInfo = {
+          ...baseInfo,
+          peakRef: Math.max(1e-6, ...item.stamp.map((x) => Math.max(0, Number(x || 0)))),
+        };
+        paintDetailPixelGrid(detailStarCtx, 180, item.stamp, singleInfo, 'raw', false);
+        if (detailRawCaptionEl) detailRawCaptionEl.textContent = `ROMAN F146 · ${baseInfo.sz}×${baseInfo.sz} px`;
+      } else {
+        paintDetailPixelGrid(detailStarCtx, 180, null, baseInfo, 'raw', false);
+        if (detailRawCaptionEl) detailRawCaptionEl.textContent = 'METADATA ONLY (THIN SHARD)';
+      }
+      if (detailDiffCtx) paintDetailPixelGrid(detailDiffCtx, 180, null, baseInfo, 'diff', false);
+      if (detailClockEl) detailClockEl.textContent = `${item.epochCount || 0} epochs`;
+      detailLoopEpochEl.textContent = item.signalBadge || `${item.epochCount || 0} epochs`;
+      detailLoopFluxEl.textContent = item.peakPctChange ? `ΔFlux: ${item.isDip ? '−' : '+'}${item.peakPctChange}%` : (item.speedArcsecHr ? `${Number(item.speedArcsecHr).toFixed(1)}"/hr` : '—');
+      detailLoopShiftEl.textContent = `Δr: ${item.algoMetrics?.centroidShiftPx ?? '—'} px`;
+      if (detailCadenceSvg) detailCadenceSvg.innerHTML = '';
+      if (detailMainPlotTitleEl) detailMainPlotTitleEl.textContent = 'Discovery Summary';
+      if (detailMainPlotLegendEl) detailMainPlotLegendEl.textContent = `${item.archiveName || 'Roman shard'} · ${item.epochCount || 0} epochs`;
+      if (detailMainPlotStageEl) {
+        detailMainPlotStageEl.innerHTML = `<div style="padding:28px 18px;text-align:center;color:#989DA8;font-size:13px;">${escapeHtml(item.summary || 'Per-epoch photometry available in the full region scan.')}</div>`;
+      }
+      if (detailQcBadgeEl) detailQcBadgeEl.textContent = item.confidence ? `${item.confidence} CONF` : 'Summary';
+      if (detailQcStageEl) detailQcStageEl.innerHTML = '';
+      return;
+    }
     const idx = Math.max(0, Math.min(visits.length - 1, visitIdx));
     const v = visits[idx];
     const clockH = clockHoursOverride !== null ? clockHoursOverride : Number(v.hours || 0);
@@ -2118,16 +2239,18 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
 
   function tickFrame(now) {
     t.rafId = null;
-    if (!t.open) return;
+    if (!t.open && !t.detailOpen) return;
 
     const dt = Math.min(80, now - t.lastFrameMs);
     t.lastFrameMs = now;
 
-    if (t.mode === 'scanning') {
-      updateSkyScan(now, dt);
-    }
+    if (t.open) {
+      if (t.mode === 'scanning') {
+        updateSkyScan(now, dt);
+      }
 
-    drawSkyOverlay(now);
+      drawSkyOverlay(now);
+    }
 
     // Advance Detailed Candidate View using REAL-TIME PROPORTIONAL CADENCE across Visits (10.5s loop!)
     if (t.detailOpen && t.detailItem && t.detailPlaying) {
@@ -2227,7 +2350,18 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
   scanSyncBtn?.addEventListener('click', checkAndSyncNewStsciData);
 
   popoutCloseBtn.addEventListener('click', () => closeCandidateDetailView(true));
-  popoutContinueBtn.addEventListener('click', () => closeCandidateDetailView(true));
+  popoutBackdrop.addEventListener('click', (e) => {
+    if (e.target === popoutBackdrop) closeCandidateDetailView(true);
+  });
+  popoutContinueBtn.addEventListener('click', () => {
+    if (!t.open && typeof t.detailOnOpenRegion === 'function') {
+      const cb = t.detailOnOpenRegion;
+      closeCandidateDetailView(false);
+      cb();
+      return;
+    }
+    closeCandidateDetailView(true);
+  });
   popoutInspectBtn.addEventListener('click', () => {
     if (t.detailItem) openDeepInspect(t.detailItem);
   });
@@ -2310,5 +2444,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     if (t.blinkTimer) { clearInterval(t.blinkTimer); t.blinkTimer = null; }
   }
 
-  return { openForTile, openForRegion, close, isOpen };
+  return {
+    openForTile,
+    openForRegion,
+    openStandaloneDetail,
+    close,
+    isOpen,
+    isDetailOpen: () => t.detailOpen,
+    closeDetail: () => closeCandidateDetailView(true),
+  };
 }

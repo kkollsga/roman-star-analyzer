@@ -57,6 +57,8 @@ const hudPlanetEta = document.getElementById('hud-planet-eta');
 const modeBtnStars = document.getElementById('mode-btn-stars');
 const modeBtnPlanets = document.getElementById('mode-btn-planets');
 const modeBtnSgra = document.getElementById('mode-btn-sgra');
+const btnToggleDiscoveries = document.getElementById('btn-toggle-discoveries');
+const discoveriesToggleCount = document.getElementById('discoveries-toggle-count');
 const discoveriesSheet = document.getElementById('discoveries-sheet');
 const discoveriesCloseBtn = document.getElementById('discoveries-close-btn');
 const discoveriesBody = document.getElementById('discoveries-body');
@@ -135,10 +137,14 @@ const state = {
   planetBatchStopRequested: false,
   activeBatchTile: null, // { gx, gy, startedAt }
   scannedTilesMap: {}, // "gx,gy" -> tile scan result from discoveries_db.json
-  // Full Discovery Database sheet state
+  // Full Discovery Database sheet & Sky Overlay state
   discoveriesOpen: false,
   discoveriesData: null,
-  discoveriesFilter: 'all', // 'all' | 'planet_candidate' | 'confirmed_planet' | 'local'
+  discoveriesFilter: 'all', // 'all' | 'medium_confidence' | 'low_confidence' | group keys | 'local'
+  showDiscoveriesOnSky: false,
+  hoveredDiscoveryId: null,
+  selectedDiscoveryId: null,
+  renderedDiscoveryPins: [],
   mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
   scanKind: 'replay', // 'live' | 'replay'
   starDbLoaded: false,
@@ -661,12 +667,83 @@ async function openDiscoveriesLedger() {
   if (state.planetOpen) closePlanetSheet();
   state.discoveriesOpen = true;
   discoveriesSheet?.classList.add('open');
+  if (!state.showDiscoveriesOnSky) {
+    state.showDiscoveriesOnSky = true;
+    syncDiscoveriesToggleUi();
+  }
   await refreshDiscoveriesLedger();
+  requestRender();
 }
 
 function closeDiscoveriesLedger() {
   state.discoveriesOpen = false;
   discoveriesSheet?.classList.remove('open');
+}
+
+function syncDiscoveriesToggleUi() {
+  if (btnToggleDiscoveries) {
+    btnToggleDiscoveries.classList.toggle('active', state.showDiscoveriesOnSky);
+    btnToggleDiscoveries.setAttribute('aria-pressed', String(state.showDiscoveriesOnSky));
+  }
+  if (discoveriesToggleCount) {
+    const visible = getSkyOverlayDiscoveries();
+    const sum = state.discoveriesData?.summary || state.config.discoverySummary || {};
+    const fallbackCount = Number(sum.highConfidenceDiscoveries ?? sum.totalDiscoveries ?? 0);
+    const n = state.discoveriesData ? visible.length : fallbackCount;
+    discoveriesToggleCount.textContent = n > 0 ? String(n) : '0';
+    discoveriesToggleCount.hidden = n <= 0;
+  }
+}
+
+async function setShowDiscoveriesOnSky(enabled, autoFrame = true) {
+  state.showDiscoveriesOnSky = Boolean(enabled);
+  syncDiscoveriesToggleUi();
+  if (state.showDiscoveriesOnSky && !state.discoveriesData) {
+    await refreshDiscoveriesLedger();
+  }
+  if (state.showDiscoveriesOnSky && autoFrame && state.cam.scale < 2.2) {
+    // Frame the Roman Galactic Bulge discovery field cleanly so markers & labels are immediately crisp!
+    const targetU = (10 + 0.5) / GRID_COLS;
+    const targetV = (17 + 0.5) / GRID_ROWS;
+    animateCameraTo(targetU, targetV, 4.2, 680);
+  }
+  syncDiscoveriesToggleUi();
+  requestRender();
+}
+
+async function openDiscoveryDetailFromSky(entry) {
+  if (!entry) return;
+  closeInspectors();
+  closeSkyMenu();
+  state.selectedDiscoveryId = entry.id;
+  requestRender();
+
+  const openRegionFallback = () => {
+    const tGx = entry.tile?.gx ?? (entry.regionId === 'lmc' ? 15 : 10);
+    const tGy = entry.tile?.gy ?? (entry.regionId === 'lmc' ? 16 : 17);
+    const cell = state.cells[tGy * GRID_COLS + tGx] || { gx: tGx, gy: tGy, stars: 0, sampleCol: 190, sampleRow: 320 };
+    if (entry.regionId === 'lmc' && theater.openForRegion) {
+      theater.openForRegion('lmc', cell);
+    } else {
+      theater.openForTile(cell, entry.regionName || 'The heart of the Milky Way');
+    }
+  };
+
+  try {
+    const resp = await fetch(`/api/discoveries/detail?id=${encodeURIComponent(entry.id)}`);
+    if (!resp.ok) {
+      openRegionFallback();
+      return;
+    }
+    const payload = await resp.json();
+    if (payload?.ok && payload.detail && theater.openStandaloneDetail) {
+      theater.openStandaloneDetail(payload.detail, openRegionFallback);
+      return;
+    }
+  } catch {
+    // fall through to region scan
+  }
+  openRegionFallback();
 }
 
 async function refreshDiscoveriesLedger() {
@@ -683,6 +760,8 @@ async function refreshDiscoveriesLedger() {
     // keep cached
   }
   renderDiscoveriesLedger();
+  syncDiscoveriesToggleUi();
+  if (state.showDiscoveriesOnSky) requestRender();
 }
 
 function formatIsoShort(iso) {
@@ -864,6 +943,8 @@ function renderDiscoveriesLedger() {
     b.addEventListener('click', () => {
       state.discoveriesFilter = td.id;
       renderDiscoveriesLedger();
+      syncDiscoveriesToggleUi();
+      if (state.showDiscoveriesOnSky) requestRender();
     });
     tabs.appendChild(b);
   }
@@ -945,14 +1026,7 @@ function renderDiscoveriesLedger() {
     `;
     btn.addEventListener('click', () => {
       closeDiscoveriesLedger();
-      const tGx = entry.tile?.gx ?? 10;
-      const tGy = entry.tile?.gy ?? 17;
-      const cell = state.cells[tGy * GRID_COLS + tGx] || { gx: tGx, gy: tGy, stars: 0, sampleCol: 190, sampleRow: 320 };
-      if (entry.regionId === 'lmc' && theater.openForRegion) {
-        theater.openForRegion('lmc', cell);
-      } else {
-        theater.openForTile(cell, entry.regionName || 'The heart of the Milky Way');
-      }
+      openDiscoveryDetailFromSky(entry);
     });
     discoveriesBody.appendChild(btn);
   }
@@ -1786,8 +1860,313 @@ function drawOverlayPass(now) {
     keepAnimating = true;
   }
 
+  // E. Marked & Labeled Discoveries Overlay (when toggled ON)
+  if (state.showDiscoveriesOnSky) {
+    if (drawDiscoveryPinsOnSky(ctx, now)) {
+      keepAnimating = true;
+    }
+  } else {
+    state.renderedDiscoveryPins = [];
+  }
+
   ctx.restore();
   return keepAnimating;
+}
+
+const SKY_REGION_COORD_BOUNDS = {
+  'milky-way-heart': { gx: 10, gy: 17, raMin: 266.08, raMax: 268.94, decMin: -30.39, decMax: -28.29 },
+  lmc: { gx: 15, gy: 16, raMin: 79.44, raMax: 81.14, decMin: -69.98, decMax: -69.12 },
+};
+
+const DISCOVERY_PIN_STYLE = {
+  planet_or_lens: { color: '#6EC8FF', icon: '✦', short: 'Planet/Lens', prio: 1 },
+  solar_system_mover: { color: '#FFB85C', icon: '☄', short: 'Asteroid', prio: 2 },
+  explosion_transient: { color: '#FF7A90', icon: '✴', short: 'Transient', prio: 3 },
+  stellar_flare: { color: '#FFD866', icon: '✧', short: 'Flare', prio: 4 },
+  unexplained_signal: { color: '#E0E6F2', icon: '◈', short: 'Unexplained', prio: 5 },
+  eclipsing_binary: { color: '#B69BFF', icon: '◎', short: 'Binary', prio: 6 },
+  pulsating_rotating_variable: { color: '#7CE2B2', icon: '•', short: 'Variable', prio: 7 },
+};
+
+function hashString01(str, seed = 17) {
+  let h = seed >>> 0;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 2654435761) >>> 0;
+  }
+  return (h % 10000) / 10000;
+}
+
+function getSkyOverlayDiscoveries() {
+  const rawList = Array.isArray(state.discoveriesData?.discoveries) ? state.discoveriesData.discoveries : [];
+  const normConf = (d) => {
+    const c = String(d.confidence || '').trim().toUpperCase();
+    return (c === 'HIGH' || c === 'MEDIUM' || c === 'LOW' || c === 'VETOED' || c === 'INSUFFICIENT') ? c : 'LOW';
+  };
+  return rawList.filter((d) => {
+    const c = normConf(d);
+    if (c !== 'HIGH' && c !== 'MEDIUM' && c !== 'LOW') return false;
+    if (state.discoveriesFilter === 'medium_confidence') return c === 'MEDIUM';
+    if (state.discoveriesFilter === 'low_confidence') return c === 'LOW';
+    if (state.discoveriesFilter === 'all') return c === 'HIGH';
+    if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
+    if (state.discoveriesFilter === 'planet_candidate') return c === 'HIGH' && d.tier === 'planet_candidate';
+    if (state.discoveriesFilter === 'confirmed_planet') return c === 'HIGH' && d.tier === 'confirmed_planet';
+    return (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
+  });
+}
+
+function projectDiscoveryToSkyUv(entry) {
+  const regionId = entry.regionId === 'lmc' ? 'lmc' : 'milky-way-heart';
+  const bounds = SKY_REGION_COORD_BOUNDS[regionId];
+  const gx = Number.isFinite(entry.tile?.gx) ? entry.tile.gx : bounds.gx;
+  const gy = Number.isFinite(entry.tile?.gy) ? entry.tile.gy : bounds.gy;
+  const ra = Number(entry.raDeg);
+  const dec = Number(entry.decDeg);
+  let fx;
+  let fy;
+  if (Number.isFinite(ra) && Number.isFinite(dec) && ra !== 0 && dec !== 0) {
+    const raNorm = Math.max(0, Math.min(1, (ra - bounds.raMin) / Math.max(0.01, bounds.raMax - bounds.raMin)));
+    const decNorm = Math.max(0, Math.min(1, (dec - bounds.decMin) / Math.max(0.01, bounds.decMax - bounds.decMin)));
+    // Sky orientation: East (increasing RA) to left, North (increasing Dec) up, padded cleanly inside tile
+    fx = 0.08 + (1 - raNorm) * 0.84;
+    fy = 0.08 + (1 - decNorm) * 0.84;
+  } else {
+    fx = 0.12 + hashString01(entry.id, 31) * 0.76;
+    fy = 0.12 + hashString01(entry.id, 97) * 0.76;
+  }
+  return {
+    u: (gx + fx) / GRID_COLS,
+    v: (gy + fy) / GRID_ROWS,
+  };
+}
+
+function formatDiscoverySkyLabel(entry, st) {
+  const grp = entry.discoveryGroup || 'unexplained_signal';
+  const baseName = String(entry.name || entry.candidateId || 'Discovery')
+    .replace(/^Roman\s+/i, '')
+    .replace(/^gbtds_/i, '')
+    .replace(/^lmc_1018_/i, 'LMC ');
+  const shortName = baseName.length > 22 ? `${baseName.slice(0, 21)}…` : baseName;
+  if (grp === 'solar_system_mover' && Number.isFinite(entry.speedArcsecHr) && entry.speedArcsecHr > 0) {
+    return `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr`;
+  }
+  if (Number.isFinite(entry.fluxChangePct) && entry.fluxChangePct > 0) {
+    const sign = entry.isDip ? '−' : '+';
+    return `${st.icon} ${shortName} · ${sign}${entry.fluxChangePct}%`;
+  }
+  return `${st.icon} ${shortName} · ${st.short}`;
+}
+
+function drawDiscoveryPinsOnSky(ctx, now) {
+  const entries = getSkyOverlayDiscoveries();
+  const rendered = [];
+  if (entries.length === 0) {
+    state.renderedDiscoveryPins = rendered;
+    return false;
+  }
+
+  // Sort by scientific priority so top discoveries get pins on top and first pick of label slots
+  const confRank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+  const sorted = entries.map((entry) => {
+    const uv = projectDiscoveryToSkyUv(entry);
+    const pt = worldToScreen(uv.u, uv.v);
+    const grp = entry.discoveryGroup || 'unexplained_signal';
+    const st = DISCOVERY_PIN_STYLE[grp] || DISCOVERY_PIN_STYLE.unexplained_signal;
+    const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
+    const isHovered = entry.id === state.hoveredDiscoveryId;
+    const isSelected = entry.id === state.selectedDiscoveryId;
+    return { entry, pt, st, isWin, isHovered, isSelected };
+  }).filter(({ pt }) => pt.x >= -40 && pt.x <= state.vw + 40 && pt.y >= -40 && pt.y <= state.vh + 40);
+
+  sorted.sort((a, b) => {
+    if (a.isHovered !== b.isHovered) return a.isHovered ? -1 : 1;
+    if (a.isSelected !== b.isSelected) return a.isSelected ? -1 : 1;
+    if (a.isWin !== b.isWin) return a.isWin ? -1 : 1;
+    const ca = confRank[String(a.entry.confidence || 'LOW').toUpperCase()] ?? 2;
+    const cb = confRank[String(b.entry.confidence || 'LOW').toUpperCase()] ?? 2;
+    if (ca !== cb) return ca - cb;
+    if (a.st.prio !== b.st.prio) return a.st.prio - b.st.prio;
+    return Number(b.entry.fluxChangePct || 0) - Number(a.entry.fluxChangePct || 0);
+  });
+
+  // First pass: paint all visible discovery markers (lowest priority first so highest sit on top)
+  const pulse = 0.55 + 0.45 * Math.sin(now * 0.004);
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const { entry, pt, st, isWin, isHovered, isSelected } = sorted[i];
+    const col = isWin ? '#7CE2B2' : st.color;
+    const isFocused = isHovered || isSelected;
+    const isMover = entry.discoveryGroup === 'solar_system_mover';
+    const isPriority = st.prio <= 4 || isWin;
+    const baseR = isFocused ? 6.5 : isPriority ? 4.6 : 3.2;
+
+    ctx.save();
+    ctx.globalAlpha = isFocused ? 1.0 : isPriority ? 0.94 : 0.68;
+
+    // Soft halo for priority or focused discoveries
+    if (isFocused || isPriority) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, baseR + (isFocused ? 5.5 : 3.0 * pulse), 0, Math.PI * 2);
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = isFocused ? 0.85 : 0.34;
+      ctx.lineWidth = isFocused ? 1.8 : 1.1;
+      ctx.stroke();
+      ctx.globalAlpha = isFocused ? 1.0 : 0.94;
+    }
+
+    // Dark contrast backing + colored marker shape
+    if (isMover) {
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y - baseR - 1.5);
+      ctx.lineTo(pt.x + baseR + 1.5, pt.y);
+      ctx.lineTo(pt.x, pt.y + baseR + 1.5);
+      ctx.lineTo(pt.x - baseR - 1.5, pt.y);
+      ctx.closePath();
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(7, 9, 13, 0.9)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, baseR, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(7, 9, 13, 0.9)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // Second pass: collision-avoided frosted-glass callout labels with leader lines
+  const s = state.cam.scale;
+  const maxLabels = s >= 6 ? 26 : s >= 3.2 ? 18 : s >= 1.8 ? 12 : 8;
+  const placedBoxes = [];
+  let labelsDrawn = 0;
+
+  ctx.save();
+  ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+  ctx.textBaseline = 'middle';
+
+  const offsets = [
+    { dx: 16, dy: -16 },
+    { dx: 16, dy: 16 },
+    { dx: -16, dy: -16, left: true },
+    { dx: -16, dy: 16, left: true },
+    { dx: 0, dy: -28, center: true },
+    { dx: 0, dy: 28, center: true },
+    { dx: 42, dy: -32 },
+    { dx: -42, dy: -32, left: true },
+    { dx: 42, dy: 32 },
+    { dx: -42, dy: 32, left: true },
+  ];
+
+  // Reserve screen regions for top controls, bottom HUD, and open right-hand ledger
+  const minY = 74;
+  const maxY = state.vh - 154;
+  const maxX = state.discoveriesOpen ? Math.max(320, state.vw - 440) : state.vw - 24;
+
+  for (const item of sorted) {
+    const { entry, pt, st, isWin, isHovered, isSelected } = item;
+    const isFocused = isHovered || isSelected;
+    let labelBox = null;
+
+    if (isFocused || labelsDrawn < maxLabels) {
+      const label = formatDiscoverySkyLabel(entry, st);
+      const tw = ctx.measureText(label).width;
+      const pillW = tw + 16;
+      const pillH = 22;
+
+      for (const off of offsets) {
+        let bx;
+        if (off.left) bx = pt.x + off.dx - pillW;
+        else if (off.center) bx = pt.x - pillW * 0.5;
+        else bx = pt.x + off.dx;
+        const by = pt.y + off.dy - pillH * 0.5;
+        const box = { x0: bx, y0: by, x1: bx + pillW, y1: by + pillH };
+
+        if (!isFocused && (box.x0 < 20 || box.x1 > maxX || box.y0 < minY || box.y1 > maxY)) {
+          continue;
+        }
+        const pad = 4;
+        const collides = !isFocused && placedBoxes.some((b) =>
+          !(box.x1 + pad < b.x0 || box.x0 - pad > b.x1 || box.y1 + pad < b.y0 || box.y0 - pad > b.y1)
+        );
+        if (!collides) {
+          labelBox = box;
+          break;
+        }
+      }
+
+      if (labelBox) {
+        placedBoxes.push(labelBox);
+        if (!isFocused) labelsDrawn += 1;
+
+        const col = isWin ? '#7CE2B2' : st.color;
+        const anchorX = Math.max(labelBox.x0 + 4, Math.min(labelBox.x1 - 4, pt.x));
+        const anchorY = Math.max(labelBox.y0 + 4, Math.min(labelBox.y1 - 4, pt.y));
+
+        // Subtle leader line connecting marker to callout pill
+        ctx.beginPath();
+        ctx.moveTo(pt.x, pt.y);
+        ctx.lineTo(anchorX, anchorY);
+        ctx.strokeStyle = isFocused ? col : 'rgba(244, 217, 172, 0.42)';
+        ctx.lineWidth = isFocused ? 1.5 : 1;
+        ctx.stroke();
+
+        // Frosted dark pill
+        ctx.fillStyle = isFocused ? 'rgba(20, 25, 36, 0.96)' : 'rgba(10, 13, 20, 0.84)';
+        ctx.beginPath();
+        ctx.roundRect(labelBox.x0, labelBox.y0, labelBox.x1 - labelBox.x0, labelBox.y1 - labelBox.y0, 11);
+        ctx.fill();
+        ctx.strokeStyle = isFocused ? col : 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = isFocused ? 1.5 : 1;
+        ctx.stroke();
+
+        // Label text
+        ctx.fillStyle = isFocused ? '#FFFFFF' : '#F3F6FC';
+        ctx.fillText(label, labelBox.x0 + 8, (labelBox.y0 + labelBox.y1) * 0.5 + 0.5);
+      }
+    }
+
+    rendered.push({
+      entry,
+      x: pt.x,
+      y: pt.y,
+      r: isFocused ? 16 : 13,
+      labelBox,
+    });
+  }
+
+  ctx.restore();
+  state.renderedDiscoveryPins = rendered;
+  return true;
+}
+
+function hitTestDiscoveryPin(sx, sy) {
+  if (!state.showDiscoveriesOnSky || !state.renderedDiscoveryPins.length) return null;
+  // 1. Check label pills first (highest priority entries are earlier in renderedDiscoveryPins)
+  for (const pin of state.renderedDiscoveryPins) {
+    const b = pin.labelBox;
+    if (b && sx >= b.x0 - 2 && sx <= b.x1 + 2 && sy >= b.y0 - 2 && sy <= b.y1 + 2) {
+      return pin.entry;
+    }
+  }
+  // 2. Check marker pins by distance (prioritizing closest / highest-priority within 16px)
+  let best = null;
+  let bestDist2 = 16 * 16;
+  for (const pin of state.renderedDiscoveryPins) {
+    const dx = pin.x - sx;
+    const dy = pin.y - sy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= bestDist2) {
+      bestDist2 = d2;
+      best = pin.entry;
+    }
+  }
+  return best;
 }
 
 function getMaxVisibleTier() {
@@ -2646,12 +3025,15 @@ skyStage.addEventListener('pointermove', (e) => {
     return;
   }
 
-  // Hover detection for famous star pins (expands ring + reveals name)
-  const hitStar = hitTestFamousStar(e.clientX, e.clientY);
-  const newHover = hitStar ? hitStar.id : null;
-  if (newHover !== state.hoveredStarId) {
-    state.hoveredStarId = newHover;
-    skyStage.style.cursor = newHover ? 'pointer' : 'grab';
+  // Hover detection: discovery markers & labels first (when toggled ON), then famous star pins
+  const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
+  const newHoverDisc = hitDisc ? hitDisc.id : null;
+  const hitStar = hitDisc ? null : hitTestFamousStar(e.clientX, e.clientY);
+  const newHoverStar = hitStar ? hitStar.id : null;
+  if (newHoverDisc !== state.hoveredDiscoveryId || newHoverStar !== state.hoveredStarId) {
+    state.hoveredDiscoveryId = newHoverDisc;
+    state.hoveredStarId = newHoverStar;
+    skyStage.style.cursor = (newHoverDisc || newHoverStar) ? 'pointer' : 'grab';
     requestRender();
   }
 });
@@ -2668,7 +3050,14 @@ skyStage.addEventListener('pointerup', (e) => {
 
   if (pointerDragged) return;
 
-  // 1. Check famous star hit first
+  // 0. Check marked & labeled discovery hit first when discoveries overlay is ON
+  const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
+  if (hitDisc) {
+    openDiscoveryDetailFromSky(hitDisc);
+    return;
+  }
+
+  // 1. Check famous star hit next
   const hitStar = hitTestFamousStar(e.clientX, e.clientY);
   if (hitStar) {
     openFamousStar(hitStar, true);
@@ -2885,6 +3274,9 @@ modeBtnSgra?.addEventListener('click', () => {
   closeSkyMenu();
   sgrAViewer.open();
 });
+btnToggleDiscoveries?.addEventListener('click', () => {
+  setShowDiscoveriesOnSky(!state.showDiscoveriesOnSky, true);
+});
 document.getElementById('menu-sgra-btn')?.addEventListener('click', () => {
   closeSkyMenu();
   sgrAViewer.open();
@@ -3044,7 +3436,8 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     animateCameraTo(0.5, 0.55, 1.0, 500);
   } else if (e.key === 'Escape') {
-    if (theater.isOpen()) theater.close();
+    if (theater.isDetailOpen?.()) theater.closeDetail();
+    else if (theater.isOpen()) theater.close();
     else if (state.discoveriesOpen) closeDiscoveriesLedger();
     else if (skyMenu.classList.contains('open')) closeSkyMenu();
     else if (state.planetOpen) closePlanetSheet();
@@ -3158,6 +3551,7 @@ async function boot() {
     updateFamousListDom();
     requestRender();
   }
+  syncDiscoveriesToggleUi();
 }
 
 boot();

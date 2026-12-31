@@ -621,3 +621,57 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   assert.equal(vsxFlare.detectionTier, 'known_system_redetected');
   assert.equal(vsxFlare.confidence, 'MEDIUM');
 });
+
+test('GET /api/discoveries/detail serves stellar & mover details and sky overlay hooks exist', async (t) => {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(resolve);
+  }));
+
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const missingRes = await fetch(`${baseUrl}/api/discoveries/detail`);
+  assert.equal(missingRes.status, 400);
+
+  const notFoundRes = await fetch(`${baseUrl}/api/discoveries/detail?id=nonexistent_id_12345`);
+  assert.equal(notFoundRes.status, 404);
+
+  const listRes = await fetch(`${baseUrl}/api/discoveries`);
+  assert.equal(listRes.status, 200);
+  const listData = await listRes.json();
+  assert.ok(Array.isArray(listData.discoveries) && listData.discoveries.length > 0);
+
+  const stellarEntry = listData.discoveries.find(
+    (d) => d.discoveryGroup !== 'solar_system_mover' && d.discoveryGroup !== 'explosion_transient'
+  );
+  assert.ok(stellarEntry, 'Expected at least one stellar discovery in DB');
+  const stellarRes = await fetch(`${baseUrl}/api/discoveries/detail?id=${encodeURIComponent(stellarEntry.id)}`);
+  assert.equal(stellarRes.status, 200);
+  const stellarPayload = await stellarRes.json();
+  assert.equal(stellarPayload.ok, true);
+  assert.equal(stellarPayload.entry.id, stellarEntry.id);
+  assert.ok(stellarPayload.detail && stellarPayload.detail.friendlyName);
+  assert.equal(stellarPayload.detail.confidence, stellarEntry.confidence);
+
+  const moverEntry = listData.discoveries.find((d) => d.discoveryGroup === 'solar_system_mover');
+  if (moverEntry) {
+    const moverRes = await fetch(`${baseUrl}/api/discoveries/detail?id=${encodeURIComponent(moverEntry.id)}`);
+    assert.equal(moverRes.status, 200);
+    const moverPayload = await moverRes.json();
+    assert.equal(moverPayload.ok, true);
+    assert.equal(moverPayload.detail.discoveryGroup, 'solar_system_mover');
+    assert.ok(String(moverPayload.detail.threatClass || '').includes('Unassessed'));
+  }
+
+  const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'app.js'), 'utf8');
+  const theaterSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'theater.js'), 'utf8');
+  assert.ok(indexHtml.includes('id="btn-toggle-discoveries"'), 'index.html must include sky discoveries toggle');
+  assert.ok(
+    appSrc.includes('drawDiscoveryPinsOnSky') && appSrc.includes('hitTestDiscoveryPin') && appSrc.includes('openDiscoveryDetailFromSky'),
+    'app.js must wire sky discovery pins, hit-testing, and click-to-detail'
+  );
+  assert.ok(theaterSrc.includes('openStandaloneDetail'), 'theater.js must expose openStandaloneDetail');
+});
