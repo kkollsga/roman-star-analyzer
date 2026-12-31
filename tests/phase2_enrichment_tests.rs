@@ -554,6 +554,46 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
             Some([1_500_117.8810493585, 2.0, 3.0])
         );
         assert_eq!(meta4.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
+
+        // Plain scalars containing apostrophes (both two apostrophes and a single apostrophe!)
+        // MUST NOT enter quoted-string mode or swallow subsequent fields/arrays!
+        for (name, extra_line) in [
+            (
+                "plain_two_apostrophes.asdf",
+                "      label: telescope's orbit,\n",
+            ),
+            (
+                "plain_one_apostrophe.asdf",
+                "      label: telescope orbit,\n",
+            ),
+        ] {
+            let p_ap = root.join(name);
+            let ap_yaml = format!(
+                "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    ephemeris: {{note: spacecraft's position,\n      frame: ICRS, type: DEFINITIVE,\n{extra_line}      time: '2026-10-01T00:00:30Z',\n      spatial_x: 1500117.8810493585, spatial_y: 2, spatial_z: 3,\n      velocity_x: 4, velocity_y: 5, velocity_z: 6}}\n  data: !core/ndarray-1.0.0\n    source: 0\n    datatype: float32\n    byteorder: little\n    shape: [8, 8]\n...\n"
+            );
+            let mut bytes5 = ap_yaml.as_bytes().to_vec();
+            bytes5.extend_from_slice(&[0xD3, b'B', b'L', b'K']);
+            bytes5.extend_from_slice(&48u16.to_be_bytes());
+            bytes5.extend_from_slice(&[0u8; 48]);
+            fs::write(&p_ap, bytes5).unwrap();
+            let meta5 = inspect_asdf(&p_ap).unwrap();
+            assert_eq!(meta5.ephemeris_reference_frame.as_deref(), Some("ICRS"));
+            assert_eq!(meta5.ephemeris_type.as_deref(), Some("DEFINITIVE"));
+            assert_eq!(
+                meta5.ephemeris_time.as_deref(),
+                Some("2026-10-01T00:00:30Z")
+            );
+            assert_eq!(
+                meta5.spacecraft_xyz_km,
+                Some([1_500_117.8810493585, 2.0, 3.0])
+            );
+            assert_eq!(meta5.spacecraft_vxyz_kms, Some([4.0, 5.0, 6.0]));
+            assert_eq!(
+                meta5.arrays.len(),
+                1,
+                "Subsequent ndarray metadata must remain intact for {name}"
+            );
+        }
     }
 
     // Adversarial V4 Attack 14 (Astra P0 #2): Flipping alignment_accepted true -> false to strip

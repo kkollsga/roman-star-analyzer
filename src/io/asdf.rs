@@ -1488,11 +1488,13 @@ fn advance_yaml_quote_state(s: &str, initial: Option<u8>) -> Option<u8> {
 }
 
 /// Splits a single YAML block-mapping line into `(unquoted_key, raw_value)` at the first unquoted
-/// `:` followed by whitespace or end-of-line. Never matches `:` inside quoted strings!
+/// `:` followed by whitespace or end-of-line. Never matches `:` inside quoted strings and never
+/// enters quote mode on apostrophes embedded inside plain scalars!
 fn split_yaml_block_kv(trimmed: &str) -> Option<(String, String)> {
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_token_start = true;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1514,8 +1516,14 @@ fn split_yaml_block_kv(trimmed: &str) -> Option<(String, String)> {
             }
         } else {
             match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
+                b'\'' if at_token_start => {
+                    in_single = true;
+                    at_token_start = false;
+                }
+                b'"' if at_token_start => {
+                    in_double = true;
+                    at_token_start = false;
+                }
                 b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => return None,
                 b':' if i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t' => {
                     let raw_k = trimmed[..i].trim();
@@ -1523,7 +1531,10 @@ fn split_yaml_block_kv(trimmed: &str) -> Option<(String, String)> {
                     let v = trimmed[i + 1..].trim().to_string();
                     return Some((k, v));
                 }
-                _ => {}
+                b' ' | b'\t' => {}
+                _ => {
+                    at_token_start = false;
+                }
             }
         }
         i += 1;
@@ -1533,7 +1544,7 @@ fn split_yaml_block_kv(trimmed: &str) -> Option<(String, String)> {
 
 /// Stateful, multiline, quote-aware YAML flow-mapping parser for `ephemeris: { ... }`.
 /// Returns `(top_level_scalar_pairs, lines_consumed)` while preserving quote state, escaped quotes,
-/// `#` comments, and arbitrary nested `{...}` / `[...]` across lines.
+/// `#` comments, plain-scalar apostrophes, and arbitrary nested `{...}` / `[...]` across lines.
 fn parse_yaml_flow_top_level_pairs(lines: &[&str]) -> (Vec<(String, String)>, usize) {
     let mut pairs = Vec::new();
     let first = match lines.first() {
@@ -1548,6 +1559,7 @@ fn parse_yaml_flow_top_level_pairs(lines: &[&str]) -> (Vec<(String, String)>, us
     let mut bracket_depth = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_token_start = true;
     let mut cur_entry = String::new();
     let mut consumed_lines = 0usize;
 
@@ -1614,25 +1626,29 @@ fn parse_yaml_flow_top_level_pairs(lines: &[&str]) -> (Vec<(String, String)>, us
                 break;
             }
             match b {
-                b'\'' => {
+                b'\'' if at_token_start => {
                     in_single = true;
+                    at_token_start = false;
                     if brace_depth == 1 && bracket_depth == 0 {
                         cur_entry.push('\'');
                     }
                 }
-                b'"' => {
+                b'"' if at_token_start => {
                     in_double = true;
+                    at_token_start = false;
                     if brace_depth == 1 && bracket_depth == 0 {
                         cur_entry.push('"');
                     }
                 }
                 b'{' => {
                     brace_depth += 1;
-                    if brace_depth > 1 && bracket_depth == 0 && brace_depth == 2 {
+                    at_token_start = true;
+                    if brace_depth == 2 && bracket_depth == 0 {
                         cur_entry.push('{');
                     }
                 }
                 b'}' => {
+                    at_token_start = false;
                     if brace_depth == 1 && bracket_depth == 0 {
                         flush_entry(&mut cur_entry);
                         brace_depth = 0;
@@ -1646,20 +1662,42 @@ fn parse_yaml_flow_top_level_pairs(lines: &[&str]) -> (Vec<(String, String)>, us
                 }
                 b'[' => {
                     bracket_depth += 1;
+                    at_token_start = true;
                     if brace_depth == 1 && bracket_depth == 1 {
                         cur_entry.push('[');
                     }
                 }
                 b']' => {
+                    at_token_start = false;
                     if brace_depth == 1 && bracket_depth == 1 {
                         cur_entry.push(']');
                     }
                     bracket_depth = bracket_depth.saturating_sub(1);
                 }
-                b',' if brace_depth == 1 && bracket_depth == 0 => {
-                    flush_entry(&mut cur_entry);
+                b',' => {
+                    at_token_start = true;
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        flush_entry(&mut cur_entry);
+                    }
+                }
+                b':' if i + 1 == bytes.len()
+                    || matches!(
+                        bytes[i + 1],
+                        b' ' | b'\t' | b'\r' | b',' | b'{' | b'}' | b'[' | b']' | b'\'' | b'"'
+                    ) =>
+                {
+                    at_token_start = true;
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push(':');
+                    }
+                }
+                b' ' | b'\t' | b'\r' => {
+                    if brace_depth == 1 && bracket_depth == 0 {
+                        cur_entry.push(ch);
+                    }
                 }
                 _ => {
+                    at_token_start = false;
                     if brace_depth == 1 && bracket_depth == 0 {
                         cur_entry.push(ch);
                     }
@@ -1685,6 +1723,7 @@ fn split_flow_entry_kv(entry: &str) -> Option<(String, String)> {
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_token_start = true;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1706,8 +1745,14 @@ fn split_flow_entry_kv(entry: &str) -> Option<(String, String)> {
             }
         } else {
             match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
+                b'\'' if at_token_start => {
+                    in_single = true;
+                    at_token_start = false;
+                }
+                b'"' if at_token_start => {
+                    in_double = true;
+                    at_token_start = false;
+                }
                 b':' if i + 1 == bytes.len()
                     || matches!(
                         bytes[i + 1],
@@ -1720,7 +1765,10 @@ fn split_flow_entry_kv(entry: &str) -> Option<(String, String)> {
                     let v = unquote_yaml_scalar(raw_v)?;
                     return Some((k, v));
                 }
-                _ => {}
+                b' ' | b'\t' => {}
+                _ => {
+                    at_token_start = false;
+                }
             }
         }
         i += 1;
@@ -1732,11 +1780,16 @@ fn strip_yaml_inline_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_token_start = true;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
             if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
                 in_single = false;
             }
         } else if in_double {
@@ -1747,12 +1800,32 @@ fn strip_yaml_inline_comment(line: &str) -> &str {
             }
         } else {
             match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
+                b'\'' if at_token_start => {
+                    in_single = true;
+                    at_token_start = false;
+                }
+                b'"' if at_token_start => {
+                    in_double = true;
+                    at_token_start = false;
+                }
+                b'{' | b'[' | b',' => {
+                    at_token_start = true;
+                }
+                b':' if i + 1 == bytes.len()
+                    || matches!(
+                        bytes[i + 1],
+                        b' ' | b'\t' | b',' | b'{' | b'[' | b'\'' | b'"'
+                    ) =>
+                {
+                    at_token_start = true;
+                }
                 b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
                     return &line[..i];
                 }
-                _ => {}
+                b' ' | b'\t' => {}
+                _ => {
+                    at_token_start = false;
+                }
             }
         }
         i += 1;
