@@ -1,0 +1,772 @@
+use roman_star_analyzer::archive::{
+    ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile, RawStarEpoch, RomanArchive,
+    ARCHIVE_SCHEMA_VERSION, CANONICAL_MAX_STARS,
+};
+use roman_star_analyzer::cutout::measure_stamp_morphology;
+use roman_star_analyzer::timeseries::{ingest_l2_series, Affine2D, IngestConfig};
+use roman_star_analyzer::transients::{
+    link_movers_from_archive, link_visits_cross_match, ForcedSpool, NewSourceSearchReport,
+    Rctd1Detection, Rctd1Epoch, TRANSIENT_FLAG_BLANK_SKY, TRANSIENT_FLAG_HAS_WCS,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_l2_asdf(
+    path: &Path,
+    w: usize,
+    h: usize,
+    data: &[f32],
+    dq: &[u32],
+    start_iso: &str,
+    mid_iso: &str,
+    end_iso: &str,
+    pos_km: [f64; 3],
+    vel_kms: [f64; 3],
+) {
+    let mut err = vec![1.0f32; w * h];
+    for (e, &d) in err.iter_mut().zip(data.iter()) {
+        *e = (d.abs().max(1.0) * 0.01 + 1.0).sqrt();
+    }
+    let yaml = format!(
+        "#ASDF 1.0.0\n#ASDF_STANDARD 1.5.0\n%YAML 1.1\n%TAG ! tag:stsci.edu:asdf/\n---\nroman: !<tag:stsci.edu:roman/wfi_image-1.0.0>\n  meta:\n    exposure:\n      start_time: '{start_iso}'\n      mid_time: '{mid_iso}'\n      end_time: '{end_iso}'\n    instrument:\n      detector: WFI01\n      optical_element: F146\n    pointing:\n      ra_v1: 266.4000\n      dec_v1: -29.0000\n    photometry:\n      conversion_megajanskys: 1.0\n      pixel_area: 2.84e-13\n    ephemeris:\n      ephemeris_reference_frame: ICRS\n      time: '{mid_iso}'\n      type: DEFINITIVE\n      spatial_x: {:.6}\n      spatial_y: {:.6}\n      spatial_z: {:.6}\n      velocity_x: {:.6}\n      velocity_y: {:.6}\n      velocity_z: {:.6}\n    wcs: !transform/fitswcs_imaging-1.0.0\n      crpix: [128.0, 128.0]\n      crval: [266.4, -29.0]\n      cdelt: [-0.0000305556, 0.0000305556]\n      pc: [[1.0, 0.0], [0.0, 1.0]]\n  data: !core/ndarray-1.0.0\n    source: 0\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  err: !core/ndarray-1.0.0\n    source: 1\n    datatype: float32\n    byteorder: little\n    shape: [{h}, {w}]\n  dq: !core/ndarray-1.0.0\n    source: 2\n    datatype: uint32\n    byteorder: little\n    shape: [{h}, {w}]\n...\n",
+        pos_km[0], pos_km[1], pos_km[2], vel_kms[0], vel_kms[1], vel_kms[2]
+    );
+
+    let mut buf = yaml.into_bytes();
+    let write_block = |buf: &mut Vec<u8>, payload: &[u8]| {
+        buf.extend_from_slice(&[0xD3, b'B', b'L', b'K']);
+        let header_size: u16 = 48;
+        buf.extend_from_slice(&header_size.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        let len = payload.len() as u64;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(payload);
+    };
+    let data_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let err_bytes: Vec<u8> = err.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dq_bytes: Vec<u8> = dq.iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_block(&mut buf, &data_bytes);
+    write_block(&mut buf, &err_bytes);
+    write_block(&mut buf, &dq_bytes);
+    fs::write(path, buf).unwrap();
+}
+
+fn add_gaussian(img: &mut [f32], w: usize, h: usize, cx: f64, cy: f64, amp: f64, sigma: f64) {
+    let r = (sigma * 5.0).ceil() as i32;
+    let x0 = (cx.floor() as i32 - r).max(0) as usize;
+    let x1 = (cx.ceil() as i32 + r).min(w as i32 - 1) as usize;
+    let y0 = (cy.floor() as i32 - r).max(0) as usize;
+    let y1 = (cy.ceil() as i32 + r).min(h as i32 - 1) as usize;
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    for y in y0..=y1 {
+        let dy = y as f64 - cy;
+        for x in x0..=x1 {
+            let dx = x as f64 - cx;
+            img[y * w + x] += (amp * (-(dx * dx + dy * dy) * inv2s2).exp()) as f32;
+        }
+    }
+}
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "roman_phase3_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn phase3_forced_new_sources_raii_spool_and_digest_invariance() {
+    let root = make_temp_dir("forced_spool");
+    let w = 256usize;
+    let h = 256usize;
+
+    let mut stars = Vec::new();
+    for gy in 0..6 {
+        for gx in 0..6 {
+            let sx = 24.0 + gx as f64 * 40.0 + ((gy * 7) % 5) as f64;
+            let sy = 24.0 + gy as f64 * 40.0 + ((gx * 5) % 5) as f64;
+            stars.push((sx, sy, 2200.0 + ((gx + gy) % 4) as f64 * 400.0));
+        }
+    }
+
+    let mut asdf_paths = Vec::new();
+    for ei in 0..6usize {
+        let mut data = vec![10.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let n = (((x * 37 + y * 91 + ei * 17) % 19) as f32 - 9.0) * 0.08;
+                data[y * w + x] += n;
+            }
+        }
+        let dq = vec![0u32; w * h];
+        let dither_x = ei as f64 * 1.1;
+        let dither_y = -(ei as f64 * 0.8);
+        for &(sx, sy, amp) in &stars {
+            add_gaussian(&mut data, w, h, sx + dither_x, sy + dither_y, amp, 0.9);
+        }
+        // Blank-sky supernova erupts ONLY on epochs 3, 4, 5 (absent on epochs 0, 1, 2!)
+        if ei >= 3 {
+            add_gaussian(
+                &mut data,
+                w,
+                h,
+                145.0 + dither_x,
+                152.0 + dither_y,
+                850.0,
+                0.9,
+            );
+        }
+        let start_iso = format!("2026-10-02T0{ei}:00:00Z");
+        let mid_iso = format!("2026-10-02T0{ei}:00:30Z");
+        let end_iso = format!("2026-10-02T0{ei}:01:00Z");
+        let p = root.join(format!(
+            "r0105402002001003{:03}_0001_wfi01_f146_cal.asdf",
+            ei + 1
+        ));
+        write_synthetic_l2_asdf(
+            &p,
+            w,
+            h,
+            &data,
+            &dq,
+            &start_iso,
+            &mid_iso,
+            &end_iso,
+            [1_500_000.0, -240_000.0, 85_000.0],
+            [0.25, -0.18, 0.04],
+        );
+        asdf_paths.push(p.to_string_lossy().to_string());
+    }
+
+    // Ingest once WITHOUT forced_new_sources and once WITH forced_new_sources:
+    let arc_plain = root.join("arc_plain");
+    let arc_forced = root.join("arc_forced");
+    let cfg_plain = IngestConfig {
+        max_stars: CANONICAL_MAX_STARS,
+        forced_new_sources: false,
+        run_analysis: true,
+        ..Default::default()
+    };
+    let cfg_forced = IngestConfig {
+        max_stars: CANONICAL_MAX_STARS,
+        forced_new_sources: true,
+        run_analysis: true,
+        ..Default::default()
+    };
+    ingest_l2_series(&asdf_paths, &arc_plain, &cfg_plain).unwrap();
+    ingest_l2_series(&asdf_paths, &arc_forced, &cfg_forced).unwrap();
+
+    // 1. Cryptographic invariance: --forced-new-sources MUST NOT alter snapshotDigest, profileDigest,
+    //    catalogDigest, or any RCTD1 artifact SHA-256!
+    let m_plain = RomanArchive::open_existing(&arc_plain)
+        .unwrap()
+        .load_manifest()
+        .unwrap();
+    let m_forced = RomanArchive::open_existing(&arc_forced)
+        .unwrap()
+        .load_manifest()
+        .unwrap();
+    assert_eq!(m_plain.snapshot_digest, m_forced.snapshot_digest);
+    assert_eq!(m_plain.profile_digest, m_forced.profile_digest);
+    assert_eq!(m_plain.catalog_digest, m_forced.catalog_digest);
+
+    // 2. RAII scratch cleanup: NO temporary `.tmp_ingest_*` or `forced_spool` dirs left behind!
+    for entry in fs::read_dir(&arc_forced).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".tmp_ingest") && !name.contains("forced_spool"),
+            "RAII guard must delete all temporary forced-spool directories (found {name})"
+        );
+    }
+
+    // Also explicitly verify ForcedSpool Drop cleanup on drop!
+    let drop_dir = root.join("explicit_drop_spool");
+    {
+        let mut sp = ForcedSpool::new(drop_dir.clone()).unwrap();
+        sp.write_epoch(
+            "ep0",
+            64,
+            64,
+            &vec![0.0f32; 4096],
+            &vec![1.0f32; 4096],
+            &vec![1u8; 4096],
+        )
+        .unwrap();
+        assert!(drop_dir.exists());
+    }
+    assert!(
+        !drop_dir.exists(),
+        "ForcedSpool::drop must delete scratch directory immediately"
+    );
+
+    // 3. Forced light curve covers ALL 6 epochs (including pre-explosion epochs 0, 1, 2!)
+    let ns_plain: NewSourceSearchReport =
+        serde_json::from_slice(&fs::read(arc_plain.join("analysis/new_sources.json")).unwrap())
+            .unwrap();
+    assert_eq!(ns_plain.transients.len(), 1);
+    assert!(ns_plain.transients[0].forced_light_curve.is_empty());
+
+    let ns_forced: NewSourceSearchReport =
+        serde_json::from_slice(&fs::read(arc_forced.join("analysis/new_sources.json")).unwrap())
+            .unwrap();
+    assert_eq!(ns_forced.transients.len(), 1);
+    let tr = &ns_forced.transients[0];
+    assert_eq!(
+        tr.forced_light_curve.len(),
+        6,
+        "Forced light curve must measure ALL 6 spooled epochs including pre-explosion non-detections"
+    );
+    // Pre-explosion epochs (0, 1, 2): valid, non-detection, positive 3-sigma upper limit!
+    for ep in &tr.forced_light_curve[0..3] {
+        assert!(ep.valid);
+        assert!(
+            !ep.detected && ep.snr < 3.0,
+            "Pre-explosion epoch {} should be non-detection (got snr={})",
+            ep.obs_id,
+            ep.snr
+        );
+        assert!(ep.upper_limit_3sig > 0.0);
+        assert_eq!(ep.photometry_source, "local_advisory_forced_r25");
+    }
+    // Post-explosion epochs (3, 4, 5): valid, high-SNR forced detection!
+    for ep in &tr.forced_light_curve[3..6] {
+        assert!(ep.valid);
+        assert!(
+            ep.detected && ep.snr > 10.0 && ep.flux_r25 > 1000.0,
+            "Post-explosion epoch {} must be strongly detected (got flux={}, snr={})",
+            ep.obs_id,
+            ep.flux_r25,
+            ep.snr
+        );
+    }
+    // Offline stamp morphology must also be populated and circular (not trailed) for a point-source SN!
+    let morph = tr
+        .morphology
+        .as_ref()
+        .expect("NewSourceTransient must include offline 2nd-moment stamp morphology");
+    assert!(
+        morph.axis_ratio < 1.35,
+        "Round SN stamp axis_ratio={}",
+        morph.axis_ratio
+    );
+    assert!(!morph.trailed);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_offline_stamp_morphology_round_vs_trailed() {
+    // 1. Circular Gaussian PSF (sigma = 0.9 px -> FWHM ~ 2.12 px, axis_ratio ~ 1.0) + sky pedestal
+    let mut round_stamp = vec![12.5f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let dx = c as f64 - 4.0;
+            let dy = r as f64 - 4.0;
+            round_stamp[r * 9 + c] +=
+                (200.0 * (-(dx * dx + dy * dy) / (2.0 * 0.9 * 0.9)).exp()) as f32;
+        }
+    }
+    let m_round = measure_stamp_morphology(&round_stamp).unwrap();
+    assert!(
+        (m_round.axis_ratio - 1.0).abs() < 0.15,
+        "Circular PSF should have axis_ratio ~ 1.0, got {}",
+        m_round.axis_ratio
+    );
+    assert!(!m_round.trailed);
+    assert!(
+        (m_round.fwhm_major_px - 2.12).abs() < 0.45,
+        "Expected FWHM ~ 2.1 px, got {}",
+        m_round.fwhm_major_px
+    );
+
+    // 2. Elongated fast-mover trail tilted at 35 degrees CCW from +X (sigma_major=2.2, sigma_minor=0.7)
+    let angle_rad = 35.0_f64.to_radians();
+    let (ca, sa) = (angle_rad.cos(), angle_rad.sin());
+    let mut trail_stamp = vec![5.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let dx = c as f64 - 4.0;
+            let dy = r as f64 - 4.0;
+            let u = dx * ca + dy * sa;
+            let v = -dx * sa + dy * ca;
+            let val = 250.0 * (-(u * u) / (2.0 * 2.2 * 2.2) - (v * v) / (2.0 * 0.7 * 0.7)).exp();
+            trail_stamp[r * 9 + c] += val as f32;
+        }
+    }
+    let m_trail = measure_stamp_morphology(&trail_stamp).unwrap();
+    assert!(
+        m_trail.trailed && m_trail.axis_ratio >= 2.0,
+        "Elongated trail must be flagged trailed with axis_ratio >= 2.0, got {:?}",
+        m_trail
+    );
+    assert!(
+        (m_trail.trail_angle_deg - 35.0).abs() < 5.0,
+        "Trail orientation must recover ~35 deg, got {} deg",
+        m_trail.trail_angle_deg
+    );
+}
+
+#[test]
+fn phase3_nvisit_multiband_ra_wrap_rotated_footprint_and_sensitivity() {
+    let root = make_temp_dir("multivisit_rawrap");
+    let v1_dir = root.join("visit1_f146");
+    let v2_dir = root.join("visit2_f146");
+    let v3_dir = root.join("visit3_f213");
+
+    // Place field directly straddling the RA = 360°/0° meridian (`RA in [359.98°, 0.02°]`)
+    // AND rotate Visit 1 by 25° roll relative to sky axes!
+    let roll_rad = 25.0_f64.to_radians();
+    let (cr, sr) = (roll_rad.cos(), roll_rad.sin());
+    let dec0 = -20.0_f64;
+    let cos_dec = dec0.to_radians().cos();
+    let px_deg = 0.11 / 3600.0;
+
+    let make_star =
+        |id: usize, u_px: f64, v_px: f64, flux: f32, snr: f32, roll: bool| -> ArchiveStar {
+            let (xr, yr) = if roll {
+                (
+                    2044.0 + u_px * cr - v_px * sr,
+                    2044.0 + u_px * sr + v_px * cr,
+                )
+            } else {
+                (2044.0 + u_px, 2044.0 + v_px)
+            };
+            let ra = (u_px * px_deg / cos_dec).rem_euclid(360.0);
+            let dec = dec0 + v_px * px_deg;
+            ArchiveStar {
+                id,
+                x_ref: xr,
+                y_ref: yr,
+                ra_deg: Some(ra),
+                dec_deg: Some(dec),
+                ref_flux_r15: flux * 0.8,
+                ref_flux_r25: flux,
+                ref_flux_r35: flux * 1.1,
+                ref_snr: snr,
+                fwhm_px: 1.9,
+                sharpness: 0.45,
+                roundness: 0.03,
+                psf_chi2: 1.0,
+                is_extended: false,
+            }
+        };
+
+    let mut base_stars = Vec::new();
+    let mut id_counter = 0usize;
+    for iy in -3..=3 {
+        for ix in -3..=3 {
+            let u_px = ix as f64 * 450.0;
+            let v_px = iy as f64 * 450.0;
+            base_stars.push((id_counter, u_px, v_px));
+            id_counter += 1;
+        }
+    }
+
+    // Visit 1 (F146, Day 1, rolled 25°, shallow-ish 8-sigma limit ~ 160 flux: 1000/50*8=160)
+    let cat1: Vec<ArchiveStar> = base_stars
+        .iter()
+        .map(|&(id, u, v)| make_star(id, u, v, 1000.0, 50.0, true))
+        .collect();
+    // Visit 2 (F146, Day 12, ZP ratio 1.25 -> quiet stars at flux 800, plus:
+    //   - True bright SN straddling RA ~ 359.9997° (u=-10 px, v=+20 px) at flux 1800, SNR 40 -> MUST BE FOUND!
+    //   - Faint steady star below Visit 1's 8-sigma limit (flux 90, SNR 12) -> MUST BE SUPPRESSED by sensitivity!
+    //   - Star outside Visit 1's rotated detector footprint (u=2500, v=2500) -> MUST BE SUPPRESSED by footprint!)
+    let mut cat2: Vec<ArchiveStar> = base_stars
+        .iter()
+        .map(|&(id, u, v)| make_star(id, u, v, 800.0, 50.0, false))
+        .collect();
+    cat2.push(make_star(100, -10.0, 20.0, 1800.0, 40.0, false));
+    cat2.push(make_star(101, 200.0, -150.0, 90.0, 12.0, false));
+    cat2.push(make_star(102, 2500.0, 2500.0, 3000.0, 80.0, false));
+
+    // Visit 3 (F213, Day 20, same SN detected in red band F213 at flux 1400, SNR 32!)
+    let mut cat3: Vec<ArchiveStar> = base_stars
+        .iter()
+        .map(|&(id, u, v)| make_star(id, u, v, 900.0, 50.0, false))
+        .collect();
+    cat3.push(make_star(200, -10.0, 20.0, 1400.0, 32.0, false));
+
+    let write_visit = |dir: &Path, filter: &str, time_iso: &str, stars: &[ArchiveStar]| {
+        let arc = RomanArchive::open_or_create(dir).unwrap();
+        let cat_d = arc.save_catalog(stars).unwrap();
+        let prof = ExtractionProfile::default();
+        let obs_id = format!("obs_{filter}_{}", &time_iso[8..10]);
+        let recs: Vec<RawStarEpoch> = stars.iter().map(|_| RawStarEpoch::default()).collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        let mut m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "test".into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof,
+            catalog_digest: cat_d,
+            snapshot_digest: String::new(),
+            filter: Some(filter.into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(0.0),
+            dec_v1: Some(dec0),
+            pixel_area_sr: 2.84e-13,
+            pixel_scale_arcsec: 0.11,
+            stamp_size: 15,
+            master_obs_id: obs_id.clone(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: false,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            saturated_cores: None,
+            raw_bytes_ingested_total: 1000,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: vec![ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1018/L2/{obs_id}.asdf"
+                ),
+                start_time: time_iso.into(),
+                mid_time: Some(time_iso.into()),
+                exp_time_s: Some(60.0),
+                hours_since_start: 0.0,
+                filter: Some(filter.into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(1.0),
+                raw_bytes: 1000,
+                input_sha256: "1".repeat(64),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: None,
+                transient_sha256: None,
+                transient_count: None,
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: stars.len(),
+                alignment_accepted: true,
+                global_sky_bg: 1.0,
+                zeropoint_r25_est: 1.0,
+                spacecraft_pos_km: None,
+                spacecraft_vel_kms: None,
+                ephemeris_reference_frame: None,
+                ephemeris_time: None,
+                ephemeris_type: None,
+                median_fwhm_px: None,
+                sky_rms: None,
+                transient_total_detected: None,
+                transient_min_retained_snr: None,
+                transient_ref_frames: None,
+            }],
+        };
+        arc.save_manifest(&mut m).unwrap();
+    };
+
+    write_visit(&v1_dir, "F146", "2026-11-01T00:00:00Z", &cat1);
+    write_visit(&v2_dir, "F146", "2026-11-12T00:00:00Z", &cat2);
+    write_visit(&v3_dir, "F213", "2026-11-20T00:00:00Z", &cat3);
+
+    // Intentionally pass out of chronological order to verify automatic chronological sorting!
+    let rep = link_visits_cross_match(&[v3_dir, v1_dir, v2_dir], None).unwrap();
+    assert_eq!(rep.visits.len(), 3);
+    assert_eq!(rep.visits[0].label, "visit1_f146");
+    assert_eq!(rep.visits[1].label, "visit2_f146");
+    assert_eq!(rep.visits[2].label, "visit3_f213");
+    assert_eq!(
+        rep.matched_star_pairs, 49,
+        "All 49 steady stars across RA 0/360 seam must match"
+    );
+    assert!(
+        (rep.inter_visit_zp_ratio - 1.25).abs() < 0.01,
+        "Expected F146 ZP ratio 1.25, got {}",
+        rep.inter_visit_zp_ratio
+    );
+    assert_eq!(rep.band_zeropoints.len(), 1);
+    assert_eq!(rep.band_zeropoints[0].filter, "F146");
+
+    // Only the true bright SN near RA 359.9997° must survive (faint star & out-of-footprint star rejected!)
+    assert_eq!(
+        rep.multi_visit_sources.len(),
+        1,
+        "Expected exactly 1 deduplicated multi-band SN, got {:?}",
+        rep.multi_visit_sources
+    );
+    let mv = &rep.multi_visit_sources[0];
+    assert!(mv.same_filter_validated);
+    assert_eq!(
+        mv.filters_detected,
+        vec!["F146".to_string(), "F213".to_string()]
+    );
+    assert_eq!(mv.n_visits_detected, 2);
+    assert_eq!(mv.n_visits_absent_in_footprint, 1);
+    assert_eq!(mv.observations.len(), 3);
+    assert!(!mv.observations[0].detected && mv.observations[0].inside_footprint);
+    assert!(mv.observations[1].detected && mv.observations[1].filter == "F146");
+    assert!(mv.observations[2].detected && mv.observations[2].filter == "F213");
+    assert!(mv.observations[1].ab_mag.is_some() && mv.observations[2].ab_mag.is_some());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase3_mover_orbit_readiness_and_morphology() {
+    let root = make_temp_dir("orbit_readiness");
+    let cat = vec![ArchiveStar {
+        id: 0,
+        x_ref: 200.0,
+        y_ref: 200.0,
+        ra_deg: Some(266.4),
+        dec_deg: Some(-29.0),
+        ref_flux_r15: 900.0,
+        ref_flux_r25: 1000.0,
+        ref_flux_r35: 1050.0,
+        ref_snr: 80.0,
+        fwhm_px: 2.0,
+        sharpness: 0.35,
+        roundness: 0.02,
+        psf_chi2: 1.0,
+        is_extended: false,
+    }];
+    // Clean round mover stamp
+    let mut stamp = vec![0.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let d2 = ((r as f64 - 4.0).powi(2) + (c as f64 - 4.0).powi(2)) / (2.0 * 0.9 * 0.9);
+            stamp[r * 9 + c] = (180.0 * (-d2).exp()) as f32;
+        }
+    }
+
+    let build_mover_archive =
+        |name: &str, hours: &[f64], with_ephem: bool, mixed_frame: bool| -> PathBuf {
+            let dir = root.join(name);
+            let arc = RomanArchive::open_or_create(&dir).unwrap();
+            let cat_d = arc.save_catalog(&cat).unwrap();
+            let prof = ExtractionProfile::for_options_v5(CANONICAL_MAX_STARS, false);
+            let mut m = ArchiveManifest {
+                schema_version: ARCHIVE_SCHEMA_VERSION,
+                extractor_version: "test".into(),
+                extraction_profile: prof.clone(),
+                profile_digest: prof.digest(),
+                catalog_digest: cat_d,
+                snapshot_digest: String::new(),
+                master_obs_id: "obs_000".into(),
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                pixel_scale_arcsec: 0.11,
+                pixel_area_sr: 2.84e-13,
+                ra_v1: Some(266.4),
+                dec_v1: Some(-29.0),
+                total_detected_ref_stars: 1,
+                master_stars_count: 1,
+                stamp_size: 15,
+                stamps_archived: false,
+                transients_archived: true,
+                ref_frame_digest: None,
+                master_dia_digest: None,
+                ref_diff_bootstrap_obs_ids: None,
+                saturated_cores: Some(Vec::new()),
+                raw_bytes_ingested_total: 1000,
+                archive_bytes_total: 0,
+                compression_ratio: 0.0,
+                epochs: Vec::new(),
+            };
+            let mut pref = [0u8; 16];
+            pref.copy_from_slice(&m.catalog_digest.as_bytes()[..16]);
+            let base_sec =
+                roman_star_analyzer::cutout::parse_iso_seconds("2026-10-05T00:00:00Z").unwrap();
+            for (ei, &hr) in hours.iter().enumerate() {
+                let obs_id = format!("obs_{ei:03}");
+                let recs = vec![RawStarEpoch::default()];
+                let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+                let mid_sec = base_sec + hr * 3600.0;
+                let mid_iso = roman_star_analyzer::cutout::format_iso_utc_from_seconds(mid_sec);
+                let mjd_mid = mid_sec / 86400.0 + 40587.0;
+                let x_pos = 500.0 + (hr * 40.0) as f32;
+                let y_pos = 700.0 + (hr * 15.0) as f32;
+                let rctd = Rctd1Epoch {
+                    mjd_mid,
+                    sky_sigma: 1.0,
+                    p_t: 1.0,
+                    catalog_digest_prefix: pref,
+                    detections: vec![Rctd1Detection {
+                        x_ref: x_pos,
+                        y_ref: y_pos,
+                        ra_deg: 266.4 + (x_pos as f64 - 500.0) * 0.11 / 3600.0,
+                        dec_deg: -29.0 + (y_pos as f64 - 700.0) * 0.11 / 3600.0,
+                        flux: 250.0,
+                        snr: 20.0,
+                        ref_flux: 0.0,
+                        peak_conc: 0.3,
+                        roundness: 0.0,
+                        neg_dipole_ratio: 0.04,
+                        nearest_star_sep_px: 30.0,
+                        flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                        stamp_9x9: stamp.clone(),
+                    }],
+                };
+                let (tf, tsha) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+                m.epochs.push(ArchiveEpochEntry {
+                    obs_id: obs_id.clone(),
+                    source_uri: format!(
+                        "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                    ),
+                    start_time: mid_iso.clone(),
+                    mid_time: Some(mid_iso),
+                    exp_time_s: Some(60.0),
+                    hours_since_start: hr,
+                    filter: Some("F146".into()),
+                    detector: Some("WFI01".into()),
+                    conversion_megajanskys: Some(1.0),
+                    raw_bytes: 1000,
+                    input_sha256: format!("{:064x}", ei + 1),
+                    input_etag: None,
+                    input_version_id: None,
+                    epoch_file: ef,
+                    payload_sha256: psha,
+                    artifact_sha256: asha,
+                    stamp_file: None,
+                    stamp_sha256: None,
+                    transient_file: Some(tf),
+                    transient_sha256: Some(tsha),
+                    transient_count: Some(1),
+                    affine: Affine2D::identity(),
+                    shift_x: 0.0,
+                    shift_y: 0.0,
+                    rotation_arcsec: 0.0,
+                    align_rms_px: 0.01,
+                    matched_align_stars: 1,
+                    alignment_accepted: true,
+                    global_sky_bg: 1.0,
+                    zeropoint_r25_est: 1.0,
+                    spacecraft_pos_km: if with_ephem {
+                        Some([1_500_000.0 + hr * 100.0, -240_000.0, 85_000.0])
+                    } else {
+                        None
+                    },
+                    spacecraft_vel_kms: if with_ephem {
+                        Some([0.25, -0.18, 0.04])
+                    } else {
+                        None
+                    },
+                    ephemeris_reference_frame: if with_ephem {
+                        Some(
+                            if mixed_frame && ei == 5 {
+                                "EME2000"
+                            } else {
+                                "ICRS"
+                            }
+                            .into(),
+                        )
+                    } else {
+                        None
+                    },
+                    ephemeris_time: None,
+                    ephemeris_type: if with_ephem {
+                        Some("DEFINITIVE".into())
+                    } else {
+                        None
+                    },
+                    median_fwhm_px: None,
+                    sky_rms: None,
+                    transient_total_detected: Some(1),
+                    transient_min_retained_snr: Some(20.0),
+                    transient_ref_frames: Some(if ei < 4 { 1 } else { 5 }),
+                });
+            }
+            arc.save_manifest(&mut m).unwrap();
+            dir
+        };
+
+    // Case 1: Short 1.5-hour single tracklet WITH ephemeris -> NOT ready (short arc!)
+    let d_short = build_mover_archive("short", &[0.0, 0.3, 0.6, 0.9, 1.2, 1.5], true, false);
+    let (r_short, _) = link_movers_from_archive(
+        &RomanArchive::open_existing(&d_short).unwrap(),
+        5,
+        2.0,
+        500.0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r_short.tracks.len(), 1);
+    let or_short = r_short.tracks[0].orbit_readiness.as_ref().unwrap();
+    assert!(!or_short.ready_for_orbit_fit);
+    assert!(!or_short.has_multi_tracklet_arc);
+    assert!(or_short
+        .missing_requirements
+        .iter()
+        .any(|s| s == "insufficient_arc_or_single_tracklet"));
+    assert!(r_short.tracks[0].morphology.is_some());
+
+    // Case 2: 7-hour multi-tracklet arc WITHOUT ephemeris (legacy shard) -> NOT ready!
+    let d_no_ephem = build_mover_archive("no_ephem", &[0.0, 0.5, 1.0, 6.0, 6.5, 7.0], false, false);
+    let (r_ne, _) = link_movers_from_archive(
+        &RomanArchive::open_existing(&d_no_ephem).unwrap(),
+        5,
+        2.0,
+        500.0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r_ne.tracks.len(), 1);
+    let or_ne = r_ne.tracks[0].orbit_readiness.as_ref().unwrap();
+    assert!(!or_ne.ready_for_orbit_fit);
+    assert!(!or_ne.has_observer_state);
+    assert!(!or_ne.has_reference_frame);
+
+    // Case 3: 7-hour multi-tracklet arc WITH mixed incompatible reference frames -> NOT ready!
+    let d_mixed = build_mover_archive("mixed", &[0.0, 0.5, 1.0, 6.0, 6.5, 7.0], true, true);
+    let (r_mx, _) = link_movers_from_archive(
+        &RomanArchive::open_existing(&d_mixed).unwrap(),
+        5,
+        2.0,
+        500.0,
+        false,
+    )
+    .unwrap();
+    let or_mx = r_mx.tracks[0].orbit_readiness.as_ref().unwrap();
+    assert!(!or_mx.ready_for_orbit_fit);
+    assert!(or_mx
+        .missing_requirements
+        .iter()
+        .any(|s| s == "inconsistent_ephemeris_reference_frames"));
+
+    // Case 4: 7-hour multi-tracklet arc WITH complete consistent ICRS L2 ephemeris -> READY!
+    let d_ready = build_mover_archive("ready", &[0.0, 0.5, 1.0, 6.0, 6.5, 7.0], true, false);
+    let (r_ok, _) = link_movers_from_archive(
+        &RomanArchive::open_existing(&d_ready).unwrap(),
+        5,
+        2.0,
+        500.0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(r_ok.tracks.len(), 1);
+    let or_ok = r_ok.tracks[0].orbit_readiness.as_ref().unwrap();
+    assert!(
+        or_ok.ready_for_orbit_fit,
+        "Complete multi-tracklet L2 ephemeris track must be orbit-ready: {:?}",
+        or_ok
+    );
+    assert_eq!(or_ok.tracklet_count, 2);
+    assert!(or_ok.missing_requirements.is_empty());
+    assert!(or_ok.threat_status_policy.contains("Unassessed"));
+
+    let _ = fs::remove_dir_all(&root);
+}

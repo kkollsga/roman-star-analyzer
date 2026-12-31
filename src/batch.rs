@@ -1488,6 +1488,14 @@ pub fn plan_contributor_batch_with_repeat_options(
 /// Executes a planned contributor batch with per-sector checkpointing (`--resume`),
 /// clean seed-archive infill copying, and automatic scratch cleanup after every sector.
 pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<BatchRunReport> {
+    run_contributor_batch_with_options(plan_path, resume, false)
+}
+
+pub fn run_contributor_batch_with_options(
+    plan_path: &Path,
+    resume: bool,
+    forced_new_sources: bool,
+) -> io::Result<BatchRunReport> {
     let mut plan: BatchPlan = serde_json::from_slice(&fs::read(plan_path)?).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1645,6 +1653,7 @@ pub fn run_contributor_batch(plan_path: &Path, resume: bool) -> io::Result<Batch
             canonical_catalog: None,
             max_stars: effective_max_stars,
             use_dumo: effective_dumo,
+            forced_new_sources,
             store_stamps: false,
             keep_raw: false,
             run_analysis: true,

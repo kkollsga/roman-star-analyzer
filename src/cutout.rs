@@ -1568,6 +1568,156 @@ pub struct MovingTrackPoint {
     pub flux: f64,
 }
 
+/// Offline 2nd-moment morphology diagnostics computed directly from a retained `9x9` cutout
+/// (`stamp_9x9`) with ZERO format change and ZERO raw-exposure rescanning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StampMorphology {
+    /// Major-to-minor axis ratio `a / b >= 1.0` (`~1.0` circular PSF, `>= 1.8` elongated/trailed).
+    pub axis_ratio: f64,
+    /// Principal-axis orientation angle in `[0, 180)` degrees CCW from the `+X` detector axis.
+    pub trail_angle_deg: f64,
+    /// Wing-corrected major-axis Gaussian FWHM in pixels.
+    pub fwhm_major_px: f64,
+    /// Wing-corrected minor-axis Gaussian FWHM in pixels.
+    pub fwhm_minor_px: f64,
+    /// `true` when the stamp shows coherent trailing/elongation (`axis_ratio >= 1.8 && fwhm_major_px >= 2.8`).
+    pub trailed: bool,
+}
+
+/// Computes offline 2nd-moment trail orientation (`trail_angle_deg`), axis ratio (`a/b`), and
+/// wing-corrected major/minor FWHM directly from a retained `9x9` postage stamp.
+pub fn measure_stamp_morphology(stamp: &[f32]) -> Option<StampMorphology> {
+    if stamp.len() != 81 {
+        return None;
+    }
+    let at_raw = |r: usize, c: usize| -> Option<f64> {
+        let v = stamp[r * 9 + c] as f64;
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
+    };
+    // Subtract outer 1-pixel border median sky so a DC background pedestal never biases elongation.
+    let mut border = Vec::with_capacity(32);
+    for r in 0..9 {
+        for c in 0..9 {
+            if r == 0 || r == 8 || c == 0 || c == 8 {
+                if let Some(v) = at_raw(r, c) {
+                    border.push(v);
+                }
+            }
+        }
+    }
+    let sky = if border.is_empty() {
+        0.0
+    } else {
+        border.sort_by(|a, b| a.total_cmp(b));
+        border[border.len() / 2]
+    };
+
+    let mut peak = 0.0f64;
+    for r in 3..=5 {
+        for c in 3..=5 {
+            if let Some(v) = at_raw(r, c) {
+                let s = v - sky;
+                if s > peak {
+                    peak = s;
+                }
+            }
+        }
+    }
+    if !peak.is_finite() || peak <= 1e-6 {
+        return None;
+    }
+
+    let thresh = 0.15 * peak;
+    let (mut sw, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+    for r in 1..=7 {
+        for c in 1..=7 {
+            if let Some(v) = at_raw(r, c) {
+                let w = v - sky;
+                if w > thresh {
+                    sw += w;
+                    sx += w * (c as f64 - 4.0);
+                    sy += w * (r as f64 - 4.0);
+                }
+            }
+        }
+    }
+    if !sw.is_finite() || sw <= 0.0 {
+        return None;
+    }
+    let mx = sx / sw;
+    let my = sy / sw;
+    let (mut sxx, mut syy, mut sxy) = (0.0f64, 0.0f64, 0.0f64);
+    for r in 1..=7 {
+        for c in 1..=7 {
+            if let Some(v) = at_raw(r, c) {
+                let w = v - sky;
+                if w > thresh {
+                    let dx = (c as f64 - 4.0) - mx;
+                    let dy = (r as f64 - 4.0) - my;
+                    sxx += w * dx * dx;
+                    syy += w * dy * dy;
+                    sxy += w * dx * dy;
+                }
+            }
+        }
+    }
+    // Analytical 2D Gaussian wing-truncation correction at threshold 0.15 * peak:
+    // t = ln(1 / 0.15) = 1.89712, retained variance fraction = 1 - t / (e^t - 1) = 0.66522.
+    const WING_CORR: f64 = 0.66522;
+    let ixx = (sxx / sw) / WING_CORR + 0.08;
+    let iyy = (syy / sw) / WING_CORR + 0.08;
+    let ixy = (sxy / sw) / WING_CORR;
+    let tr = ixx + iyy;
+    let disc = ((ixx - iyy).powi(2) + 4.0 * ixy * ixy).sqrt();
+    let lam_max = (0.5 * (tr + disc)).max(0.08);
+    let lam_min = (0.5 * (tr - disc)).max(0.08);
+    let axis_ratio = (lam_max / lam_min).sqrt();
+    let fwhm_major_px = 2.35482 * lam_max.sqrt();
+    let fwhm_minor_px = 2.35482 * lam_min.sqrt();
+    let trail_angle_deg = if (ixx - iyy).abs() < 1e-9 && ixy.abs() < 1e-9 {
+        0.0
+    } else {
+        (0.5 * (2.0 * ixy).atan2(ixx - iyy))
+            .to_degrees()
+            .rem_euclid(180.0)
+    };
+    let trailed = axis_ratio >= 1.8 && fwhm_major_px >= 2.8;
+    Some(StampMorphology {
+        axis_ratio: (axis_ratio * 1000.0).round() / 1000.0,
+        trail_angle_deg: (trail_angle_deg * 100.0).round() / 100.0,
+        fwhm_major_px: (fwhm_major_px * 1000.0).round() / 1000.0,
+        fwhm_minor_px: (fwhm_minor_px * 1000.0).round() / 1000.0,
+        trailed,
+    })
+}
+
+/// Strict prerequisite audit for real spacecraft-centric (Roman L2) Solar System orbit fitting.
+/// Orbit fitting is ONLY marked ready when midpoint UTC, observer state vectors, a consistent
+/// ephemeris reference frame, valid astrometric uncertainty, and a multi-tracklet or >= 6 h arc
+/// are ALL present — keeping threat status strictly neutral (`Unassessed · Needs Orbit`) otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitReadinessAssessment {
+    pub ready_for_orbit_fit: bool,
+    pub has_mid_time: bool,
+    pub has_observer_state: bool,
+    pub has_reference_frame: bool,
+    pub has_astrometric_rms: bool,
+    pub has_multi_tracklet_arc: bool,
+    pub arc_hours: f64,
+    pub tracklet_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_requirements: Vec<String>,
+    pub threat_status_policy: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MovingObjectTrack {
@@ -1596,6 +1746,10 @@ pub struct MovingObjectTrack {
     pub confidence_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morphology: Option<StampMorphology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_readiness: Option<OrbitReadinessAssessment>,
     pub points: Vec<MovingTrackPoint>,
 }
 
@@ -2315,6 +2469,8 @@ pub fn find_moving_objects(
             confidence: Some(conf_dec.confidence_label().to_string()),
             confidence_reasons: conf_dec.reason_strings(),
             confidence_policy_version: Some(conf_dec.policy_version),
+            morphology: None,
+            orbit_readiness: None,
             points: pts,
         });
     }

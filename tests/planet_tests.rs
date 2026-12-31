@@ -708,6 +708,8 @@ fn moving_seed_pairs_work_on_lmc_2min_cadence_and_ades_uses_code_289() {
             confidence: Some("MEDIUM".into()),
             confidence_reasons: vec!["MODERATE_MOVER_QUALITY".into()],
             confidence_policy_version: Some(1),
+            morphology: None,
+            orbit_readiness: None,
             points: (0..5)
                 .map(|i| MovingTrackPoint {
                     frame_index: i,

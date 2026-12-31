@@ -305,6 +305,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dumo: bool,
 
+        /// Spool aligned frames to bounded RAII scratch tiles to attach local advisory forced
+        /// photometry across ALL epochs (including non-detections) to `analysis/new_sources.json`
+        #[arg(long, default_value_t = false)]
+        forced_new_sources: bool,
+
         /// Skip running offline analysis after ingestion (useful for shard-extraction workers)
         #[arg(long, default_value_t = false)]
         no_analyze: bool,
@@ -861,8 +866,8 @@ enum Commands {
         write_outputs: bool,
     },
 
-    /// Cross-match two visit archives on the sky (e.g., LMC Nov 17 vs Nov 29–30 across 12.76° roll)
-    /// to find multi-week supernovae, novae, and long-baseline brightness jumps
+    /// Cross-match two or more visit archives on the sky across any Roman filters (`F087..F213`)
+    /// to find multi-week supernovae, novae, and multi-band brightness jumps
     LinkVisits {
         /// Earlier baseline visit archive directory
         #[arg(long)]
@@ -871,6 +876,10 @@ enum Commands {
         /// Later visit archive directory
         #[arg(long)]
         archive_b: PathBuf,
+
+        /// Additional visit archive directories for N-visit multi-band linking (`--extra-archive <dir>`)
+        #[arg(long = "extra-archive")]
+        extra_archives: Vec<PathBuf>,
 
         /// Optional JSON output path (e.g. `out/sky_links/lmc_crossvisit.json`)
         #[arg(long)]
@@ -936,6 +945,11 @@ enum BatchAction {
         /// Skip sectors already marked completed in the batch plan
         #[arg(long, default_value_t = false)]
         resume: bool,
+
+        /// Spool aligned frames to bounded RAII scratch tiles to attach local advisory forced
+        /// photometry across ALL epochs to `analysis/new_sources.json`
+        #[arg(long, default_value_t = false)]
+        forced_new_sources: bool,
     },
 
     /// Sanitize & export all completed sectors in a batch plan into `contributions/<sector>/<handle>/`
@@ -1812,6 +1826,7 @@ fn main() {
             stamps,
             keep_raw,
             dumo,
+            forced_new_sources,
             no_analyze,
             sources,
         } => {
@@ -1825,6 +1840,7 @@ fn main() {
                 store_stamps: stamps,
                 keep_raw,
                 use_dumo: dumo,
+                forced_new_sources,
                 run_analysis: !no_analyze,
                 reanalyze: ReanalyzeConfig {
                     aperture: ap,
@@ -2573,12 +2589,20 @@ fn main() {
                 });
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             }
-            BatchAction::Run { plan, resume } => {
-                let rep = roman_star_analyzer::batch::run_contributor_batch(&plan, resume)
-                    .unwrap_or_else(|e| {
-                        eprintln!("Batch run failed: {e}");
-                        std::process::exit(1);
-                    });
+            BatchAction::Run {
+                plan,
+                resume,
+                forced_new_sources,
+            } => {
+                let rep = roman_star_analyzer::batch::run_contributor_batch_with_options(
+                    &plan,
+                    resume,
+                    forced_new_sources,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Batch run failed: {e}");
+                    std::process::exit(1);
+                });
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
                 if rep.failed > 0 {
                     std::process::exit(2);
@@ -2933,10 +2957,15 @@ fn main() {
         Commands::LinkVisits {
             archive_a,
             archive_b,
+            extra_archives,
             out_json,
         } => {
+            let mut all_dirs = Vec::with_capacity(2 + extra_archives.len());
+            all_dirs.push(archive_a);
+            all_dirs.push(archive_b);
+            all_dirs.extend(extra_archives);
             let report = roman_star_analyzer::transients::link_visits_cross_match(
-                &[archive_a, archive_b],
+                &all_dirs,
                 out_json.as_deref(),
             )
             .unwrap_or_else(|e| {

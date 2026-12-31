@@ -179,6 +179,10 @@ pub struct IngestConfig {
     pub keep_raw: bool,
     /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry.
     pub use_dumo: bool,
+    /// Spool aligned frames into a bounded-RAM, RAII-cleaned tiled LZ4 scratch directory during
+    /// ingest to attach local advisory fixed-position forced photometry across ALL epochs
+    /// (including non-detections) to `analysis/new_sources.json`. Never alters `snapshotDigest`.
+    pub forced_new_sources: bool,
     pub run_analysis: bool,
     pub reanalyze: ReanalyzeConfig,
 }
@@ -191,6 +195,7 @@ impl Default for IngestConfig {
             store_stamps: false,
             keep_raw: false,
             use_dumo: false,
+            forced_new_sources: false,
             run_analysis: true,
             reanalyze: ReanalyzeConfig::default(),
         }
@@ -692,6 +697,13 @@ pub fn ingest_l2_series(
     let mut bootstrap_aligned_frames: Vec<Vec<f32>> = Vec::new();
     let mut bootstrap_aligned_valids: Vec<Vec<u8>> = Vec::new();
     let mut bootstrap_obs_ids: Vec<String> = Vec::new();
+    let mut forced_spool = if cfg.forced_new_sources && cfg.run_analysis {
+        Some(crate::transients::ForcedSpool::new(
+            tmp_dir.join("forced_spool"),
+        )?)
+    } else {
+        None
+    };
 
     // Separate local caches:
     // 1. `_master_dia.rcm1.lz4`: ORIGINAL un-sky-subtracted master frame for bit-identical stellar DIA
@@ -1178,6 +1190,23 @@ pub fn ingest_l2_series(
             if let Ok(mdig) = mdia.save(archive_dir) {
                 manifest.master_dia_digest = Some(mdig);
             }
+            if let Some(ref mut spool) = forced_spool {
+                let al_err0 = crate::transients::warp_err_to_ref(
+                    img.err.as_deref(),
+                    dumo_v,
+                    img.width,
+                    img.height,
+                    Affine2D::identity(),
+                );
+                spool.write_epoch(
+                    &obs_id,
+                    img.width,
+                    img.height,
+                    &aligned0,
+                    &al_err0,
+                    &aligned_v0,
+                )?;
+            }
             let _ = crate::transients::save_bootstrap_frame(
                 archive_dir,
                 0,
@@ -1338,6 +1367,16 @@ pub fn ingest_l2_series(
                     let (al_f, al_v) = crate::transients::warp_frame_to_ref(
                         dumo_c, dumo_v, img.width, img.height, dumo_bg, affine,
                     );
+                    if let Some(ref mut spool) = forced_spool {
+                        let al_err = crate::transients::warp_err_to_ref(
+                            img.err.as_deref(),
+                            dumo_v,
+                            img.width,
+                            img.height,
+                            affine,
+                        );
+                        spool.write_epoch(&obs_id, img.width, img.height, &al_f, &al_err, &al_v)?;
+                    }
                     if is_v5_profile {
                         let res = crate::transients::extract_diff_transients_v5(
                             &al_f,
@@ -1584,6 +1623,11 @@ pub fn ingest_l2_series(
             packets = refreshed_pkts;
         }
     }
+
+    if let Some(ref spool) = forced_spool {
+        spool.populate_new_sources_report(&archive)?;
+    }
+    drop(forced_spool);
 
     summary.epochs_newly_ingested = newly_ingested;
     summary.epochs_skipped_duplicate = skipped_dup;

@@ -2,19 +2,22 @@
 //! (`_ref_diff.rcr1.lz4`), Offline Solar System Mover Linking, Supernova / New-Source
 //! Transient Clustering, and Cross-Visit RA/Dec Linking (`link-visits`).
 
-use crate::archive::{f16_bits_to_f32, f32_to_f16_bits, sha256_hex, ArchiveStar, RomanArchive};
+use crate::archive::{
+    f16_bits_to_f32, f32_to_f16_bits, sha256_hex, ArchiveEpochEntry, ArchiveStar, RomanArchive,
+};
 use crate::cutout::{
-    export_tracks_ades_psv, format_iso_utc_from_seconds, MovingObjectSearchReport,
-    MovingObjectTrack, MovingTrackPoint, ROMAN_NATIVE_PIXSCALE_ARCSEC,
+    export_tracks_ades_psv, format_iso_utc_from_seconds, measure_stamp_morphology,
+    MovingObjectSearchReport, MovingObjectTrack, MovingTrackPoint, OrbitReadinessAssessment,
+    StampMorphology, ROMAN_NATIVE_PIXSCALE_ARCSEC,
 };
 use crate::epsf::StarSpatialIndex;
 use crate::io::asdf::AsdfWcs;
 use crate::timeseries::Affine2D;
 use lz4_flex::{compress_prepend_size, decompress_size_prepended};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const RCTD1_MAGIC: &[u8; 4] = b"RTD1";
@@ -2233,6 +2236,8 @@ pub fn link_movers_from_archive(
         let mut all_wcs = true;
         let mut clean_stamps = 0usize;
         let mut bad_stamps = 0usize;
+        let mut best_clean_stamp: Vec<f32> = Vec::new();
+        let mut best_clean_stamp_snr = f64::NEG_INFINITY;
         for &(fc, jc) in &matched {
             let d = &epochs_data[fc].detections[jc];
             if d.stamp_9x9.len() == 81 {
@@ -2240,6 +2245,10 @@ pub fn link_movers_from_archive(
                     bad_stamps += 1;
                 } else {
                     clean_stamps += 1;
+                    if (d.snr as f64) > best_clean_stamp_snr {
+                        best_clean_stamp_snr = d.snr as f64;
+                        best_clean_stamp = d.stamp_9x9.clone();
+                    }
                 }
             }
             // Strictly trust ONLY the verified `TRANSIENT_FLAG_HAS_WCS` bit (never accept
@@ -2307,7 +2316,10 @@ pub fn link_movers_from_archive(
             clean_stamps,
         );
         track_has_wcs.push(all_wcs);
-        tracks.push(MovingObjectTrack {
+        let epochs_by_obs: HashMap<&str, &ArchiveEpochEntry> =
+            accepted.iter().map(|e| (e.obs_id.as_str(), *e)).collect();
+        let morphology = measure_stamp_morphology(&best_clean_stamp);
+        let mut track = MovingObjectTrack {
             track_id: tracks.len() + 1,
             matched_frames: pts.len(),
             total_frames: n_fr,
@@ -2329,8 +2341,12 @@ pub fn link_movers_from_archive(
             confidence: Some(conf_dec.confidence_label().to_string()),
             confidence_reasons: conf_dec.reason_strings(),
             confidence_policy_version: Some(conf_dec.policy_version),
+            morphology,
+            orbit_readiness: None,
             points: pts,
-        });
+        };
+        track.orbit_readiness = Some(assess_mover_orbit_readiness(&track, &epochs_by_obs));
+        tracks.push(track);
     }
 
     let report = MovingObjectSearchReport {
@@ -2412,8 +2428,31 @@ pub struct NewSourceTransient {
     pub confidence_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morphology: Option<StampMorphology>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_light_curve: Vec<ForcedEpochPhotometry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stamp_9x9: Vec<f32>,
+}
+
+/// One epoch of local advisory fixed-position forced aperture photometry (`r = 2.5 px` aperture
+/// minus `[5.5, 8.0] px` local annulus median) measured across ALL spooled exposures (including
+/// non-detections) when `--forced-new-sources` is enabled. Never alters `snapshotDigest` or `RCTD1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcedEpochPhotometry {
+    pub obs_id: String,
+    pub mid_time_utc: String,
+    pub hours_since_start: f64,
+    pub flux_r25: f64,
+    pub err_r25: f64,
+    pub snr: f64,
+    pub upper_limit_3sig: f64,
+    pub sky_bg: f64,
+    pub valid: bool,
+    pub detected: bool,
+    pub photometry_source: String,
 }
 
 /// Report emitted by `find-transients` (`analysis/new_sources.json`).
@@ -2792,6 +2831,8 @@ pub fn find_new_source_transients(
             confidence: Some(conf_dec.confidence_label().to_string()),
             confidence_reasons: conf_dec.reason_strings(),
             confidence_policy_version: Some(conf_dec.policy_version),
+            morphology: measure_stamp_morphology(&cl.best_stamp),
+            forced_light_curve: Vec::new(),
             stamp_9x9: cl.best_stamp,
         });
     }
@@ -2818,8 +2859,592 @@ pub fn find_new_source_transients(
     Ok(report)
 }
 
-/// One cross-visit new-source supernova / nova candidate found by comparing Visit A vs Visit B
-/// catalogs across separate-roll Roman visits (`link-visits`).
+/// Evaluates whether a moving-object track satisfies ALL prerequisites for real spacecraft-centric
+/// Roman L2 orbit determination (midpoint UTC, finite L2 observer position & velocity, single
+/// consistent ephemeris reference frame, valid WCS/astrometric RMS, and a multi-tracklet or >= 6 h
+/// arc). Threat status stays strictly neutral until an external orbit solution is computed.
+pub fn assess_mover_orbit_readiness(
+    track: &MovingObjectTrack,
+    epochs_by_obs: &HashMap<&str, &ArchiveEpochEntry>,
+) -> OrbitReadinessAssessment {
+    let mut has_mid_time = !track.points.is_empty();
+    let mut has_observer_state = !track.points.is_empty();
+    let mut has_reference_frame = !track.points.is_empty();
+    let mut frames_set: BTreeSet<String> = BTreeSet::new();
+    let mut times_sec: Vec<f64> = Vec::with_capacity(track.points.len());
+
+    let mut all_coords_finite = !track.points.is_empty();
+    for pt in &track.points {
+        if !pt.ra_deg.is_finite() || !pt.dec_deg.is_finite() {
+            all_coords_finite = false;
+        }
+        let Some(ep) = epochs_by_obs.get(pt.obs_id.as_str()) else {
+            has_mid_time = false;
+            has_observer_state = false;
+            has_reference_frame = false;
+            continue;
+        };
+        match ep
+            .mid_time
+            .as_deref()
+            .and_then(crate::cutout::parse_iso_seconds)
+        {
+            Some(sec) => times_sec.push(sec),
+            None => has_mid_time = false,
+        }
+        let pos_ok = ep.spacecraft_pos_km.is_some_and(|p| {
+            p.iter().all(|v| v.is_finite())
+                && (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() > 1e3
+        });
+        let vel_ok = ep.spacecraft_vel_kms.is_some_and(|v| {
+            v.iter().all(|x| x.is_finite())
+                && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() > 1e-4
+        });
+        if !pos_ok || !vel_ok {
+            has_observer_state = false;
+        }
+        match ep
+            .ephemeris_reference_frame
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rf) => {
+                frames_set.insert(rf.to_ascii_uppercase());
+            }
+            None => has_reference_frame = false,
+        }
+    }
+    if frames_set.len() != 1 {
+        has_reference_frame = false;
+    }
+
+    let has_astrometric_rms = track.has_wcs == Some(true)
+        && all_coords_finite
+        && track.linear_rms_px.is_finite()
+        && (0.0..=2.0).contains(&track.linear_rms_px);
+
+    times_sec.sort_by(|a, b| a.total_cmp(b));
+    let arc_hours = if times_sec.len() >= 2 {
+        (times_sec[times_sec.len() - 1] - times_sec[0]).max(0.0) / 3600.0
+    } else if track.points.len() >= 2 {
+        let mut hrs: Vec<f64> = track.points.iter().map(|p| p.hours).collect();
+        hrs.sort_by(|a, b| a.total_cmp(b));
+        (hrs[hrs.len() - 1] - hrs[0]).max(0.0)
+    } else {
+        0.0
+    };
+    let tracklet_count = if times_sec.is_empty() {
+        usize::from(!track.points.is_empty())
+    } else {
+        let mut cnt = 1usize;
+        for w in times_sec.windows(2) {
+            if (w[1] - w[0]) >= 2.0 * 3600.0 {
+                cnt += 1;
+            }
+        }
+        cnt
+    };
+    let unique_obs: BTreeSet<&str> = track.points.iter().map(|p| p.obs_id.as_str()).collect();
+    let has_multi_tracklet_arc = unique_obs.len() >= 5 && (arc_hours >= 6.0 || tracklet_count >= 2);
+
+    let mut missing = Vec::new();
+    if !has_mid_time {
+        missing.push("missing_mid_time_utc".to_string());
+    }
+    if !has_observer_state {
+        missing.push("missing_observer_state_vector".to_string());
+    }
+    if !has_reference_frame {
+        if frames_set.len() > 1 {
+            missing.push("inconsistent_ephemeris_reference_frames".to_string());
+        } else {
+            missing.push("missing_ephemeris_reference_frame".to_string());
+        }
+    }
+    if !has_astrometric_rms {
+        missing.push("missing_valid_wcs_or_astrometric_rms".to_string());
+    }
+    if !has_multi_tracklet_arc {
+        missing.push("insufficient_arc_or_single_tracklet".to_string());
+    }
+
+    let ready_for_orbit_fit = has_mid_time
+        && has_observer_state
+        && has_reference_frame
+        && has_astrometric_rms
+        && has_multi_tracklet_arc;
+
+    OrbitReadinessAssessment {
+        ready_for_orbit_fit,
+        has_mid_time,
+        has_observer_state,
+        has_reference_frame,
+        has_astrometric_rms,
+        has_multi_tracklet_arc,
+        arc_hours: (arc_hours * 1000.0).round() / 1000.0,
+        tracklet_count,
+        reference_frames: frames_set.into_iter().collect(),
+        missing_requirements: missing,
+        threat_status_policy:
+            "Unassessed · Needs Orbit (external orbit determination required before NEO/PHA classification)"
+                .to_string(),
+    }
+}
+
+/// Magic header for temporary tiled LZ4 forced-photometry scratch spool files.
+pub const FSP1_MAGIC: &[u8; 4] = b"FSP1";
+pub const FSP1_TILE_SIZE: usize = 256;
+
+/// Warps an L2 pixel error plane onto the reference frame grid via bilinear variance propagation
+/// matching `warp_frame_to_ref`, returning `(warped_err)` of length `width * height`.
+pub fn warp_err_to_ref(
+    err: Option<&[f32]>,
+    valid: &[u8],
+    width: usize,
+    height: usize,
+    affine: Affine2D,
+) -> Vec<f32> {
+    let n = width * height;
+    let Some(err_plane) = err.filter(|e| e.len() == n) else {
+        return vec![0.0f32; n];
+    };
+    let mut out = vec![0.0f32; n];
+    let w_i = width as i32;
+    let h_i = height as i32;
+    for yr in 0..height {
+        let yf = yr as f64;
+        for xr in 0..width {
+            let (xd, yd) = affine.apply(xr as f64, yf);
+            let x0 = xd.floor() as i32;
+            let y0 = yd.floor() as i32;
+            if x0 < 0 || y0 < 0 || x0 + 1 >= w_i || y0 + 1 >= h_i {
+                continue;
+            }
+            let fx = (xd - x0 as f64) as f32;
+            let fy = (yd - y0 as f64) as f32;
+            let i00 = y0 as usize * width + x0 as usize;
+            let i10 = i00 + 1;
+            let i01 = i00 + width;
+            let i11 = i01 + 1;
+            if valid[i00] == 0 || valid[i10] == 0 || valid[i01] == 0 || valid[i11] == 0 {
+                continue;
+            }
+            let e00 = err_plane[i00];
+            let e10 = err_plane[i10];
+            let e01 = err_plane[i01];
+            let e11 = err_plane[i11];
+            if !e00.is_finite() || !e10.is_finite() || !e01.is_finite() || !e11.is_finite() {
+                continue;
+            }
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let var = (w00 * e00).powi(2)
+                + (w10 * e10).powi(2)
+                + (w01 * e01).powi(2)
+                + (w11 * e11).powi(2);
+            out[yr * width + xr] = var.max(0.0).sqrt();
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ForcedSpoolEpoch {
+    obs_id: String,
+    path: PathBuf,
+    width: usize,
+    height: usize,
+    nx_tiles: usize,
+    ny_tiles: usize,
+    tile_index: Vec<(u64, u32)>,
+}
+
+/// Bounded-RAM, LZ4-compressed `256x256`-tiled temporary scratch spool for optional
+/// `--forced-new-sources` fixed-position photometry across all ingested exposures.
+/// Implements `Drop` so temporary spool files are ALWAYS deleted on completion, error, or panic!
+pub struct ForcedSpool {
+    spool_dir: PathBuf,
+    epochs: Vec<ForcedSpoolEpoch>,
+}
+
+impl ForcedSpool {
+    pub fn new(spool_dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&spool_dir)?;
+        Ok(Self {
+            spool_dir,
+            epochs: Vec::new(),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.epochs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.epochs.len()
+    }
+
+    pub fn spool_dir(&self) -> &Path {
+        &self.spool_dir
+    }
+
+    /// Compresses and writes one aligned epoch (`data`, `err`, `valid`) as independent `256x256`
+    /// LZ4 tiles so later forced photometry seeks ONLY the `1..4` tiles around each transient.
+    pub fn write_epoch(
+        &mut self,
+        obs_id: &str,
+        width: usize,
+        height: usize,
+        data: &[f32],
+        err: &[f32],
+        valid: &[u8],
+    ) -> io::Result<()> {
+        let n = width.saturating_mul(height);
+        if width == 0
+            || height == 0
+            || width > RCR1_MAX_DIM
+            || height > RCR1_MAX_DIM
+            || data.len() != n
+            || err.len() != n
+            || valid.len() != n
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid forced-spool frame dimensions or plane lengths",
+            ));
+        }
+        let nx_tiles = width.div_ceil(FSP1_TILE_SIZE);
+        let ny_tiles = height.div_ceil(FSP1_TILE_SIZE);
+        let ntiles = nx_tiles * ny_tiles;
+        let file_idx = self.epochs.len();
+        let path = self.spool_dir.join(format!("ep_{file_idx:04}.fsp1"));
+        let mut f = fs::File::create(&path)?;
+
+        let header_bytes = 24usize + ntiles * 12;
+        f.write_all(&vec![0u8; header_bytes])?;
+
+        let mut tile_index = Vec::with_capacity(ntiles);
+        let mut raw_tile = Vec::with_capacity(FSP1_TILE_SIZE * FSP1_TILE_SIZE * 9);
+        let mut cur_offset = header_bytes as u64;
+
+        for ty in 0..ny_tiles {
+            let y0 = ty * FSP1_TILE_SIZE;
+            let th = (height - y0).min(FSP1_TILE_SIZE);
+            for tx in 0..nx_tiles {
+                let x0 = tx * FSP1_TILE_SIZE;
+                let tw = (width - x0).min(FSP1_TILE_SIZE);
+                raw_tile.clear();
+                for r in 0..th {
+                    let row_off = (y0 + r) * width + x0;
+                    for c in 0..tw {
+                        raw_tile.extend_from_slice(&data[row_off + c].to_le_bytes());
+                    }
+                }
+                for r in 0..th {
+                    let row_off = (y0 + r) * width + x0;
+                    for c in 0..tw {
+                        raw_tile.extend_from_slice(&err[row_off + c].to_le_bytes());
+                    }
+                }
+                for r in 0..th {
+                    let row_off = (y0 + r) * width + x0;
+                    raw_tile.extend_from_slice(&valid[row_off..row_off + tw]);
+                }
+                let comp = compress_prepend_size(&raw_tile);
+                f.write_all(&comp)?;
+                tile_index.push((cur_offset, comp.len() as u32));
+                cur_offset += comp.len() as u64;
+            }
+        }
+
+        // Write header + tile byte-offset index at offset 0.
+        f.seek(SeekFrom::Start(0))?;
+        let mut hdr = Vec::with_capacity(header_bytes);
+        hdr.extend_from_slice(FSP1_MAGIC);
+        hdr.extend_from_slice(&(width as u32).to_le_bytes());
+        hdr.extend_from_slice(&(height as u32).to_le_bytes());
+        hdr.extend_from_slice(&(FSP1_TILE_SIZE as u32).to_le_bytes());
+        hdr.extend_from_slice(&(nx_tiles as u32).to_le_bytes());
+        hdr.extend_from_slice(&(ny_tiles as u32).to_le_bytes());
+        for &(off, len) in &tile_index {
+            hdr.extend_from_slice(&off.to_le_bytes());
+            hdr.extend_from_slice(&len.to_le_bytes());
+        }
+        f.write_all(&hdr)?;
+        f.flush()?;
+
+        self.epochs.push(ForcedSpoolEpoch {
+            obs_id: obs_id.to_string(),
+            path,
+            width,
+            height,
+            nx_tiles,
+            ny_tiles,
+            tile_index,
+        });
+        Ok(())
+    }
+
+    /// Reads ONLY the `1..4` compressed `256x256` tiles overlapping `[x0..=x1, y0..=y1]` and
+    /// extracts fixed-position forced aperture photometry (`r = 2.5 px` minus `[5.5, 8.0] px`
+    /// local annulus median) for a single target on one spooled epoch.
+    fn measure_epoch_point(
+        ep: &ForcedSpoolEpoch,
+        x_ref: f64,
+        y_ref: f64,
+        zp_scale: f64,
+        mid_time_utc: String,
+        hours_since_start: f64,
+    ) -> io::Result<ForcedEpochPhotometry> {
+        let ann_out: f64 = 8.0;
+        let ann_in: f64 = 5.5;
+        let ap_r: f64 = 2.5;
+        let r_pad = (ann_out.ceil() as i32) + 1;
+        let ix_min = (x_ref.floor() as i32 - r_pad).max(0) as usize;
+        let iy_min = (y_ref.floor() as i32 - r_pad).max(0) as usize;
+        let ix_max = (x_ref.ceil() as i32 + r_pad).min(ep.width as i32 - 1);
+        let iy_max = (y_ref.ceil() as i32 + r_pad).min(ep.height as i32 - 1);
+
+        if ix_max < ix_min as i32 || iy_max < iy_min as i32 {
+            return Ok(ForcedEpochPhotometry {
+                obs_id: ep.obs_id.clone(),
+                mid_time_utc,
+                hours_since_start,
+                flux_r25: 0.0,
+                err_r25: 0.0,
+                snr: 0.0,
+                upper_limit_3sig: 0.0,
+                sky_bg: 0.0,
+                valid: false,
+                detected: false,
+                photometry_source: "local_advisory_forced_r25".to_string(),
+            });
+        }
+        let ix_max = ix_max as usize;
+        let iy_max = iy_max as usize;
+
+        let tx0 = ix_min / FSP1_TILE_SIZE;
+        let tx1 = (ix_max / FSP1_TILE_SIZE).min(ep.nx_tiles - 1);
+        let ty0 = iy_min / FSP1_TILE_SIZE;
+        let ty1 = (iy_max / FSP1_TILE_SIZE).min(ep.ny_tiles - 1);
+
+        let mut f = fs::File::open(&ep.path)?;
+        let mut ap_vals: Vec<(f64, f64)> = Vec::with_capacity(32);
+        let mut ap_total_px = 0usize;
+        let mut ann_vals: Vec<f64> = Vec::with_capacity(128);
+
+        for ty in ty0..=ty1 {
+            let tile_y0 = ty * FSP1_TILE_SIZE;
+            let th = (ep.height - tile_y0).min(FSP1_TILE_SIZE);
+            for tx in tx0..=tx1 {
+                let tile_x0 = tx * FSP1_TILE_SIZE;
+                let tw = (ep.width - tile_x0).min(FSP1_TILE_SIZE);
+                let tidx = ty * ep.nx_tiles + tx;
+                let (off, clen) = ep.tile_index[tidx];
+                f.seek(SeekFrom::Start(off))?;
+                let mut comp = vec![0u8; clen as usize];
+                f.read_exact(&mut comp)?;
+                let raw = decompress_size_prepended(&comp).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("FSP1 lz4: {e}"))
+                })?;
+                let npix = tw * th;
+                if raw.len() != npix * 9 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FSP1 tile byte length mismatch",
+                    ));
+                }
+                let err_off = npix * 4;
+                let val_off = npix * 8;
+
+                let py_start = iy_min.max(tile_y0);
+                let py_end = iy_max.min(tile_y0 + th - 1);
+                let px_start = ix_min.max(tile_x0);
+                let px_end = ix_max.min(tile_x0 + tw - 1);
+
+                for py in py_start..=py_end {
+                    let dy = py as f64 - y_ref;
+                    let r = py - tile_y0;
+                    for px in px_start..=px_end {
+                        let dx = px as f64 - x_ref;
+                        let dist = dx.hypot(dy);
+                        if dist > ann_out {
+                            continue;
+                        }
+                        let c = px - tile_x0;
+                        let idx = r * tw + c;
+                        let is_v = raw[val_off + idx] != 0;
+                        if dist <= ap_r {
+                            ap_total_px += 1;
+                            if is_v {
+                                let d = f32::from_le_bytes([
+                                    raw[idx * 4],
+                                    raw[idx * 4 + 1],
+                                    raw[idx * 4 + 2],
+                                    raw[idx * 4 + 3],
+                                ]) as f64;
+                                let e = f32::from_le_bytes([
+                                    raw[err_off + idx * 4],
+                                    raw[err_off + idx * 4 + 1],
+                                    raw[err_off + idx * 4 + 2],
+                                    raw[err_off + idx * 4 + 3],
+                                ]) as f64;
+                                if d.is_finite() {
+                                    ap_vals
+                                        .push((d, if e.is_finite() && e > 0.0 { e } else { 0.0 }));
+                                }
+                            }
+                        } else if dist >= ann_in && is_v {
+                            let d = f32::from_le_bytes([
+                                raw[idx * 4],
+                                raw[idx * 4 + 1],
+                                raw[idx * 4 + 2],
+                                raw[idx * 4 + 3],
+                            ]) as f64;
+                            if d.is_finite() {
+                                ann_vals.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let valid =
+            ap_total_px >= 12 && ap_vals.len() * 4 >= ap_total_px * 3 && ann_vals.len() >= 12;
+        if !valid {
+            return Ok(ForcedEpochPhotometry {
+                obs_id: ep.obs_id.clone(),
+                mid_time_utc,
+                hours_since_start,
+                flux_r25: 0.0,
+                err_r25: 0.0,
+                snr: 0.0,
+                upper_limit_3sig: 0.0,
+                sky_bg: 0.0,
+                valid: false,
+                detected: false,
+                photometry_source: "local_advisory_forced_r25".to_string(),
+            });
+        }
+
+        ann_vals.sort_by(|a, b| a.total_cmp(b));
+        let sky_bg = ann_vals[ann_vals.len() / 2];
+        let mut abs_dev: Vec<f64> = ann_vals.iter().map(|&v| (v - sky_bg).abs()).collect();
+        abs_dev.sort_by(|a, b| a.total_cmp(b));
+        let bg_sigma = (1.4826 * abs_dev[abs_dev.len() / 2]).max(1e-4);
+
+        let n_ap = ap_vals.len() as f64;
+        let n_ann = ann_vals.len() as f64;
+        let raw_flux: f64 = ap_vals.iter().map(|&(d, _)| d - sky_bg).sum();
+        let err_plane_var: f64 = ap_vals.iter().map(|&(_, e)| e * e).sum();
+        let bg_var = n_ap * bg_sigma * bg_sigma * (1.0 + n_ap / n_ann);
+        let raw_err = (err_plane_var + bg_var).max(1e-12).sqrt();
+
+        let scale = if zp_scale.is_finite() && zp_scale > 0.0 {
+            zp_scale
+        } else {
+            1.0
+        };
+        let flux_r25 = raw_flux * scale;
+        let err_r25 = raw_err * scale;
+        let snr = flux_r25 / err_r25;
+        let upper_limit_3sig = 3.0 * err_r25;
+
+        Ok(ForcedEpochPhotometry {
+            obs_id: ep.obs_id.clone(),
+            mid_time_utc,
+            hours_since_start: (hours_since_start * 10000.0).round() / 10000.0,
+            flux_r25: (flux_r25 * 100.0).round() / 100.0,
+            err_r25: (err_r25 * 100.0).round() / 100.0,
+            snr: (snr * 100.0).round() / 100.0,
+            upper_limit_3sig: (upper_limit_3sig * 100.0).round() / 100.0,
+            sky_bg: (sky_bg * 1000.0).round() / 1000.0,
+            valid: true,
+            detected: snr >= 3.0,
+            photometry_source: "local_advisory_forced_r25".to_string(),
+        })
+    }
+
+    /// Attaches local advisory forced aperture light curves across ALL spooled exposures
+    /// (including pre-explosion / non-detection epochs!) to every candidate in `analysis/new_sources.json`.
+    pub fn populate_new_sources_report(&self, archive: &RomanArchive) -> io::Result<usize> {
+        if self.epochs.is_empty() {
+            return Ok(0);
+        }
+        let ns_path = archive.analysis_dir().join("new_sources.json");
+        if !ns_path.exists() {
+            return Ok(0);
+        }
+        let raw = fs::read(&ns_path)?;
+        let mut report: NewSourceSearchReport =
+            serde_json::from_slice(&raw).map_err(io::Error::other)?;
+        if report.transients.is_empty() {
+            return Ok(0);
+        }
+        let manifest = archive.load_manifest()?;
+        let ep_meta: HashMap<&str, &ArchiveEpochEntry> = manifest
+            .epochs
+            .iter()
+            .map(|e| (e.obs_id.as_str(), e))
+            .collect();
+
+        let mut ordered: Vec<(&ForcedSpoolEpoch, String, f64, f64)> = self
+            .epochs
+            .iter()
+            .map(|se| {
+                if let Some(m_ep) = ep_meta.get(se.obs_id.as_str()) {
+                    let mid = m_ep
+                        .mid_time
+                        .clone()
+                        .unwrap_or_else(|| m_ep.start_time.clone());
+                    let zps = if m_ep.zeropoint_r25_est.is_finite() && m_ep.zeropoint_r25_est > 0.1
+                    {
+                        1.0 / m_ep.zeropoint_r25_est
+                    } else {
+                        1.0
+                    };
+                    (se, mid, m_ep.hours_since_start, zps)
+                } else {
+                    (se, String::new(), 0.0, 1.0)
+                }
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.obs_id.cmp(&b.0.obs_id)));
+
+        for tr in &mut report.transients {
+            let mut lc = Vec::with_capacity(ordered.len());
+            for (se, mid_iso, hrs, zps) in &ordered {
+                lc.push(Self::measure_epoch_point(
+                    se,
+                    tr.x_ref,
+                    tr.y_ref,
+                    *zps,
+                    mid_iso.clone(),
+                    *hrs,
+                )?);
+            }
+            tr.forced_light_curve = lc;
+        }
+        fs::write(
+            &ns_path,
+            serde_json::to_string_pretty(&report).map_err(io::Error::other)?,
+        )?;
+        Ok(report.transients.len())
+    }
+}
+
+impl Drop for ForcedSpool {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.spool_dir);
+    }
+}
+
+/// One cross-visit new-source supernova / nova candidate found by comparing separate-roll
+/// Roman visits (`link-visits`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrossVisitNewSource {
@@ -2829,10 +3454,78 @@ pub struct CrossVisitNewSource {
     pub dec_deg: f64,
     pub appearing_visit: String,
     pub absent_visit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub appearing_filter: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub absent_filter: String,
+    #[serde(default)]
+    pub same_filter: bool,
+    #[serde(default)]
+    pub sensitivity_validated: bool,
     pub star_id_in_appearing: usize,
     pub snr_in_appearing: f32,
     pub ref_flux_r25: f32,
     pub near_extended_host: bool,
+}
+
+/// Per-visit metadata summary emitted by N-visit multi-band `link-visits`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitSummary {
+    pub label: String,
+    pub archive_path: String,
+    pub filter: String,
+    pub detector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_time_utc: Option<String>,
+    pub star_count: usize,
+    pub sensitivity_flux_8sig: f32,
+}
+
+/// Same-filter differential zeropoint ratio between two linked visits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BandZeropointPair {
+    pub filter: String,
+    pub visit_a: String,
+    pub visit_b: String,
+    pub matched_stars: usize,
+    pub zp_ratio: f64,
+}
+
+/// One visit/band observation in a deduplicated N-visit multi-band light curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitBandObservation {
+    pub visit_label: String,
+    pub filter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_time_utc: Option<String>,
+    pub detected: bool,
+    pub inside_footprint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flux_r25: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_mag: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flux_limit_8sig: Option<f32>,
+}
+
+/// Deduplicated N-visit, multi-band (`F087..F213`) sky-matched transient light curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiVisitSourceLightCurve {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub peak_snr: f32,
+    pub filters_detected: Vec<String>,
+    pub n_visits_detected: usize,
+    pub n_visits_absent_in_footprint: usize,
+    pub same_filter_validated: bool,
+    pub near_extended_host: bool,
+    pub observations: Vec<VisitBandObservation>,
 }
 
 /// Output summary of `link-visits` (`sky_links/<region>_crossvisit.json`).
@@ -2843,13 +3536,51 @@ pub struct CrossVisitLinkReport {
     pub matched_star_pairs: usize,
     pub inter_visit_zp_ratio: f64,
     pub cross_visit_new_sources: Vec<CrossVisitNewSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visits: Vec<VisitSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub band_zeropoints: Vec<BandZeropointPair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_visit_sources: Vec<MultiVisitSourceLightCurve>,
 }
 
-/// Links two or more separate-roll visit archives purely by ICRS sky coordinates (`<= 0.25"`),
-/// computes the inter-visit differential zeropoint ratio from quiet matched stars, and flags
-/// `SNR >= 8` PSF-shaped sources appearing in a later visit that were completely absent (`> 0.5"`)
-/// inside the earlier visit's footprint (catching pre-existing supernovae/novae invisible to
-/// single-visit light curves!).
+#[inline]
+fn sky_to_unit_vec(ra_deg: f64, dec_deg: f64) -> [f64; 3] {
+    let ra = ra_deg.to_radians();
+    let dec = dec_deg.to_radians();
+    let cd = dec.cos();
+    [cd * ra.cos(), cd * ra.sin(), dec.sin()]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = dot3(v, v).sqrt();
+    if !n.is_finite() || n < 1e-15 {
+        return None;
+    }
+    Some([v[0] / n, v[1] / n, v[2] / n])
+}
+
+/// Links `N >= 2` separate-roll Roman visit archives across any Roman WFI filters (`F087`, `F106`,
+/// `F129`, `F146`, `F184`, `F213`) purely by spherical ICRS sky coordinates (`<= 0.25"`, immune
+/// to `RA 359.99° / 0.01°` wrap-around and polar distortion!), computes per-filter differential
+/// zeropoints, validates rotated detector footprints and `8σ` limiting sensitivity, and emits
+/// both backwards-compatible pairwise `crossVisitNewSources` and deduplicated N-visit multi-band
+/// `multiVisitSources` light curves!
 pub fn link_visits_cross_match(
     visit_dirs: &[PathBuf],
     out_path: Option<&Path>,
@@ -2861,224 +3592,578 @@ pub fn link_visits_cross_match(
         ));
     }
 
-    let arc_a = RomanArchive::open_existing(&visit_dirs[0])?;
-    let arc_b = RomanArchive::open_existing(&visit_dirs[1])?;
-    let cat_a = arc_a.load_catalog()?;
-    let cat_b = arc_b.load_catalog()?;
-
-    // Fit exact rotated sky-to-pixel affine transform for Visit A from its catalog stars
-    // so rotated footprints (e.g. 12.76° roll between Nov 17 & Nov 29-30 LMC visits) NEVER produce
-    // false "new sources" in rectangular RA/Dec bounding-box corners outside Visit A's actual chip!
-    let mut ra_min = f64::INFINITY;
-    let mut ra_max = f64::NEG_INFINITY;
-    let mut dec_min = f64::INFINITY;
-    let mut dec_max = f64::NEG_INFINITY;
-    let mut x_min_a = f64::INFINITY;
-    let mut x_max_a = f64::NEG_INFINITY;
-    let mut y_min_a = f64::INFINITY;
-    let mut y_max_a = f64::NEG_INFINITY;
-    let mut a_sky: Vec<(f64, f64, usize)> = Vec::with_capacity(cat_a.len());
-    for (i, s) in cat_a.iter().enumerate() {
-        if let (Some(ra), Some(dec)) = (s.ra_deg, s.dec_deg) {
-            if ra.is_finite() && dec.is_finite() {
-                ra_min = ra_min.min(ra);
-                ra_max = ra_max.max(ra);
-                dec_min = dec_min.min(dec);
-                dec_max = dec_max.max(dec);
-                x_min_a = x_min_a.min(s.x_ref);
-                x_max_a = x_max_a.max(s.x_ref);
-                y_min_a = y_min_a.min(s.y_ref);
-                y_max_a = y_max_a.max(s.y_ref);
-                a_sky.push((ra, dec, i));
-            }
-        }
+    struct LoadedVisit {
+        orig_idx: usize,
+        label: String,
+        path_str: String,
+        filter: String,
+        detector: String,
+        mid_time_utc: Option<String>,
+        sort_sec: Option<f64>,
+        pixel_area_sr: f64,
+        catalog: Vec<ArchiveStar>,
+        sky_stars: Vec<(f64, f64, [f64; 3], usize)>,
+        grid: HashMap<(i64, i64, i64), Vec<usize>>,
+        c_hat: [f64; 3],
+        east_hat: [f64; 3],
+        north_hat: [f64; 3],
+        sky_to_px: Option<Affine2D>,
+        lo_x: f64,
+        hi_x: f64,
+        lo_y: f64,
+        hi_y: f64,
+        sensitivity_flux_8sig: f32,
     }
-    let ra0 = 0.5 * (ra_min + ra_max);
-    let dec0 = 0.5 * (dec_min + dec_max);
-    let cos_dec = dec0.to_radians().cos().max(0.05);
 
-    // Solve 3x3 normal equations mapping tangent-plane `(u, v) = ((ra - ra0)*cos_dec, dec - dec0)`
-    // -> Visit A detector pixel coordinates `(x_ref, y_ref)`.
-    let sky_to_a_px: Option<Affine2D> = if a_sky.len() >= 3 {
-        let mut ata = [[0.0f64; 3]; 3];
-        let mut bx = [0.0f64; 3];
-        let mut by = [0.0f64; 3];
-        for &(ra, dec, orig_i) in &a_sky {
-            let u = (ra - ra0) * cos_dec;
-            let v = dec - dec0;
-            let row = [1.0, u, v];
-            let sx = cat_a[orig_i].x_ref;
-            let sy = cat_a[orig_i].y_ref;
-            for r in 0..3 {
-                bx[r] += row[r] * sx;
-                by[r] += row[r] * sy;
-                for c in 0..3 {
-                    ata[r][c] += row[r] * row[c];
-                }
+    impl LoadedVisit {
+        fn inside_footprint(&self, ra_deg: f64, dec_deg: f64) -> bool {
+            let Some(aff) = self.sky_to_px else {
+                return false;
+            };
+            let p = sky_to_unit_vec(ra_deg, dec_deg);
+            let denom = dot3(p, self.c_hat);
+            if !denom.is_finite() || denom <= 0.5 {
+                return false;
             }
-        }
-        let solve3 = |mut m: [[f64; 3]; 3], mut rhs: [f64; 3]| -> Option<[f64; 3]> {
-            for col in 0..3 {
-                let mut piv = col;
-                for r in (col + 1)..3 {
-                    if m[r][col].abs() > m[piv][col].abs() {
-                        piv = r;
-                    }
-                }
-                if m[piv][col].abs() < 1e-18 {
-                    return None;
-                }
-                m.swap(col, piv);
-                rhs.swap(col, piv);
-                let diag = m[col][col];
-                for r in (col + 1)..3 {
-                    let f = m[r][col] / diag;
-                    for c in col..3 {
-                        m[r][c] -= f * m[col][c];
-                    }
-                    rhs[r] -= f * rhs[col];
-                }
-            }
-            let mut sol = [0.0f64; 3];
-            for r in (0..3).rev() {
-                let mut sum = rhs[r];
-                for c in (r + 1)..3 {
-                    sum -= m[r][c] * sol[c];
-                }
-                sol[r] = sum / m[r][r];
-            }
-            Some(sol)
-        };
-        match (solve3(ata, bx), solve3(ata, by)) {
-            (Some(px), Some(py)) => Some(Affine2D {
-                a0: px[0],
-                a1: px[1],
-                a2: px[2],
-                b0: py[0],
-                b1: py[1],
-                b2: py[2],
-            }),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let inside_visit_a_footprint = |ra: f64, dec: f64| -> bool {
-        if let Some(aff) = sky_to_a_px {
-            let u = (ra - ra0) * cos_dec;
-            let v = dec - dec0;
+            let u = (dot3(p, self.east_hat) / denom).to_degrees();
+            let v = (dot3(p, self.north_hat) / denom).to_degrees();
             let (ax, ay) = aff.apply(u, v);
-            let pad_px = 20.0;
-            let lo_x = (x_min_a + pad_px).max(pad_px);
-            let hi_x = (x_max_a - pad_px).min(4088.0 - pad_px);
-            let lo_y = (y_min_a + pad_px).max(pad_px);
-            let hi_y = (y_max_a - pad_px).min(4088.0 - pad_px);
-            ax >= lo_x && ax <= hi_x && ay >= lo_y && ay <= hi_y
-        } else {
-            false
+            ax.is_finite()
+                && ay.is_finite()
+                && ax >= self.lo_x
+                && ax <= self.hi_x
+                && ay >= self.lo_y
+                && ay <= self.hi_y
         }
-    };
 
-    // Spatial hash on Visit A sky coordinates with 2" cells
-    let cell_deg = 2.0 / 3600.0;
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    for (idx, &(ra, dec, _)) in a_sky.iter().enumerate() {
-        let gx = ((ra * cos_dec) / cell_deg).floor() as i64;
-        let gy = (dec / cell_deg).floor() as i64;
-        grid.entry((gx, gy)).or_default().push(idx);
-    }
-
-    let mut matched_pairs = 0usize;
-    let mut zp_ratios = Vec::new();
-    let mut new_sources = Vec::new();
-    let visit_a_label = visit_dirs[0]
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("visit_a")
-        .to_string();
-    let visit_b_label = visit_dirs[1]
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("visit_b")
-        .to_string();
-
-    for sb in &cat_b {
-        let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
-            continue;
-        };
-        let gx = ((ra * cos_dec) / cell_deg).floor() as i64;
-        let gy = (dec / cell_deg).floor() as i64;
-        let mut best_sep_arcsec = f64::INFINITY;
-        let mut best_a_idx = None;
-        let mut near_ext = false;
-        for ny in (gy - 2)..=(gy + 2) {
-            for nx in (gx - 2)..=(gx + 2) {
-                if let Some(bucket) = grid.get(&(nx, ny)) {
-                    for &ai in bucket {
-                        let (ara, adec, orig_i) = a_sky[ai];
-                        let dra = (ra - ara) * cos_dec * 3600.0;
-                        let ddec = (dec - adec) * 3600.0;
-                        let sep = dra.hypot(ddec);
-                        if sep < best_sep_arcsec {
-                            best_sep_arcsec = sep;
-                            best_a_idx = Some(orig_i);
-                        }
-                        if sep <= 15.0 && cat_a[orig_i].is_extended {
-                            near_ext = true;
+        fn nearest_star_and_host(
+            &self,
+            ra_deg: f64,
+            dec_deg: f64,
+            cell_rad: f64,
+        ) -> (f64, Option<usize>, bool) {
+            let p = sky_to_unit_vec(ra_deg, dec_deg);
+            let gx = (p[0] / cell_rad).floor() as i64;
+            let gy = (p[1] / cell_rad).floor() as i64;
+            let gz = (p[2] / cell_rad).floor() as i64;
+            let mut best_sep = f64::INFINITY;
+            let mut best_idx = None;
+            let mut near_ext = false;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = self.grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                            for &si in bucket {
+                                let (ara, adec, _, orig_i) = self.sky_stars[si];
+                                let sep =
+                                    crate::registry::angular_sep_arcsec(ra_deg, dec_deg, ara, adec);
+                                if sep < best_sep {
+                                    best_sep = sep;
+                                    best_idx = Some(orig_i);
+                                }
+                                if sep <= 15.0 && self.catalog[orig_i].is_extended {
+                                    near_ext = true;
+                                }
+                            }
                         }
                     }
                 }
             }
+            (best_sep, best_idx, near_ext)
         }
-        if best_sep_arcsec <= 0.25 {
-            matched_pairs += 1;
-            if let Some(ai) = best_a_idx {
-                let sa = &cat_a[ai];
-                if !sa.is_extended
-                    && !sb.is_extended
-                    && sa.ref_snr >= 40.0
-                    && sb.ref_snr >= 40.0
-                    && sa.ref_flux_r25 > 0.0
-                    && sb.ref_flux_r25 > 0.0
-                {
-                    zp_ratios.push((sa.ref_flux_r25 / sb.ref_flux_r25) as f64);
+    }
+
+    let cell_rad = (16.0_f64 / 3600.0).to_radians();
+    let solve3 = |mut m: [[f64; 3]; 3], mut rhs: [f64; 3]| -> Option<[f64; 3]> {
+        for col in 0..3 {
+            let mut piv = col;
+            for r in (col + 1)..3 {
+                if m[r][col].abs() > m[piv][col].abs() {
+                    piv = r;
                 }
             }
-        } else if best_sep_arcsec > 0.50
-            && !sb.is_extended
-            && sb.ref_snr >= 8.0
-            && inside_visit_a_footprint(ra, dec)
-        {
-            new_sources.push(CrossVisitNewSource {
-                discovery_group: "explosion_transient".to_string(),
-                evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
-                ra_deg: (ra * 1e6).round() / 1e6,
-                dec_deg: (dec * 1e6).round() / 1e6,
-                appearing_visit: visit_b_label.clone(),
-                absent_visit: visit_a_label.clone(),
-                star_id_in_appearing: sb.id,
-                snr_in_appearing: (sb.ref_snr * 10.0).round() / 10.0,
-                ref_flux_r25: (sb.ref_flux_r25 * 10.0).round() / 10.0,
-                near_extended_host: near_ext,
+            if m[piv][col].abs() < 1e-18 {
+                return None;
+            }
+            m.swap(col, piv);
+            rhs.swap(col, piv);
+            let diag = m[col][col];
+            for r in (col + 1)..3 {
+                let f = m[r][col] / diag;
+                for c in col..3 {
+                    m[r][c] -= f * m[col][c];
+                }
+                rhs[r] -= f * rhs[col];
+            }
+        }
+        let mut sol = [0.0f64; 3];
+        for r in (0..3).rev() {
+            let mut sum = rhs[r];
+            for c in (r + 1)..3 {
+                sum -= m[r][c] * sol[c];
+            }
+            sol[r] = sum / m[r][r];
+        }
+        Some(sol)
+    };
+
+    let mut visits: Vec<LoadedVisit> = Vec::with_capacity(visit_dirs.len());
+    for (orig_idx, dir) in visit_dirs.iter().enumerate() {
+        let arc = RomanArchive::open_existing(dir)?;
+        let manifest = arc.load_manifest()?;
+        let catalog = arc.load_catalog()?;
+        let label = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("visit_{orig_idx}"));
+        let filter = manifest
+            .filter
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "F146".to_string());
+        let detector = manifest
+            .detector
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "WFI01".to_string());
+        let (mid_time_utc, sort_sec) = {
+            let mut best: Option<(f64, String)> = None;
+            let iter = manifest
+                .epochs
+                .iter()
+                .filter(|e| e.alignment_accepted)
+                .chain(manifest.epochs.iter().take(usize::from(
+                    !manifest.epochs.iter().any(|e| e.alignment_accepted),
+                )));
+            for e in iter {
+                let iso = e.mid_time.clone().unwrap_or_else(|| e.start_time.clone());
+                if let Some(sec) = crate::cutout::parse_iso_seconds(&iso) {
+                    if best.as_ref().is_none_or(|(bs, _)| sec < *bs) {
+                        best = Some((sec, iso));
+                    }
+                } else if best.is_none() {
+                    best = Some((f64::INFINITY, iso));
+                }
+            }
+            match best {
+                Some((sec, iso)) if sec.is_finite() => (Some(iso), Some(sec)),
+                Some((_, iso)) => (Some(iso), None),
+                None => (None, None),
+            }
+        };
+
+        let mut x_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        let mut y_min = f64::INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        let mut sum_u = [0.0f64; 3];
+        let mut sky_stars = Vec::with_capacity(catalog.len());
+        let mut lim8_samples: Vec<f32> = Vec::new();
+        for (i, s) in catalog.iter().enumerate() {
+            if !s.is_extended
+                && s.ref_snr >= 8.0
+                && s.ref_flux_r25 > 0.0
+                && s.ref_flux_r25.is_finite()
+            {
+                let f8 = 8.0 * s.ref_flux_r25 / s.ref_snr;
+                if f8.is_finite() && f8 > 0.0 {
+                    lim8_samples.push(f8);
+                }
+            }
+            if let (Some(ra), Some(dec)) = (s.ra_deg, s.dec_deg) {
+                if ra.is_finite() && dec.is_finite() && (-90.0..=90.0).contains(&dec) {
+                    let uv = sky_to_unit_vec(ra, dec);
+                    sum_u[0] += uv[0];
+                    sum_u[1] += uv[1];
+                    sum_u[2] += uv[2];
+                    x_min = x_min.min(s.x_ref);
+                    x_max = x_max.max(s.x_ref);
+                    y_min = y_min.min(s.y_ref);
+                    y_max = y_max.max(s.y_ref);
+                    sky_stars.push((ra, dec, uv, i));
+                }
+            }
+        }
+        lim8_samples.sort_by(|a, b| a.total_cmp(b));
+        let sensitivity_flux_8sig = if lim8_samples.is_empty() {
+            0.0
+        } else {
+            // 10th percentile empirical 8-sigma point-source flux limit for this visit.
+            lim8_samples[lim8_samples.len() / 10]
+        };
+
+        let c_hat = normalize3(sum_u).unwrap_or([1.0, 0.0, 0.0]);
+        let east_hat = if c_hat[2].abs() < 0.9999 {
+            normalize3([-c_hat[1], c_hat[0], 0.0]).unwrap_or([0.0, 1.0, 0.0])
+        } else {
+            normalize3(cross3([0.0, 1.0, 0.0], c_hat)).unwrap_or([1.0, 0.0, 0.0])
+        };
+        let north_hat = normalize3(cross3(c_hat, east_hat)).unwrap_or([0.0, 0.0, 1.0]);
+
+        let sky_to_px: Option<Affine2D> = if sky_stars.len() >= 3 {
+            let mut ata = [[0.0f64; 3]; 3];
+            let mut bx = [0.0f64; 3];
+            let mut by = [0.0f64; 3];
+            for &(_, _, uv, orig_i) in &sky_stars {
+                let denom = dot3(uv, c_hat);
+                if denom <= 0.5 {
+                    continue;
+                }
+                let u = (dot3(uv, east_hat) / denom).to_degrees();
+                let v = (dot3(uv, north_hat) / denom).to_degrees();
+                let row = [1.0, u, v];
+                let sx = catalog[orig_i].x_ref;
+                let sy = catalog[orig_i].y_ref;
+                for r in 0..3 {
+                    bx[r] += row[r] * sx;
+                    by[r] += row[r] * sy;
+                    for c in 0..3 {
+                        ata[r][c] += row[r] * row[c];
+                    }
+                }
+            }
+            match (solve3(ata, bx), solve3(ata, by)) {
+                (Some(px), Some(py)) => Some(Affine2D {
+                    a0: px[0],
+                    a1: px[1],
+                    a2: px[2],
+                    b0: py[0],
+                    b1: py[1],
+                    b2: py[2],
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        for (si, &(_, _, uv, _)) in sky_stars.iter().enumerate() {
+            let gx = (uv[0] / cell_rad).floor() as i64;
+            let gy = (uv[1] / cell_rad).floor() as i64;
+            let gz = (uv[2] / cell_rad).floor() as i64;
+            grid.entry((gx, gy, gz)).or_default().push(si);
+        }
+
+        let pad_px = 20.0;
+        let lo_x = (x_min + pad_px).max(pad_px);
+        let hi_x = (x_max - pad_px).min(4088.0 - pad_px);
+        let lo_y = (y_min + pad_px).max(pad_px);
+        let hi_y = (y_max - pad_px).min(4088.0 - pad_px);
+
+        visits.push(LoadedVisit {
+            orig_idx,
+            label,
+            path_str: dir.display().to_string(),
+            filter,
+            detector,
+            mid_time_utc,
+            sort_sec,
+            pixel_area_sr: manifest.pixel_area_sr,
+            catalog,
+            sky_stars,
+            grid,
+            c_hat,
+            east_hat,
+            north_hat,
+            sky_to_px,
+            lo_x,
+            hi_x,
+            lo_y,
+            hi_y,
+            sensitivity_flux_8sig,
+        });
+    }
+
+    // Disambiguate duplicate directory basenames deterministically so visit labels remain unique.
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for v in &visits {
+        *label_counts.entry(v.label.clone()).or_insert(0) += 1;
+    }
+    for v in &mut visits {
+        if label_counts.get(&v.label).copied().unwrap_or(0) > 1 {
+            v.label = format!("{}#{}", v.label, v.orig_idx);
+        }
+    }
+
+    // Strict total order: timestamped visits sorted chronologically first, untimestamped visits
+    // preserved in caller order (never an intransitive partial comparator!).
+    visits.sort_by(|a, b| {
+        a.sort_sec
+            .is_none()
+            .cmp(&b.sort_sec.is_none())
+            .then_with(|| {
+                a.sort_sec
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.sort_sec.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+    });
+
+    let mut primary_matched_pairs = 0usize;
+    let mut primary_inter_zp = 1.0f64;
+    let mut band_zeropoints: Vec<BandZeropointPair> = Vec::new();
+    let mut new_sources: Vec<CrossVisitNewSource> = Vec::new();
+
+    for vi in 0..visits.len() {
+        for vj in (vi + 1)..visits.len() {
+            let va = &visits[vi];
+            let vb = &visits[vj];
+            let same_filter = va.filter == vb.filter;
+            let mut matched_pairs = 0usize;
+            let mut zp_ratios = Vec::new();
+
+            for sb in &vb.catalog {
+                let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
+                    continue;
+                };
+                if !ra.is_finite() || !dec.is_finite() {
+                    continue;
+                }
+                let (best_sep, best_a_idx, near_ext) = va.nearest_star_and_host(ra, dec, cell_rad);
+                if best_sep <= 0.25 {
+                    matched_pairs += 1;
+                    if same_filter {
+                        if let Some(ai) = best_a_idx {
+                            let sa = &va.catalog[ai];
+                            if !sa.is_extended
+                                && !sb.is_extended
+                                && sa.ref_snr >= 40.0
+                                && sb.ref_snr >= 40.0
+                                && sa.ref_flux_r25 > 0.0
+                                && sb.ref_flux_r25 > 0.0
+                            {
+                                zp_ratios.push((sa.ref_flux_r25 / sb.ref_flux_r25) as f64);
+                            }
+                        }
+                    }
+                } else if best_sep > 0.50
+                    && !sb.is_extended
+                    && sb.ref_snr >= 8.0
+                    && va.inside_footprint(ra, dec)
+                {
+                    let sens_ok = if same_filter && va.sensitivity_flux_8sig > 0.0 {
+                        sb.ref_flux_r25 >= va.sensitivity_flux_8sig
+                    } else {
+                        false
+                    };
+                    // For same-filter pairs, suppress faint sources below the earlier visit's 8-sigma
+                    // sensitivity limit so shallow-vs-deep exposures never trigger false new sources!
+                    if same_filter && va.sensitivity_flux_8sig > 0.0 && !sens_ok {
+                        continue;
+                    }
+                    new_sources.push(CrossVisitNewSource {
+                        discovery_group: "explosion_transient".to_string(),
+                        evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
+                        ra_deg: (ra * 1e6).round() / 1e6,
+                        dec_deg: (dec * 1e6).round() / 1e6,
+                        appearing_visit: vb.label.clone(),
+                        absent_visit: va.label.clone(),
+                        appearing_filter: vb.filter.clone(),
+                        absent_filter: va.filter.clone(),
+                        same_filter,
+                        sensitivity_validated: sens_ok,
+                        star_id_in_appearing: sb.id,
+                        snr_in_appearing: (sb.ref_snr * 10.0).round() / 10.0,
+                        ref_flux_r25: (sb.ref_flux_r25 * 10.0).round() / 10.0,
+                        near_extended_host: near_ext,
+                    });
+                }
+            }
+
+            zp_ratios.sort_by(|a, b| a.total_cmp(b));
+            let zp = if zp_ratios.is_empty() {
+                1.0
+            } else {
+                (zp_ratios[zp_ratios.len() / 2] * 10000.0).round() / 10000.0
+            };
+            if vi == 0 && vj == 1 {
+                primary_matched_pairs = matched_pairs;
+                primary_inter_zp = zp;
+            }
+            if same_filter && matched_pairs > 0 {
+                band_zeropoints.push(BandZeropointPair {
+                    filter: va.filter.clone(),
+                    visit_a: va.label.clone(),
+                    visit_b: vb.label.clone(),
+                    matched_stars: matched_pairs,
+                    zp_ratio: zp,
+                });
+            }
+        }
+    }
+
+    new_sources.sort_by(|a, b| b.snr_in_appearing.total_cmp(&a.snr_in_appearing));
+    new_sources.truncate(500);
+
+    // Deduplicate cross-visit new sources across ALL N visits within 0.35" spherically and
+    // build complete per-visit / per-filter multi-band light curves (`F087..F213`).
+    struct SkyCluster {
+        sum_u: [f64; 3],
+        ra_rep: f64,
+        dec_rep: f64,
+        peak_snr: f32,
+        same_filter_validated: bool,
+        near_extended_host: bool,
+    }
+    let mut clusters: Vec<SkyCluster> = Vec::new();
+    for ns in &new_sources {
+        let uv = sky_to_unit_vec(ns.ra_deg, ns.dec_deg);
+        let mut hit = None;
+        for (ci, cl) in clusters.iter().enumerate() {
+            if crate::registry::angular_sep_arcsec(ns.ra_deg, ns.dec_deg, cl.ra_rep, cl.dec_rep)
+                <= 0.35
+            {
+                hit = Some(ci);
+                break;
+            }
+        }
+        if let Some(ci) = hit {
+            let cl = &mut clusters[ci];
+            cl.sum_u[0] += uv[0];
+            cl.sum_u[1] += uv[1];
+            cl.sum_u[2] += uv[2];
+            if ns.snr_in_appearing > cl.peak_snr {
+                cl.peak_snr = ns.snr_in_appearing;
+            }
+            cl.same_filter_validated |= ns.same_filter && ns.sensitivity_validated;
+            cl.near_extended_host |= ns.near_extended_host;
+        } else {
+            clusters.push(SkyCluster {
+                sum_u: uv,
+                ra_rep: ns.ra_deg,
+                dec_rep: ns.dec_deg,
+                peak_snr: ns.snr_in_appearing,
+                same_filter_validated: ns.same_filter && ns.sensitivity_validated,
+                near_extended_host: ns.near_extended_host,
             });
         }
     }
 
-    zp_ratios.sort_by(|a, b| a.total_cmp(b));
-    let inter_zp = if zp_ratios.is_empty() {
-        1.0
-    } else {
-        (zp_ratios[zp_ratios.len() / 2] * 10000.0).round() / 10000.0
-    };
-    new_sources.sort_by(|a, b| b.snr_in_appearing.total_cmp(&a.snr_in_appearing));
-    new_sources.truncate(500);
+    let mut multi_visit_sources: Vec<MultiVisitSourceLightCurve> =
+        Vec::with_capacity(clusters.len());
+    for cl in clusters {
+        let mean_u = normalize3(cl.sum_u).unwrap_or_else(|| sky_to_unit_vec(cl.ra_rep, cl.dec_rep));
+        let ra_mean = mean_u[1].atan2(mean_u[0]).to_degrees().rem_euclid(360.0);
+        let dec_mean = mean_u[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let ra_deg = {
+            let r = (ra_mean * 1e6).round() / 1e6;
+            if r >= 360.0 {
+                0.0
+            } else {
+                r
+            }
+        };
+        let dec_deg = (dec_mean * 1e6).round() / 1e6;
+
+        let mut observations = Vec::with_capacity(visits.len());
+        let mut filters_set = BTreeSet::new();
+        let mut n_det = 0usize;
+        let mut n_abs = 0usize;
+        let mut near_ext = cl.near_extended_host;
+        let mut peak_snr = cl.peak_snr;
+
+        for v in &visits {
+            let inside = v.inside_footprint(ra_deg, dec_deg);
+            let (sep, best_i, ext_hit) = v.nearest_star_and_host(ra_deg, dec_deg, cell_rad);
+            near_ext |= ext_hit;
+            if sep <= 0.35 {
+                if let Some(si) = best_i {
+                    let s = &v.catalog[si];
+                    n_det += 1;
+                    filters_set.insert(v.filter.clone());
+                    if s.ref_snr > peak_snr {
+                        peak_snr = s.ref_snr;
+                    }
+                    let ab_mag = if s.ref_flux_r25 > 0.0 && v.pixel_area_sr > 0.0 {
+                        let f_jy = (s.ref_flux_r25 as f64) * v.pixel_area_sr * 1e6;
+                        if f_jy > 0.0 && f_jy.is_finite() {
+                            Some(
+                                ((-2.5 * (f_jy / 3631.0).log10()) * 1000.0).round() as f32 / 1000.0,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    observations.push(VisitBandObservation {
+                        visit_label: v.label.clone(),
+                        filter: v.filter.clone(),
+                        mid_time_utc: v.mid_time_utc.clone(),
+                        detected: true,
+                        inside_footprint: true,
+                        flux_r25: Some((s.ref_flux_r25 * 10.0).round() / 10.0),
+                        snr: Some((s.ref_snr * 10.0).round() / 10.0),
+                        ab_mag,
+                        flux_limit_8sig: if v.sensitivity_flux_8sig > 0.0 {
+                            Some((v.sensitivity_flux_8sig * 10.0).round() / 10.0)
+                        } else {
+                            None
+                        },
+                    });
+                    continue;
+                }
+            }
+            if inside {
+                n_abs += 1;
+            }
+            observations.push(VisitBandObservation {
+                visit_label: v.label.clone(),
+                filter: v.filter.clone(),
+                mid_time_utc: v.mid_time_utc.clone(),
+                detected: false,
+                inside_footprint: inside,
+                flux_r25: None,
+                snr: None,
+                ab_mag: None,
+                flux_limit_8sig: if v.sensitivity_flux_8sig > 0.0 {
+                    Some((v.sensitivity_flux_8sig * 10.0).round() / 10.0)
+                } else {
+                    None
+                },
+            });
+        }
+
+        multi_visit_sources.push(MultiVisitSourceLightCurve {
+            ra_deg,
+            dec_deg,
+            peak_snr: (peak_snr * 10.0).round() / 10.0,
+            filters_detected: filters_set.into_iter().collect(),
+            n_visits_detected: n_det,
+            n_visits_absent_in_footprint: n_abs,
+            same_filter_validated: cl.same_filter_validated,
+            near_extended_host: near_ext,
+            observations,
+        });
+    }
+    multi_visit_sources.sort_by(|a, b| b.peak_snr.total_cmp(&a.peak_snr));
+    multi_visit_sources.truncate(500);
+
+    let visit_summaries: Vec<VisitSummary> = visits
+        .iter()
+        .map(|v| VisitSummary {
+            label: v.label.clone(),
+            archive_path: v.path_str.clone(),
+            filter: v.filter.clone(),
+            detector: v.detector.clone(),
+            mid_time_utc: v.mid_time_utc.clone(),
+            star_count: v.catalog.len(),
+            sensitivity_flux_8sig: (v.sensitivity_flux_8sig * 10.0).round() / 10.0,
+        })
+        .collect();
 
     let report = CrossVisitLinkReport {
-        visit_archives: visit_dirs.iter().map(|p| p.display().to_string()).collect(),
-        matched_star_pairs: matched_pairs,
-        inter_visit_zp_ratio: inter_zp,
+        visit_archives: visits.iter().map(|v| v.path_str.clone()).collect(),
+        matched_star_pairs: primary_matched_pairs,
+        inter_visit_zp_ratio: primary_inter_zp,
         cross_visit_new_sources: new_sources,
+        visits: visit_summaries,
+        band_zeropoints,
+        multi_visit_sources,
     };
 
     if let Some(p) = out_path {
