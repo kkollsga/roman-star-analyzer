@@ -764,12 +764,18 @@ function renderDiscoveriesLedger() {
   const gcLow = s.groupCountsLow || {};
   const sys = data.localSystem || {};
   const t = data.timings || {};
-  const list = Array.isArray(data.discoveries) ? data.discoveries : [];
+  const rawList = Array.isArray(data.discoveries) ? data.discoveries : [];
   const normConf = (d) => {
-    const c = String(d.confidence || '').toUpperCase();
-    if (c === 'HIGH' || c === 'MEDIUM' || c === 'LOW') return c;
-    return 'HIGH';
+    const c = String(d.confidence || '').trim().toUpperCase();
+    if (c === 'HIGH' || c === 'MEDIUM' || c === 'LOW' || c === 'VETOED' || c === 'INSUFFICIENT') {
+      return c;
+    }
+    return 'LOW';
   };
+  const list = rawList.filter((d) => {
+    const c = normConf(d);
+    return c === 'HIGH' || c === 'MEDIUM' || c === 'LOW';
+  });
   const highList = list.filter((d) => normConf(d) === 'HIGH');
   const medList = list.filter((d) => normConf(d) === 'MEDIUM');
   const lowList = list.filter((d) => normConf(d) === 'LOW');

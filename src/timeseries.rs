@@ -2268,9 +2268,11 @@ pub fn reanalyze_archive(
     let mut epoch_dip2pct_cnt = vec![0usize; n_epochs];
     let mut epoch_spike_cnt = vec![0usize; n_epochs];
     let mut epoch_spike2pct_cnt = vec![0usize; n_epochs];
-    let mut star_dip_eps: Vec<usize> = Vec::with_capacity(n_epochs);
+    let mut epoch_dip_fracs: Vec<Vec<f64>> = vec![Vec::new(); n_epochs];
+    let mut epoch_spike_fracs: Vec<Vec<f64>> = vec![Vec::new(); n_epochs];
+    let mut star_dip_eps: Vec<(usize, f64)> = Vec::with_capacity(n_epochs);
     let mut star_dip2_eps: Vec<usize> = Vec::with_capacity(n_epochs);
-    let mut star_spike_eps: Vec<usize> = Vec::with_capacity(n_epochs);
+    let mut star_spike_eps: Vec<(usize, f64)> = Vec::with_capacity(n_epochs);
     let mut star_spike2_eps: Vec<usize> = Vec::with_capacity(n_epochs);
 
     // Pass 2: High-speed star-major RCTS2 read path (when packed & valid) OR bounded 4,096-star
@@ -2450,16 +2452,17 @@ pub fn reanalyze_archive(
                 let dev = (f - med_f) / sig;
                 if catalog[si].ref_snr >= 25.0 {
                     epoch_clean_cnt[ei] += 1;
+                    let rel_r = (f / med_f) as f64;
                     if dev <= -2.5 {
-                        star_dip_eps.push(ei);
+                        star_dip_eps.push((ei, (1.0 - rel_r).max(0.0)));
                     }
-                    if f / med_f <= 0.98 {
+                    if rel_r <= 0.98 {
                         star_dip2_eps.push(ei);
                     }
                     if dev >= 2.5 {
-                        star_spike_eps.push(ei);
+                        star_spike_eps.push((ei, (rel_r - 1.0).max(0.0)));
                     }
-                    if f / med_f >= 1.02 {
+                    if rel_r >= 1.02 {
                         star_spike2_eps.push(ei);
                     }
                 }
@@ -2488,8 +2491,9 @@ pub fn reanalyze_archive(
             // `epoch_sys_dip` or `epoch_sys_spike`.
             let max_iso_eps = (n_good / 4).max(2);
             if star_dip_eps.len() <= max_iso_eps {
-                for &ei in &star_dip_eps {
+                for &(ei, frac) in &star_dip_eps {
                     epoch_dip_cnt[ei] += 1;
+                    epoch_dip_fracs[ei].push(frac);
                 }
             }
             if star_dip2_eps.len() <= max_iso_eps {
@@ -2498,8 +2502,9 @@ pub fn reanalyze_archive(
                 }
             }
             if star_spike_eps.len() <= max_iso_eps {
-                for &ei in &star_spike_eps {
+                for &(ei, frac) in &star_spike_eps {
                     epoch_spike_cnt[ei] += 1;
+                    epoch_spike_fracs[ei].push(frac);
                 }
             }
             if star_spike2_eps.len() <= max_iso_eps {
@@ -2598,6 +2603,28 @@ pub fn reanalyze_archive(
             epoch_clean_cnt[ei] >= 50
                 && ((epoch_dip_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.035
                     || (epoch_dip2pct_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.12)
+        })
+        .collect();
+    let epoch_med_dip_frac: Vec<f64> = epoch_dip_fracs
+        .into_iter()
+        .map(|mut v| {
+            if v.is_empty() {
+                0.0
+            } else {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            }
+        })
+        .collect();
+    let epoch_med_spike_frac: Vec<f64> = epoch_spike_fracs
+        .into_iter()
+        .map(|mut v| {
+            if v.is_empty() {
+                0.0
+            } else {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            }
         })
         .collect();
     let epoch_sys_spike: Vec<bool> = (0..n_epochs)
@@ -2904,12 +2931,17 @@ pub fn reanalyze_archive(
 
     // Offline multi-channel transient analysis (Channel B: Solar System movers + Channel C: new-source
     // explosions/novae) directly from archived `transients/*.rctd1.lz4` with ZERO NASA re-downloads!
-    // Fail closed when archived RCTD1 transient reanalysis errors so corrupt/unreadable transient
-    // files can NEVER silently reuse stale on-disk reports!
+    // Fail closed on EVERY archived RCTD1 file (even when < 3 epochs exist!) by verifying manifest
+    // SHA-256 digest, binary bounds, and mjd_mid alignment before proceeding.
     let transient_epochs_avail = accepted_entries
         .iter()
         .filter(|e| e.transient_file.is_some())
         .count();
+    for ep in &accepted_entries {
+        if ep.transient_file.is_some() {
+            archive.verify_epoch_transient(ep)?;
+        }
+    }
     let mover_mask = if transient_epochs_avail >= crate::transients::MIN_MOVER_LINK_EPOCHS {
         let (_rep, mask) = crate::transients::link_movers_from_archive(
             archive,
@@ -3278,7 +3310,7 @@ pub fn reanalyze_archive(
                 if n_sys * 5 >= in_eps.len() * 2 {
                     sys_vetoed[pi] = true;
                 }
-            } else if p.max_dip_sigma >= 3.5 && p.amplitude_mag <= 0.12 {
+            } else if p.max_dip_sigma >= 3.5 {
                 let min_rel = p
                     .light_curve
                     .iter()
@@ -3296,17 +3328,27 @@ pub fn reanalyze_archive(
                         .map(|(ei, _)| ei)
                         .collect();
                     if !dip_eps.is_empty() {
-                        let n_sys = dip_eps
+                        let sys_hits: Vec<usize> = dip_eps
                             .iter()
-                            .filter(|&&ei| epoch_sys_dip.get(ei).copied().unwrap_or(false))
-                            .count();
-                        if n_sys * 5 >= dip_eps.len() * 2 {
+                            .copied()
+                            .filter(|&ei| epoch_sys_dip.get(ei).copied().unwrap_or(false))
+                            .collect();
+                        let max_sys_dip = sys_hits
+                            .iter()
+                            .map(|&ei| epoch_med_dip_frac.get(ei).copied().unwrap_or(0.0))
+                            .fold(0.0f64, f64::max);
+                        // Compare against the chip's ACTUAL systematic dip amplitude so a 25%
+                        // synchronized blackout vetoes 25% dips while 2% Bulge scatter never
+                        // vetoes a 50% eclipsing binary!
+                        let amp_compatible =
+                            p.amplitude_mag <= 0.12 || max_dip <= 2.5 * max_sys_dip;
+                        if amp_compatible && sys_hits.len() * 5 >= dip_eps.len() * 2 {
                             sys_vetoed[pi] = true;
                         }
                     }
                 }
             }
-        } else if p.max_spike_sigma >= 3.5 && p.amplitude_mag <= 0.15 {
+        } else if p.max_spike_sigma >= 3.5 {
             let max_rel = p
                 .light_curve
                 .iter()
@@ -3324,11 +3366,20 @@ pub fn reanalyze_archive(
                     .map(|(ei, _)| ei)
                     .collect();
                 if !bright_eps.is_empty() {
-                    let n_sys = bright_eps
+                    let sys_hits: Vec<usize> = bright_eps
                         .iter()
-                        .filter(|&&ei| epoch_sys_spike.get(ei).copied().unwrap_or(false))
-                        .count();
-                    if n_sys * 5 >= bright_eps.len() * 2 {
+                        .copied()
+                        .filter(|&ei| epoch_sys_spike.get(ei).copied().unwrap_or(false))
+                        .collect();
+                    let max_sys_spk = sys_hits
+                        .iter()
+                        .map(|&ei| epoch_med_spike_frac.get(ei).copied().unwrap_or(0.0))
+                        .fold(0.0f64, f64::max);
+                    // Compare against the chip's ACTUAL positive jump amplitude so a synchronized
+                    // +25% jump vetoes +25% fake flares while 2% Bulge scatter never vetoes a real
+                    // +23% stellar flare!
+                    let amp_compatible = p.amplitude_mag <= 0.15 || max_spk <= 2.5 * max_sys_spk;
+                    if amp_compatible && sys_hits.len() * 5 >= bright_eps.len() * 2 {
                         sys_vetoed[pi] = true;
                     }
                 }
@@ -3519,13 +3570,27 @@ pub fn reanalyze_archive(
                             && t.regime != "eclipsing_binary"
                     });
 
-                if is_transit_like && (d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06) {
+                // Check PSF contradiction FIRST so a flat-PSF instrumental artifact with a deep
+                // r15 aperture dip can NEVER bypass `PSF_MISMATCH` via `BLENDED_BINARY`!
+                let psf_contradicts_early =
+                    d_r25 >= 0.008 && d_psf_opt.is_some_and(|dp| dp < 0.35 * d_r25);
+                if psf_contradicts_early {
+                    psf_available[pi] = true;
+                    psf_confirmed[pi] = false;
+                    dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
+                    pkt.vetting_status = "PSF_MISMATCH".to_string();
+                    if !hard_vetoes[pi].contains(&ReasonCode::PsfContradicted) {
+                        hard_vetoes[pi].push(ReasonCode::PsfContradicted);
+                    }
+                } else if is_transit_like && (d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06)
+                {
                     pkt.vetting_status = "BLENDED_BINARY".to_string();
                     pkt.classification = "eclipsing_binary".to_string();
                     pkt.discovery_group = Some(DiscoveryGroup::EclipsingBinary);
                     pkt.evidence_badge = Some(EvidenceBadge::PsfBlendedEclipse);
                     psf_available[pi] = d_psf_opt.is_some();
-                    psf_confirmed[pi] = true;
+                    psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
+                    dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
                 } else if d_r25 >= 0.008 {
                     psf_available[pi] = d_psf_opt.is_some();
                     psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
@@ -4332,6 +4397,9 @@ pub fn classify_proof_signal(
             && max_spike_sig < 4.5
             && max_dip_sig >= 1.5
             && max_spike_sig <= max_dip_sig * 1.5;
+        if genuine_single_dip && tr.regime == "eclipsing_binary" {
+            return "eclipsing_binary";
+        }
         if (genuine_single_dip && tr.valid_in_transit >= 3)
             || coherent_shallow_transit
             || periodic_folded_transit

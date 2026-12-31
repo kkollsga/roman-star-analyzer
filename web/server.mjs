@@ -641,6 +641,14 @@ function loadOrInitDiscoveriesDb() {
     };
   }
 
+  // Read authoritative community inventory upfront so committed contribution shards whose
+  // sector is already present in `community_inventory.json` NEVER overwrite or resurrect stale
+  // detections from older on-disk proof packets after an inventory upgrade (e.g. det-v7 -> det-v8)!
+  const invLocal = readCurrentCommunityInventory();
+  const invSectorIds = new Set(
+    Array.isArray(invLocal?.sectors) ? invLocal.sectors.map((s) => String(s.sectorId || '')) : []
+  );
+
   // Sync verified findings from our real local Roman archives into the ledger,
   // refreshing classifications/tiers when algorithms improve while preserving original discovery timestamps!
   const existingById = new Map(db.discoveries.map((d) => [d.id, d]));
@@ -650,6 +658,12 @@ function loadOrInitDiscoveriesDb() {
     activeRegionIds.add(region.id);
     const analyzed = loadRegionCandidates(region);
     for (const c of analyzed.candidates) {
+      const dirForArchive = findArchiveDirByName(c.archiveName);
+      const isContribArchive = isTrackedContributionDir(dirForArchive);
+      if (isContribArchive && invSectorIds.has(String(c.archiveName || ''))) {
+        // Community inventory is the single authoritative ledger for committed verified sectors.
+        continue;
+      }
       // Record every confirmed planet, planet candidate, explosion/flare, or known system re-detected in our Roman archives
       const isHighValueNonPlanet =
         c.algoMetrics?.vettingStatus === 'PASS' &&
@@ -675,8 +689,6 @@ function loadOrInitDiscoveriesDb() {
       const prev = existingById.get(ledgerId);
       // Preserve original discovery timestamp when updating an existing entry!
       let discoveredAt = prev?.discoveredAt || new Date().toISOString();
-      const dirForArchive = findArchiveDirByName(c.archiveName);
-      const isContribArchive = isTrackedContributionDir(dirForArchive);
       let contribHandle = null;
       if (dirForArchive) {
         if (!prev) {
@@ -719,6 +731,11 @@ function loadOrInitDiscoveriesDb() {
           (c.isInventoryTransient === true || c.isNewSource === true) && tier === 'explosion_transient'
         ),
       });
+
+      if (entryConfidence === 'VETOED' || entryConfidence === 'INSUFFICIENT') {
+        currentActiveIds.delete(ledgerId);
+        continue;
+      }
 
       const provenance = isContribArchive
         ? {
@@ -775,13 +792,24 @@ function loadOrInitDiscoveriesDb() {
   }
   // Also seed verified community discoveries from local committed/cached inventory on startup
   // so fresh clones immediately display the full community ledger even offline!
-  const invLocal = readCurrentCommunityInventory();
+  const invActiveIds = new Set();
   if (invLocal && Array.isArray(invLocal.discoveries)) {
     const sectorSpan = new Map(
       (invLocal.sectors || []).map((s) => [s.sectorId, Number(s.timeSpanHours || 0)])
     );
     for (const d of invLocal.discoveries) {
-      if (!d?.id || existingById.has(d.id)) continue;
+      if (!d?.id) continue;
+      const seededConf = deriveConfidenceTier({
+        confidence: d.confidence,
+        epochCount: d.epochCount,
+        tier: d.tier,
+        isNewSourceTransient: Boolean(
+          (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+        ),
+      });
+      if (seededConf === 'VETOED' || seededConf === 'INSUFFICIENT') continue;
+      invActiveIds.add(d.id);
+      const prev = existingById.get(d.id);
       const isDipSeed = d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary';
       const sevenMeta = deriveSevenGroupMeta({
         discoveryGroup: d.discoveryGroup,
@@ -803,14 +831,7 @@ function loadOrInitDiscoveriesDb() {
         discoveryGroup: sevenMeta.discoveryGroup,
         evidenceBadge: sevenMeta.evidenceBadge,
         noveltyStatus: sevenMeta.noveltyStatus,
-        confidence: deriveConfidenceTier({
-          confidence: d.confidence,
-          epochCount: d.epochCount,
-          tier: d.tier,
-          isNewSourceTransient: Boolean(
-            (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
-          ),
-        }),
+        confidence: seededConf,
         confidenceReasons: Array.isArray(d.confidenceReasons) ? d.confidenceReasons : [],
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
@@ -825,19 +846,35 @@ function loadOrInitDiscoveriesDb() {
         epochCount: d.epochCount,
         spanHours: sectorSpan.get(d.sectorId) ?? null,
         trustTier: d.trustTier || 'verified_community',
-        discoveredBy: {
+        discoveredBy: prev?.discoveredBy || {
           host: d.contributor || 'community',
           platform: 'github-verified',
           isLocalSystem: false,
         },
-        discoveredAt: invLocal.updatedAt || new Date().toISOString(),
+        discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
-      db.discoveries.push(seeded);
-      existingById.set(d.id, seeded);
-      dirty = true;
+      if (prev) {
+        if (prev.discoveredBy?.isLocalSystem === false && JSON.stringify(prev) !== JSON.stringify(seeded)) {
+          Object.assign(prev, seeded);
+          dirty = true;
+        }
+      } else {
+        db.discoveries.push(seeded);
+        existingById.set(d.id, seeded);
+        dirty = true;
+      }
     }
     for (const m of invLocal.movers || []) {
-      if (!m?.id || existingById.has(m.id)) continue;
+      if (!m?.id) continue;
+      const mConf = deriveConfidenceTier({
+        confidence: m.confidence,
+        epochCount: m.detections,
+        tier: 'solar_system_mover',
+        isNewSourceTransient: false,
+      });
+      if (mConf === 'VETOED' || mConf === 'INSUFFICIENT') continue;
+      invActiveIds.add(m.id);
+      if (existingById.has(m.id)) continue;
       const mHasOrbit = hasOrbitProvenance(m);
       const moverClass = classifyMoverRegimeAndThreat(
         m.speedArcsecHr,
@@ -893,7 +930,16 @@ function loadOrInitDiscoveriesDb() {
       dirty = true;
     }
     for (const tr of invLocal.transients || []) {
-      if (!tr?.id || existingById.has(tr.id)) continue;
+      if (!tr?.id) continue;
+      const trConf = deriveConfidenceTier({
+        confidence: tr.confidence,
+        epochCount: tr.nDetections,
+        tier: 'explosion_transient',
+        isNewSourceTransient: true,
+      });
+      if (trConf === 'VETOED' || trConf === 'INSUFFICIENT') continue;
+      invActiveIds.add(tr.id);
+      if (existingById.has(tr.id)) continue;
       const seededTrans = {
         id: tr.id,
         starId: tr.transientId,
@@ -939,15 +985,27 @@ function loadOrInitDiscoveriesDb() {
     }
   }
 
-  // Prune stale LOCAL entries from active regions that are no longer planet candidates or known systems,
-  // while ALWAYS preserving synced community discoveries (`isLocalSystem === false`)!
+  // Prune stale LOCAL entries AND any VETOED/INSUFFICIENT or withdrawn community entries
+  // for sectors covered by the authoritative inventory!
   const beforePrune = db.discoveries.length;
-  db.discoveries = db.discoveries.filter(
-    (d) =>
-      d.discoveredBy?.isLocalSystem === false ||
-      !activeRegionIds.has(d.regionId) ||
-      currentActiveIds.has(d.id)
-  );
+  db.discoveries = db.discoveries.filter((d) => {
+    const c = deriveConfidenceTier({
+      confidence: d.confidence,
+      epochCount: d.epochCount,
+      tier: d.tier,
+      isNewSourceTransient: Boolean(
+        (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+      ),
+    });
+    if (c === 'VETOED' || c === 'INSUFFICIENT') return false;
+    if (d.discoveredBy?.isLocalSystem === false) {
+      if (invLocal && invSectorIds.has(String(d.archiveName || '')) && !invActiveIds.has(d.id)) {
+        return false;
+      }
+      return true;
+    }
+    return !activeRegionIds.has(d.regionId) || currentActiveIds.has(d.id);
+  });
   if (db.discoveries.length !== beforePrune) {
     dirty = true;
   }
@@ -1333,12 +1391,17 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
   // the >=16-epoch HIGH confidence discovery boundary for `isPlanetCandidate`. Sparse-epoch
   // signals (< 16 epochs) with zero evidence against them are retained at `confidence = 'LOW'`
   // (`isLowConfidencePlanet = true`) for priority follow-up rather than dropped!
-  const dqCleanCount = Array.isArray(pkt.lightCurve)
-    ? pkt.lightCurve.filter((pt) => Number.isFinite(pt.hours) && Number.isFinite(pt.relFlux) && pt.dqClean !== false).length
-    : 0;
+  const dqCleanCount = rawLc.filter(
+    (pt) => pt && Number.isFinite(pt.hours) && Number.isFinite(pt.relFlux) && pt.dqClean !== false
+  ).length;
   const validEp = Number(pkt.planetAnalysis?.validEpochsUsed || 0);
+  // NEVER fall back to `validEpochsUsed` when `lightCurve` is present and has 0 clean points!
   const cleanEpochCount =
-    dqCleanCount > 0 && validEp > 0 ? Math.min(dqCleanCount, validEp) : dqCleanCount || validEp;
+    rawLc.length > 0
+      ? validEp > 0
+        ? Math.min(dqCleanCount, validEp)
+        : dqCleanCount
+      : validEp;
   const passesPhysicalPlanetCheck =
     hasCleanData &&
     isVettedPass &&
@@ -1351,12 +1414,14 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
   // to bypass the >=16 clean-epoch confidence boundary for planet candidates!
   const effectiveConfidenceTier =
     !passesPhysicalPlanetCheck && cls === 'explosion_transient' ? 'explosion_transient' : detectionTier;
-  const confidence = deriveConfidenceTier({
-    confidence: pkt.confidence,
-    epochCount: cleanEpochCount,
-    tier: effectiveConfidenceTier,
-    isNewSourceTransient: false,
-  });
+  const confidence = !hasCleanData
+    ? 'INSUFFICIENT'
+    : deriveConfidenceTier({
+        confidence: pkt.confidence,
+        epochCount: cleanEpochCount,
+        tier: effectiveConfidenceTier,
+        isNewSourceTransient: false,
+      });
   const confidenceReasons = Array.isArray(pkt.confidenceReasons) ? pkt.confidenceReasons : [];
   const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
   const isMediumConfidencePlanet = passesPhysicalPlanetCheck && confidence === 'MEDIUM';
@@ -2038,12 +2103,23 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/discoveries') {
     const db = loadOrInitDiscoveriesDb();
+    const eligibleDiscoveries = (db.discoveries || []).filter((d) => {
+      const c = deriveConfidenceTier({
+        confidence: d.confidence,
+        epochCount: d.epochCount,
+        tier: d.tier,
+        isNewSourceTransient: Boolean(
+          (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+        ),
+      });
+      return c === 'HIGH' || c === 'MEDIUM' || c === 'LOW';
+    });
     sendJson(res, 200, {
       localSystem: db.localSystem,
       timings: db.timings,
       summary: summarizeDiscoveriesDb(db),
       scannedTiles: db.scannedTiles,
-      discoveries: db.discoveries,
+      discoveries: eligibleDiscoveries,
       updatedAt: db.updatedAt,
     });
     return;
@@ -3078,6 +3154,15 @@ function mergeCommunityInventoryIntoDb(inv) {
   const activeCommunityIds = new Set();
   for (const d of inv.discoveries || []) {
     if (!d?.id) continue;
+    const invConf = deriveConfidenceTier({
+      confidence: d.confidence,
+      epochCount: d.epochCount,
+      tier: d.tier,
+      isNewSourceTransient: Boolean(
+        (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
+      ),
+    });
+    if (invConf === 'VETOED' || invConf === 'INSUFFICIENT') continue;
     activeCommunityIds.add(d.id);
     const prev = existingById.get(d.id);
     const isDipInv = d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary';
@@ -3101,14 +3186,7 @@ function mergeCommunityInventoryIntoDb(inv) {
       discoveryGroup: sevenMeta.discoveryGroup,
       evidenceBadge: sevenMeta.evidenceBadge,
       noveltyStatus: sevenMeta.noveltyStatus,
-      confidence: deriveConfidenceTier({
-        confidence: d.confidence,
-        epochCount: d.epochCount,
-        tier: d.tier,
-        isNewSourceTransient: Boolean(
-          (d.isInventoryTransient === true || d.isNewSource === true) && d.tier === 'explosion_transient'
-        ),
-      }),
+      confidence: invConf,
       confidenceReasons: Array.isArray(d.confidenceReasons) ? d.confidenceReasons : [],
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,
@@ -3141,6 +3219,13 @@ function mergeCommunityInventoryIntoDb(inv) {
   }
   for (const m of inv.movers || []) {
     if (!m?.id) continue;
+    const mConf = deriveConfidenceTier({
+      confidence: m.confidence,
+      epochCount: m.detections,
+      tier: 'solar_system_mover',
+      isNewSourceTransient: false,
+    });
+    if (mConf === 'VETOED' || mConf === 'INSUFFICIENT') continue;
     activeCommunityIds.add(m.id);
     const prev = existingById.get(m.id);
     const mHasOrbit = hasOrbitProvenance(m);
@@ -3204,6 +3289,13 @@ function mergeCommunityInventoryIntoDb(inv) {
   }
   for (const tr of inv.transients || []) {
     if (!tr?.id) continue;
+    const trConf = deriveConfidenceTier({
+      confidence: tr.confidence,
+      epochCount: tr.nDetections,
+      tier: 'explosion_transient',
+      isNewSourceTransient: true,
+    });
+    if (trConf === 'VETOED' || trConf === 'INSUFFICIENT') continue;
     activeCommunityIds.add(tr.id);
     const prev = existingById.get(tr.id);
     const updated = {

@@ -2328,18 +2328,14 @@ fn build_community_inventory_inner(
                     "planet_candidate"
                 } else if is_single_lens {
                     "microlensing_candidate"
+                } else if is_known {
+                    "known_system_redetected"
                 } else if is_blended_eb || grp == crate::planet::DiscoveryGroup::EclipsingBinary {
-                    if is_known {
-                        "known_system_redetected"
-                    } else {
-                        "eclipsing_binary"
-                    }
+                    "eclipsing_binary"
                 } else if grp == crate::planet::DiscoveryGroup::ExplosionTransient {
                     "explosion_transient"
                 } else if grp == crate::planet::DiscoveryGroup::StellarFlare {
                     "stellar_flare"
-                } else if is_known {
-                    "known_system_redetected"
                 } else if grp == crate::planet::DiscoveryGroup::PulsatingRotatingVariable {
                     "variable_star"
                 } else {

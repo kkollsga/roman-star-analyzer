@@ -544,4 +544,65 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   );
   assert.equal(vetoedC.confidence, 'VETOED');
   assert.equal(vetoedC.isPlanetCandidate, false);
+
+  // Astra P0 #3: all-DQ-invalid flare with fabricated validEpochsUsed=16 must NEVER become HIGH or MEDIUM!
+  const allInvalidFlare = {
+    ...makeTransitPkt(16),
+    classification: 'stellar_flare',
+    discoveryGroup: 'stellar_flare',
+    confidence: 'HIGH',
+    planetAnalysis: { validEpochsUsed: 16, flare: { deltaChi2: 90, l1oSnr: 6 } },
+    lightCurve: Array.from({ length: 16 }, (_, i) => ({
+      hours: i * 0.5,
+      flux: 1000,
+      fluxErr: 5,
+      relFlux: i === 5 ? 1.2 : 1.0,
+      dqClean: false,
+    })),
+  };
+  const invFlareRes = classifyForHobbyist(allInvalidFlare, null, 'gbtds_f1_wfi01');
+  assert.equal(invFlareRes.epochCount, 0, '0 clean points must yield epochCount=0, never fallback to validEpochsUsed');
+  assert.equal(invFlareRes.confidence, 'INSUFFICIENT', 'All-DQ-invalid packet must be INSUFFICIENT');
+  assert.equal(invFlareRes.isPlanetCandidate, false);
+
+  // Astra P0 #4: VETOED and INSUFFICIENT inventory entries must NEVER enter discoveries DB!
+  const mergeVetoInv = {
+    schemaVersion: 2,
+    updatedAt: '2026-12-31T12:00:00Z',
+    sectors: [],
+    discoveries: [
+      {
+        id: 'test:vetoed:1',
+        sectorId: 'gbtds_f1_wfi01',
+        regionId: 'milky-way-heart',
+        starId: 1,
+        name: 'Vetoed Star',
+        candidateId: 'V1',
+        classification: 'transit_candidate',
+        tier: 'planet_candidate',
+        discoveryGroup: 'planet_or_lens',
+        confidence: 'VETOED',
+        raDeg: 266.4,
+        decDeg: -29.0,
+        epochCount: 20,
+      },
+      {
+        id: 'test:insuff:2',
+        sectorId: 'gbtds_f1_wfi01',
+        regionId: 'milky-way-heart',
+        starId: 2,
+        name: 'Insuff Star',
+        candidateId: 'I2',
+        classification: 'stellar_flare',
+        tier: 'stellar_flare',
+        discoveryGroup: 'stellar_flare',
+        confidence: 'INSUFFICIENT',
+        raDeg: 266.4,
+        decDeg: -29.0,
+        epochCount: 20,
+      },
+    ],
+  };
+  const mergeVetoRes = mergeCommunityInventoryIntoDb(mergeVetoInv);
+  assert.equal(mergeVetoRes.mergedDiscoveries, 0, 'VETOED and INSUFFICIENT inventory entries must never merge');
 });

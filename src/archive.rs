@@ -772,6 +772,91 @@ impl RomanArchive {
         crate::transients::decode_rctd1(&bytes)
     }
 
+    /// Strictly verifies an archived epoch's `RCTD1` transient artifact against its manifest
+    /// SHA-256 digest (`transient_sha256`), decodes it safely, and confirms its internal
+    /// `mjd_mid` matches the epoch's `mid_time`/`start_time` (preventing cross-epoch file swaps).
+    pub fn verify_epoch_transient(
+        &self,
+        ep: &ArchiveEpochEntry,
+    ) -> io::Result<crate::transients::Rctd1Epoch> {
+        let Some(ref rel_path) = ep.transient_file else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Epoch {} has no transient_file entry", ep.obs_id),
+            ));
+        };
+        let full = self.resolve_safe_rel(rel_path)?;
+        let md = fs::symlink_metadata(&full)?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing to read symlinked transient file: {rel_path}"),
+            ));
+        }
+        if md.len() > crate::transients::RCTD1_MAX_COMPRESSED_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Transient file {rel_path} size {} exceeds safety limit {}",
+                    md.len(),
+                    crate::transients::RCTD1_MAX_COMPRESSED_BYTES
+                ),
+            ));
+        }
+        let bytes = fs::read(&full)?;
+        let actual_sha = sha256_hex(&bytes);
+        let Some(ref expected_sha) = ep.transient_sha256 else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Epoch {} transient_file {rel_path} is missing manifest transientSha256",
+                    ep.obs_id
+                ),
+            ));
+        };
+        if &actual_sha != expected_sha {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Epoch {} transient digest mismatch: expected {expected_sha}, got {actual_sha}",
+                    ep.obs_id
+                ),
+            ));
+        }
+        let decoded = crate::transients::decode_rctd1(&bytes)?;
+        if let Some(exp_cnt) = ep.transient_count {
+            if decoded.detections.len() != exp_cnt {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Epoch {} transient count mismatch: manifest {exp_cnt} != decoded {}",
+                        ep.obs_id,
+                        decoded.detections.len()
+                    ),
+                ));
+            }
+        }
+        let ref_iso = ep.mid_time.as_deref().unwrap_or(ep.start_time.as_str());
+        if let Some(sec) = crate::cutout::parse_iso_seconds(ref_iso) {
+            let expected_mjd = sec / 86_400.0 + 40_587.0;
+            let tol_days = if ep.mid_time.is_some() {
+                120.0 / 86_400.0
+            } else {
+                900.0 / 86_400.0
+            };
+            if (decoded.mjd_mid - expected_mjd).abs() > tol_days {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Epoch {} transient mjd_mid {:.6} disagrees with epoch time {ref_iso}",
+                        ep.obs_id, decoded.mjd_mid
+                    ),
+                ));
+            }
+        }
+        Ok(decoded)
+    }
+
     pub fn has_manifest(&self) -> bool {
         self.root.join("manifest.json").exists()
     }

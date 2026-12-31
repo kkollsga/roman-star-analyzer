@@ -496,12 +496,227 @@ fn det_v8_preserves_medium_followups_excludes_vetoed_and_fails_closed_on_corrupt
         Some(1)
     );
 
-    // Fail-closed transient reanalysis: corrupting an RCTD1 file MUST error instead of silently succeeding!
-    let first_tf = manifest.epochs[0].transient_file.as_ref().unwrap();
-    fs::write(shard_dir.join(first_tf), b"CORRUPT_RCTD1").unwrap();
+    // Fail-closed transient reanalysis:
+    // 1) Swapping one valid RCTD1 file with another epoch's valid RCTD1 file MUST fail closed!
+    let tf0 = manifest.epochs[0].transient_file.as_ref().unwrap().clone();
+    let tf1 = manifest.epochs[1].transient_file.as_ref().unwrap().clone();
+    let saved_tf0 = fs::read(shard_dir.join(&tf0)).unwrap();
+    fs::copy(shard_dir.join(&tf1), shard_dir.join(&tf0)).unwrap();
     assert!(
         reanalyze_archive(&arc, &ReanalyzeConfig::default()).is_err(),
-        "Corrupted RCTD1 transient file must fail closed during reanalyze_archive"
+        "Swapped valid RCTD1 transient file must fail closed on digest/mjd verification"
+    );
+    // 2) Corrupting an RCTD1 file MUST fail closed even when < 3 transient epochs exist!
+    fs::write(shard_dir.join(&tf0), &saved_tf0).unwrap();
+    for ep in manifest.epochs.iter_mut().skip(2) {
+        ep.transient_file = None;
+        ep.transient_sha256 = None;
+        ep.transient_count = None;
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+    fs::write(shard_dir.join(&tf0), b"CORRUPT_RCTD1").unwrap();
+    assert!(
+        reanalyze_archive(&arc, &ReanalyzeConfig::default()).is_err(),
+        "Corrupted RCTD1 transient file with only 2 transient epochs must still fail closed"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn astra_gate1_regressions_large_chip_spike_psf_blended_bypass_and_2pt_eb() {
+    let dir = std::env::temp_dir().join(format!(
+        "roman_astra_g1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let shard_dir = dir.join("gbtds_f1_wfi01").join("alice");
+    let arc = RomanArchive::open_or_create(&shard_dir).unwrap();
+
+    let n_stars = 70usize;
+    let n_epochs = 20usize;
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 200.0 + (id % 10) as f64 * 120.0,
+            y_ref: 200.0 + (id / 10) as f64 * 120.0,
+            ra_deg: Some(266.4 + id as f64 * 0.001),
+            dec_deg: Some(-29.0 + id as f64 * 0.001),
+            ref_flux_r15: 900.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 90.0,
+            fwhm_px: 2.0,
+            sharpness: 0.35,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_dig = arc.save_catalog(&catalog).unwrap();
+    let profile = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        extraction_profile: profile.clone(),
+        profile_digest: profile.digest(),
+        catalog_digest: cat_dig,
+        snapshot_digest: String::new(),
+        master_obs_id: "r0105402002001001001_0001_wfi01_f146_cal".into(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        ra_v1: Some(266.4),
+        dec_v1: Some(-29.0),
+        total_detected_ref_stars: n_stars,
+        master_stars_count: n_stars,
+        stamp_size: 15,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        raw_bytes_ingested_total: 20_000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let obs_id = format!("r0105402002001001{:03}_0001_wfi01_f146_cal", ei + 1);
+        let hrs = ei as f64 * 0.5;
+        let recs: Vec<RawStarEpoch> = (0..n_stars)
+            .map(|id| {
+                // Star 1: Astra P0 #2 — 6% r15 dip + 4% r25 dip with FLAT PSF/DIA -> MUST be PSF_MISMATCH/VETOED (never BLENDED_BINARY HIGH)!
+                // Star 3 + stars 20..35: Astra P0 #1 — synchronized +25% (1.25x) chip-wide jump on epochs 10..12 -> MUST be EPOCH_SYSTEMATIC/VETOED (never HIGH flares)!
+                let (m15, m25, mpsf, mdia) = if id == 1 && (4..7).contains(&ei) {
+                    (0.94, 0.96, 1.0, 1.0)
+                } else if (id == 3 || (20..35).contains(&id)) && (10..13).contains(&ei) {
+                    (1.25, 1.25, 1.25, 1.25)
+                } else {
+                    (1.0, 1.0, 1.0, 1.0)
+                };
+                RawStarEpoch {
+                    flux_r15: 900.0 * m15,
+                    flux_r25: 1000.0 * m25,
+                    flux_r35: 1050.0 * m25,
+                    err_r15: 1.0,
+                    err_r25: 1.0,
+                    err_r35: 1.0,
+                    sky_bg: 1.0,
+                    sky_rms: 0.1,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35
+                        | RawStarEpoch::FLAG_HAS_PSF_DIA
+                        | RawStarEpoch::FLAG_HAS_DIA,
+                    flux_psf: 980.0 * mpsf,
+                    err_psf: 1.0,
+                    flux_dia: 980.0 * mdia,
+                    err_dia: 1.0,
+                }
+            })
+            .collect();
+        let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!(
+                "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+            ),
+            start_time: format!("2026-10-01T{:02}:{:02}:00Z", (ei / 2) % 24, (ei % 2) * 30),
+            mid_time: None,
+            exp_time_s: Some(60.0),
+            hours_since_start: hrs,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 1.0,
+            zeropoint_r25_est: 1.0,
+        });
+    }
+    arc.save_manifest(&mut manifest).unwrap();
+    let receipt = VerificationReceipt {
+        schema_version: 1,
+        sector_id: "gbtds_f1_wfi01".into(),
+        contributor: "alice".into(),
+        profile_digest: manifest.profile_digest.clone(),
+        catalog_digest: manifest.catalog_digest.clone(),
+        snapshot_digest: manifest.snapshot_digest.clone(),
+        trust_tier: "ci_replay_verified".into(),
+        epochs_replayed: 1,
+        all_exact_payload_match: true,
+        replay_passed: true,
+        verified_at: "2026-12-31T00:00:00Z".into(),
+    };
+    fs::write(
+        shard_dir.join("verification.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    let (_sum, pkts) = reanalyze_archive(
+        &arc,
+        &ReanalyzeConfig {
+            top_candidates: 30,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let p1 = pkts
+        .iter()
+        .find(|p| p.star_id == 1)
+        .expect("Star #1 present");
+    assert_eq!(
+        p1.vetting_status, "PSF_MISMATCH",
+        "Flat-PSF deep r15 dip must be PSF_MISMATCH, never BLENDED_BINARY"
+    );
+    assert_eq!(p1.confidence.as_deref(), Some("VETOED"));
+
+    let p3 = pkts
+        .iter()
+        .find(|p| p.star_id == 3)
+        .expect("Star #3 present");
+    assert_eq!(
+        p3.vetting_status, "EPOCH_SYSTEMATIC",
+        "Synchronized +25% chip-wide jump must be EPOCH_SYSTEMATIC, never a HIGH flare"
+    );
+    assert_eq!(p3.confidence.as_deref(), Some("VETOED"));
+
+    let inv = build_community_inventory(std::slice::from_ref(&dir), &dir.join("inv.json")).unwrap();
+    assert!(
+        inv.discoveries.is_empty(),
+        "Zero synchronized +25% spike flares or flat-PSF dipoles may publish to inventory, got {:?}",
+        inv.discoveries
     );
 
     let _ = fs::remove_dir_all(&dir);
