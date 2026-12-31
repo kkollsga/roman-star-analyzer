@@ -2316,8 +2316,17 @@ pub fn link_movers_from_archive(
             clean_stamps,
         );
         track_has_wcs.push(all_wcs);
-        let epochs_by_obs: HashMap<&str, &ArchiveEpochEntry> =
-            accepted.iter().map(|e| (e.obs_id.as_str(), *e)).collect();
+        // Never allow duplicate manifest obs_ids to conceal a missing ephemeris record:
+        // drop any ambiguous duplicated obs_id from `epochs_by_obs` so orbit readiness fails closed!
+        let mut obs_counts: HashMap<&str, usize> = HashMap::new();
+        for e in &accepted {
+            *obs_counts.entry(e.obs_id.as_str()).or_insert(0) += 1;
+        }
+        let epochs_by_obs: HashMap<&str, &ArchiveEpochEntry> = accepted
+            .iter()
+            .filter(|e| obs_counts.get(e.obs_id.as_str()).copied().unwrap_or(0) == 1)
+            .map(|e| (e.obs_id.as_str(), *e))
+            .collect();
         let morphology = measure_stamp_morphology(&best_clean_stamp);
         let mut track = MovingObjectTrack {
             track_id: tracks.len() + 1,
@@ -2872,9 +2881,14 @@ pub fn assess_mover_orbit_readiness(
     let mut has_reference_frame = !track.points.is_empty();
     let mut frames_set: BTreeSet<String> = BTreeSet::new();
     let mut times_sec: Vec<f64> = Vec::with_capacity(track.points.len());
+    let mut seen_obs: HashSet<&str> = HashSet::with_capacity(track.points.len());
+    let mut has_duplicate_obs_id = false;
 
     let mut all_coords_finite = !track.points.is_empty();
     for pt in &track.points {
+        if !seen_obs.insert(pt.obs_id.as_str()) {
+            has_duplicate_obs_id = true;
+        }
         if !pt.ra_deg.is_finite() || !pt.dec_deg.is_finite() {
             all_coords_finite = false;
         }
@@ -2946,9 +2960,13 @@ pub fn assess_mover_orbit_readiness(
         cnt
     };
     let unique_obs: BTreeSet<&str> = track.points.iter().map(|p| p.obs_id.as_str()).collect();
-    let has_multi_tracklet_arc = unique_obs.len() >= 5 && (arc_hours >= 6.0 || tracklet_count >= 2);
+    let has_multi_tracklet_arc =
+        !has_duplicate_obs_id && unique_obs.len() >= 5 && (arc_hours >= 6.0 || tracklet_count >= 2);
 
     let mut missing = Vec::new();
+    if has_duplicate_obs_id {
+        missing.push("duplicate_observation_ids".to_string());
+    }
     if !has_mid_time {
         missing.push("missing_mid_time_utc".to_string());
     }
@@ -2969,7 +2987,8 @@ pub fn assess_mover_orbit_readiness(
         missing.push("insufficient_arc_or_single_tracklet".to_string());
     }
 
-    let ready_for_orbit_fit = has_mid_time
+    let ready_for_orbit_fit = !has_duplicate_obs_id
+        && has_mid_time
         && has_observer_state
         && has_reference_frame
         && has_astrometric_rms
@@ -3369,12 +3388,146 @@ impl ForcedSpool {
         })
     }
 
-    /// Attaches local advisory forced aperture light curves across ALL spooled exposures
-    /// (including pre-explosion / non-detection epochs!) to every candidate in `analysis/new_sources.json`.
-    pub fn populate_new_sources_report(&self, archive: &RomanArchive) -> io::Result<usize> {
-        if self.epochs.is_empty() {
-            return Ok(0);
+    /// Measures fixed-position forced aperture photometry directly from an in-memory warped
+    /// `(data, err, valid)` frame (used to backfill earlier epochs during incremental/split
+    /// `--forced-new-sources` ingests without losing pre-existing history!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_in_memory_point(
+        obs_id: &str,
+        width: usize,
+        height: usize,
+        data: &[f32],
+        err: &[f32],
+        valid_plane: &[u8],
+        x_ref: f64,
+        y_ref: f64,
+        zp_scale: f64,
+        mid_time_utc: String,
+        hours_since_start: f64,
+    ) -> ForcedEpochPhotometry {
+        let ann_out: f64 = 8.0;
+        let ann_in: f64 = 5.5;
+        let ap_r: f64 = 2.5;
+        let r_pad = (ann_out.ceil() as i32) + 1;
+        let ix_min = (x_ref.floor() as i32 - r_pad).max(0) as usize;
+        let iy_min = (y_ref.floor() as i32 - r_pad).max(0) as usize;
+        let ix_max = (x_ref.ceil() as i32 + r_pad).min(width as i32 - 1);
+        let iy_max = (y_ref.ceil() as i32 + r_pad).min(height as i32 - 1);
+        if ix_max < ix_min as i32 || iy_max < iy_min as i32 {
+            return ForcedEpochPhotometry {
+                obs_id: obs_id.to_string(),
+                mid_time_utc,
+                hours_since_start,
+                flux_r25: 0.0,
+                err_r25: 0.0,
+                snr: 0.0,
+                upper_limit_3sig: 0.0,
+                sky_bg: 0.0,
+                valid: false,
+                detected: false,
+                photometry_source: "local_advisory_forced_r25".to_string(),
+            };
         }
+        let ix_max = ix_max as usize;
+        let iy_max = iy_max as usize;
+        let mut ap_vals: Vec<(f64, f64)> = Vec::with_capacity(32);
+        let mut ap_total_px = 0usize;
+        let mut ann_vals: Vec<f64> = Vec::with_capacity(128);
+        for py in iy_min..=iy_max {
+            let dy = py as f64 - y_ref;
+            for px in ix_min..=ix_max {
+                let dx = px as f64 - x_ref;
+                let dist = dx.hypot(dy);
+                if dist > ann_out {
+                    continue;
+                }
+                let idx = py * width + px;
+                let is_v = valid_plane[idx] != 0;
+                if dist <= ap_r {
+                    ap_total_px += 1;
+                    if is_v {
+                        let d = data[idx] as f64;
+                        let e = err[idx] as f64;
+                        if d.is_finite() {
+                            ap_vals.push((d, if e.is_finite() && e > 0.0 { e } else { 0.0 }));
+                        }
+                    }
+                } else if dist >= ann_in && is_v {
+                    let d = data[idx] as f64;
+                    if d.is_finite() {
+                        ann_vals.push(d);
+                    }
+                }
+            }
+        }
+        let valid =
+            ap_total_px >= 12 && ap_vals.len() * 4 >= ap_total_px * 3 && ann_vals.len() >= 12;
+        if !valid {
+            return ForcedEpochPhotometry {
+                obs_id: obs_id.to_string(),
+                mid_time_utc,
+                hours_since_start,
+                flux_r25: 0.0,
+                err_r25: 0.0,
+                snr: 0.0,
+                upper_limit_3sig: 0.0,
+                sky_bg: 0.0,
+                valid: false,
+                detected: false,
+                photometry_source: "local_advisory_forced_r25".to_string(),
+            };
+        }
+        ann_vals.sort_by(|a, b| a.total_cmp(b));
+        let sky_bg = ann_vals[ann_vals.len() / 2];
+        let mut abs_dev: Vec<f64> = ann_vals.iter().map(|&v| (v - sky_bg).abs()).collect();
+        abs_dev.sort_by(|a, b| a.total_cmp(b));
+        let bg_sigma = (1.4826 * abs_dev[abs_dev.len() / 2]).max(1e-4);
+        let n_ap = ap_vals.len() as f64;
+        let n_ann = ann_vals.len() as f64;
+        let raw_flux: f64 = ap_vals.iter().map(|&(d, _)| d - sky_bg).sum();
+        let err_plane_var: f64 = ap_vals.iter().map(|&(_, e)| e * e).sum();
+        let bg_var = n_ap * bg_sigma * bg_sigma * (1.0 + n_ap / n_ann);
+        let raw_err = (err_plane_var + bg_var).max(1e-12).sqrt();
+        let scale = if zp_scale.is_finite() && zp_scale > 0.0 {
+            zp_scale
+        } else {
+            1.0
+        };
+        let flux_r25 = raw_flux * scale;
+        let err_r25 = raw_err * scale;
+        let snr = flux_r25 / err_r25;
+        let upper_limit_3sig = 3.0 * err_r25;
+        ForcedEpochPhotometry {
+            obs_id: obs_id.to_string(),
+            mid_time_utc,
+            hours_since_start: (hours_since_start * 10000.0).round() / 10000.0,
+            flux_r25: (flux_r25 * 100.0).round() / 100.0,
+            err_r25: (err_r25 * 100.0).round() / 100.0,
+            snr: (snr * 100.0).round() / 100.0,
+            upper_limit_3sig: (upper_limit_3sig * 100.0).round() / 100.0,
+            sky_bg: (sky_bg * 1000.0).round() / 1000.0,
+            valid: true,
+            detected: snr >= 3.0,
+            photometry_source: "local_advisory_forced_r25".to_string(),
+        }
+    }
+
+    /// Attaches local advisory forced aperture light curves across ALL accepted exposures
+    /// (preserving prior forced-photometry history across incremental/split ingests and
+    /// optionally backfilling earlier epochs via `backfill_epoch` when a transient first crosses
+    /// the discovery threshold in a later ingest session!).
+    pub fn populate_new_sources_report_with_history<F>(
+        &self,
+        archive: &RomanArchive,
+        prior_report: Option<&NewSourceSearchReport>,
+        mut backfill_epoch: F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(
+            &ArchiveEpochEntry,
+            &[(usize, f64, f64)],
+        ) -> Option<Vec<(usize, ForcedEpochPhotometry)>>,
+    {
         let ns_path = archive.analysis_dir().join("new_sources.json");
         if !ns_path.exists() {
             return Ok(0);
@@ -3386,54 +3539,112 @@ impl ForcedSpool {
             return Ok(0);
         }
         let manifest = archive.load_manifest()?;
-        let ep_meta: HashMap<&str, &ArchiveEpochEntry> = manifest
+        let mut accepted_eps: Vec<&ArchiveEpochEntry> = manifest
             .epochs
             .iter()
-            .map(|e| (e.obs_id.as_str(), e))
+            .filter(|e| e.alignment_accepted)
+            .collect();
+        accepted_eps.sort_by(|a, b| {
+            a.hours_since_start
+                .total_cmp(&b.hours_since_start)
+                .then(a.obs_id.cmp(&b.obs_id))
+        });
+        let ep_meta: HashMap<&str, &ArchiveEpochEntry> = accepted_eps
+            .iter()
+            .map(|e| (e.obs_id.as_str(), *e))
+            .collect();
+        let spool_by_obs: HashMap<&str, &ForcedSpoolEpoch> = self
+            .epochs
+            .iter()
+            .map(|se| (se.obs_id.as_str(), se))
             .collect();
 
-        let mut ordered: Vec<(&ForcedSpoolEpoch, String, f64, f64)> = self
-            .epochs
-            .iter()
-            .map(|se| {
-                if let Some(m_ep) = ep_meta.get(se.obs_id.as_str()) {
-                    let mid = m_ep
-                        .mid_time
-                        .clone()
-                        .unwrap_or_else(|| m_ep.start_time.clone());
-                    let zps = if m_ep.zeropoint_r25_est.is_finite() && m_ep.zeropoint_r25_est > 0.1
-                    {
-                        1.0 / m_ep.zeropoint_r25_est
+        // 1. Seed per-transient history map from matching prior forced light curves + fresh spool.
+        let mut per_tr_maps: Vec<HashMap<String, ForcedEpochPhotometry>> =
+            Vec::with_capacity(report.transients.len());
+        for tr in &report.transients {
+            let mut by_obs: HashMap<String, ForcedEpochPhotometry> = HashMap::new();
+            if let Some(prev) = prior_report {
+                if let Some(prev_tr) = prev
+                    .transients
+                    .iter()
+                    .find(|pt| (pt.x_ref - tr.x_ref).hypot(pt.y_ref - tr.y_ref) <= 1.0)
+                {
+                    for pt in &prev_tr.forced_light_curve {
+                        if let Some(m_ep) = ep_meta.get(pt.obs_id.as_str()) {
+                            let mut kept = pt.clone();
+                            kept.mid_time_utc = m_ep
+                                .mid_time
+                                .clone()
+                                .unwrap_or_else(|| m_ep.start_time.clone());
+                            kept.hours_since_start =
+                                (m_ep.hours_since_start * 10000.0).round() / 10000.0;
+                            by_obs.insert(pt.obs_id.clone(), kept);
+                        }
+                    }
+                }
+            }
+            for ep in &accepted_eps {
+                if let Some(se) = spool_by_obs.get(ep.obs_id.as_str()) {
+                    let mid = ep.mid_time.clone().unwrap_or_else(|| ep.start_time.clone());
+                    let zps = if ep.zeropoint_r25_est.is_finite() && ep.zeropoint_r25_est > 0.1 {
+                        1.0 / ep.zeropoint_r25_est
                     } else {
                         1.0
                     };
-                    (se, mid, m_ep.hours_since_start, zps)
-                } else {
-                    (se, String::new(), 0.0, 1.0)
+                    let meas = Self::measure_epoch_point(
+                        se,
+                        tr.x_ref,
+                        tr.y_ref,
+                        zps,
+                        mid,
+                        ep.hours_since_start,
+                    )?;
+                    by_obs.insert(ep.obs_id.clone(), meas);
                 }
-            })
-            .collect();
-        ordered.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.obs_id.cmp(&b.0.obs_id)));
+            }
+            per_tr_maps.push(by_obs);
+        }
 
-        for tr in &mut report.transients {
-            let mut lc = Vec::with_capacity(ordered.len());
-            for (se, mid_iso, hrs, zps) in &ordered {
-                lc.push(Self::measure_epoch_point(
-                    se,
-                    tr.x_ref,
-                    tr.y_ref,
-                    *zps,
-                    mid_iso.clone(),
-                    *hrs,
-                )?);
+        // 2. Backfill any accepted manifest epochs missing from prior history & current spool
+        //    (e.g. a 4+4 split ingest where the supernova first crossed >= 3 detections in session 2!).
+        for ep in &accepted_eps {
+            let needed: Vec<(usize, f64, f64)> = report
+                .transients
+                .iter()
+                .enumerate()
+                .filter(|(ti, _)| !per_tr_maps[*ti].contains_key(&ep.obs_id))
+                .map(|(ti, tr)| (ti, tr.x_ref, tr.y_ref))
+                .collect();
+            if !needed.is_empty() {
+                if let Some(filled) = backfill_epoch(ep, &needed) {
+                    for (ti, meas) in filled {
+                        per_tr_maps[ti].insert(ep.obs_id.clone(), meas);
+                    }
+                }
+            }
+        }
+
+        // 3. Emit complete chronologically sorted forced light curves!
+        for (ti, tr) in report.transients.iter_mut().enumerate() {
+            let mut lc = Vec::with_capacity(accepted_eps.len());
+            for ep in &accepted_eps {
+                if let Some(meas) = per_tr_maps[ti].remove(&ep.obs_id) {
+                    lc.push(meas);
+                }
             }
             tr.forced_light_curve = lc;
         }
+
         fs::write(
             &ns_path,
             serde_json::to_string_pretty(&report).map_err(io::Error::other)?,
         )?;
         Ok(report.transients.len())
+    }
+
+    pub fn populate_new_sources_report(&self, archive: &RomanArchive) -> io::Result<usize> {
+        self.populate_new_sources_report_with_history(archive, None, |_, _| None)
     }
 }
 
@@ -3722,7 +3933,25 @@ pub fn link_visits_cross_match(
             .as_deref()
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "F146".to_string());
+            .or_else(|| {
+                let mut ep_filters = BTreeSet::new();
+                for e in &manifest.epochs {
+                    if let Some(f) = e
+                        .filter
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                    {
+                        ep_filters.insert(f);
+                    }
+                }
+                if ep_filters.len() == 1 {
+                    ep_filters.into_iter().next()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "UNKNOWN".to_string());
         let detector = manifest
             .detector
             .as_deref()
@@ -3878,14 +4107,22 @@ pub fn link_visits_cross_match(
         });
     }
 
-    // Disambiguate duplicate directory basenames deterministically so visit labels remain unique.
-    let mut label_counts: HashMap<String, usize> = HashMap::new();
-    for v in &visits {
-        *label_counts.entry(v.label.clone()).or_insert(0) += 1;
-    }
+    // Guarantee globally unique visit labels even under adversarial basenames like
+    // `["common", "common", "common#0"]`!
+    let mut used_labels: HashSet<String> = HashSet::with_capacity(visits.len());
     for v in &mut visits {
-        if label_counts.get(&v.label).copied().unwrap_or(0) > 1 {
-            v.label = format!("{}#{}", v.label, v.orig_idx);
+        if used_labels.insert(v.label.clone()) {
+            continue;
+        }
+        let base = v.label.clone();
+        let mut suffix = 1usize;
+        loop {
+            let cand = format!("{base}#{suffix}");
+            if used_labels.insert(cand.clone()) {
+                v.label = cand;
+                break;
+            }
+            suffix += 1;
         }
     }
 
@@ -3912,11 +4149,16 @@ pub fn link_visits_cross_match(
         for vj in (vi + 1)..visits.len() {
             let va = &visits[vi];
             let vb = &visits[vj];
-            let same_filter = va.filter == vb.filter;
+            // Never fabricate same-filter validation when either visit lacks a known filter!
+            let same_filter =
+                va.filter != "UNKNOWN" && vb.filter != "UNKNOWN" && va.filter == vb.filter;
             let mut matched_pairs = 0usize;
             let mut zp_ratios = Vec::new();
+            let mut unmatched_candidates: Vec<(usize, f64, f64, bool)> = Vec::new();
 
-            for sb in &vb.catalog {
+            // Pass 1: Match steady stars within 0.25" to compute the exact inter-visit
+            // differential zeropoint ratio (`flux_A / flux_B`) BEFORE sensitivity filtering!
+            for (bi, sb) in vb.catalog.iter().enumerate() {
                 let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
                     continue;
                 };
@@ -3945,32 +4187,7 @@ pub fn link_visits_cross_match(
                     && sb.ref_snr >= 8.0
                     && va.inside_footprint(ra, dec)
                 {
-                    let sens_ok = if same_filter && va.sensitivity_flux_8sig > 0.0 {
-                        sb.ref_flux_r25 >= va.sensitivity_flux_8sig
-                    } else {
-                        false
-                    };
-                    // For same-filter pairs, suppress faint sources below the earlier visit's 8-sigma
-                    // sensitivity limit so shallow-vs-deep exposures never trigger false new sources!
-                    if same_filter && va.sensitivity_flux_8sig > 0.0 && !sens_ok {
-                        continue;
-                    }
-                    new_sources.push(CrossVisitNewSource {
-                        discovery_group: "explosion_transient".to_string(),
-                        evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
-                        ra_deg: (ra * 1e6).round() / 1e6,
-                        dec_deg: (dec * 1e6).round() / 1e6,
-                        appearing_visit: vb.label.clone(),
-                        absent_visit: va.label.clone(),
-                        appearing_filter: vb.filter.clone(),
-                        absent_filter: va.filter.clone(),
-                        same_filter,
-                        sensitivity_validated: sens_ok,
-                        star_id_in_appearing: sb.id,
-                        snr_in_appearing: (sb.ref_snr * 10.0).round() / 10.0,
-                        ref_flux_r25: (sb.ref_flux_r25 * 10.0).round() / 10.0,
-                        near_extended_host: near_ext,
-                    });
+                    unmatched_candidates.push((bi, ra, dec, near_ext));
                 }
             }
 
@@ -3980,6 +4197,39 @@ pub fn link_visits_cross_match(
             } else {
                 (zp_ratios[zp_ratios.len() / 2] * 10000.0).round() / 10000.0
             };
+
+            // Pass 2: Evaluate unmatched sources using Visit A's photometric flux scale
+            // (`flux_in_a_scale = sb.ref_flux_r25 * zp`) so differing zeropoints never cause
+            // false validations or false suppressions!
+            for (bi, ra, dec, near_ext) in unmatched_candidates {
+                let sb = &vb.catalog[bi];
+                let flux_in_a_scale = (sb.ref_flux_r25 as f64 * zp) as f32;
+                let sens_ok = if same_filter && va.sensitivity_flux_8sig > 0.0 {
+                    flux_in_a_scale >= va.sensitivity_flux_8sig
+                } else {
+                    false
+                };
+                if same_filter && va.sensitivity_flux_8sig > 0.0 && !sens_ok {
+                    continue;
+                }
+                new_sources.push(CrossVisitNewSource {
+                    discovery_group: "explosion_transient".to_string(),
+                    evidence_badge: "NEW_SOURCE_TRANSIENT".to_string(),
+                    ra_deg: (ra * 1e6).round() / 1e6,
+                    dec_deg: (dec * 1e6).round() / 1e6,
+                    appearing_visit: vb.label.clone(),
+                    absent_visit: va.label.clone(),
+                    appearing_filter: vb.filter.clone(),
+                    absent_filter: va.filter.clone(),
+                    same_filter,
+                    sensitivity_validated: sens_ok,
+                    star_id_in_appearing: sb.id,
+                    snr_in_appearing: (sb.ref_snr * 10.0).round() / 10.0,
+                    ref_flux_r25: (sb.ref_flux_r25 * 10.0).round() / 10.0,
+                    near_extended_host: near_ext,
+                });
+            }
+
             if vi == 0 && vj == 1 {
                 primary_matched_pairs = matched_pairs;
                 primary_inter_zp = zp;
@@ -3997,10 +4247,9 @@ pub fn link_visits_cross_match(
     }
 
     new_sources.sort_by(|a, b| b.snr_in_appearing.total_cmp(&a.snr_in_appearing));
-    new_sources.truncate(500);
 
-    // Deduplicate cross-visit new sources across ALL N visits within 0.35" spherically and
-    // build complete per-visit / per-filter multi-band light curves (`F087..F213`).
+    // Deduplicate ALL cross-visit new sources across ALL N visits BEFORE capping `new_sources`
+    // so pairwise combinations never prematurely evict distinct physical transients!
     struct SkyCluster {
         sum_u: [f64; 3],
         ra_rep: f64,
@@ -4142,6 +4391,7 @@ pub fn link_visits_cross_match(
     }
     multi_visit_sources.sort_by(|a, b| b.peak_snr.total_cmp(&a.peak_snr));
     multi_visit_sources.truncate(500);
+    new_sources.truncate(500);
 
     let visit_summaries: Vec<VisitSummary> = visits
         .iter()

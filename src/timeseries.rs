@@ -1557,6 +1557,15 @@ pub fn ingest_l2_series(
         }
     }
 
+    let prev_new_sources: Option<crate::transients::NewSourceSearchReport> =
+        if cfg.forced_new_sources {
+            fs::read(archive.analysis_dir().join("new_sources.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        } else {
+            None
+        };
+
     let (mut summary, mut packets) = reanalyze_archive(&archive, &cfg.reanalyze)?;
 
     // Persist neighbor-stripped 15x15 per-epoch Roman pixel frames ONLY for the flagged
@@ -1625,7 +1634,76 @@ pub fn ingest_l2_series(
     }
 
     if let Some(ref spool) = forced_spool {
-        spool.populate_new_sources_report(&archive)?;
+        let mut backfill_idx = 0usize;
+        let master_obs = manifest.master_obs_id.clone();
+        spool.populate_new_sources_report_with_history(
+            &archive,
+            prev_new_sources.as_ref(),
+            |ep, targets| {
+                let raw_local = archive_dir.join("raw").join(format!("{}.asdf", ep.obs_id));
+                let loaded_img = if raw_local.exists() {
+                    load_science_image(&raw_local).ok()
+                } else {
+                    backfill_idx += 1;
+                    if let Ok(mut dl) =
+                        materialize_source(&ep.source_uri, &tmp_dir, 50_000 + backfill_idx)
+                    {
+                        let img_res = load_science_image(&dl.local_path).ok();
+                        dl.cleanup_now();
+                        img_res
+                    } else {
+                        None
+                    }
+                }?;
+                let (dumo_c, dumo_v, dumo_bg) = preprocess_l2_frame(&loaded_img, true);
+                let aff = if ep.obs_id == master_obs {
+                    Affine2D::identity()
+                } else {
+                    ep.affine
+                };
+                let (al_f, al_v) = crate::transients::warp_frame_to_ref(
+                    &dumo_c,
+                    &dumo_v,
+                    loaded_img.width,
+                    loaded_img.height,
+                    dumo_bg,
+                    aff,
+                );
+                let al_err = crate::transients::warp_err_to_ref(
+                    loaded_img.err.as_deref(),
+                    &dumo_v,
+                    loaded_img.width,
+                    loaded_img.height,
+                    aff,
+                );
+                let mid = ep.mid_time.clone().unwrap_or_else(|| ep.start_time.clone());
+                let zps = if ep.zeropoint_r25_est.is_finite() && ep.zeropoint_r25_est > 0.1 {
+                    1.0 / ep.zeropoint_r25_est
+                } else {
+                    1.0
+                };
+                let mut out = Vec::with_capacity(targets.len());
+                for &(ti, xr, yr) in targets {
+                    out.push((
+                        ti,
+                        crate::transients::ForcedSpool::measure_in_memory_point(
+                            &ep.obs_id,
+                            loaded_img.width,
+                            loaded_img.height,
+                            &al_f,
+                            &al_err,
+                            &al_v,
+                            xr,
+                            yr,
+                            zps,
+                            mid.clone(),
+                            ep.hours_since_start,
+                        ),
+                    ));
+                }
+                Some(out)
+            },
+        )?;
     }
     drop(forced_spool);
 

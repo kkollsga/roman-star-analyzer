@@ -851,17 +851,85 @@ fn tone_map_jwst_ir_rgb(blue: &[f32], green: &[f32], red: &[f32]) -> Vec<u8> {
 }
 
 pub fn parse_iso_seconds(s: &str) -> Option<f64> {
-    // Parse YYYY-MM-DDTHH:MM:SS(.fff) -> seconds since 2026-01-01T00:00:00Z
-    let t = s.trim().trim_end_matches('Z');
+    // Strictly parse ISO-8601 UTC `YYYY-MM-DDTHH:MM:SS(.fff...)?Z?` -> Unix seconds.
+    // Rejects invalid calendar dates (e.g. Feb 30), extra colons/suffixes, and non-finite seconds.
+    let trimmed = s.trim();
+    let t = trimmed.strip_suffix('Z').unwrap_or(trimmed);
     let (date_part, time_part) = t.split_once('T')?;
+    if time_part.contains('T') {
+        return None;
+    }
+
     let mut dp = date_part.split('-');
-    let yr: i64 = dp.next()?.parse().ok()?;
-    let mo: i64 = dp.next()?.parse().ok()?;
-    let dy: i64 = dp.next()?.parse().ok()?;
+    let yr_s = dp.next()?;
+    let mo_s = dp.next()?;
+    let dy_s = dp.next()?;
+    if dp.next().is_some()
+        || yr_s.len() != 4
+        || mo_s.len() != 2
+        || dy_s.len() != 2
+        || !yr_s.bytes().all(|b| b.is_ascii_digit())
+        || !mo_s.bytes().all(|b| b.is_ascii_digit())
+        || !dy_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let yr: i64 = yr_s.parse().ok()?;
+    let mo: i64 = mo_s.parse().ok()?;
+    let dy: i64 = dy_s.parse().ok()?;
+    if !(1900..=2200).contains(&yr) || !(1..=12).contains(&mo) {
+        return None;
+    }
+    let is_leap = (yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0);
+    let max_dy = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_dy).contains(&dy) {
+        return None;
+    }
+
     let mut tp = time_part.split(':');
-    let hr: f64 = tp.next()?.parse().ok()?;
-    let mn: f64 = tp.next()?.parse().ok()?;
-    let sc: f64 = tp.next()?.parse().ok()?;
+    let hr_s = tp.next()?;
+    let mn_s = tp.next()?;
+    let sc_s = tp.next()?;
+    if tp.next().is_some()
+        || hr_s.len() != 2
+        || mn_s.len() != 2
+        || !hr_s.bytes().all(|b| b.is_ascii_digit())
+        || !mn_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (sc_int_s, sc_frac_ok) = match sc_s.split_once('.') {
+        Some((int_p, frac_p)) => (
+            int_p,
+            !frac_p.is_empty() && frac_p.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (sc_s, true),
+    };
+    if sc_int_s.len() != 2 || !sc_int_s.bytes().all(|b| b.is_ascii_digit()) || !sc_frac_ok {
+        return None;
+    }
+    let hr: i64 = hr_s.parse().ok()?;
+    let mn: i64 = mn_s.parse().ok()?;
+    let sc: f64 = sc_s.parse().ok()?;
+    if !(0..=23).contains(&hr)
+        || !(0..=59).contains(&mn)
+        || !sc.is_finite()
+        || !(0.0..60.0).contains(&sc)
+    {
+        return None;
+    }
+
     // Civil days since epoch (Howard Hinnant algorithm)
     let y = if mo <= 2 { yr - 1 } else { yr };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -869,7 +937,7 @@ pub fn parse_iso_seconds(s: &str) -> Option<f64> {
     let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + dy - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(days as f64 * 86400.0 + hr * 3600.0 + mn * 60.0 + sc)
+    Some(days as f64 * 86400.0 + hr as f64 * 3600.0 + mn as f64 * 60.0 + sc)
 }
 
 /// Formats Unix-epoch seconds back into an ISO-8601 UTC string with millisecond precision
