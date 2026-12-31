@@ -2354,6 +2354,72 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
         .contains(&"z_alice".to_string()));
     assert!(inv_b.sectors[0].contributors.contains(&"a_bob".to_string()));
 
+    // Regression (Astra #1): Superseded RCTD1 transient contributor (`1_bob` 7/6) MUST be removed
+    // from `entry.contributors` when a deeper RCTD1 shard (`2_dave` 13/12) replaces it under `0_alice` (18/0)!
+    let dir_c1 = root.join("per_chan_c1");
+    make_shard(&dir_c1, "0_alice", 18, false);
+    make_shard(&dir_c1, "1_bob", 7, true);
+    make_shard(&dir_c1, "2_dave", 13, true);
+    let inv_c1 = build_community_inventory(&[dir_c1], &root.join("inv_pc1.json")).unwrap();
+    assert_eq!(inv_c1.sectors[0].epochs_count, 18);
+    assert_eq!(inv_c1.sectors[0].transient_epochs_count, 12);
+    assert_eq!(inv_c1.movers.len(), 1);
+    assert_eq!(inv_c1.movers[0].contributor, "2_dave");
+    assert_eq!(
+        inv_c1.sectors[0].contributors,
+        vec!["0_alice".to_string(), "2_dave".to_string()],
+        "Superseded transient winner 1_bob must not leak into entry.contributors!"
+    );
+
+    // Regression (Astra #2): Equal-depth stellar tie-break (`0_alice` 18/0 vs `2_eve` 18/5) MUST
+    // compare against the stellar winner's transient count (0), NOT transient winner `1_bob`'s (6)!
+    let make_partial_tr_shard = |base: &Path, contributor: &str, n_ep: usize, n_tr: usize| {
+        make_shard(base, contributor, n_ep, n_tr > 0);
+        if n_tr > 0 && n_tr < n_ep - 1 {
+            let dir = base.join("gbtds_f1_wfi01").join(contributor);
+            let arc = RomanArchive::open_existing(&dir).unwrap();
+            let mut m = arc.load_manifest().unwrap();
+            let mut kept = 0usize;
+            for ep in &mut m.epochs {
+                if ep.transient_file.is_some() {
+                    kept += 1;
+                    if kept > n_tr {
+                        if let Some(tf) = ep.transient_file.take() {
+                            let _ = fs::remove_file(dir.join(tf));
+                        }
+                        ep.transient_sha256 = None;
+                        ep.transient_count = None;
+                    }
+                }
+            }
+            arc.save_manifest(&mut m).unwrap();
+            let mut rcpt: VerificationReceipt =
+                serde_json::from_slice(&fs::read(dir.join("verification.json")).unwrap()).unwrap();
+            rcpt.snapshot_digest = m.snapshot_digest.clone();
+            fs::write(
+                dir.join("verification.json"),
+                serde_json::to_vec_pretty(&rcpt).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let dir_d1 = root.join("per_chan_d1");
+    make_shard(&dir_d1, "0_alice", 18, false);
+    make_partial_tr_shard(&dir_d1, "1_bob", 7, 6);
+    make_partial_tr_shard(&dir_d1, "2_eve", 18, 5);
+    let inv_d1 = build_community_inventory(&[dir_d1], &root.join("inv_pd1.json")).unwrap();
+    assert_eq!(inv_d1.sectors[0].epochs_count, 18);
+    assert_eq!(inv_d1.sectors[0].transient_epochs_count, 6);
+    assert!(
+        inv_d1.sectors[0].shard_path.ends_with("2_eve"),
+        "2_eve (18/5) must beat 0_alice (18/0) on stellar tie-break even after 1_bob (7/6) raised sector transient count!"
+    );
+    assert_eq!(inv_d1.movers[0].contributor, "1_bob");
+    assert_eq!(
+        inv_d1.sectors[0].contributors,
+        vec!["2_eve".to_string(), "1_bob".to_string()]
+    );
+
     // Batch planner refill, short-batch recommendation, à jour warning & `--allow-repeat` override!
     // Build a synthetic inventory where ALL 18 LMC sectors are complete (35/35 ep),
     // with 2 sectors missing RCTD1 transients (`transient_epochs_count == 0`).

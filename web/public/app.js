@@ -528,13 +528,15 @@ async function runRandomPlanetTileBatch(count) {
     state.planetBatchStopRequested = true;
     return;
   }
+  if (state.planetBatchSyncing) return;
+  state.planetBatchSyncing = true;
   // Always sync the latest community inventory first to avoid double-scanning recently merged sectors!
   try {
     showCaption('Syncing latest community inventory from GitHub…', 1800);
     const syncResp = await fetch('/api/inventory/sync', { method: 'POST' });
     if (syncResp.ok) {
       const syncData = await syncResp.json();
-      if (syncData?.newSectors > 0 || syncData?.status === 'updated') {
+      if ((syncData?.newSectorsFound?.length || 0) > 0 || syncData?.status === 'updated') {
         const cfgResp = await fetch('/api/config');
         if (cfgResp.ok) {
           const freshCfg = await cfgResp.json();
@@ -545,6 +547,8 @@ async function runRandomPlanetTileBatch(count) {
     }
   } catch {
     // Graceful offline fallback to local inventory
+  } finally {
+    state.planetBatchSyncing = false;
   }
 
   const { unscannedRoman, unscannedOther } = getUnscannedPlanetTiles();

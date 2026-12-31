@@ -1840,6 +1840,7 @@ fn build_community_inventory_inner(
     let mut snapshot_contributors_by_sector: BTreeMap<(String, String), BTreeSet<String>> =
         BTreeMap::new();
     let mut transient_winner_by_sector: BTreeMap<String, String> = BTreeMap::new();
+    let mut stellar_winner_transient_epochs_by_sector: BTreeMap<String, usize> = BTreeMap::new();
     let mut shards_reanalyzed = 0usize;
     let mut scratch_bytes_freed = 0u64;
 
@@ -2096,13 +2097,19 @@ fn build_community_inventory_inner(
         //    most verified `RCTD1` transient epochs — so adding asteroid/supernova coverage to an
         //    older pre-`RCTD1` 35-ep sector still publishes verified movers/supernovae (attributed
         //    to the contributor who found them!) without leaking stale shallower stellar candidates.
+        let prev_stellar_tr_ep = stellar_winner_transient_epochs_by_sector
+            .get(&sector_id)
+            .copied()
+            .unwrap_or(0);
         let stellar_replaces = !is_new_entry
             && !same_verified_snapshot
             && (accepted_epochs_count > entry.epochs_count
                 || (accepted_epochs_count == entry.epochs_count
-                    && verified_transient_epochs > entry.transient_epochs_count));
+                    && verified_transient_epochs > prev_stellar_tr_ep));
         let shard_wins_stellar = if is_new_entry {
             entry.contributors.push(contributor.clone());
+            stellar_winner_transient_epochs_by_sector
+                .insert(sector_id.clone(), verified_transient_epochs);
             true
         } else if stellar_replaces {
             // Atomically replace the winning stellar shard AND prune stale stellar discoveries
@@ -2133,6 +2140,8 @@ fn build_community_inventory_inner(
                     entry.contributors.push(prev_c);
                 }
             }
+            stellar_winner_transient_epochs_by_sector
+                .insert(sector_id.clone(), verified_transient_epochs);
             entry.p1_active_candidates = 0;
             entry.p2_unexplained_signals = 0;
             entry.p3_ruled_out_signals = 0;
@@ -2168,7 +2177,18 @@ fn build_community_inventory_inner(
                 transients_by_id
                     .retain(|_, t| !(t.region_id == region_id && t.sector_id == sector_id));
                 entry.transient_epochs_count = verified_transient_epochs;
-                transient_winner_by_sector.insert(sector_id.clone(), contributor.clone());
+                let prev_tw =
+                    transient_winner_by_sector.insert(sector_id.clone(), contributor.clone());
+                if let Some(prev_c) = prev_tw {
+                    if prev_c != contributor {
+                        let still_stellar_owner = snapshot_contributors_by_sector
+                            .get(&(sector_id.clone(), entry.snapshot_digest.clone()))
+                            .is_some_and(|set| set.contains(&prev_c));
+                        if !still_stellar_owner {
+                            entry.contributors.retain(|c| c != &prev_c);
+                        }
+                    }
+                }
             } else if is_new_entry {
                 transient_winner_by_sector.insert(sector_id.clone(), contributor.clone());
             }
