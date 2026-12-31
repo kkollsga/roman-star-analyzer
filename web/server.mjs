@@ -2168,7 +2168,7 @@ const server = http.createServer((req, res) => {
             discoveryGroup: 'solar_system_mover',
             evidenceBadge: entry.evidenceBadge || 'MOVING_TRACK_ADES',
             noveltyStatus: entry.noveltyStatus || 'UNVERIFIED_CATALOG_SKIPPED',
-            signalBadge: entry.signalBadge || `${track.speedArcsecPerHour}"/hr · ${track.matchedFrames} pts`,
+            signalBadge: `${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr · ${track.matchedFrames} pts`,
             orbitalRegime: entry.orbitalRegime || 'Main-Belt-Like Rate',
             threatClass: 'Unassessed · Needs Orbit',
             speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),

@@ -24,9 +24,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    name: Verify Inventory Is Fresh Before Deploying Pages
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+    steps:
+      - name: Checkout commit history for push path check
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to deploy now or wait for Mint workflow_run
+        id: check
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            if [ "${{ github.event.workflow_run.conclusion }}" = "success" ]; then
+              echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Mint workflow did not succeed (${{ github.event.workflow_run.conclusion }}); skipping Pages deploy."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            AFTER="${{ github.sha }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff --name-only "$BEFORE" "$AFTER" || true)
+            else
+              CHANGED=$(git diff-tree --no-commit-id --name-only -r "$AFTER" || true)
+            fi
+            if echo "$CHANGED" | grep -Eq '^(contributions/|src/(archive|planet|registry|share|timeseries|transients)\.rs$)'; then
+              echo "Push also triggers Mint Receipts & Reanalyze Community Inventory; deferring Pages deploy until Mint completes."
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build Static Discovery Viewer
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    needs: gate
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (latest minted inventory)

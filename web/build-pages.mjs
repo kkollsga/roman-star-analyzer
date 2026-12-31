@@ -231,6 +231,7 @@ function compactMoverDetail(track, movReport, entry) {
     trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime,
     threatClass: 'Unassessed · Needs Orbit',
+    signalBadge: `${Number(track.speedArcsecPerHour || 0).toFixed(1)}"/hr · ${track.matchedFrames} pts`,
     speedArcsecHr: Number(track.speedArcsecPerHour || entry.speedArcsecHr || 0),
     orbitReadiness: track.orbitReadiness || null,
     morphology: track.morphology || null,
