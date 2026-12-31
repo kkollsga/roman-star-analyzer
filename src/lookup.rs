@@ -7,9 +7,8 @@ use crate::registry::{
     TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{
-    assign_visit_groups, classify_proof_signal, compute_differential_zeropoint,
-    compute_star_curve_stats_with_hours, visit_weighted_median_flux, ComparisonStarCurve,
-    ProofPacket,
+    classify_proof_signal, compute_differential_zeropoint, compute_star_curve_stats_with_hours,
+    estimate_robust_baseline_flux, ComparisonStarCurve, ProofPacket,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -339,6 +338,7 @@ pub fn lookup_object(
     let mut dy_clean = Vec::new();
     let mut mags_clean = Vec::new();
     let med_r25: f32;
+    let mut zp_ap_master: f32 = 1.0;
     let mut rcts_reader_opt: Option<crate::tsdb::RctsReader> = None;
     let mut epoch_records: Vec<Vec<RawStarEpoch>> = Vec::new();
     let zp_r25: Vec<f64> = accepted_epochs
@@ -484,23 +484,50 @@ pub fn lookup_object(
             clean_pri_v.push(r.dq_clean(cfg.aperture) && fp.is_finite() && fp > 0.0);
         }
 
-        // Normalize strictly over DQ-clean positive samples with equal-weight visit medians
-        // (matching `reanalyze_archive` so uneven Bulge cadences never skew baselines).
+        // Normalize strictly over DQ-clean positive samples with the EXACT shared baseline
+        // estimator used by `reanalyze_archive` (Voronoi clock-time visit median + wide-eclipse
+        // continuum guard + P1.2 sustained outburst floor guard) so cached & uncached lookups
+        // agree 100% with `proof_packets.json`!
         let ep_hours: Vec<f64> = accepted_epochs
             .iter()
             .map(|e| e.hours_since_start)
             .collect();
-        let (v_groups, n_vgroups) = assign_visit_groups(&ep_hours);
-        let median_clean = |vals: &[f32], mask: &[bool], fallback: f32| -> f32 {
-            visit_weighted_median_flux(vals, mask, &ep_hours, &v_groups, n_vgroups)
-                .unwrap_or(fallback)
-        };
-        let med_r15 = median_clean(&raw_r15, &clean_r15_v, star.ref_flux_r15.max(1e-6));
-        med_r25 = median_clean(&raw_r25, &clean_r25_v, star.ref_flux_r25.max(1e-6));
-        let med_r35 = median_clean(&raw_r35, &clean_r35_v, star.ref_flux_r35.max(1e-6));
+        let zp_m_r25 = zp_r25.get(master_idx).copied().unwrap_or(1.0) as f32;
+        let zp_m_ap = zp_ap.get(master_idx).copied().unwrap_or(1.0);
+        zp_ap_master = zp_m_ap;
+        let median_clean =
+            |vals: &[f32], mask: &[bool], ref_anchor_raw: f32, fallback: f32| -> f32 {
+                let anchor = if ref_anchor_raw.is_finite() && ref_anchor_raw > 0.0 {
+                    Some(ref_anchor_raw)
+                } else {
+                    None
+                };
+                estimate_robust_baseline_flux(vals, mask, Some(&ep_hours), anchor)
+                    .unwrap_or(fallback)
+            };
+        let med_r15 = median_clean(
+            &raw_r15,
+            &clean_r15_v,
+            star.ref_flux_r15 * zp_m_r25,
+            star.ref_flux_r15.max(1e-6),
+        );
+        med_r25 = median_clean(
+            &raw_r25,
+            &clean_r25_v,
+            star.ref_flux_r25 * zp_m_r25,
+            star.ref_flux_r25.max(1e-6),
+        );
+        let med_r35 = median_clean(
+            &raw_r35,
+            &clean_r35_v,
+            star.ref_flux_r35 * zp_m_r25,
+            star.ref_flux_r35.max(1e-6),
+        );
+        let primary_ref_anchor = star.ref_flux(cfg.aperture) * zp_m_ap;
         let med_primary = median_clean(
             &raw_primary,
             &clean_pri_v,
+            primary_ref_anchor,
             star.ref_flux(cfg.aperture).max(1e-6),
         );
 
@@ -609,6 +636,14 @@ pub fn lookup_object(
         );
         // Use the EXACT same `compute_star_curve_stats` helper as `reanalyze_archive`
         // so magnitude, amplitude, χ², η, centroid RMS, event shift, and vetting status agree 100%!
+        let primary_anchor_opt = {
+            let a = star.ref_flux(cfg.aperture) * zp_ap_master;
+            if a.is_finite() && a > 0.0 {
+                Some(a)
+            } else {
+                None
+            }
+        };
         let (med_mag, amp_mag, eta, chi2, c_rms, ev_shift, class, vetting) = if let Some(st) =
             compute_star_curve_stats_with_hours(
                 &raw_primary_all,
@@ -617,6 +652,7 @@ pub fn lookup_object(
                 &dy_all,
                 &clean_primary,
                 Some(&hours_vec),
+                primary_anchor_opt,
                 0.006,
                 sr_per_px,
             ) {

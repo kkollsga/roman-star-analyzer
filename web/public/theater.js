@@ -982,6 +982,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
       `;
     } else {
       const isPartialEdgeEb = grp === 'eclipsing_binary' && reasons.includes('PARTIAL_ECLIPSE_EDGE');
+      const hasCompStars = Array.isArray(item.comparisonCurves) && item.comparisonCurves.length > 0;
+      const compPhrase = hasCompStars ? ' with quiet comparison stars' : '';
+      const safePct = escapeHtml(String(item.peakPctChange || item.amplitudePct || 0));
+      const safeEp = escapeHtml(String(item.epochCount || 0));
+      const safeSpan = escapeHtml(String(item.spanHours ?? '—'));
       const grpTitle = isPartialEdgeEb
         ? 'PARTIAL ECLIPSE CANDIDATE'
         : grp === 'eclipsing_binary'
@@ -991,7 +996,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
             : 'STELLAR VARIATION';
       popoutBadge.textContent = `✦ ${grpTitle}${confTag || ' · UNCONFIRMED'}`;
       popoutHonestTag.textContent = isPartialEdgeEb
-        ? `${conf || 'MEDIUM'} confidence · Ingress/egress only (needs recovery)`
+        ? `${conf || 'MEDIUM'} confidence · Ingress/egress only${reasonNote}`
         : conf
           ? `${conf} confidence${reasonNote}`
           : 'Variable star candidate';
@@ -999,13 +1004,13 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         ? `
         <div class="popout-honest-box">
           <strong>Partial Eclipse (One-Sided Edge Drop)</strong>
-          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} across ${item.epochCount} Roman F146 exposures (${item.spanHours}h) with flat quiet comparison stars, but only one side of the dip fell inside this observation window. Follow-up visits are required to capture full recovery and distinguish a binary eclipse from a longer-period variable.</p>
+          <p>Measured ${safePct}% ${escapeHtml(dir)} across ${safeEp} Roman F146 exposures (${safeSpan}h)${compPhrase}, but only one side of the dip fell inside this observation window. Follow-up visits are required to capture full recovery and distinguish a binary eclipse from a longer-period variable.${escapeHtml(reasonNote)}</p>
         </div>
       `
         : `
         <div class="popout-honest-box">
           <strong>Uncatalogued Stellar Variation</strong>
-          <p>Measured ${item.peakPctChange || item.amplitudePct}% ${dir} variation across ${item.epochCount} Roman F146 exposures (${item.spanHours}h). Consistent with stellar variability or an eclipsing binary.${escapeHtml(reasonNote)}</p>
+          <p>Measured ${safePct}% ${escapeHtml(dir)} variation across ${safeEp} Roman F146 exposures (${safeSpan}h). Consistent with stellar variability or an eclipsing binary.${escapeHtml(reasonNote)}</p>
         </div>
       `;
     }

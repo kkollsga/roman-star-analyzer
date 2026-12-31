@@ -844,9 +844,133 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
         &pa_empty
     ));
 
-    // 3. End-to-end `reanalyze_archive` on uneven Bulge 5,5,5,5,5,2,2,2,2,2 archive:
-    //    Star #1 = complete U-eclipse (V4 min 0.65x, full recovery) -> HIGH & ranked #1
+    // M2 regressions: `assign_visit_groups` must handle NaN midpoints without merging distinct
+    // visits AND must handle unsorted timestamps chronologically!
+    let hrs_with_nan = [
+        0.0,
+        0.02,
+        f64::NAN,
+        1.0,
+        1.02,
+        2.0,
+        2.02,
+        3.0,
+        3.02,
+        4.0,
+        4.02,
+    ];
+    let (vg_nan, nv_nan) = assign_visit_groups(&hrs_with_nan);
+    assert_eq!(
+        nv_nan, 5,
+        "NaN midpoint must never merge neighboring finite visits"
+    );
+    assert_eq!(vg_nan[2], usize::MAX);
+    assert_ne!(vg_nan[1], vg_nan[3]);
+
+    let hrs_unsorted = [5.0, 0.0, 2.0, 1.0, 4.0, 3.0];
+    let (vg_unsorted, nv_unsorted) = assign_visit_groups(&hrs_unsorted);
+    assert_eq!(
+        nv_unsorted, 6,
+        "Unsorted distinct visits must yield 6 visit groups"
+    );
+    assert_eq!(vg_unsorted, vec![5, 0, 2, 1, 4, 3]);
+
+    // M3 regressions:
+    // (a) Deep eclipse (rel_flux=0.20, baseline SNR 20 -> flux_err/med_f = 0.05) must NOT inflate
+    //     error 5x by dividing by faint flux! Genuine 5-sigma recovery to 0.45 must pass as complete.
+    let deep_recover_pts: Vec<LightCurvePoint> = [1.0f32, 1.0, 0.9, 0.6, 0.3, 0.20, 0.45]
+        .iter()
+        .enumerate()
+        .map(|(i, &rf)| LightCurvePoint {
+            epoch_idx: i,
+            hours: i as f64 * 0.5,
+            flux: rf * 1000.0,
+            flux_err: 50.0, // 5% of baseline (SNR 20), NOT 25% of baseline!
+            rel_flux: rf,
+            ab_mag: 18.5,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            dq_clean: true,
+        })
+        .collect();
+    assert!(
+        !is_partial_edge_eclipse(&deep_recover_pts, &pa_empty),
+        "Genuine 5-sigma egress from rel_flux=0.20 to 0.45 must not be falsely flagged partial"
+    );
+    // (b) Tied continuum maxima with different exposure counts (different v_err) must be
+    //     strictly time-reversal symmetric!
+    let mut tied_fwd = Vec::new();
+    for k in 0..5 {
+        tied_fwd.push(LightCurvePoint {
+            epoch_idx: tied_fwd.len(),
+            hours: k as f64 * 0.01,
+            flux: 1000.0,
+            flux_err: 75.0,
+            rel_flux: 1.0,
+            ab_mag: 18.5,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            dq_clean: true,
+        });
+    }
+    for (h, rf) in [(1.0, 1.0f32), (2.0, 0.80), (3.0, 1.0)] {
+        tied_fwd.push(LightCurvePoint {
+            epoch_idx: tied_fwd.len(),
+            hours: h,
+            flux: rf * 1000.0,
+            flux_err: 75.0,
+            rel_flux: rf,
+            ab_mag: 18.5,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            dq_clean: true,
+        });
+    }
+    let tied_rev: Vec<LightCurvePoint> = tied_fwd
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, pt)| LightCurvePoint {
+            epoch_idx: i,
+            hours: 3.0 - pt.hours,
+            ..pt.clone()
+        })
+        .collect();
+    assert_eq!(
+        is_partial_edge_eclipse(&tied_fwd, &pa_empty),
+        is_partial_edge_eclipse(&tied_rev, &pa_empty),
+        "Tied continuum maxima with different visit errors must be time-reversal symmetric"
+    );
+    // (c) Continuous cadence (< 4 visits): single noisy positive glitch at final exposure must NOT
+    //     bypass partial-edge detection!
+    let continuous_glitch: Vec<LightCurvePoint> =
+        [1.0f32, 1.0, 1.0, 1.0, 0.95, 0.85, 0.72, 0.60, 0.55, 0.72]
+            .iter()
+            .enumerate()
+            .map(|(i, &rf)| LightCurvePoint {
+                epoch_idx: i,
+                hours: i as f64 * 0.02, // < 0.15h gaps -> single continuous visit
+                flux: rf * 1000.0,
+                flux_err: 5.0,
+                rel_flux: rf,
+                ab_mag: 18.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_clean: true,
+            })
+            .collect();
+    assert!(
+        is_partial_edge_eclipse(&continuous_glitch, &pa_empty),
+        "Single noisy glitch at final exposure on continuous cadence must still flag partial edge"
+    );
+
+    // 3. End-to-end `reanalyze_archive` on uneven Bulge 5,5,5,5,5,2,2,2,2,2 archive with REAL
+    //    ISO timestamps matching `hrs` (so `normalize_epoch_chronology` preserves all 10 visits!):
+    //    Star #1 = complete U-eclipse (V4 min 0.65x, full recovery) -> HIGH & ranked ahead of Star #2
     //    Star #2 = deeper one-sided late edge drop (V1-V6 flat 1.0, V7-V10 drop to 0.45) -> MEDIUM PARTIAL_ECLIPSE_EDGE
+    //    Star #3 = wide deep eclipse with V4 DQ-masked (gbtds_f5_wfi08 #6711) -> HIGH EclipsingBinary
+    //    Star #4 = exact time-reversal of Star #3 (eclipse early, bright plateau late, master in-eclipse!) -> HIGH EclipsingBinary
+    //    Star #5 = genuine 2.3x sustained nova outburst (r15/r25 = 0.62) -> HIGH ExplosionTransient on BOTH r25 AND r15!
     let dir = std::env::temp_dir().join(format!(
         "roman_det_v9_eb_morph_{}",
         std::time::SystemTime::now()
@@ -859,21 +983,32 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
 
     let n_stars = 60usize;
     let catalog: Vec<ArchiveStar> = (0..n_stars)
-        .map(|id| ArchiveStar {
-            id,
-            x_ref: 200.0 + (id % 10) as f64 * 250.0,
-            y_ref: 200.0 + (id / 10) as f64 * 250.0,
-            ra_deg: Some(266.4 + (id % 10) as f64 * 0.004),
-            dec_deg: Some(-29.0 + (id / 10) as f64 * 0.004),
-            ref_flux_r15: 720.0,
-            ref_flux_r25: 1000.0,
-            ref_flux_r35: 1040.0,
-            ref_snr: 200.0,
-            fwhm_px: 2.1,
-            sharpness: 0.72,
-            roundness: 0.03,
-            psf_chi2: 1.0,
-            is_extended: false,
+        .map(|id| {
+            // Star #4 is time-reversed Star #3 (in-eclipse at epoch 0 -> ref_flux = 0.65x);
+            // Star #5 is a 2.3x sustained nova starting quiescent at epoch 0 (r15/r25 = 0.62 -> ref_flux = 0.43x).
+            let (ref15, ref25, ref35) = if id == 4 {
+                (720.0 * 0.65, 1000.0 * 0.65, 1040.0 * 0.65)
+            } else if id == 5 {
+                (620.0 * 0.43, 1000.0 * 0.43, 1040.0 * 0.43)
+            } else {
+                (720.0, 1000.0, 1040.0)
+            };
+            ArchiveStar {
+                id,
+                x_ref: 200.0 + (id % 10) as f64 * 250.0,
+                y_ref: 200.0 + (id / 10) as f64 * 250.0,
+                ra_deg: Some(266.4 + (id % 10) as f64 * 0.004),
+                dec_deg: Some(-29.0 + (id / 10) as f64 * 0.004),
+                ref_flux_r15: ref15,
+                ref_flux_r25: ref25,
+                ref_flux_r35: ref35,
+                ref_snr: 200.0,
+                fwhm_px: 2.1,
+                sharpness: 0.72,
+                roundness: 0.03,
+                psf_chi2: 1.0,
+                is_extended: false,
+            }
         })
         .collect();
     let cat_digest = arc.save_catalog(&catalog).unwrap();
@@ -918,11 +1053,25 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
     let star3_wide = [
         1.00f32, 0.99, 0.94, 0.85, 0.68, 0.56, 0.50, 0.50, 0.58, 0.65,
     ];
+    let star4_wide_rev = [
+        0.65f32, 0.58, 0.50, 0.50, 0.56, 0.68, 0.85, 0.94, 0.99, 1.00,
+    ];
+    let star5_nova = [
+        0.43f32, 0.44, 0.95, 1.00, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94,
+    ];
 
     let mut ei = 0usize;
     for (vi, &t0) in visit_t.iter().enumerate() {
         for k in 0..visit_n[vi] {
             let hrs = t0 + k as f64 * 0.0228;
+            let total_s = (hrs * 3600.0).round() as u64;
+            let hh = total_s / 3600;
+            let mm = (total_s % 3600) / 60;
+            let ss = total_s % 60;
+            let mid_s = total_s + 30;
+            let mhh = mid_s / 3600;
+            let mmm = (mid_s % 3600) / 60;
+            let mss = mid_s % 60;
             let obs_id = format!("obs_{ei:03}");
             let mut recs = Vec::with_capacity(n_stars);
             for sid in 0..n_stars {
@@ -932,12 +1081,16 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
                     star2_edge[vi]
                 } else if sid == 3 {
                     star3_wide[vi]
+                } else if sid == 4 {
+                    star4_wide_rev[vi]
+                } else if sid == 5 {
+                    star5_nova[vi]
                 } else {
                     1.0
                 };
-                let is_dq_masked = sid == 3 && vi == 3;
+                let is_dq_masked = (sid == 3 && vi == 3) || (sid == 4 && vi == 6);
                 let f25 = 1000.0 * mult;
-                let f15 = 720.0 * mult;
+                let f15 = if sid == 5 { 620.0 } else { 720.0 } * mult;
                 let f35 = 1040.0 * mult;
                 let clean_flags = if is_dq_masked {
                     RawStarEpoch::FLAG_IN_BOUNDS
@@ -978,8 +1131,8 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
                 source_uri: format!(
                     "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
                 ),
-                start_time: format!("2026-10-01T00:{:02}:00Z", ei % 60),
-                mid_time: Some(format!("2026-10-01T00:{:02}:30Z", ei % 60)),
+                start_time: format!("2026-10-01T{hh:02}:{mm:02}:{ss:02}Z"),
+                mid_time: Some(format!("2026-10-01T{mhh:02}:{mmm:02}:{mss:02}Z")),
                 exp_time_s: Some(60.0),
                 hours_since_start: hrs,
                 filter: Some("F146".into()),
@@ -1066,12 +1219,93 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
         .iter()
         .find(|p| p.star_id == 3)
         .expect("Star #3 (wide DQ-masked eclipse) must be in packets");
+    // Blocker #4 assertion: real ISO timestamps preserved all 10 Bulge visits!
+    let p1_hrs: Vec<f64> = pkts[idx1].light_curve.iter().map(|p| p.hours).collect();
+    assert_eq!(
+        assign_visit_groups(&p1_hrs).1,
+        10,
+        "End-to-end test must preserve all 10 Bulge visits after normalize_epoch_chronology"
+    );
     assert_eq!(
         p3.discovery_group,
         Some(DiscoveryGroup::EclipsingBinary),
         "Wide deep eclipse with DQ-masked shoulder visit must stay EclipsingBinary, never ExplosionTransient"
     );
     assert_eq!(p3.confidence.as_deref(), Some("HIGH"));
+
+    // Blocker #2 regression: time-reversed wide eclipse with in-eclipse master_obs_id MUST also
+    // stay HIGH EclipsingBinary (exact time-reversal symmetry)!
+    let p4 = pkts
+        .iter()
+        .find(|p| p.star_id == 4)
+        .expect("Star #4 (time-reversed wide eclipse) must be in packets");
+    assert_eq!(
+        p4.discovery_group,
+        Some(DiscoveryGroup::EclipsingBinary),
+        "Time-reversed wide deep eclipse must stay EclipsingBinary even when master_obs_id is in-eclipse"
+    );
+    assert_eq!(p4.confidence.as_deref(), Some("HIGH"));
+
+    // Blocker #3 regression: genuine 2.3x sustained nova MUST stay HIGH ExplosionTransient on
+    // BOTH r25 AND r15 apertures!
+    let p5_r25 = pkts
+        .iter()
+        .find(|p| p.star_id == 5)
+        .expect("Star #5 (sustained nova) must be in packets on r25");
+    assert_eq!(
+        p5_r25.discovery_group,
+        Some(DiscoveryGroup::ExplosionTransient)
+    );
+    assert_eq!(p5_r25.confidence.as_deref(), Some("HIGH"));
+
+    let (_sum15, pkts15) = reanalyze_archive(
+        &arc,
+        &ReanalyzeConfig {
+            top_candidates: 12,
+            aperture: roman_star_analyzer::archive::ApertureChoice::R15,
+            write_outputs: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let p5_r15 = pkts15
+        .iter()
+        .find(|p| p.star_id == 5)
+        .expect("Star #5 (sustained nova) must be in packets on r15");
+    assert_eq!(
+        p5_r15.discovery_group,
+        Some(DiscoveryGroup::ExplosionTransient),
+        "Sustained nova must never invert into an EclipsingBinary on --aperture r15"
+    );
+    assert_eq!(p5_r15.confidence.as_deref(), Some("HIGH"));
+
+    // Blocker #1 regression: `lookup_object` (both WITH proof_packets.json AND uncached WITHOUT it)
+    // must match `reanalyze_archive` on both wide eclipse (Star #3) and sustained nova (Star #5)!
+    let lookup_cfg = roman_star_analyzer::lookup::LookupConfig {
+        allow_online_resolve: false,
+        enrich_online: false,
+        fetch_rgb_cutouts: false,
+        ..Default::default()
+    };
+    let roots = std::slice::from_ref(&dir);
+    let d3_cached = roman_star_analyzer::lookup::lookup_object(roots, "#3", &lookup_cfg).unwrap();
+    let max_rf_3_cached = d3_cached
+        .light_curve
+        .iter()
+        .filter(|pt| pt.dq_clean_primary)
+        .map(|pt| pt.rel_flux_primary)
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rf_3_cached <= 1.05,
+        "Cached lookup_object on wide eclipse must match reanalyze baseline (got max rel_flux={max_rf_3_cached})"
+    );
+    let _ = fs::remove_file(dir.join("analysis").join("proof_packets.json"));
+    let d3_uncached = roman_star_analyzer::lookup::lookup_object(roots, "#3", &lookup_cfg).unwrap();
+    assert_eq!(d3_uncached.classification, "eclipsing_binary");
+    assert!((d3_uncached.median_ab_mag - p3.median_ab_mag).abs() < 0.05);
+    let d5_uncached = roman_star_analyzer::lookup::lookup_object(roots, "#5", &lookup_cfg).unwrap();
+    assert_eq!(d5_uncached.classification, "brightening_or_lens");
+    assert!((d5_uncached.median_ab_mag - p5_r25.median_ab_mag).abs() < 0.05);
 
     let _ = fs::remove_dir_all(&dir);
 }
