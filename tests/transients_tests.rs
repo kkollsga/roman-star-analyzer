@@ -471,13 +471,22 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
             .unwrap_or(0),
         1
     );
-    assert!(
+    // 8-epoch stellar nova star #5 is recorded in `discoveries` with LOW confidence (< 16 clean
+    // epochs, Astra P0 #4 coverage-vs-confidence separation), while the blank-sky multi-epoch
+    // `NEW_SOURCE_TRANSIENT` is counted in `group_counts["explosion_transient"]`!
+    assert_eq!(
         inv.group_counts
             .get("explosion_transient")
             .copied()
-            .unwrap_or(0)
-            >= 2,
-        "Both nova star #5 and blank-sky new source must be counted in explosion_transient"
+            .unwrap_or(0),
+        1,
+        "Blank-sky new source must be counted in HIGH group_counts[explosion_transient]"
+    );
+    assert!(
+        inv.discoveries.iter().any(|d| d.star_id == 5
+            && d.discovery_group.as_deref() == Some("explosion_transient")
+            && d.confidence.as_deref() == Some("LOW")),
+        "8-epoch nova star #5 must remain preserved in discoveries with LOW confidence until >=16 ep"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1195,7 +1204,7 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
                 neg_dipole_ratio: 0.04,
                 nearest_star_sep_px: 30.0,
                 flags: TRANSIENT_FLAG_BLANK_SKY,
-                stamp_9x9: Vec::new(),
+                stamp_9x9: vec![20.0f32; 81],
             });
         }
         let min_tot = (ei * 15) as u32;
@@ -1556,6 +1565,369 @@ fn astra_p0_p1_regressions_bounds_novae_merge_force_export_footprint_wcs_and_sta
     assert!(
         !border_arc.validate().unwrap().valid,
         "refDiffBootstrapObsIds[0] != masterObsId must fail validation"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_rescan_det_recurrence_stamp_negref_and_cross_detector_mover_coalescing() {
+    use roman_star_analyzer::transients::TRANSIENT_FLAG_HAS_WCS;
+    let root = std::env::temp_dir().join(format!("roman_zero_rescan_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let d1 = root.join("gbtds_f1_wfi10").join("tester");
+    let d2 = root.join("gbtds_f1_wfi01").join("tester");
+    let arc1 = RomanArchive::open_or_create(&d1).unwrap();
+    let arc2 = RomanArchive::open_or_create(&d2).unwrap();
+
+    let stars: Vec<ArchiveStar> = (0..12usize)
+        .map(|i| ArchiveStar {
+            id: i,
+            x_ref: 200.0 + i as f64 * 150.0,
+            y_ref: 200.0 + i as f64 * 100.0,
+            ra_deg: Some(268.4 + i as f64 * 0.002),
+            dec_deg: Some(-28.66 + i as f64 * 0.001),
+            ref_flux_r15: 900.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 80.0,
+            fwhm_px: 1.9,
+            sharpness: 0.65,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let prof = ExtractionProfile::default();
+    let mut round_stamp = vec![0.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let d2 = ((r as f32 - 4.0).powi(2) + (c as f32 - 4.0).powi(2)) / (2.0 * 0.9 * 0.9);
+            round_stamp[r * 9 + c] = 50.0 * (-d2).exp();
+        }
+    }
+    let mut dipole_stamp = round_stamp.clone();
+    dipole_stamp[4 * 9 + 5] = -35.0; // -0.70 * center -> negative dipole artifact
+
+    // Build d1 (WFI10, epochs 0..6, t=0..1.25h) with:
+    //  - Real fast asteroid segment 1 (69.6"/hr East, +5.6"/hr North)
+    //  - Bogus detector-fixed hot pixel at detector (2500, 2500) that drifts in ref coords with dither
+    //    (must be rejected as BOTH mover AND stationary new source!)
+    //  - Bogus stamp-less stationary source at (1400, 1400) (must be rejected!)
+    //  - Bogus negative-ref stationary source at (1600, 1600, ref_flux=-2.5) (must be rejected!)
+    //  - Bogus negative-dipole-stamp stationary source at (1800, 1800) (must be rejected!)
+    //  - Genuine sky-fixed stationary transient at (1200, 1200) across distinct dithers with round stamp!
+    let ra0 = 268.400000f64;
+    let dec0 = -28.668000f64;
+    let cos_dec = dec0.to_radians().cos();
+    let vx_sky = 69.6f64; // arcsec/hr
+    let vy_sky = 5.6f64; // arcsec/hr
+
+    let build_chip = |arc: &RomanArchive,
+                      dir: &PathBuf,
+                      sec: &str,
+                      det: &str,
+                      t_offset_hr: f64,
+                      include_artifacts: bool| {
+        let cd = arc.save_catalog(&stars).unwrap();
+        let mut man = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "roman-l2-v4-mjy-rce3".into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof.clone(),
+            catalog_digest: cd.clone(),
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some(det.into()),
+            ra_v1: Some(ra0),
+            dec_v1: Some(dec0),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.843e-13,
+            stamp_size: 15,
+            master_obs_id: format!("r0105402002001002001_0000_{}_f146_cal", det.to_lowercase()),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: true,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            raw_bytes_ingested_total: 6000,
+            archive_bytes_total: 0,
+            compression_ratio: 10.0,
+            epochs: Vec::new(),
+        };
+        let mut cp = [0u8; 16];
+        cp[..16].copy_from_slice(&cd.as_bytes()[..16]);
+
+        for ei in 0..6usize {
+            let t_hr = t_offset_hr + ei as f64 * 0.25;
+            // Dither pattern that repeats at ei=0,3 and shifts by (5, 4) px on others
+            let dx_dith = ((ei % 3) as f64) * 5.0;
+            let dy_dith = ((ei % 3) as f64) * 4.0;
+            let aff = Affine2D {
+                a0: dx_dith,
+                a1: 1.0,
+                a2: 0.0,
+                b0: dy_dith,
+                b1: 0.0,
+                b2: 1.0,
+            };
+            let obs_id = format!(
+                "r0105402002001002001_{:04}_{}_f146_cal",
+                ei,
+                det.to_lowercase()
+            );
+            let recs: Vec<RawStarEpoch> = stars.iter().map(|_| make_quiet_rec(1000.0)).collect();
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+
+            // Genuine moving asteroid point
+            let ra_ast = ra0 + (vx_sky * t_hr) / (3600.0 * cos_dec);
+            let dec_ast = dec0 + (vy_sky * t_hr) / 3600.0;
+            let x_ast = 500.0 + (ei as f64) * 155.0;
+            let y_ast = 500.0 + (ei as f64) * 12.0;
+            let mut dets = vec![Rctd1Detection {
+                x_ref: x_ast as f32,
+                y_ref: y_ast as f32,
+                ra_deg: ra_ast,
+                dec_deg: dec_ast,
+                flux: 220.0,
+                snr: 14.0,
+                ref_flux: -1.5, // slightly negative Bulge sky background must NOT kill real movers!
+                peak_conc: 0.30,
+                roundness: 0.03,
+                neg_dipole_ratio: 0.05,
+                nearest_star_sep_px: 20.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: round_stamp.clone(),
+            }];
+
+            if include_artifacts {
+                // 1) Detector-fixed bad pixel at detector (2500, 2500) -> moves with -dither in ref!
+                dets.push(Rctd1Detection {
+                    x_ref: (2500.0 - dx_dith) as f32,
+                    y_ref: (2500.0 - dy_dith) as f32,
+                    ra_deg: ra0 + 0.01,
+                    dec_deg: dec0 + 0.01,
+                    flux: 180.0,
+                    snr: 20.0,
+                    ref_flux: 0.1,
+                    peak_conc: 0.3,
+                    roundness: 0.02,
+                    neg_dipole_ratio: 0.05,
+                    nearest_star_sep_px: 20.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                    stamp_9x9: round_stamp.clone(),
+                });
+                // 2) Stamp-less stationary source (must be rejected by required-stamp gate!)
+                dets.push(Rctd1Detection {
+                    x_ref: 1400.0,
+                    y_ref: 1400.0,
+                    ra_deg: ra0 + 0.02,
+                    dec_deg: dec0 + 0.02,
+                    flux: 150.0,
+                    snr: 12.0,
+                    ref_flux: 0.1,
+                    peak_conc: 0.3,
+                    roundness: 0.02,
+                    neg_dipole_ratio: 0.05,
+                    nearest_star_sep_px: 20.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                    stamp_9x9: Vec::new(),
+                });
+                // 3) Negative reference defect stationary source (ref_flux = -2.5 -> rejected!)
+                dets.push(Rctd1Detection {
+                    x_ref: 1600.0,
+                    y_ref: 1600.0,
+                    ra_deg: ra0 + 0.03,
+                    dec_deg: dec0 + 0.03,
+                    flux: 150.0,
+                    snr: 12.0,
+                    ref_flux: -2.5,
+                    peak_conc: 0.3,
+                    roundness: 0.02,
+                    neg_dipole_ratio: 0.05,
+                    nearest_star_sep_px: 20.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                    stamp_9x9: round_stamp.clone(),
+                });
+                // 4) Compact negative-dipole stamp stationary source (rejected!)
+                dets.push(Rctd1Detection {
+                    x_ref: 1800.0,
+                    y_ref: 1800.0,
+                    ra_deg: ra0 + 0.04,
+                    dec_deg: dec0 + 0.04,
+                    flux: 150.0,
+                    snr: 12.0,
+                    ref_flux: 0.1,
+                    peak_conc: 0.3,
+                    roundness: 0.02,
+                    neg_dipole_ratio: 0.05,
+                    nearest_star_sep_px: 20.0,
+                    flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                    stamp_9x9: dipole_stamp.clone(),
+                });
+                // 5) Genuine sky-fixed stationary transient across distinct dithers with round stamp
+                if (1..=4).contains(&ei) {
+                    dets.push(Rctd1Detection {
+                        x_ref: 1200.0,
+                        y_ref: 1200.0,
+                        ra_deg: ra0 + 0.05,
+                        dec_deg: dec0 + 0.05,
+                        flux: 200.0,
+                        snr: 15.0,
+                        ref_flux: 0.1,
+                        peak_conc: 0.3,
+                        roundness: 0.02,
+                        neg_dipole_ratio: 0.05,
+                        nearest_star_sep_px: 25.0,
+                        flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                        stamp_9x9: round_stamp.clone(),
+                    });
+                }
+            }
+
+            let tot_min = (t_hr * 60.0).round() as u32;
+            let mid_iso = format!(
+                "2026-09-29T{:02}:{:02}:28Z",
+                18 + tot_min / 60,
+                tot_min % 60
+            );
+            let mjd_mid = roman_star_analyzer::cutout::parse_iso_seconds(&mid_iso).unwrap()
+                / 86400.0
+                + 40587.0;
+            let rctd = Rctd1Epoch {
+                mjd_mid,
+                sky_sigma: 1.0,
+                p_t: 6.0,
+                catalog_digest_prefix: cp,
+                detections: dets,
+            };
+            let (tf, tsha) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+            man.epochs.push(ArchiveEpochEntry {
+                obs_id,
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002001_{:04}_{}_f146_cal.asdf",
+                    ei,
+                    det.to_lowercase()
+                ),
+                start_time: format!(
+                    "2026-09-29T{:02}:{:02}:00Z",
+                    18 + tot_min / 60,
+                    tot_min % 60
+                ),
+                mid_time: Some(mid_iso),
+                exp_time_s: Some(56.0),
+                hours_since_start: ei as f64 * 0.25,
+                filter: Some("F146".into()),
+                detector: Some(det.into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{ei:064x}"),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: Some(tf),
+                transient_sha256: Some(tsha),
+                transient_count: Some(rctd.detections.len()),
+                affine: aff,
+                shift_x: dx_dith,
+                shift_y: dy_dith,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.05,
+                matched_align_stars: 30,
+                global_sky_bg: 10.0,
+                zeropoint_r25_est: 1.0,
+                alignment_accepted: true,
+            });
+        }
+        arc.save_manifest(&mut man).unwrap();
+        let meta = serde_json::json!({
+            "schemaVersion": 1,
+            "sectorId": sec,
+            "regionId": "milky-way-heart",
+            "tileGx": 10,
+            "tileGy": 17,
+            "contributor": "tester",
+            "exportedDateUtc": "2026-12-31",
+            "profileVersion": prof.algorithm_version,
+            "profileDigest": man.profile_digest,
+            "catalogDigest": man.catalog_digest,
+            "snapshotDigest": man.snapshot_digest,
+            "filter": "F146",
+            "detector": det,
+            "epochsCount": 6,
+            "masterStarsCount": stars.len(),
+            "timeSpanHours": 1.25,
+            "claimsPlanetCandidate": false,
+            "totalBytes": 10000
+        });
+        fs::write(
+            dir.join("contribution.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let receipt = VerificationReceipt {
+            schema_version: 1,
+            sector_id: sec.into(),
+            contributor: "tester".into(),
+            profile_digest: man.profile_digest.clone(),
+            catalog_digest: man.catalog_digest.clone(),
+            snapshot_digest: man.snapshot_digest.clone(),
+            trust_tier: "verified_community".into(),
+            epochs_replayed: 6,
+            all_exact_payload_match: true,
+            replay_passed: true,
+            verified_at: "2026-12-31T10:00:00Z".into(),
+        };
+        fs::write(
+            dir.join("verification.json"),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+    };
+
+    build_chip(&arc1, &d1, "gbtds_f1_wfi10", "WFI10", 0.0, true);
+    build_chip(&arc2, &d2, "gbtds_f1_wfi01", "WFI01", 2.75, false); // 1.5h gap after t=1.25h!
+
+    let (m1, mask1) = link_movers_from_archive(&arc1, 5, 0.5, 1600.0, true).unwrap();
+    assert_eq!(
+        m1.tracks.len(),
+        1,
+        "Must keep real asteroid and drop detector-fixed artifacts"
+    );
+    assert_eq!(m1.tracks[0].matched_frames, 6);
+
+    let ns1 = find_new_source_transients(&arc1, Some(&mask1), 3, true).unwrap();
+    assert_eq!(
+        ns1.transients.len(),
+        1,
+        "Must keep ONLY the genuine sky-fixed round-stamp transient and drop bad-pixel/stampless/neg-ref/dipole artifacts"
+    );
+    assert!((ns1.transients[0].x_ref - 1200.0).abs() < 0.5);
+
+    let inv_path = root.join("inv.json");
+    let inv = build_community_inventory(std::slice::from_ref(&root), &inv_path).unwrap();
+    assert_eq!(
+        inv.movers.len(),
+        1,
+        "Cross-detector asteroid WFI10 -> WFI01 must coalesce into 1 single InventoryMover!"
+    );
+    assert_eq!(inv.movers[0].detections, 12);
+    assert_eq!(
+        inv.movers[0].linked_sectors,
+        vec!["gbtds_f1_wfi10", "gbtds_f1_wfi01"]
+    );
+    assert_eq!(
+        inv.group_counts
+            .get("solar_system_mover")
+            .copied()
+            .unwrap_or(0),
+        1
     );
 
     let _ = fs::remove_dir_all(&root);

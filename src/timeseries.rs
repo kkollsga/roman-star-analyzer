@@ -2258,6 +2258,7 @@ pub fn reanalyze_archive(
     let mut err_buf = vec![0.01f32; n_epochs];
     let mut epoch_clean_cnt = vec![0usize; n_epochs];
     let mut epoch_dip_cnt = vec![0usize; n_epochs];
+    let mut epoch_dip2pct_cnt = vec![0usize; n_epochs];
 
     // Pass 2: High-speed star-major RCTS2 read path (when packed & valid) OR bounded 4,096-star
     // block-streaming over epoch files (keeping peak RAM < 300 MB even at 228k x 795+!).
@@ -2435,6 +2436,9 @@ pub fn reanalyze_archive(
                     if dev <= -2.5 {
                         epoch_dip_cnt[ei] += 1;
                     }
+                    if f / med_f <= 0.98 {
+                        epoch_dip2pct_cnt[ei] += 1;
+                    }
                 }
                 chi2 += (dev as f64) * (dev as f64);
                 n_good += 1;
@@ -2540,12 +2544,13 @@ pub fn reanalyze_archive(
     };
 
     // Flag chip-wide systematic dip epochs: in Gaussian noise only 0.62% of stars dip <= -2.5σ
-    // on any given epoch; >= 3.5% dipping simultaneously across >= 50 clean stars is a >5.5x
-    // chip-wide systematic (background/zeropoint/persistence artifact).
+    // on any given epoch; >= 3.5% dipping <= -2.5σ OR >= 12% of clean stars dipping > 2% across
+    // >= 50 clean stars is a clear chip-wide systematic (background/zeropoint/persistence artifact).
     let epoch_sys_dip: Vec<bool> = (0..n_epochs)
         .map(|ei| {
             epoch_clean_cnt[ei] >= 50
-                && (epoch_dip_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.035
+                && ((epoch_dip_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.035
+                    || (epoch_dip2pct_cnt[ei] as f64 / epoch_clean_cnt[ei] as f64) >= 0.12)
         })
         .collect();
 
@@ -3088,10 +3093,13 @@ pub fn reanalyze_archive(
         } else {
             dq_clean_count
         };
-        let confidence = if disc_group == DiscoveryGroup::ExplosionTransient {
-            "HIGH".to_string()
-        } else {
+        // Separate coverage from evidence confidence (Astra P0 #4): never auto-promote
+        // ExplosionTransient to HIGH when clean coverage is below the confidence threshold
+        // or when vetting did not pass!
+        let confidence = if vetting_status == "PASS" {
             crate::planet::confidence_tier_for_epochs(clean_epoch_count).to_string()
+        } else {
+            "LOW".to_string()
         };
 
         packets.push(ProofPacket {
@@ -3178,7 +3186,9 @@ pub fn reanalyze_archive(
                 .iter()
                 .filter(|&&ei| epoch_sys_dip.get(ei).copied().unwrap_or(false))
                 .count();
-            if n_sys * 4 >= in_eps.len() * 3 {
+            // Reject when >= 40% of in-transit epochs fall on chip-wide systematic dip exposures
+            // (e.g. F3/09 #2339 where 2/5 dip points sat on 18-20% chip-wide dip frames!).
+            if n_sys * 5 >= in_eps.len() * 2 {
                 sys_vetoed[pi] = true;
             }
         }
@@ -3305,8 +3315,40 @@ pub fn reanalyze_archive(
                 None
             }
         };
-        let d_psf = core_depth(true).unwrap_or(0.0);
-        let d_r15 = core_depth(false).unwrap_or(0.0);
+        let d_psf_opt = core_depth(true);
+        let d_r15_opt = core_depth(false);
+        let d_psf = d_psf_opt.unwrap_or(0.0);
+        let d_r15 = d_r15_opt.unwrap_or(0.0);
+        let d_r25 = pkt
+            .planet_analysis
+            .transit
+            .as_ref()
+            .map(|t| t.depth)
+            .unwrap_or(0.0);
+        // Compute r35 depth to catch outward-growing aperture blends (e.g. F5/10 #470:
+        // r15=1.00% -> r35=4.27% while PSF=0.69%).
+        let d_r35_opt = {
+            let mut in_v = Vec::new();
+            let mut out_v = Vec::new();
+            for ei in 0..n_epochs {
+                let f = r35_table[pos][ei];
+                if clean_table[pos][ei] && f.is_finite() && f > 0.0 {
+                    if in_eps.contains(&ei) {
+                        in_v.push(f as f64);
+                    } else {
+                        out_v.push(f as f64);
+                    }
+                }
+            }
+            if in_v.len() >= 2 && out_v.len() >= 4 {
+                in_v.sort_by(|a, b| a.total_cmp(b));
+                out_v.sort_by(|a, b| a.total_cmp(b));
+                let mo = out_v[out_v.len() / 2];
+                (mo > 0.0).then_some((mo - in_v[in_v.len() / 2]) / mo)
+            } else {
+                None
+            }
+        };
         // Also check the full clean PSF dip depth `(med_psf - min_psf) / med_psf` so close visual
         // doubles (~0.35" apart, like LMC #4495) whose deep PSF eclipse (> 6.0%) is diluted into
         // a ~3.5% r25 dip are automatically caught as `BLENDED_BINARY`!
@@ -3337,6 +3379,129 @@ pub fn reanalyze_archive(
             pkt.classification = "eclipsing_binary".to_string();
             pkt.discovery_group = Some(DiscoveryGroup::EclipsingBinary);
             pkt.evidence_badge = Some(EvidenceBadge::PsfBlendedEclipse);
+            pkt.confidence = Some("LOW".to_string());
+        } else if d_r25 >= 0.008 {
+            // Zero-rescan independent-extraction confirmation (Astra P1 #6):
+            // 1. If clean positive PSF measurements exist, PSF depth must confirm >= 35% of the
+            //    r25 transit dip (eliminates F3/09, F5/10, F5/13, LMC11 #9004, LMC12 #114, LMC14 #4295).
+            // 2. If r35 grows > 2.2x larger than r15 while r15 < 50% of r25, it's a neighbor blend.
+            // 3. If a nearby comparison star dips simultaneously during the target's deepest
+            //    in-transit epochs (e.g. F6/18 #7562 vs comp #396), flag COMPARISON_CORRELATED.
+            let psf_contradicts = d_psf_opt.is_some_and(|dp| dp < 0.35 * d_r25);
+            let core_contradicts = d_r15_opt.is_some_and(|d15| d15 < 0.45 * d_r25);
+            let outward_blend = core_contradicts
+                || match (d_r15_opt, d_r35_opt) {
+                    (Some(d15), Some(d35)) => d35 > 2.2 * d15.max(0.001) && d15 < 0.50 * d_r25,
+                    _ => false,
+                };
+            let comp_correlated = pkt.comparison_stars.iter().any(|cs| {
+                let mut c_in = Vec::new();
+                let mut c_out = Vec::new();
+                let mut co_deep_hits = 0usize;
+                for (ei, pt) in pkt.light_curve.iter().enumerate() {
+                    if !pt.dq_clean {
+                        continue;
+                    }
+                    let Some(&cf) = cs.rel_fluxes.get(ei) else {
+                        continue;
+                    };
+                    if !cf.is_finite() || cf <= 0.0 {
+                        continue;
+                    }
+                    if in_eps.contains(&ei) {
+                        c_in.push(cf as f64);
+                        let t_dip = 1.0 - pt.rel_flux as f64;
+                        let c_dip = 1.0 - cf as f64;
+                        if t_dip >= 0.02 && c_dip >= 0.55 * t_dip {
+                            co_deep_hits += 1;
+                        }
+                    } else {
+                        c_out.push(cf as f64);
+                    }
+                }
+                if c_in.len() >= 2 && c_out.len() >= 4 {
+                    c_in.sort_by(|a, b| a.total_cmp(b));
+                    c_out.sort_by(|a, b| a.total_cmp(b));
+                    let c_med_out = c_out[c_out.len() / 2];
+                    let c_med_in = c_in[c_in.len() / 2];
+                    let c_depth = if c_med_out > 0.0 {
+                        (c_med_out - c_med_in) / c_med_out
+                    } else {
+                        0.0
+                    };
+                    (c_depth >= 0.50 * d_r25 && c_depth >= 0.012) || co_deep_hits >= 2
+                } else {
+                    co_deep_hits >= 2
+                }
+            });
+            if psf_contradicts || outward_blend || comp_correlated {
+                pkt.vetting_status = if comp_correlated {
+                    "COMPARISON_CORRELATED"
+                } else if outward_blend {
+                    "APERTURE_BLEND"
+                } else {
+                    "PSF_MISMATCH"
+                }
+                .to_string();
+                pkt.discovery_group = Some(DiscoveryGroup::UnexplainedSignal);
+                pkt.evidence_badge = Some(EvidenceBadge::UnclassifiedDimming);
+                pkt.confidence = Some("LOW".to_string());
+            }
+        }
+    }
+
+    // Zero-rescan PSF confirmation for stellar flares (Astra Section 4):
+    // Reject aperture brightenings contradicted by the PSF channel (e.g. F3/17 #5563 PSF -0.63%,
+    // LMC13 #6942 PSF +0.39%, LMC14 #1828 PSF -4.74%).
+    for (pi, pkt) in packets.iter_mut().enumerate() {
+        if pkt.vetting_status != "PASS" || pkt.discovery_group != Some(DiscoveryGroup::StellarFlare)
+        {
+            continue;
+        }
+        let Some(ref fl) = pkt.planet_analysis.flare else {
+            continue;
+        };
+        let Some(&si) = top_indices.get(pi) else {
+            continue;
+        };
+        let Some(&pos) = needed_pos.get(&si) else {
+            continue;
+        };
+        let mut base_mod: Vec<f32> = fl.model_rel_flux.clone();
+        base_mod.sort_by(|a, b| a.total_cmp(b));
+        let f_base = base_mod.get(base_mod.len() / 4).copied().unwrap_or(1.0) as f64;
+        let peak_thresh = f_base + 0.25 * fl.amp_rel * f_base;
+        let base_thresh = f_base + 0.15 * fl.amp_rel * f_base;
+        let mut psf_ev = Vec::new();
+        let mut psf_base = Vec::new();
+        for ei in 0..n_epochs {
+            let f = psf_table[pos][ei];
+            if !psf_clean_table[pos][ei] || !f.is_finite() || f <= 0.0 {
+                continue;
+            }
+            if let Some(&mv) = fl.model_rel_flux.get(ei) {
+                let m = mv as f64;
+                if m >= peak_thresh {
+                    psf_ev.push(f as f64);
+                } else if m < base_thresh {
+                    psf_base.push(f as f64);
+                }
+            }
+        }
+        if psf_ev.len() >= 2 && psf_base.len() >= 4 {
+            psf_ev.sort_by(|a, b| a.total_cmp(b));
+            psf_base.sort_by(|a, b| a.total_cmp(b));
+            let med_ev = psf_ev[psf_ev.len() / 2];
+            let med_base = psf_base[psf_base.len() / 2];
+            if med_base > 0.0 {
+                let psf_amp = (med_ev - med_base) / med_base;
+                if psf_amp < 0.30 * fl.amp_rel {
+                    pkt.vetting_status = "PSF_MISMATCH".to_string();
+                    pkt.discovery_group = Some(DiscoveryGroup::UnexplainedSignal);
+                    pkt.evidence_badge = Some(EvidenceBadge::UnclassifiedBrightening);
+                    pkt.confidence = Some("LOW".to_string());
+                }
+            }
         }
     }
 
@@ -3842,7 +4007,10 @@ pub fn classify_proof_signal(
             && max_spike_sig < 4.5
             && max_dip_sig >= 1.5
             && max_spike_sig <= max_dip_sig * 1.5;
-        if genuine_single_dip || coherent_shallow_transit || periodic_folded_transit {
+        if (genuine_single_dip && tr.valid_in_transit >= 3)
+            || coherent_shallow_transit
+            || periodic_folded_transit
+        {
             if tr.bls_snr >= 6.0 && tr.regime != "eclipsing_binary" {
                 return "transit_candidate";
             }
@@ -3937,7 +4105,10 @@ pub fn classify_7group_signal(
     }
 
     // Group 3: Explosions & Eruptive Outbursts on cataloged hosts (classical novae, dwarf novae, CVs)
-    if (classification == "brightening_or_lens" || max_spike_sig >= 6.0)
+    // Do not promote high-amplitude periodic variables (e.g. F4/14 #7235 with P=6.85h) as unproven
+    // eruptions when a periodic variable model already explains the light curve!
+    if planet_analysis.periodic.is_none()
+        && (classification == "brightening_or_lens" || max_spike_sig >= 6.0)
         && amp_mag >= 0.8
         && max_spike_sig > max_dip_sig * 1.25
     {

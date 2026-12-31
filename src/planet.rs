@@ -939,6 +939,68 @@ fn fit_transit_bls_impl(
         return None;
     }
 
+    // 4. High-coverage transit quality vetoes (Astra P1 #6, zero rescan):
+    //    - Leave-one-out SNR >= 4.0 when `m >= 16` and `best_n_in >= 3` (rejects single-point dips)
+    //    - Bilateral pre- and post-event baseline (`>= 2` clean OOT points on each side for
+    //      single events; reject periodic aliases where >= 50% of in-transit points sit at the
+    //      first/last 2 boundary exposures!)
+    //    - Smooth sinusoidal variable competition (`chi2_sin <= chi2_transit + 4.0` -> smooth
+    //      pulsator/rotator, not a box transit!).
+    if m >= 16 && best_n_in >= 3 {
+        let mut in_indices = Vec::new();
+        let mut in_sigs = Vec::new();
+        for i in 0..m {
+            let in_tr = match best_period {
+                Some(p) => {
+                    let dt = vt[i] - best_tmid;
+                    let cyc = (dt / p).round();
+                    (dt - cyc * p).abs() <= 0.5 * best_dur
+                }
+                None => (vt[i] - best_tmid).abs() <= 0.5 * best_dur,
+            };
+            if in_tr {
+                in_indices.push(i);
+                in_sigs.push((best_f_out - vf[i]) / vsig_vec[i]);
+            }
+        }
+        if in_sigs.len() >= 3 {
+            in_sigs.sort_by(|a, b| b.total_cmp(a));
+            let rem = &in_sigs[1..];
+            let l1o_snr = (rem.iter().sum::<f64>() / (rem.len() as f64).sqrt()) / beta_red;
+            if l1o_snr < 4.0 {
+                return None;
+            }
+        }
+        if best_period.is_none() && !in_indices.is_empty() {
+            let first_in = in_indices[0];
+            let last_in = *in_indices.last().unwrap();
+            let pre_oot = first_in;
+            let post_oot = m.saturating_sub(last_in + 1);
+            if pre_oot < 2 || post_oot < 2 {
+                return None;
+            }
+        } else if best_period.is_some() && !in_indices.is_empty() {
+            let boundary_in = in_indices
+                .iter()
+                .filter(|&&idx| idx < 2 || idx + 2 >= m)
+                .count();
+            if boundary_in * 2 >= in_indices.len() {
+                return None;
+            }
+        }
+        let mut dts_tr: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-6)).collect();
+        dts_tr.sort_by(|a, b| a.total_cmp(b));
+        let med_cad_tr = dts_tr
+            .get(dts_tr.len() / 2)
+            .copied()
+            .unwrap_or(span / (m - 1).max(1) as f64);
+        if let Some(chi2_sin) = fit_sinusoid_chi2(&vt, &vf, &vsig_vec, &vw, span, med_cad_tr) {
+            if chi2_sin <= chi2_transit + 4.0 {
+                return None;
+            }
+        }
+    }
+
     let rp_over_rs = best_depth.sqrt();
     let est_radius_earth = rp_over_rs * assumed_host_r_sun * 109.076;
     let est_radius_jupiter = est_radius_earth / 11.209;
@@ -1716,13 +1778,34 @@ pub fn fit_paczynski_microlensing(
             return None;
         }
     }
-    // 4. Periodic sinusoidal variable competitor (`c0 + c1*cos + c2*sin`, 3 params):
-    //    microlensing MUST genuinely beat ordinary smooth pulsation/rotation!
+    // 4. Periodic sinusoidal & two-harmonic variable competitor (`P` up to `3.0 * span`,
+    //    covering incomplete cycles like LMC11 #9858's 20.9h harmonic over a 21.2h visit!):
+    //    microlensing MUST beat both 1-harmonic and 2-harmonic variable models cleanly (ΔBIC ≥ 10)!
     let chi2_sin = fit_sinusoid_chi2(&vt, &vf, &vsig, &vw, span, med_cadence);
-    let delta_chi2_vs_harmonic = chi2_sin.map(|cs| ((cs - chi2_lens_all) * 10.0).round() / 10.0);
-    if let Some(d_hm) = delta_chi2_vs_harmonic {
+    let chi2_f2 = if m >= 16 && span >= 4.0 {
+        fit_fourier2_chi2_with_max(&vt, &vf, &vsig, &vw, span, med_cadence, 3.0)
+    } else {
+        None
+    };
+    let best_harm_chi2 = match (chi2_sin, chi2_f2) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let delta_chi2_vs_harmonic =
+        best_harm_chi2.map(|cs| ((cs - chi2_lens_all) * 10.0).round() / 10.0);
+    if let Some(d_sin) = chi2_sin.map(|cs| cs - chi2_lens_all) {
         let min_harm_margin = if m >= 16 { 8.0 } else { 5.0 };
-        if d_hm < min_harm_margin {
+        if d_sin < min_harm_margin {
+            return None;
+        }
+    }
+    if let Some(d_f2) = chi2_f2.map(|cf| cf - chi2_lens_all) {
+        // Two-harmonic variable competition (`P` up to `3 * span`, Astra P1 #7):
+        // rejects wide ambiguous pulsators/ellipsoidals (e.g. LMC11 #9858 where Δχ²_2harm ≈ 0.9)
+        // while preserving genuine shallow high-u0 Rubin-Szapudi & compact FSPL microlensing!
+        if d_f2 < 4.0 {
             return None;
         }
     }
@@ -2088,6 +2171,8 @@ pub fn fit_fred_stellar_flare(
     // Compute event vs baseline points and require leave-1-out >= 4.0σ (no 1-point cosmic rays!)
     let mut ev_sigs = Vec::new();
     let mut base_resids = Vec::new();
+    let mut pre_base_cnt = 0usize;
+    let mut post_base_cnt = 0usize;
     let mut all_resids = Vec::with_capacity(m);
     for i in 0..m {
         let dt = vt[i] - best_tp;
@@ -2103,6 +2188,11 @@ pub fn fit_fred_stellar_flare(
             ev_sigs.push((vf[i] - best_base) / vsig[i]);
         } else {
             base_resids.push(res);
+            if vt[i] < best_tp {
+                pre_base_cnt += 1;
+            } else if vt[i] > best_tp {
+                post_base_cnt += 1;
+            }
         }
     }
     if ev_sigs.len() < 2 {
@@ -2116,6 +2206,11 @@ pub fn fit_fred_stellar_flare(
         1
     };
     if base_resids.len() < min_flare_base {
+        return None;
+    }
+    // High-coverage flares (`m >= 16`) must be bracketed by >= 2 clean baseline points on BOTH
+    // sides of the peak (Astra P1 #7: rejects truncated rises/decays like F6/06 #2887 & F5/08 #3020).
+    if m >= 16 && (pre_base_cnt < 2 || post_base_cnt < 2) {
         return None;
     }
     let red_pool = if base_resids.len() >= 8 {
@@ -2642,12 +2737,26 @@ fn fit_fourier2_chi2(
     span: f64,
     med_cadence: f64,
 ) -> Option<f64> {
+    fit_fourier2_chi2_with_max(vt, vf, vsig, vw, span, med_cadence, 0.90)
+}
+
+/// Parameterized 2-harmonic Fourier competitor supporting wider period searches (`p_max_mult` up
+/// to `3.0 * span`) for microlensing/outburst competition against incomplete-cycle pulsators.
+fn fit_fourier2_chi2_with_max(
+    vt: &[f64],
+    vf: &[f64],
+    vsig: &[f64],
+    vw: &[f64],
+    span: f64,
+    med_cadence: f64,
+    p_max_mult: f64,
+) -> Option<f64> {
     let m = vt.len();
     if m < 10 || span <= 0.0 {
         return None;
     }
     let p_min = (med_cadence * 4.0).max(0.25);
-    let p_max = span * 0.90;
+    let p_max = (span * p_max_mult).max(p_min * 1.1);
     if p_max <= p_min {
         return None;
     }

@@ -351,6 +351,10 @@ pub struct InventoryMover {
     pub orbital_regime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threat_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_sectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_detectors: Vec<String>,
     pub contributor: String,
 }
 
@@ -1834,6 +1838,7 @@ fn build_community_inventory_inner(
     let mut sectors_by_key: BTreeMap<String, InventorySector> = BTreeMap::new();
     let mut discoveries_by_id: BTreeMap<String, InventoryDiscovery> = BTreeMap::new();
     let mut movers_by_id: BTreeMap<String, InventoryMover> = BTreeMap::new();
+    let mut mover_sky_pts_by_id: BTreeMap<String, Vec<(f64, f64, f64)>> = BTreeMap::new();
     let mut transients_by_id: BTreeMap<String, InventoryTransient> = BTreeMap::new();
     let mut all_contributors: BTreeSet<String> = BTreeSet::new();
     let mut skipped_shards: Vec<SkippedShard> = Vec::new();
@@ -2174,6 +2179,7 @@ fn build_community_inventory_inner(
         if shard_wins_transients {
             if !is_new_entry && verified_transient_epochs > entry.transient_epochs_count {
                 movers_by_id.retain(|_, m| !(m.region_id == region_id && m.sector_id == sector_id));
+                mover_sky_pts_by_id.retain(|id, _| movers_by_id.contains_key(id));
                 transients_by_id
                     .retain(|_, t| !(t.region_id == region_id && t.sector_id == sector_id));
                 entry.transient_epochs_count = verified_transient_epochs;
@@ -2267,10 +2273,10 @@ fn build_community_inventory_inner(
                     && !is_known
                     && matches!(
                         p.classification.as_str(),
-                        "transit_candidate"
-                            | "microlensing_planet_candidate"
-                            | "microlensing_candidate"
+                        "transit_candidate" | "microlensing_planet_candidate"
                     );
+                let is_single_lens =
+                    is_vetted_pass && !is_known && p.classification == "microlensing_candidate";
                 // Ledger completeness across ALL 7 groups: include every vetted PASS signal
                 // (Groups 1, 3, 4, 5, 6, 7), known systems, AND explicitly vetoed blended binaries
                 // (Group 5, NEVER promoted to planet_candidate!).
@@ -2284,6 +2290,8 @@ fn build_community_inventory_inner(
                     "confirmed_planet"
                 } else if is_planet {
                     "planet_candidate"
+                } else if is_single_lens {
+                    "microlensing_candidate"
                 } else if is_blended_eb || grp == crate::planet::DiscoveryGroup::EclipsingBinary {
                     if is_known {
                         "known_system_redetected"
@@ -2345,11 +2353,14 @@ fn build_community_inventory_inner(
                 } else {
                     dq_clean_count
                 };
-                let confidence = if matches!(
-                    tier,
-                    "confirmed_planet" | "known_system_redetected" | "explosion_transient"
-                ) {
+                let confidence = if matches!(tier, "confirmed_planet" | "known_system_redetected") {
                     "HIGH".to_string()
+                } else if p.vetting_status != "PASS"
+                    || p.confidence
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("LOW"))
+                {
+                    "LOW".to_string()
                 } else {
                     crate::planet::confidence_tier_for_epochs(clean_epochs).to_string()
                 };
@@ -2408,6 +2419,24 @@ fn build_community_inventory_inner(
                         let (regime, threat) = crate::transients::classify_mover_regime_and_threat(
                             tr.speed_arcsec_per_hour,
                         );
+                        let sky_pts: Vec<(f64, f64, f64)> = tr
+                            .points
+                            .iter()
+                            .filter_map(|pt| {
+                                let t_sec = crate::cutout::parse_iso_seconds(&pt.start_time)?;
+                                if pt.ra_deg.is_finite()
+                                    && pt.dec_deg.is_finite()
+                                    && (pt.ra_deg != 0.0 || pt.dec_deg != 0.0)
+                                {
+                                    Some((t_sec, pt.ra_deg, pt.dec_deg))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if sky_pts.len() >= 2 {
+                            mover_sky_pts_by_id.insert(mid.clone(), sky_pts);
+                        }
                         movers_by_id.insert(
                             mid.clone(),
                             InventoryMover {
@@ -2439,6 +2468,8 @@ fn build_community_inventory_inner(
                                         .to_string(),
                                 orbital_regime: Some(regime.to_string()),
                                 threat_class: Some(threat.to_string()),
+                                linked_sectors: Vec::new(),
+                                linked_detectors: Vec::new(),
                                 contributor: contributor.clone(),
                             },
                         );
@@ -2502,13 +2533,13 @@ fn build_community_inventory_inner(
 
     let sectors: Vec<InventorySector> = sectors_by_key.into_values().collect();
     let discoveries: Vec<InventoryDiscovery> = discoveries_by_id.into_values().collect();
-    let movers: Vec<InventoryMover> = movers_by_id.into_values().collect();
+    let movers: Vec<InventoryMover> =
+        coalesce_cross_detector_movers(movers_by_id, &mover_sky_pts_by_id);
     let transients: Vec<InventoryTransient> = transients_by_id.into_values().collect();
     let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
     let is_high_confidence = |d: &InventoryDiscovery| -> bool {
         d.tier == "confirmed_planet"
             || d.tier == "known_system_redetected"
-            || d.tier == "explosion_transient"
             || (d.epoch_count >= crate::planet::DISCOVERY_CONFIDENCE_MIN_EPOCHS
                 && !d
                     .confidence
@@ -2727,4 +2758,194 @@ pub fn sync_community_inventory(
         new_sectors_found,
         updated_at: inv.updated_at,
     })
+}
+
+/// Fits a constant-velocity tangent-plane sky trajectory to `(t_sec, ra_deg, dec_deg)` points,
+/// returning `(vx_east_arcsec_hr, vy_north_arcsec_hr, rms_arcsec, total_disp_arcsec)`.
+fn fit_tangent_plane_sky_track(pts: &[(f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let ra0 = pts[0].1;
+    let dec0 = pts[0].2;
+    let cos_dec = dec0.to_radians().cos();
+    let t0 = pts[0].0;
+    let n = pts.len() as f64;
+    let mut ts = Vec::with_capacity(pts.len());
+    let mut xs = Vec::with_capacity(pts.len());
+    let mut ys = Vec::with_capacity(pts.len());
+    for &(t_sec, ra, dec) in pts {
+        let mut dra = ra - ra0;
+        if dra > 180.0 {
+            dra -= 360.0;
+        } else if dra < -180.0 {
+            dra += 360.0;
+        }
+        ts.push((t_sec - t0) / 3600.0);
+        xs.push(dra * cos_dec * 3600.0);
+        ys.push((dec - dec0) * 3600.0);
+    }
+    let mt = ts.iter().sum::<f64>() / n;
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let (mut stt, mut stx, mut sty) = (0.0, 0.0, 0.0);
+    for i in 0..pts.len() {
+        let dt = ts[i] - mt;
+        stt += dt * dt;
+        stx += dt * (xs[i] - mx);
+        sty += dt * (ys[i] - my);
+    }
+    if stt <= 1e-8 {
+        return None;
+    }
+    let vx = stx / stt;
+    let vy = sty / stt;
+    let mut sq = 0.0;
+    for i in 0..pts.len() {
+        let dt = ts[i] - mt;
+        let ex = xs[i] - (mx + vx * dt);
+        let ey = ys[i] - (my + vy * dt);
+        sq += ex * ex + ey * ey;
+    }
+    let rms = (sq / n).sqrt();
+    let disp = (xs[pts.len() - 1] - xs[0]).hypot(ys[pts.len() - 1] - ys[0]);
+    Some((vx, vy, rms, disp))
+}
+
+/// Coalesces multi-detector moving Solar System trajectories (Astra P0 #5 / P1 #9, e.g.
+/// `gbtds_f1_wfi10 -> gbtds_f1_wfi01` and `gbtds_f4_wfi17 -> gbtds_f4_wfi14`) into a single
+/// counted `InventoryMover` using exact tangent-plane `(RA*cos(Dec), Dec, UTC)` linear fits
+/// (`joint RMS <= 0.35"`, speed agreement <= 15%, direction agreement <= 12°, gap <= 6 h).
+fn coalesce_cross_detector_movers(
+    movers_by_id: BTreeMap<String, InventoryMover>,
+    sky_pts_by_id: &BTreeMap<String, Vec<(f64, f64, f64)>>,
+) -> Vec<InventoryMover> {
+    struct Entry {
+        mover: InventoryMover,
+        pts: Vec<(f64, f64, f64)>,
+        t_min: f64,
+        t_max: f64,
+        vel: Option<(f64, f64)>,
+    }
+
+    let mut entries: Vec<Entry> = movers_by_id
+        .into_iter()
+        .map(|(id, mover)| {
+            let mut pts = sky_pts_by_id.get(&id).cloned().unwrap_or_default();
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let t_min = pts.first().map(|p| p.0).unwrap_or(f64::INFINITY);
+            let t_max = pts.last().map(|p| p.0).unwrap_or(f64::NEG_INFINITY);
+            let vel = fit_tangent_plane_sky_track(&pts).map(|(vx, vy, _, _)| (vx, vy));
+            Entry {
+                mover,
+                pts,
+                t_min,
+                t_max,
+                vel,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        a.mover
+            .region_id
+            .cmp(&b.mover.region_id)
+            .then_with(|| a.t_min.total_cmp(&b.t_min))
+            .then_with(|| a.mover.sector_id.cmp(&b.mover.sector_id))
+            .then_with(|| a.mover.track_id.cmp(&b.mover.track_id))
+    });
+
+    type SkyFit = (f64, f64, f64, f64);
+    type BestMatch = (usize, f64, SkyFit, Vec<(f64, f64, f64)>);
+    let mut merged: Vec<Entry> = Vec::with_capacity(entries.len());
+    for cand in entries {
+        let mut best_match: Option<BestMatch> = None;
+        if let Some((cvx, cvy)) = cand.vel {
+            let cspd = cvx.hypot(cvy);
+            if cspd >= 1.0 && cand.pts.len() >= 2 {
+                for (mi, existing) in merged.iter().enumerate() {
+                    if existing.mover.region_id != cand.mover.region_id
+                        || existing.mover.sector_id == cand.mover.sector_id
+                        || existing
+                            .mover
+                            .linked_sectors
+                            .contains(&cand.mover.sector_id)
+                    {
+                        continue;
+                    }
+                    let Some((evx, evy)) = existing.vel else {
+                        continue;
+                    };
+                    let espd = evx.hypot(evy);
+                    if espd < 1.0 {
+                        continue;
+                    }
+                    // Non-overlapping chronological segments separated by <= 6 hours
+                    let gap_hr = (cand.t_min - existing.t_max) / 3600.0;
+                    if !(0.0..=6.0).contains(&gap_hr) {
+                        continue;
+                    }
+                    // Speed agreement <= 15% and direction agreement <= 12 deg
+                    let spd_diff = (cspd - espd).abs() / cspd.max(espd);
+                    let cos_ang = ((cvx * evx + cvy * evy) / (cspd * espd)).clamp(-1.0, 1.0);
+                    let ang_deg = cos_ang.acos().to_degrees();
+                    if spd_diff > 0.15 || ang_deg > 12.0 {
+                        continue;
+                    }
+                    let mut combined = Vec::with_capacity(existing.pts.len() + cand.pts.len());
+                    combined.extend_from_slice(&existing.pts);
+                    combined.extend_from_slice(&cand.pts);
+                    combined.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some(fit) = fit_tangent_plane_sky_track(&combined) {
+                        let (_, _, joint_rms, _) = fit;
+                        if joint_rms <= 0.35 && best_match.as_ref().is_none_or(|b| joint_rms < b.1)
+                        {
+                            best_match = Some((mi, joint_rms, fit, combined));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((mi, _rms, (jvx, jvy, jrms, jdisp), combined)) = best_match {
+            let ex = &mut merged[mi];
+            if ex.mover.linked_sectors.is_empty() {
+                ex.mover.linked_sectors.push(ex.mover.sector_id.clone());
+            }
+            if !ex.mover.linked_sectors.contains(&cand.mover.sector_id) {
+                ex.mover.linked_sectors.push(cand.mover.sector_id.clone());
+            }
+            if ex.mover.linked_detectors.is_empty() {
+                ex.mover.linked_detectors.push(ex.mover.detector.clone());
+            }
+            if !ex.mover.linked_detectors.contains(&cand.mover.detector) {
+                ex.mover.linked_detectors.push(cand.mover.detector.clone());
+            }
+            let total_det = ex.mover.detections + cand.mover.detections;
+            let weighted_snr = (ex.mover.median_snr * ex.mover.detections as f32
+                + cand.mover.median_snr * cand.mover.detections as f32)
+                / total_det.max(1) as f32;
+            let jspd = jvx.hypot(jvy);
+            let (regime, threat) = crate::transients::classify_mover_regime_and_threat(jspd);
+            ex.mover.detections = total_det;
+            ex.mover.speed_arcsec_hr = (jspd * 100.0).round() / 100.0;
+            ex.mover.total_disp_arcsec = (jdisp * 100.0).round() / 100.0;
+            ex.mover.linear_rms_arcsec = (jrms * 1000.0).round() / 1000.0;
+            ex.mover.median_snr = (weighted_snr * 10.0).round() / 10.0;
+            ex.mover.start_ra_deg = (combined[0].1 * 1e6).round() / 1e6;
+            ex.mover.start_dec_deg = (combined[0].2 * 1e6).round() / 1e6;
+            let last = combined.last().unwrap();
+            ex.mover.end_ra_deg = (last.1 * 1e6).round() / 1e6;
+            ex.mover.end_dec_deg = (last.2 * 1e6).round() / 1e6;
+            ex.mover.orbital_regime = Some(regime.to_string());
+            ex.mover.threat_class = Some(threat.to_string());
+            ex.pts = combined;
+            ex.t_min = ex.pts[0].0;
+            ex.t_max = ex.pts.last().unwrap().0;
+            ex.vel = Some((jvx, jvy));
+        } else {
+            merged.push(cand);
+        }
+    }
+
+    merged.into_iter().map(|e| e.mover).collect()
 }

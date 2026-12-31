@@ -1449,6 +1449,129 @@ pub fn classify_mover_regime_and_threat(speed_arcsec_hr: f64) -> (&'static str, 
     }
 }
 
+/// Per-detection detector-coordinate recurrence diagnostics computed strictly downstream from
+/// `manifest.json` per-epoch affine transforms and `transients/*.rctd1.lz4` (ZERO rescanning!).
+struct DetectorRecurrenceIndex {
+    /// True when the archive's accepted epochs have non-trivial telescope dithering (>= 0.75 px).
+    has_dithering: bool,
+    /// Per `(epoch_idx, det_idx)`: raw detector coordinates `(x_det, y_det)` via `ep.affine.apply`.
+    det_xy: Vec<Vec<(f64, f64)>>,
+    /// Per `(epoch_idx, det_idx)`: true when `>= 3` distinct exposures have a detection within
+    /// `0.45` detector pixels (bad pixels, hot pixels, persistence, saturated-star halos).
+    det_recurs_3plus: Vec<Vec<bool>>,
+    /// Per `(epoch_idx, det_idx)`: true when `det_recurs_3plus` AND the detector-coincident
+    /// exposures span `> 0.75` reference pixels (proving the residual tracks the detector dither!).
+    det_tracks_dither: Vec<Vec<bool>>,
+}
+
+fn build_detector_recurrence_index(
+    accepted: &[&crate::archive::ArchiveEpochEntry],
+    epochs_data: &[Rctd1Epoch],
+) -> DetectorRecurrenceIndex {
+    const DET_RECUR_RADIUS_PX: f64 = 0.45;
+    const DET_RECUR_R2: f64 = DET_RECUR_RADIUS_PX * DET_RECUR_RADIUS_PX;
+    const SKY_DITHER_THRESH_PX: f64 = 0.75;
+
+    let centers: Vec<(f64, f64)> = accepted
+        .iter()
+        .map(|ep| ep.affine.apply(2044.0, 2044.0))
+        .collect();
+    let mut max_center_shift2 = 0.0f64;
+    for i in 0..centers.len() {
+        for j in (i + 1)..centers.len() {
+            let d2 = (centers[i].0 - centers[j].0).powi(2) + (centers[i].1 - centers[j].1).powi(2);
+            if d2 > max_center_shift2 {
+                max_center_shift2 = d2;
+            }
+        }
+    }
+    let has_dithering = max_center_shift2 >= SKY_DITHER_THRESH_PX * SKY_DITHER_THRESH_PX;
+
+    type DetGridCell = (usize, f64, f64, f64, f64);
+    let mut det_xy = Vec::with_capacity(epochs_data.len());
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<DetGridCell>> =
+        std::collections::HashMap::new();
+    for (ei, rctd) in epochs_data.iter().enumerate() {
+        let aff = accepted[ei].affine;
+        let mut row = Vec::with_capacity(rctd.detections.len());
+        for d in &rctd.detections {
+            let (xd, yd) = aff.apply(d.x_ref as f64, d.y_ref as f64);
+            row.push((xd, yd));
+            if xd.is_finite() && yd.is_finite() {
+                let gx = xd.floor() as i32;
+                let gy = yd.floor() as i32;
+                grid.entry((gx, gy)).or_default().push((
+                    ei,
+                    xd,
+                    yd,
+                    d.x_ref as f64,
+                    d.y_ref as f64,
+                ));
+            }
+        }
+        det_xy.push(row);
+    }
+
+    let mut det_recurs_3plus = Vec::with_capacity(epochs_data.len());
+    let mut det_tracks_dither = Vec::with_capacity(epochs_data.len());
+    let mut seen_epochs: Vec<usize> = Vec::new();
+
+    for (ei, rctd) in epochs_data.iter().enumerate() {
+        let mut rec_row = vec![false; rctd.detections.len()];
+        let mut dither_row = vec![false; rctd.detections.len()];
+        for (di, d) in rctd.detections.iter().enumerate() {
+            let (xd, yd) = det_xy[ei][di];
+            if !xd.is_finite() || !yd.is_finite() {
+                continue;
+            }
+            let gx = xd.floor() as i32;
+            let gy = yd.floor() as i32;
+            let xr0 = d.x_ref as f64;
+            let yr0 = d.y_ref as f64;
+            seen_epochs.clear();
+            seen_epochs.push(ei);
+            let mut max_ref_d2 = 0.0f64;
+
+            for dy_c in -1..=1 {
+                for dx_c in -1..=1 {
+                    if let Some(bucket) = grid.get(&(gx + dx_c, gy + dy_c)) {
+                        for &(ej, xdj, ydj, xrj, yrj) in bucket {
+                            if ej == ei {
+                                continue;
+                            }
+                            let dd2 = (xdj - xd).powi(2) + (ydj - yd).powi(2);
+                            if dd2 <= DET_RECUR_R2 {
+                                if !seen_epochs.contains(&ej) {
+                                    seen_epochs.push(ej);
+                                }
+                                let rd2 = (xrj - xr0).powi(2) + (yrj - yr0).powi(2);
+                                if rd2 > max_ref_d2 {
+                                    max_ref_d2 = rd2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if seen_epochs.len() >= 3 {
+                rec_row[di] = true;
+                if max_ref_d2 > SKY_DITHER_THRESH_PX * SKY_DITHER_THRESH_PX {
+                    dither_row[di] = true;
+                }
+            }
+        }
+        det_recurs_3plus.push(rec_row);
+        det_tracks_dither.push(dither_row);
+    }
+
+    DetectorRecurrenceIndex {
+        has_dithering,
+        det_xy,
+        det_recurs_3plus,
+        det_tracks_dither,
+    }
+}
+
 /// Links constant-velocity moving Solar System objects directly from archived `transients/*.rctd1.lz4`
 /// files with ZERO raw `.asdf` downloads, writes `analysis/movers.json` & `analysis/movers.ades.psv`
 /// (Roman MPC code `289`), and returns the report + `MoverCrossingMask`.
@@ -1533,6 +1656,7 @@ pub fn link_movers_from_archive(
     let n_fr = epochs_data.len();
     let baseline_hours = hrs.last().copied().unwrap_or(0.0);
     let seed_pairs = crate::cutout::build_moving_seed_pairs(&hrs);
+    let det_idx = build_detector_recurrence_index(&accepted, &epochs_data);
 
     struct RawTrack {
         matched: Vec<(usize, usize)>,
@@ -1555,7 +1679,13 @@ pub fn link_movers_from_archive(
         let cap_b = dets_b.len().min(300);
 
         for (ia, da) in dets_a.iter().take(cap_a).enumerate() {
+            if det_idx.det_recurs_3plus[fa][ia] {
+                continue;
+            }
             for (ib, db) in dets_b.iter().take(cap_b).enumerate() {
+                if det_idx.det_recurs_3plus[fb][ib] {
+                    continue;
+                }
                 let vx = (db.x_ref - da.x_ref) as f64 / dt_ab;
                 let vy = (db.y_ref - da.y_ref) as f64 / dt_ab;
                 let spd = vx.hypot(vy);
@@ -1577,6 +1707,9 @@ pub fn link_movers_from_archive(
                     }
                     let mut best: Option<(usize, f64)> = None;
                     for (jc, dc) in ep_c.detections.iter().enumerate() {
+                        if det_idx.det_recurs_3plus[fc][jc] {
+                            continue;
+                        }
                         let d2 = (dc.x_ref as f64 - px).powi(2) + (dc.y_ref as f64 - py).powi(2);
                         if d2 <= 9.0 && best.is_none_or(|(_, bd)| d2 < bd) {
                             best = Some((jc, d2));
@@ -1587,6 +1720,56 @@ pub fn link_movers_from_archive(
                     }
                 }
                 if matched.len() < req_frames {
+                    continue;
+                }
+                // Zero-rescan detector-recurrence & stationary-pair track veto (Astra P0 #1):
+                // Real moving objects never repeat the same raw detector pixel (<= 0.45 px) across
+                // two exposures, never sit frozen within 0.10 ref px across >= 0.5 h, must span
+                // >= 3 distinct detector positions (> 1.0 px apart), and must visit >= 4 distinct
+                // sky/reference positions (> 0.35 px apart) so 2- or 3-clump static defect
+                // staircases (e.g. F6/12 tracks joining two frozen clumps across visits) cannot pass!
+                let mut has_bad_pair = false;
+                let mut distinct_det_pos: Vec<(f64, f64)> = Vec::new();
+                let mut distinct_ref_pos: Vec<(f64, f64)> = Vec::new();
+                for idx_i in 0..matched.len() {
+                    let (fi, ji) = matched[idx_i];
+                    let (xdi, ydi) = det_idx.det_xy[fi][ji];
+                    let di_rec = &epochs_data[fi].detections[ji];
+                    if !distinct_det_pos
+                        .iter()
+                        .any(|&(px, py)| (px - xdi).powi(2) + (py - ydi).powi(2) <= 1.0)
+                    {
+                        distinct_det_pos.push((xdi, ydi));
+                    }
+                    let (xri, yri) = (di_rec.x_ref as f64, di_rec.y_ref as f64);
+                    if !distinct_ref_pos
+                        .iter()
+                        .any(|&(px, py)| (px - xri).powi(2) + (py - yri).powi(2) <= 0.35 * 0.35)
+                    {
+                        distinct_ref_pos.push((xri, yri));
+                    }
+                    for &(fj, jj) in &matched[(idx_i + 1)..] {
+                        let (xdj, ydj) = det_idx.det_xy[fj][jj];
+                        if (xdj - xdi).powi(2) + (ydj - ydi).powi(2) <= 0.45 * 0.45 {
+                            has_bad_pair = true;
+                            break;
+                        }
+                        let dj_rec = &epochs_data[fj].detections[jj];
+                        let dt_pair = (hrs[fj] - hrs[fi]).abs();
+                        if dt_pair >= 0.5
+                            && ((dj_rec.x_ref - di_rec.x_ref) as f64).powi(2)
+                                + ((dj_rec.y_ref - di_rec.y_ref) as f64).powi(2)
+                                <= 0.10 * 0.10
+                        {
+                            has_bad_pair = true;
+                            break;
+                        }
+                    }
+                    if has_bad_pair {
+                        break;
+                    }
+                }
+                if has_bad_pair || distinct_det_pos.len() < 3 || distinct_ref_pos.len() < 4 {
                     continue;
                 }
                 // Linear least-squares fit of (x(t), y(t))
@@ -1858,6 +2041,20 @@ pub fn stamp_is_column_or_spike_artifact(stamp: &[f32]) -> bool {
     if center <= 0.0 {
         return true;
     }
+    // Reject compact dipole / sharp negative-trough background-step artifacts (e.g. F5/04
+    // `-15.74` negative residual vs `+27.47` peak, or F6/12 horizontal boundary step).
+    let mut min_pix = f64::INFINITY;
+    for r in 2..=6 {
+        for c in 2..=6 {
+            let v = at(r, c);
+            if v < min_pix {
+                min_pix = v;
+            }
+        }
+    }
+    if min_pix < -0.50 * center {
+        return true;
+    }
     let v_nbrs = at(3, 4).max(0.0) + at(5, 4).max(0.0);
     let h_nbrs = at(4, 3).max(0.0) + at(4, 5).max(0.0);
     let major_nbr = v_nbrs.max(h_nbrs);
@@ -1949,6 +2146,7 @@ pub fn find_new_source_transients(
         sdec: f64,
         xs: Vec<f64>,
         ys: Vec<f64>,
+        det_pts: Vec<(f64, f64)>,
         epochs: Vec<usize>,
         fluxes: Vec<f64>,
         ref_fluxes: Vec<f64>,
@@ -1957,20 +2155,29 @@ pub fn find_new_source_transients(
         blank_sky: bool,
         all_wcs: bool,
         best_stamp: Vec<f32>,
+        has_bad_stamp: bool,
     }
 
-    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut epochs_data = Vec::with_capacity(accepted.len());
     let mut mid_isos = Vec::with_capacity(accepted.len());
-
-    for (ei, ep) in accepted.iter().enumerate() {
+    for ep in &accepted {
         let tf = ep.transient_file.as_deref().unwrap();
-        let rctd = archive.load_epoch_transients(tf)?;
+        epochs_data.push(archive.load_epoch_transients(tf)?);
         mid_isos.push(ep.mid_time.clone().unwrap_or_else(|| ep.start_time.clone()));
+    }
+    let det_idx = build_detector_recurrence_index(&accepted, &epochs_data);
 
-        for d in &rctd.detections {
-            // Strict stationary new-source gates: clean dipole, blank sky or near extended galaxy,
+    let mut clusters: Vec<Cluster> = Vec::new();
+
+    for (ei, rctd) in epochs_data.iter().enumerate() {
+        for (di, d) in rctd.detections.iter().enumerate() {
+            // Strict stationary new-source gates: clean dipole, non-negative reference background
+            // (rejecting flat negative reference defects like F3/12 -5.1 & F6/12 -2.9), NOT a
+            // detector-fixed dither-tracking bad pixel, blank sky or near extended galaxy,
             // away from chip edges, and NOT linked to a Solar System mover!
             if d.neg_dipole_ratio >= 0.35
+                || d.ref_flux < -0.5
+                || det_idx.det_tracks_dither[ei][di]
                 || d.x_ref < 20.0
                 || d.y_ref < 20.0
                 || d.x_ref > 4068.0
@@ -1997,6 +2204,7 @@ pub fn find_new_source_transients(
 
             let dx = d.x_ref as f64;
             let dy = d.y_ref as f64;
+            let det_pt = det_idx.det_xy[ei][di];
             let mut matched_ci = None;
             let mut best_d2 = 0.75 * 0.75; // match within 0.75 px
             for (ci, cl) in clusters.iter().enumerate() {
@@ -2011,6 +2219,8 @@ pub fn find_new_source_transients(
                     matched_ci = Some(ci);
                 }
             }
+            let det_stamp_bad =
+                d.stamp_9x9.len() == 81 && stamp_is_column_or_spike_artifact(&d.stamp_9x9);
             if let Some(ci) = matched_ci {
                 let cl = &mut clusters[ci];
                 cl.sx += dx;
@@ -2019,17 +2229,21 @@ pub fn find_new_source_transients(
                 cl.sdec += d.dec_deg;
                 cl.xs.push(dx);
                 cl.ys.push(dy);
+                cl.det_pts.push(det_pt);
                 cl.epochs.push(ei);
                 cl.fluxes.push(d.flux as f64);
                 cl.ref_fluxes.push(d.ref_flux as f64);
                 cl.near_ext |= near_ext;
                 cl.blank_sky &= is_blank;
                 cl.all_wcs &= det_has_wcs;
+                cl.has_bad_stamp |= det_stamp_bad;
                 if d.snr as f64 > cl.peak_snr {
                     cl.peak_snr = d.snr as f64;
-                    if !d.stamp_9x9.is_empty() {
+                    if d.stamp_9x9.len() == 81 {
                         cl.best_stamp = d.stamp_9x9.clone();
                     }
+                } else if cl.best_stamp.len() != 81 && d.stamp_9x9.len() == 81 {
+                    cl.best_stamp = d.stamp_9x9.clone();
                 }
             } else {
                 clusters.push(Cluster {
@@ -2039,6 +2253,7 @@ pub fn find_new_source_transients(
                     sdec: d.dec_deg,
                     xs: vec![dx],
                     ys: vec![dy],
+                    det_pts: vec![det_pt],
                     epochs: vec![ei],
                     fluxes: vec![d.flux as f64],
                     ref_fluxes: vec![d.ref_flux as f64],
@@ -2047,6 +2262,7 @@ pub fn find_new_source_transients(
                     blank_sky: is_blank,
                     all_wcs: det_has_wcs,
                     best_stamp: d.stamp_9x9.clone(),
+                    has_bad_stamp: det_stamp_bad,
                 });
             }
         }
@@ -2056,6 +2272,32 @@ pub fn find_new_source_transients(
     for mut cl in clusters {
         if cl.epochs.len() < req {
             continue;
+        }
+        // Require a retained 9x9 cutout stamp for morphology vetting (missing stamps MUST NOT
+        // silently pass morphology checks — Astra P0 #3!).
+        if cl.best_stamp.len() != 81 || cl.has_bad_stamp {
+            continue;
+        }
+        if stamp_is_column_or_spike_artifact(&cl.best_stamp) {
+            continue;
+        }
+        // On dithered Roman visits, a genuine sky-fixed transient MUST appear at >= 2 distinct
+        // detector placements (>= 0.45 px apart on the detector); a cluster pinned to one single
+        // detector pixel across repeated dithers is a detector defect!
+        if det_idx.has_dithering {
+            let mut max_det_d2 = 0.0f64;
+            for i in 0..cl.det_pts.len() {
+                for j in (i + 1)..cl.det_pts.len() {
+                    let d2 = (cl.det_pts[i].0 - cl.det_pts[j].0).powi(2)
+                        + (cl.det_pts[i].1 - cl.det_pts[j].1).powi(2);
+                    if d2 > max_det_d2 {
+                        max_det_d2 = d2;
+                    }
+                }
+            }
+            if max_det_d2 < 0.45 * 0.45 {
+                continue;
+            }
         }
         let n = cl.xs.len() as f64;
         let mx = cl.sx / n;
@@ -2069,9 +2311,6 @@ pub fn find_new_source_transients(
             / n;
         let pos_std = var.sqrt();
         if pos_std >= 0.35 {
-            continue;
-        }
-        if stamp_is_column_or_spike_artifact(&cl.best_stamp) {
             continue;
         }
         cl.fluxes.sort_by(|a, b| a.total_cmp(b));

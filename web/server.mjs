@@ -576,12 +576,12 @@ function classifyMoverRegimeAndThreat(speedArcsecHr, existingRegime, existingThr
   };
 }
 
-function deriveConfidenceTier({ confidence, epochCount, tier }) {
+function deriveConfidenceTier({ confidence, epochCount, tier, evidenceBadge }) {
   if (
     tier === 'confirmed_planet' ||
     tier === 'known_system_redetected' ||
     tier === 'solar_system_mover' ||
-    tier === 'explosion_transient'
+    evidenceBadge === 'NEW_SOURCE_TRANSIENT'
   ) {
     return 'HIGH';
   }
@@ -691,11 +691,6 @@ function loadOrInitDiscoveriesDb() {
             : c.discoveryGroup === 'stellar_flare'
               ? 'stellar_flare'
               : 'known_system_redetected';
-      const entryConfidence = deriveConfidenceTier({
-        confidence: c.confidence,
-        epochCount: c.epochCount,
-        tier,
-      });
       const sevenMeta = deriveSevenGroupMeta({
         discoveryGroup: c.discoveryGroup,
         evidenceBadge: c.evidenceBadge,
@@ -706,6 +701,12 @@ function loadOrInitDiscoveriesDb() {
         isDip: c.isDip,
         isKnownVariable: tier === 'known_system_redetected',
         isConfirmedPlanet: tier === 'confirmed_planet',
+      });
+      const entryConfidence = deriveConfidenceTier({
+        confidence: c.confidence,
+        epochCount: c.epochCount,
+        tier,
+        evidenceBadge: sevenMeta.evidenceBadge,
       });
 
       const provenance = isContribArchive
@@ -794,6 +795,7 @@ function loadOrInitDiscoveriesDb() {
           confidence: d.confidence,
           epochCount: d.epochCount,
           tier: d.tier,
+          evidenceBadge: sevenMeta.evidenceBadge,
         }),
         signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
         regionId: d.regionId,
@@ -941,6 +943,7 @@ function loadOrInitDiscoveriesDb() {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
+      evidenceBadge: d.evidenceBadge,
     });
     if (d.tier === 'solar_system_mover' || d.discoveryGroup === 'solar_system_mover') {
       const parsedSpd =
@@ -986,6 +989,7 @@ function summarizeDiscoveriesDb(db) {
       confidence: d.confidence,
       epochCount: d.epochCount,
       tier: d.tier,
+      evidenceBadge: d.evidenceBadge,
     }) === 'HIGH';
   const confirmedPlanets = db.discoveries.filter((d) => d.tier === 'confirmed_planet').length;
   const planetCandidates = db.discoveries.filter((d) => isHigh(d) && d.tier === 'planet_candidate').length;
@@ -1303,6 +1307,7 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     confidence: pkt.confidence,
     epochCount: cleanEpochCount,
     tier: effectiveConfidenceTier,
+    evidenceBadge: pkt.evidenceBadge,
   });
   const isPlanetCandidate = passesPhysicalPlanetCheck && confidence === 'HIGH';
   const isLowConfidencePlanet = passesPhysicalPlanetCheck && confidence !== 'HIGH';
@@ -3044,6 +3049,7 @@ function mergeCommunityInventoryIntoDb(inv) {
         confidence: d.confidence,
         epochCount: d.epochCount,
         tier: d.tier,
+        evidenceBadge: sevenMeta.evidenceBadge,
       }),
       signalBadge: d.tier === 'planet_candidate' ? 'Community-verified candidate' : 'Known system (verified)',
       regionId: d.regionId,

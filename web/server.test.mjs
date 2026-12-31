@@ -279,13 +279,16 @@ test('committed contributions/ proof packets match inventory/community_inventory
       (d) =>
         matchedSectorIds.has(String(d.sectorId || '')) &&
         d.confidence === 'HIGH' &&
-        (d.discoveryGroup === 'planet_or_lens' ||
-          d.classification === 'transit_candidate' ||
-          d.classification === 'microlensing_candidate')
+        (d.tier === 'planet_candidate' || d.tier === 'confirmed_planet') &&
+        d.classification !== 'microlensing_candidate'
     ).length;
-    const expectedTotal = allInvSectorsMatched
-      ? inv.totalPlanetCandidates
-      : expectedMatchedHighPlanets;
+    const expectedTotal =
+      allInvSectorsMatched &&
+      !(inv.discoveries || []).some(
+        (d) => d.tier === 'planet_candidate' && d.classification === 'microlensing_candidate'
+      )
+        ? inv.totalPlanetCandidates
+        : expectedMatchedHighPlanets;
     assert.equal(
       totalDisplayedPlanetCandidates,
       expectedTotal,
