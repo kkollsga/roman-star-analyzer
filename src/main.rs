@@ -742,6 +742,22 @@ enum Commands {
         cache_dir: PathBuf,
     },
 
+    /// Backfill missing per-epoch isolated 15x15 Roman pixel stamps (`analysis/candidate_stamps.json`)
+    /// for all proof_packets stars (+ optional candidate buffer) without changing archive digests or attribution
+    BackfillStamps {
+        /// Path to a contribution shard or local archive directory
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Local gitignored cache directory for hydrating thin shards (default: `out/blob_cache`)
+        #[arg(long, default_value = "out/blob_cache")]
+        cache_dir: PathBuf,
+
+        /// Extra top qualifying variable candidates from `all_candidates.json` to also stamp (default: 0)
+        #[arg(long, default_value_t = 0)]
+        buffer: usize,
+    },
+
     /// Extract a sub-pixel-aligned, native-resolution (`0.11"/px`) multi-timestamp cutout cube
     /// + optional multi-band Lupton IR RGB composite centered on a sky target (e.g. Sagittarius A*)
     ExtractTarget {
@@ -2740,6 +2756,24 @@ fn main() {
                     "shard": shard.display().to_string(),
                     "hydratedPath": cached.display().to_string(),
                 })
+            );
+        }
+
+        Commands::BackfillStamps {
+            archive,
+            cache_dir,
+            buffer,
+        } => {
+            let rep = roman_star_analyzer::timeseries::backfill_candidate_stamps(
+                &archive, &cache_dir, buffer,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("backfill-stamps failed: {e}");
+                std::process::exit(1);
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
             );
         }
 

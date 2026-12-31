@@ -18,6 +18,10 @@ use std::time::Instant;
 
 pub const STAMP_HALF: usize = 7;
 pub const STAMP_SIZE: usize = STAMP_HALF * 2 + 1; // 15x15 postage stamp
+/// Number of top qualifying variable stars (beyond the active `proof_packets`) whose 15x15
+/// per-epoch isolated pixel stamps are also captured during ingestion so future zero-rescan
+/// detector upgrades (`det-v9`, etc.) still retain real Roman pixel frames.
+pub const CANDIDATE_STAMP_BUFFER: usize = 36;
 
 /// Matched coordinate pair `((ref_x, ref_y), (obs_x, obs_y))` for affine astrometry.
 pub type PointPair = ((f64, f64), (f64, f64));
@@ -413,6 +417,234 @@ pub fn load_candidate_stamp_store(archive: &RomanArchive) -> Option<CandidateSta
     let p = archive.analysis_dir().join("candidate_stamps.json");
     let bytes = fs::read(p).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillStampsReport {
+    pub archive_dir: String,
+    pub target_stars: usize,
+    pub epochs_fetched: usize,
+    pub frames_added: usize,
+    pub total_stars_in_store: usize,
+    pub elapsed_sec: f64,
+}
+
+/// Backfills missing per-epoch isolated `15x15` Roman F146 pixel frames into
+/// `analysis/candidate_stamps.json` for all `proof_packets.json` stars (plus up to `extra_buffer`
+/// top qualifying candidates from `all_candidates.json` when present) without altering
+/// `manifest.json`, `snapshotDigest`, `catalogDigest`, `blob_ref.json`, `verification.json`, or
+/// contributor attribution.
+pub fn backfill_candidate_stamps(
+    shard_dir: &Path,
+    cache_dir: &Path,
+    extra_buffer: usize,
+) -> io::Result<BackfillStampsReport> {
+    let t_start = Instant::now();
+    let hydrated_dir = crate::blob::hydrate_shard_to_cache(shard_dir, cache_dir, true)?;
+    let is_thin = hydrated_dir != shard_dir;
+    let archive = RomanArchive::open_existing(&hydrated_dir)?;
+    let manifest = archive.load_manifest()?;
+    let catalog = archive.load_catalog()?;
+
+    let shard_analysis = shard_dir.join("analysis");
+    let pp_path = shard_analysis.join("proof_packets.json");
+    let mut target_ids: BTreeSet<usize> = BTreeSet::new();
+    if let Ok(pp_bytes) = fs::read(&pp_path) {
+        if let Ok(pkts) = serde_json::from_slice::<Vec<ProofPacket>>(&pp_bytes) {
+            for p in pkts {
+                target_ids.insert(p.star_id);
+            }
+        }
+    }
+    if extra_buffer > 0 {
+        for cand_path in [
+            shard_analysis.join("all_candidates.json"),
+            archive.analysis_dir().join("all_candidates.json"),
+        ] {
+            if let Ok(bytes) = fs::read(&cand_path) {
+                if let Ok(cands) = serde_json::from_slice::<Vec<QualifyingCandidateEntry>>(&bytes) {
+                    for c in cands.iter().take(extra_buffer) {
+                        target_ids.insert(c.star_id);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut store: CandidateStampStore = fs::read(shard_analysis.join("candidate_stamps.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(CandidateStampStore {
+            schema_version: 1,
+            stamp_size: STAMP_SIZE,
+            stars: BTreeMap::new(),
+        });
+    store.schema_version = 1;
+    store.stamp_size = STAMP_SIZE;
+
+    let target_catalog: Vec<_> = catalog
+        .iter()
+        .filter(|s| target_ids.contains(&s.id))
+        .cloned()
+        .collect();
+    let id_to_tidx: HashMap<usize, usize> = target_catalog
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+
+    let tmp_dir = hydrated_dir.join("_backfill_stamps_tmp");
+    fs::create_dir_all(&tmp_dir)?;
+
+    let work_epochs: Vec<(usize, Vec<usize>)> = manifest
+        .epochs
+        .iter()
+        .enumerate()
+        .filter_map(|(ei, ep)| {
+            if !ep.alignment_accepted {
+                return None;
+            }
+            let missing_ids: Vec<usize> = id_to_tidx
+                .keys()
+                .copied()
+                .filter(|sid| {
+                    store
+                        .stars
+                        .get(sid)
+                        .and_then(|m| m.get(&ep.obs_id))
+                        .map(|v| v.len() != STAMP_SIZE * STAMP_SIZE)
+                        .unwrap_or(true)
+                })
+                .collect();
+            if missing_ids.is_empty() {
+                None
+            } else {
+                Some((ei, missing_ids))
+            }
+        })
+        .collect();
+
+    let mut epochs_fetched = 0usize;
+    let mut frames_added = 0usize;
+    let use_dumo = manifest.extraction_profile.use_dumo;
+
+    type EpochStampBatch = (String, Vec<(usize, Vec<f32>)>);
+    for chunk in work_epochs.chunks(4) {
+        let mut results: Vec<io::Result<EpochStampBatch>> = Vec::with_capacity(chunk.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (ei, missing_ids) in chunk {
+                let ei = *ei;
+                let ep = &manifest.epochs[ei];
+                let missing_ids = missing_ids.as_slice();
+                let tmp_ref = &tmp_dir;
+                let tcat = &target_catalog;
+                let id_map = &id_to_tidx;
+                handles.push(scope.spawn(move || {
+                    let mut dl = materialize_source(&ep.source_uri, tmp_ref, ei)?;
+                    if !ep.input_sha256.is_empty() && dl.input_sha256 != ep.input_sha256 {
+                        dl.cleanup_now();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "SHA-256 mismatch while backfilling stamps for {}: expected {}, got {}",
+                                ep.obs_id, ep.input_sha256, dl.input_sha256
+                            ),
+                        ));
+                    }
+                    let img = load_science_image(&dl.local_path)?;
+                    dl.cleanup_now();
+
+                    let (clean, valid, bg_global) = preprocess_l2_frame(&img, use_dumo);
+                    let (_obs, raw_stamps) = extract_multi_aperture_epoch(
+                        &clean,
+                        &valid,
+                        img.err.as_deref(),
+                        img.dq.as_deref(),
+                        img.width,
+                        img.height,
+                        bg_global,
+                        tcat,
+                        ep.affine,
+                        None,
+                        true,
+                    );
+                    let mut out_pairs = Vec::with_capacity(missing_ids.len());
+                    for &sid in missing_ids {
+                        if let Some(&ti) = id_map.get(&sid) {
+                            if let Some(raw_st) = raw_stamps.get(ti) {
+                                let iso = isolate_stamp_radial(raw_st, STAMP_SIZE);
+                                if iso.len() == STAMP_SIZE * STAMP_SIZE {
+                                    out_pairs.push((sid, iso));
+                                }
+                            }
+                        }
+                    }
+                    Ok((ep.obs_id.clone(), out_pairs))
+                }));
+            }
+            for h in handles {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("stamp backfill worker panicked")));
+                results.push(res);
+            }
+        });
+        for res in results {
+            match res {
+                Ok((obs_id, pairs)) => {
+                    epochs_fetched += 1;
+                    for (sid, iso) in pairs {
+                        store
+                            .stars
+                            .entry(sid)
+                            .or_default()
+                            .insert(obs_id.clone(), iso);
+                        frames_added += 1;
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    if frames_added > 0 {
+        let store_bytes = serde_json::to_vec(&store).map_err(io::Error::other)?;
+        fs::create_dir_all(&shard_analysis)?;
+        fs::write(shard_analysis.join("candidate_stamps.json"), &store_bytes)?;
+        if is_thin {
+            fs::create_dir_all(archive.analysis_dir())?;
+            fs::write(
+                archive.analysis_dir().join("candidate_stamps.json"),
+                &store_bytes,
+            )?;
+        }
+        // Refresh proof_packets.json offline so stampRef/Min/Max/Diff match the newly backfilled frames
+        // while keeping manifest.json, snapshotDigest, verification.json & contributor attribution untouched!
+        let cfg = ReanalyzeConfig::default();
+        let (_sum, _pkts) = reanalyze_archive(&archive, &cfg)?;
+        if is_thin {
+            let hydrated_pp = archive.analysis_dir().join("proof_packets.json");
+            if hydrated_pp.exists() {
+                fs::copy(&hydrated_pp, shard_analysis.join("proof_packets.json"))?;
+            }
+        }
+    }
+
+    Ok(BackfillStampsReport {
+        archive_dir: shard_dir.display().to_string(),
+        target_stars: id_to_tidx.len(),
+        epochs_fetched,
+        frames_added,
+        total_stars_in_store: store.stars.len(),
+        elapsed_sec: (t_start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1594,6 +1826,18 @@ pub fn ingest_l2_series(
         store.stamp_size = STAMP_SIZE;
 
         let mut target_ids: BTreeSet<usize> = packets.iter().map(|p| p.star_id).collect();
+        // Also capture stamps for top qualifying variable candidates (`all_candidates.json`)
+        // so future zero-rescan detector upgrades retain real 15x15 Roman pixel frames even
+        // when candidate rankings shift offline!
+        if let Ok(all_bytes) = fs::read(archive.analysis_dir().join("all_candidates.json")) {
+            if let Ok(all_cands) =
+                serde_json::from_slice::<Vec<QualifyingCandidateEntry>>(&all_bytes)
+            {
+                for cand in all_cands.iter().take(CANDIDATE_STAMP_BUFFER) {
+                    target_ids.insert(cand.star_id);
+                }
+            }
+        }
         for &existing_id in store.stars.keys() {
             target_ids.insert(existing_id);
         }
@@ -4571,7 +4815,7 @@ pub fn reanalyze_archive(
         let packets_path = analysis_dir.join("proof_packets.json");
         fs::write(
             &packets_path,
-            serde_json::to_string_pretty(&packets).unwrap(),
+            serde_json::to_vec(&packets).map_err(io::Error::other)?,
         )?;
         // Persist complete ranked index of ALL statistically qualifying candidates on deep chips
         // (only when > top_candidates so legacy 10k shards don't change tracked layout unexpectedly).
