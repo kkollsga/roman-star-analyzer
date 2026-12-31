@@ -1009,8 +1009,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         const trustLabel = item.trustTier === 'consensus_verified'
           ? '✓ Consensus-verified (2+ independent STScI replays)'
           : '✓ Verified against NASA STScI S3';
+        const internalRef = item.starId != null
+          ? (tier === 'solar_system_mover' || grp === 'solar_system_mover' ? ` · Track #${item.starId}` : ` · Star #${item.starId}`)
+          : '';
         popoutReportedBar.innerHTML = `
-          <span>Reported by ${linkHtml} · Sector <code>${escapeHtml(item.archiveName || 'Roman F146')}</code></span>
+          <span>Reported by ${linkHtml} · Sector <code>${escapeHtml(item.archiveName || 'Roman F146')}${escapeHtml(internalRef)}</code></span>
           <span class="detail-reported-verified">${trustLabel}</span>
         `;
         popoutReportedBar.hidden = false;
@@ -1053,7 +1056,11 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         ? `A_max ${item.algoMetrics?.lensAMax ?? '—'} (Δχ² ${item.algoMetrics?.lensDeltaChi2 ?? '—'})`
         : `BLS SNR ${item.algoMetrics?.blsSnr ?? '—'} (depth ${item.algoMetrics?.blsDepthPct ?? '—'}%)`;
 
+      const idRow = item.globalId
+        ? `<div class="fact-row"><span class="label">Catalog ID</span><span class="value">${escapeHtml(item.globalId)}${item.officialId ? ` · ${escapeHtml(item.officialId)}` : ' · Unmatched'}</span></div>`
+        : '';
       popoutFacts.innerHTML = `
+        ${idRow}
         <div class="fact-row"><span class="label">Flux excursion</span><span class="value">${item.peakPctChange || item.amplitudePct}% ${dir} (${magStr})</span></div>
         <div class="fact-row"><span class="label">ICRS RA, Dec</span><span class="value">${raStr}, ${decStr}</span></div>
         <div class="fact-row"><span class="label">Roman F146</span><span class="value">${item.epochCount} epochs · ${item.spanHours}h · ${escapeHtml(item.archiveName)}</span></div>

@@ -20,6 +20,9 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { createDiscoveryCatalogResolver } from './catalog-ids.mjs';
+
+const discoveryCatalogResolver = createDiscoveryCatalogResolver();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2477,6 +2480,24 @@ const server = http.createServer((req, res) => {
     }
 
     if (detail) {
+      const cat = discoveryCatalogResolver.resolve({
+        id: String(entry.id),
+        group: entry.discoveryGroup || 'unexplained_signal',
+        sectorId: String(entry.archiveName || entry.sectorId || ''),
+        detLabel: Array.isArray(entry.linkedDetectors) && entry.linkedDetectors.length > 1
+          ? entry.linkedDetectors.join('+')
+          : '',
+        officialId: entry.knownObject || null,
+        officialSource: entry.knownObject ? 'MPC' : null,
+        discoveredAt: entry.discoveredAt || null,
+      });
+      detail.globalId = cat.globalId;
+      detail.officialId = detail.officialId || cat.officialId;
+      detail.officialSource = detail.officialSource || cat.officialSource;
+      detail.friendlyName = cat.displayName;
+      if (cat.catalogLabel && (!detail.catalogLabel || /no catalog match/i.test(detail.catalogLabel))) {
+        detail.catalogLabel = cat.catalogLabel;
+      }
       detail.reportedBy = detail.reportedBy || entry.discoveredBy?.host || 'community';
       detail.trustTier = detail.trustTier || entry.trustTier || 'ci_replay_verified';
     }
@@ -2529,8 +2550,31 @@ const server = http.createServer((req, res) => {
       return resMov;
     };
     const enrichedDiscoveries = eligibleDiscoveries.map((d) => {
-      if (d.discoveryGroup !== 'solar_system_mover' && d.tier !== 'solar_system_mover') return d;
-      if (Array.isArray(d.trackPoints) && d.trackPoints.length >= 2) return d;
+      const cat = discoveryCatalogResolver.resolve({
+        id: String(d.id),
+        group: d.discoveryGroup || 'unexplained_signal',
+        sectorId: String(d.archiveName || d.sectorId || ''),
+        detLabel: Array.isArray(d.linkedDetectors) && d.linkedDetectors.length > 1
+          ? d.linkedDetectors.join('+')
+          : '',
+        officialId: typeof d.knownObject === 'string' && d.knownObject.trim() ? d.knownObject.trim() : null,
+        officialSource: typeof d.knownObject === 'string' && d.knownObject.trim() ? 'MPC' : null,
+        discoveredAt: d.discoveredAt || null,
+      });
+      const baseWithGlobal = {
+        ...d,
+        globalId: cat.globalId,
+        globalNumber: cat.globalNumber,
+        officialId: cat.officialId,
+        officialSource: cat.officialSource,
+        officialSepArcsec: cat.officialSepArcsec,
+        catalogLabel: cat.catalogLabel,
+        shortSkyName: cat.shortSkyName,
+        name: cat.displayName,
+        discoveredAt: cat.discoveredAt || d.discoveredAt,
+      };
+      if (d.discoveryGroup !== 'solar_system_mover' && d.tier !== 'solar_system_mover') return baseWithGlobal;
+      if (Array.isArray(d.trackPoints) && d.trackPoints.length >= 2) return baseWithGlobal;
       const sectorsToCheck = [];
       if (Array.isArray(d.linkedSectors)) {
         for (const s of d.linkedSectors) {
@@ -2564,7 +2608,7 @@ const server = http.createServer((req, res) => {
           });
         }
       }
-      if (rawPoints.length < 2) return d;
+      if (rawPoints.length < 2) return baseWithGlobal;
       rawPoints.sort((a, b) => {
         const ta = a.startTime ? Date.parse(a.startTime) : NaN;
         const tb = b.startTime ? Date.parse(b.startTime) : NaN;
@@ -2589,12 +2633,13 @@ const server = http.createServer((req, res) => {
         };
       });
       return {
-        ...d,
+        ...baseWithGlobal,
         epochCount: trackPoints.length,
         signalBadge: `${Number(d.speedArcsecHr || 0).toFixed(1)}"/hr · ${trackPoints.length} pts`,
         trackPoints,
       };
     });
+    enrichedDiscoveries.sort((a, b) => (a.globalNumber || 0) - (b.globalNumber || 0) || String(a.id).localeCompare(String(b.id)));
     sendJson(res, 200, {
       localSystem: db.localSystem,
       timings: db.timings,

@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createDiscoveryCatalogResolver } from './catalog-ids.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -152,7 +153,7 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
   const vsx = regEntry?.vsx || null;
   const gaia = regEntry?.gaia || null;
   const nasa = regEntry?.nasaExoplanet || null;
-  let catalogLabel = 'No catalog match yet';
+  let catalogLabel = entry.catalogLabel || 'No catalog match yet';
   if (nasa?.planetName) catalogLabel = `NASA Exoplanet Archive: ${nasa.planetName}`;
   else if (vsx?.name) catalogLabel = `AAVSO VSX: ${vsx.name}${vsx.varType ? ` (${vsx.varType})` : ''}`;
   else if (gaia?.sourceId) catalogLabel = `Gaia DR3 ${gaia.sourceId}${gaia.variableFlag ? ' (Variable)' : ''}`;
@@ -178,6 +179,9 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
     archiveName: entry.archiveName,
     hasNativeCutout: false,
     friendlyName: entry.name,
+    globalId: entry.globalId || null,
+    officialId: entry.officialId || null,
+    officialSource: entry.officialSource || null,
     candidateId: entry.candidateId || entry.name,
     detectionTier: entry.tier,
     isPlanetCandidate: entry.tier === 'planet_candidate' && entry.confidence === 'HIGH',
@@ -323,6 +327,9 @@ function compactMoverDetail(track, movReport, entry, stitchedPoints = null) {
     archiveName: entry.archiveName,
     hasNativeCutout: false,
     friendlyName: entry.name,
+    globalId: entry.globalId || null,
+    officialId: entry.officialId || null,
+    officialSource: entry.officialSource || null,
     candidateId: entry.candidateId || entry.name,
     detectionTier: 'solar_system_mover',
     isPlanetCandidate: false,
@@ -393,6 +400,9 @@ function compactTransientDetail(tr, entry) {
     archiveName: entry.archiveName,
     hasNativeCutout: false,
     friendlyName: entry.name,
+    globalId: entry.globalId || null,
+    officialId: entry.officialId || null,
+    officialSource: entry.officialSource || null,
     candidateId: entry.candidateId || entry.name,
     detectionTier: 'explosion_transient',
     isPlanetCandidate: false,
@@ -440,6 +450,9 @@ function buildMetadataFallbackDetail(entry) {
     archiveName: entry.archiveName,
     hasNativeCutout: false,
     friendlyName: entry.name,
+    globalId: entry.globalId || null,
+    officialId: entry.officialId || null,
+    officialSource: entry.officialSource || null,
     candidateId: entry.candidateId || entry.name,
     detectionTier: entry.tier,
     isPlanetCandidate: entry.tier === 'planet_candidate' && entry.confidence === 'HIGH',
@@ -532,6 +545,7 @@ function main() {
 
   const sectors = Array.isArray(inv.sectors) ? inv.sectors : [];
   const sectorById = new Map(sectors.map((s) => [String(s.sectorId), s]));
+  const catalogResolver = createDiscoveryCatalogResolver();
   const discoveries = [];
 
   for (const d of inv.discoveries || []) {
@@ -542,6 +556,13 @@ function main() {
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
     const reporter = d.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community');
+    const grp = d.discoveryGroup || 'unexplained_signal';
+    const cat = catalogResolver.resolve({
+      id: String(d.id),
+      group: grp,
+      sectorId: String(d.sectorId || ''),
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
+    });
     discoveries.push({
       id: String(d.id),
       archiveName: String(d.sectorId || ''),
@@ -550,11 +571,18 @@ function main() {
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
       tile: { gx: tileGx, gy: tileGy },
       starId: d.starId,
-      name: d.name || d.candidateId || `Star #${d.starId}`,
+      globalId: cat.globalId,
+      globalNumber: cat.globalNumber,
+      officialId: cat.officialId,
+      officialSource: cat.officialSource,
+      officialSepArcsec: cat.officialSepArcsec,
+      catalogLabel: cat.catalogLabel,
+      shortSkyName: cat.shortSkyName,
+      name: cat.displayName,
       candidateId: d.candidateId || null,
       tier: d.tier || 'variable_star',
       classification: d.classification || 'variable',
-      discoveryGroup: d.discoveryGroup || 'unexplained_signal',
+      discoveryGroup: grp,
       evidenceBadge: d.evidenceBadge || 'PERIODIC_WAVE',
       noveltyStatus: d.noveltyStatus || 'NOVEL_CANDIDATE',
       confidence: conf,
@@ -568,29 +596,15 @@ function main() {
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
       discoveredBy: { host: reporter, isLocalSystem: false },
-      discoveredAt: inv.updatedAt || new Date().toISOString(),
+      discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: d.trustTier || sec.trustTier || 'ci_replay_verified',
     });
   }
 
-  const confRankMover = { HIGH: 0, MEDIUM: 1, LOW: 2 };
-  const sortedMovers = [...(inv.movers || [])].sort((a, b) => {
-    const ca = confRankMover[normalizeConfidence(a.confidence, a.detections, true)] ?? 2;
-    const cb = confRankMover[normalizeConfidence(b.confidence, b.detections, true)] ?? 2;
-    if (ca !== cb) return ca - cb;
-    const da = Number(b.detections || 0) - Number(a.detections || 0);
-    if (da !== 0) return da;
-    const sa = String(a.sectorId || '').localeCompare(String(b.sectorId || ''));
-    if (sa !== 0) return sa;
-    return Number(a.trackId || 0) - Number(b.trackId || 0);
-  });
-  let globalAsteroidNum = 0;
-
-  for (const m of sortedMovers) {
+  for (const m of inv.movers || []) {
     const sec = sectorById.get(String(m.sectorId || '')) || {};
     const conf = normalizeConfidence(m.confidence, m.detections, true);
     if (conf === 'VETOED' || conf === 'INSUFFICIENT') continue;
-    globalAsteroidNum += 1;
     const regionId = m.regionId || sec.regionId || (String(m.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
@@ -607,6 +621,15 @@ function main() {
     const detLabel = linkedDetectors.length > 1
       ? linkedDetectors.join('+')
       : (m.detector || sec.detector || 'WFI');
+    const cat = catalogResolver.resolve({
+      id: String(m.id),
+      group: 'solar_system_mover',
+      sectorId: String(m.sectorId || ''),
+      detLabel,
+      officialId: typeof m.knownObject === 'string' && m.knownObject.trim() ? m.knownObject.trim() : null,
+      officialSource: typeof m.knownObject === 'string' && m.knownObject.trim() ? 'MPC' : null,
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
+    });
     const moverEntry = {
       id: String(m.id),
       archiveName: String(m.sectorId || ''),
@@ -615,7 +638,14 @@ function main() {
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
       tile: { gx: tileGx, gy: tileGy },
       starId: m.trackId,
-      name: `Asteroid #${globalAsteroidNum} (${detLabel})`,
+      globalId: cat.globalId,
+      globalNumber: cat.globalNumber,
+      officialId: cat.officialId,
+      officialSource: cat.officialSource,
+      officialSepArcsec: cat.officialSepArcsec,
+      catalogLabel: cat.catalogLabel,
+      shortSkyName: cat.shortSkyName,
+      name: cat.displayName,
       candidateId: `MOVER-${m.sectorId}-${m.trackId}`,
       tier: 'solar_system_mover',
       classification: 'solar_system_mover',
@@ -640,7 +670,7 @@ function main() {
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
       discoveredBy: { host: reporter, isLocalSystem: false },
-      discoveredAt: inv.updatedAt || new Date().toISOString(),
+      discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
     };
     const loadedTrack = loadMoverTrackPoints(moverEntry, sectorById);
@@ -660,6 +690,13 @@ function main() {
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
     const reporter = tr.contributor || (Array.isArray(sec.contributors) ? sec.contributors[0] : 'community');
+    const cat = catalogResolver.resolve({
+      id: String(tr.id),
+      group: 'explosion_transient',
+      sectorId: String(tr.sectorId || ''),
+      detLabel: tr.detector || sec.detector || 'WFI',
+      discoveredAt: inv.updatedAt || new Date().toISOString(),
+    });
     discoveries.push({
       id: String(tr.id),
       archiveName: String(tr.sectorId || ''),
@@ -668,7 +705,14 @@ function main() {
       regionName: sec.regionName || (regionId === 'lmc' ? 'Large Magellanic Cloud' : 'The heart of the Milky Way'),
       tile: { gx: tileGx, gy: tileGy },
       starId: tr.transientId,
-      name: `Transient #${tr.transientId} (${tr.detector || sec.detector || 'WFI'})`,
+      globalId: cat.globalId,
+      globalNumber: cat.globalNumber,
+      officialId: cat.officialId,
+      officialSource: cat.officialSource,
+      officialSepArcsec: cat.officialSepArcsec,
+      catalogLabel: cat.catalogLabel,
+      shortSkyName: cat.shortSkyName,
+      name: cat.displayName,
       candidateId: `TRANS-${tr.sectorId}-${tr.transientId}`,
       tier: 'explosion_transient',
       classification: 'new_source_transient',
@@ -687,10 +731,13 @@ function main() {
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
       discoveredBy: { host: reporter, isLocalSystem: false },
-      discoveredAt: inv.updatedAt || new Date().toISOString(),
+      discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
     });
   }
+
+  // Sort discoveries cleanly by chronological global discovery number within each group
+  discoveries.sort((a, b) => (a.globalNumber || 0) - (b.globalNumber || 0) || String(a.id).localeCompare(String(b.id)));
 
   // 4. Lazy-loaded per-sector detail shards
   const entriesBySector = new Map();

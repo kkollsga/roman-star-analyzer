@@ -932,6 +932,13 @@ async function openDiscoveryDetailFromSky(entry) {
     if (payload?.ok && payload.detail && theater.openStandaloneDetail) {
       const enriched = {
         ...payload.detail,
+        friendlyName: payload.detail.friendlyName || entry.name,
+        globalId: payload.detail.globalId || entry.globalId || null,
+        officialId: payload.detail.officialId || entry.officialId || null,
+        officialSource: payload.detail.officialSource || entry.officialSource || null,
+        catalogLabel: payload.detail.catalogLabel && !/no catalog match/i.test(payload.detail.catalogLabel)
+          ? payload.detail.catalogLabel
+          : (entry.catalogLabel || payload.detail.catalogLabel || 'No catalog match yet'),
         reportedBy: payload.detail.reportedBy || payload.detail.contributor || entry.reportedBy || entry.discoveredBy?.host || '',
         trustTier: payload.detail.trustTier || entry.trustTier || 'ci_replay_verified',
       };
@@ -1328,7 +1335,9 @@ function renderDiscoveriesLedger() {
     const conf = normConf(entry);
     btn.className = `ledger-entry ${isWin ? 'win' : grpMeta.cls}`;
     const evidenceText = EVIDENCE_BADGE_LABELS[entry.evidenceBadge] || grpMeta.short;
-    const noveltyText = NOVELTY_LABELS[entry.noveltyStatus] || (isWin ? '✓ Known' : '✦ Candidate');
+    const noveltyText = entry.officialId
+      ? `✓ ${entry.officialSource || 'Catalog'}`
+      : (NOVELTY_LABELS[entry.noveltyStatus] || (isWin ? '✓ Known' : '✦ Candidate'));
     const reasons = Array.isArray(entry.confidenceReasons) ? entry.confidenceReasons : [];
     const reasonText = reasons.length > 0
       ? reasons.slice(0, 2).map((r) => CONFIDENCE_REASON_LABELS[r] || r).join(' · ')
@@ -2514,23 +2523,13 @@ function projectDiscoveryToSkyUv(entry) {
 function formatDiscoverySkyLabel(entry, st) {
   const grp = entry.discoveryGroup || 'unexplained_signal';
   const compact = state.vw <= 640;
-  let baseName = String(entry.name || entry.candidateId || 'Discovery')
-    .replace(/^Roman\s+/i, '')
-    .replace(/^gbtds_/i, '')
-    .replace(/^lmc_1018_/i, 'LMC ');
-  if (compact && grp === 'solar_system_mover') {
-    const astMatch = baseName.match(/^Asteroid\s+#(\d+)/i);
-    if (astMatch) {
-      baseName = `Asteroid #${astMatch[1]}`;
-    } else {
-      const detMatch = baseName.match(/\(([^)]+)\)/);
-      const numMatch = baseName.match(/#(\d+)/);
-      if (detMatch) {
-        baseName = numMatch && numMatch[1] !== '1' ? `${detMatch[1]} #${numMatch[1]}` : detMatch[1];
-      }
-    }
-  }
-  const maxLen = compact ? 15 : 22;
+  let baseName = compact && entry.globalId
+    ? String(entry.globalId)
+    : String(entry.shortSkyName || entry.name || entry.candidateId || 'Discovery')
+        .replace(/^Roman\s+/i, '')
+        .replace(/^gbtds_/i, '')
+        .replace(/^lmc_1018_/i, 'LMC ');
+  const maxLen = compact ? 16 : 26;
   const shortName = baseName.length > maxLen ? `${baseName.slice(0, maxLen - 1)}…` : baseName;
   if (grp === 'solar_system_mover' && Number.isFinite(entry.speedArcsecHr) && entry.speedArcsecHr > 0) {
     const nObs = Array.isArray(entry.trackPoints) && entry.trackPoints.length >= 2
