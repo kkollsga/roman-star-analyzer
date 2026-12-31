@@ -910,6 +910,14 @@ enum BatchAction {
         #[arg(long)]
         max_priority: Option<u8>,
 
+        /// Allow repeat/consensus scans even when the community network is already up to date (à jour) with all released Roman data
+        #[arg(long, default_value_t = false)]
+        allow_repeat: bool,
+
+        /// Skip automatic pre-plan inventory sync from GitHub (use local inventory only)
+        #[arg(long, default_value_t = false)]
+        no_sync: bool,
+
         /// Local working directory where temporary sector archives will be ingested
         #[arg(long, default_value = "out/batch_work")]
         work_dir: PathBuf,
@@ -2517,13 +2525,37 @@ fn main() {
                 deepen,
                 candidates_only,
                 max_priority,
+                allow_repeat,
+                no_sync,
                 work_dir,
                 out,
             } => {
+                // Step 1: Automatically fetch the latest community inventory from the repo before
+                // planning (when no explicit `--inventory` path was given and `--no-sync` is false)
+                // so contributors avoid double-scanning sectors that were recently merged!
+                if inventory.is_none() && !no_sync {
+                    let cache_path = PathBuf::from("out/community_inventory_cache.json");
+                    match roman_star_analyzer::share::sync_community_inventory(
+                        roman_star_analyzer::share::DEFAULT_COMMUNITY_INVENTORY_URL,
+                        &cache_path,
+                    ) {
+                        Ok(srep) => {
+                            eprintln!(
+                                "[sync] Community inventory synced ({}): {} verified sectors",
+                                srep.status, srep.total_sectors
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[sync] WARN: Could not refresh remote inventory ({e}); falling back to local inventory"
+                            );
+                        }
+                    }
+                }
                 let inv_path = inventory
                     .unwrap_or_else(roman_star_analyzer::batch::resolve_default_inventory_path);
                 let eff_max_p = max_priority.or(if candidates_only { Some(1) } else { None });
-                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_priority(
+                let plan = roman_star_analyzer::batch::plan_contributor_batch_with_repeat_options(
                     &inv_path,
                     &out,
                     &work_dir,
@@ -2532,6 +2564,7 @@ fn main() {
                     program.as_deref(),
                     deepen || eff_max_p.is_some(),
                     eff_max_p,
+                    allow_repeat,
                     None,
                 )
                 .unwrap_or_else(|e| {

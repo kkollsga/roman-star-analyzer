@@ -216,6 +216,10 @@ pub struct InventorySector {
     pub ra_v1: Option<f64>,
     pub dec_v1: Option<f64>,
     pub epochs_count: usize,
+    /// Number of alignment-accepted epochs carrying verified `RCTD1` transient artifacts
+    /// (`0` for older pre-`RCTD1` shards, marking them eligible for asteroid/supernova refill!).
+    #[serde(default)]
+    pub transient_epochs_count: usize,
     pub master_stars_count: usize,
     pub time_span_hours: f64,
     pub profile_digest: String,
@@ -1833,6 +1837,9 @@ fn build_community_inventory_inner(
     let mut transients_by_id: BTreeMap<String, InventoryTransient> = BTreeMap::new();
     let mut all_contributors: BTreeSet<String> = BTreeSet::new();
     let mut skipped_shards: Vec<SkippedShard> = Vec::new();
+    let mut snapshot_contributors_by_sector: BTreeMap<(String, String), BTreeSet<String>> =
+        BTreeMap::new();
+    let mut transient_winner_by_sector: BTreeMap<String, String> = BTreeMap::new();
     let mut shards_reanalyzed = 0usize;
     let mut scratch_bytes_freed = 0u64;
 
@@ -2039,6 +2046,15 @@ fn build_community_inventory_inner(
             .iter()
             .filter(|e| e.alignment_accepted)
             .count();
+        let verified_transient_epochs = if manifest.transients_archived {
+            manifest
+                .epochs
+                .iter()
+                .filter(|e| e.alignment_accepted && e.transient_file.is_some())
+                .count()
+        } else {
+            0
+        };
         let entry = sectors_by_key
             .entry(sector_id.clone())
             .or_insert_with(|| InventorySector {
@@ -2052,6 +2068,7 @@ fn build_community_inventory_inner(
                 ra_v1: manifest.ra_v1,
                 dec_v1: manifest.dec_v1,
                 epochs_count: accepted_epochs_count,
+                transient_epochs_count: verified_transient_epochs,
                 master_stars_count: manifest.master_stars_count,
                 time_span_hours: manifest.time_span_hours(),
                 profile_digest: manifest.profile_digest.clone(),
@@ -2067,13 +2084,35 @@ fn build_community_inventory_inner(
             });
         let is_new_entry = entry.contributors.is_empty();
         let same_verified_snapshot = entry.snapshot_digest == manifest.snapshot_digest;
-        let shard_wins_sector = if is_new_entry {
+        let snap_key = (sector_id.clone(), manifest.snapshot_digest.clone());
+        let snap_set = snapshot_contributors_by_sector.entry(snap_key).or_default();
+        snap_set.insert(contributor.clone());
+        let consensus_count = snap_set.len();
+
+        // Independent per-channel ownership:
+        // 1. Stellar photometry & discoveries: won by the deepest `accepted_epochs_count`
+        //    (breaking equal-depth ties in favor of more verified `RCTD1` transient epochs).
+        // 2. Transient (`RCTD1`) movers & new sources: won independently by the shard with the
+        //    most verified `RCTD1` transient epochs — so adding asteroid/supernova coverage to an
+        //    older pre-`RCTD1` 35-ep sector still publishes verified movers/supernovae (attributed
+        //    to the contributor who found them!) without leaking stale shallower stellar candidates.
+        let stellar_replaces = !is_new_entry
+            && !same_verified_snapshot
+            && (accepted_epochs_count > entry.epochs_count
+                || (accepted_epochs_count == entry.epochs_count
+                    && verified_transient_epochs > entry.transient_epochs_count));
+        let shard_wins_stellar = if is_new_entry {
             entry.contributors.push(contributor.clone());
             true
-        } else if accepted_epochs_count > entry.epochs_count {
-            // Atomically replace the entire winning shard entry AND prune stale discoveries
-            // from the superseded shallower shard so inventory metadata, priority counts, and
-            // discoveries always belong exclusively to the winning shard!
+        } else if stellar_replaces {
+            // Atomically replace the winning stellar shard AND prune stale stellar discoveries
+            // from the superseded shard (transient channels are owned independently below!).
+            let prev_transient_winner_contrib =
+                if entry.transient_epochs_count > verified_transient_epochs {
+                    transient_winner_by_sector.get(&sector_id).cloned()
+                } else {
+                    None
+                };
             entry.ra_v1 = manifest.ra_v1;
             entry.dec_v1 = manifest.dec_v1;
             entry.epochs_count = accepted_epochs_count;
@@ -2082,22 +2121,29 @@ fn build_community_inventory_inner(
             entry.profile_digest = manifest.profile_digest.clone();
             entry.catalog_digest = manifest.catalog_digest.clone();
             entry.snapshot_digest = manifest.snapshot_digest.clone();
-            entry.trust_tier = receipt.trust_tier.clone();
+            entry.trust_tier = if consensus_count >= 2 {
+                "consensus_verified".to_string()
+            } else {
+                receipt.trust_tier.clone()
+            };
             entry.shard_path = rel_display.clone();
             entry.contributors = vec![contributor.clone()];
+            if let Some(prev_c) = prev_transient_winner_contrib {
+                if !entry.contributors.contains(&prev_c) {
+                    entry.contributors.push(prev_c);
+                }
+            }
             entry.p1_active_candidates = 0;
             entry.p2_unexplained_signals = 0;
             entry.p3_ruled_out_signals = 0;
             discoveries_by_id
                 .retain(|_, d| !(d.region_id == region_id && d.sector_id == sector_id));
-            movers_by_id.retain(|_, m| !(m.region_id == region_id && m.sector_id == sector_id));
-            transients_by_id.retain(|_, t| !(t.region_id == region_id && t.sector_id == sector_id));
             true
         } else if same_verified_snapshot {
             if !entry.contributors.contains(&contributor) {
                 entry.contributors.push(contributor.clone());
             }
-            if entry.contributors.len() >= 2 {
+            if consensus_count >= 2 {
                 entry.trust_tier = "consensus_verified".to_string();
                 for d in discoveries_by_id.values_mut() {
                     if d.region_id == region_id && d.sector_id == sector_id {
@@ -2107,199 +2153,217 @@ fn build_community_inventory_inner(
             }
             true
         } else {
-            // Losing shallower or superseded shard: NEVER leak its priority counts or discoveries!
+            // Losing shallower or superseded stellar shard: NEVER leak its stellar candidates!
             false
         };
-        if !shard_wins_sector {
+
+        let shard_wins_transients = verified_transient_epochs > 0
+            && (is_new_entry
+                || verified_transient_epochs > entry.transient_epochs_count
+                || (same_verified_snapshot
+                    && verified_transient_epochs == entry.transient_epochs_count));
+        if shard_wins_transients {
+            if !is_new_entry && verified_transient_epochs > entry.transient_epochs_count {
+                movers_by_id.retain(|_, m| !(m.region_id == region_id && m.sector_id == sector_id));
+                transients_by_id
+                    .retain(|_, t| !(t.region_id == region_id && t.sector_id == sector_id));
+                entry.transient_epochs_count = verified_transient_epochs;
+                transient_winner_by_sector.insert(sector_id.clone(), contributor.clone());
+            } else if is_new_entry {
+                transient_winner_by_sector.insert(sector_id.clone(), contributor.clone());
+            }
+            if !entry.contributors.contains(&contributor) {
+                entry.contributors.push(contributor.clone());
+            }
+        }
+
+        if !shard_wins_stellar && !shard_wins_transients {
             continue;
         }
 
-        let reg: Option<CandidateRegistry> =
-            fs::read(arc_dir.join("analysis").join("candidate_registry.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .filter(|r: &CandidateRegistry| {
-                    !r.catalog_digest.is_empty()
-                        && r.catalog_digest == manifest.catalog_digest
-                        && (r.snapshot_digest.is_empty()
-                            || r.snapshot_digest == manifest.snapshot_digest)
-                });
-        let reg_snapshot_fresh = reg.as_ref().is_some_and(|r| {
-            !r.snapshot_digest.is_empty() && r.snapshot_digest == manifest.snapshot_digest
-        });
-        let (p1_cnt, p2_cnt, p3_cnt) = classify_sector_priority_counts(&packets, reg.as_ref());
-        entry.p1_active_candidates = entry.p1_active_candidates.max(p1_cnt);
-        entry.p2_unexplained_signals = entry.p2_unexplained_signals.max(p2_cnt);
-        entry.p3_ruled_out_signals = entry.p3_ruled_out_signals.max(p3_cnt);
-        let reg_map: BTreeMap<usize, &_> = reg
-            .as_ref()
-            .map(|r| r.entries.iter().map(|e| (e.star_id, e)).collect())
-            .unwrap_or_default();
-
-        let reg_checked_ok = reg.as_ref().is_some_and(|r| {
-            r.gaia_checked && r.vsx_checked && r.catalog_errors == 0 && reg_snapshot_fresh
-        });
-        let reg_has_err = reg.as_ref().is_some_and(|r| r.catalog_errors > 0);
         let tns_csv_path = Path::new("out/tns_public.csv");
         let tns_cache_available = tns_csv_path.exists();
 
-        for p in packets {
-            let re = reg_map.get(&p.star_id).copied();
-            let vsx_name = re
-                .and_then(|e| e.vsx.as_ref())
-                .filter(|v| v.sep_arcsec <= 1.5)
-                .map(|v| v.name.clone());
-            let gaia_var = re.and_then(|e| e.gaia_dr3.as_ref()).is_some_and(|g| {
-                g.sep_arcsec <= 0.5
-                    && g.phot_variable_flag
-                        .as_deref()
-                        .is_some_and(|f| f.eq_ignore_ascii_case("VARIABLE"))
+        if shard_wins_stellar {
+            let reg: Option<CandidateRegistry> =
+                fs::read(arc_dir.join("analysis").join("candidate_registry.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .filter(|r: &CandidateRegistry| {
+                        !r.catalog_digest.is_empty()
+                            && r.catalog_digest == manifest.catalog_digest
+                            && (r.snapshot_digest.is_empty()
+                                || r.snapshot_digest == manifest.snapshot_digest)
+                    });
+            let reg_snapshot_fresh = reg.as_ref().is_some_and(|r| {
+                !r.snapshot_digest.is_empty() && r.snapshot_digest == manifest.snapshot_digest
             });
-            let is_known_exo = re
-                .and_then(|e| e.confirmed_exoplanet.as_ref())
-                .is_some_and(|ex| ex.sep_arcsec <= 2.0);
-            let is_known = vsx_name.is_some() || gaia_var;
-            let (grp, badge) = match (p.discovery_group, p.evidence_badge) {
-                (Some(g), Some(b)) => (g, b),
-                _ => crate::timeseries::classify_7group_signal(
-                    &p.planet_analysis,
-                    &p.classification,
-                    &p.vetting_status,
-                    p.amplitude_mag,
-                    p.max_dip_sigma,
-                    p.max_spike_sigma,
-                    p.von_neumann_eta,
-                    p.var_chi2_red,
-                ),
-            };
-            let is_vetted_pass = p.vetting_status == "PASS";
-            let is_blended_eb = p.vetting_status == "BLENDED_BINARY";
-            let is_planet = is_vetted_pass
-                && !is_known
-                && matches!(
-                    p.classification.as_str(),
-                    "transit_candidate"
-                        | "microlensing_planet_candidate"
-                        | "microlensing_candidate"
-                );
-            // Ledger completeness across ALL 7 groups: include every vetted PASS signal
-            // (Groups 1, 3, 4, 5, 6, 7), known systems, AND explicitly vetoed blended binaries
-            // (Group 5, NEVER promoted to planet_candidate!).
-            if p.classification == "quiet_star" && !is_known {
-                continue;
-            }
-            if !is_vetted_pass && !is_blended_eb {
-                continue;
-            }
-            let tier = if is_known_exo && is_vetted_pass {
-                "confirmed_planet"
-            } else if is_planet {
-                "planet_candidate"
-            } else if is_blended_eb || grp == crate::planet::DiscoveryGroup::EclipsingBinary {
-                if is_known {
-                    "known_system_redetected"
-                } else {
-                    "eclipsing_binary"
+            let (p1_cnt, p2_cnt, p3_cnt) = classify_sector_priority_counts(&packets, reg.as_ref());
+            entry.p1_active_candidates = entry.p1_active_candidates.max(p1_cnt);
+            entry.p2_unexplained_signals = entry.p2_unexplained_signals.max(p2_cnt);
+            entry.p3_ruled_out_signals = entry.p3_ruled_out_signals.max(p3_cnt);
+            let reg_map: BTreeMap<usize, &_> = reg
+                .as_ref()
+                .map(|r| r.entries.iter().map(|e| (e.star_id, e)).collect())
+                .unwrap_or_default();
+
+            let reg_checked_ok = reg.as_ref().is_some_and(|r| {
+                r.gaia_checked && r.vsx_checked && r.catalog_errors == 0 && reg_snapshot_fresh
+            });
+            let reg_has_err = reg.as_ref().is_some_and(|r| r.catalog_errors > 0);
+
+            for p in packets {
+                let re = reg_map.get(&p.star_id).copied();
+                let vsx_name = re
+                    .and_then(|e| e.vsx.as_ref())
+                    .filter(|v| v.sep_arcsec <= 1.5)
+                    .map(|v| v.name.clone());
+                let gaia_var = re.and_then(|e| e.gaia_dr3.as_ref()).is_some_and(|g| {
+                    g.sep_arcsec <= 0.5
+                        && g.phot_variable_flag
+                            .as_deref()
+                            .is_some_and(|f| f.eq_ignore_ascii_case("VARIABLE"))
+                });
+                let is_known_exo = re
+                    .and_then(|e| e.confirmed_exoplanet.as_ref())
+                    .is_some_and(|ex| ex.sep_arcsec <= 2.0);
+                let is_known = vsx_name.is_some() || gaia_var;
+                let (grp, badge) = match (p.discovery_group, p.evidence_badge) {
+                    (Some(g), Some(b)) => (g, b),
+                    _ => crate::timeseries::classify_7group_signal(
+                        &p.planet_analysis,
+                        &p.classification,
+                        &p.vetting_status,
+                        p.amplitude_mag,
+                        p.max_dip_sigma,
+                        p.max_spike_sigma,
+                        p.von_neumann_eta,
+                        p.var_chi2_red,
+                    ),
+                };
+                let is_vetted_pass = p.vetting_status == "PASS";
+                let is_blended_eb = p.vetting_status == "BLENDED_BINARY";
+                let is_planet = is_vetted_pass
+                    && !is_known
+                    && matches!(
+                        p.classification.as_str(),
+                        "transit_candidate"
+                            | "microlensing_planet_candidate"
+                            | "microlensing_candidate"
+                    );
+                // Ledger completeness across ALL 7 groups: include every vetted PASS signal
+                // (Groups 1, 3, 4, 5, 6, 7), known systems, AND explicitly vetoed blended binaries
+                // (Group 5, NEVER promoted to planet_candidate!).
+                if p.classification == "quiet_star" && !is_known {
+                    continue;
                 }
-            } else if grp == crate::planet::DiscoveryGroup::ExplosionTransient {
-                "explosion_transient"
-            } else if grp == crate::planet::DiscoveryGroup::StellarFlare {
-                "stellar_flare"
-            } else if is_known {
-                "known_system_redetected"
-            } else if grp == crate::planet::DiscoveryGroup::PulsatingRotatingVariable {
-                "variable_star"
-            } else {
-                "unexplained_signal"
-            };
-            let (tns_hit, tns_err) = if grp == crate::planet::DiscoveryGroup::ExplosionTransient
-                && tns_cache_available
-            {
-                if let (Some(ra), Some(dec)) = (p.ra_deg, p.dec_deg) {
-                    match crate::registry::query_tns_cache(ra, dec, 2.5, tns_csv_path) {
-                        Ok(hit) => (hit, false),
-                        Err(_) => (None, true),
+                if !is_vetted_pass && !is_blended_eb {
+                    continue;
+                }
+                let tier = if is_known_exo && is_vetted_pass {
+                    "confirmed_planet"
+                } else if is_planet {
+                    "planet_candidate"
+                } else if is_blended_eb || grp == crate::planet::DiscoveryGroup::EclipsingBinary {
+                    if is_known {
+                        "known_system_redetected"
+                    } else {
+                        "eclipsing_binary"
+                    }
+                } else if grp == crate::planet::DiscoveryGroup::ExplosionTransient {
+                    "explosion_transient"
+                } else if grp == crate::planet::DiscoveryGroup::StellarFlare {
+                    "stellar_flare"
+                } else if is_known {
+                    "known_system_redetected"
+                } else if grp == crate::planet::DiscoveryGroup::PulsatingRotatingVariable {
+                    "variable_star"
+                } else {
+                    "unexplained_signal"
+                };
+                let (tns_hit, tns_err) = if grp == crate::planet::DiscoveryGroup::ExplosionTransient
+                    && tns_cache_available
+                {
+                    if let (Some(ra), Some(dec)) = (p.ra_deg, p.dec_deg) {
+                        match crate::registry::query_tns_cache(ra, dec, 2.5, tns_csv_path) {
+                            Ok(hit) => (hit, false),
+                            Err(_) => (None, true),
+                        }
+                    } else {
+                        (None, false)
                     }
                 } else {
                     (None, false)
-                }
-            } else {
-                (None, false)
-            };
-            // Strict novelty honesty: require an ACTUAL fresh registry entry (`re.is_some()`)
-            // covering THIS star before certifying `NOVEL_CANDIDATE`!
-            let star_catalog_checked = re.is_some() && reg_checked_ok && !tns_err;
-            let novelty = crate::registry::map_entry_novelty_status(
-                is_known_exo && is_vetted_pass,
-                false,
-                tns_hit.is_some(),
-                is_known,
-                reg_has_err || tns_err,
-                !star_catalog_checked,
-                is_vetted_pass,
-            );
-            let cand_id = re
-                .map(|e| e.candidate_id.clone())
-                .unwrap_or_else(|| format!("Star #{}", p.star_id));
-            let name = tns_hit
-                .map(|t| t.name)
-                .or(vsx_name)
-                .or_else(|| {
-                    re.and_then(|e| e.gaia_dr3.as_ref())
-                        .map(|g| format!("Gaia DR3 {}", g.source_id))
-                })
-                .unwrap_or_else(|| cand_id.clone());
-            let dq_clean_count = p.light_curve.iter().filter(|pt| pt.dq_clean).count();
-            let valid_ep = p.planet_analysis.valid_epochs_used;
-            let clean_epochs = if valid_ep > 0 {
-                valid_ep.min(dq_clean_count)
-            } else {
-                dq_clean_count
-            };
-            let confidence = if matches!(
-                tier,
-                "confirmed_planet" | "known_system_redetected" | "explosion_transient"
-            ) {
-                "HIGH".to_string()
-            } else {
-                crate::planet::confidence_tier_for_epochs(clean_epochs).to_string()
-            };
-            let id = format!("{region_id}:{sector_id}:{}", p.star_id);
-            discoveries_by_id.insert(
-                id.clone(),
-                InventoryDiscovery {
-                    id,
-                    sector_id: sector_id.clone(),
-                    region_id: region_id.clone(),
-                    star_id: p.star_id,
-                    name,
-                    candidate_id: cand_id,
-                    classification: p.classification,
-                    tier: tier.to_string(),
-                    discovery_group: Some(grp.as_str().to_string()),
-                    evidence_badge: Some(badge.as_str().to_string()),
-                    novelty_status: Some(novelty.as_str().to_string()),
-                    confidence: Some(confidence),
-                    ra_deg: p.ra_deg.unwrap_or(0.0),
-                    dec_deg: p.dec_deg.unwrap_or(0.0),
-                    median_ab_mag: p.median_ab_mag,
-                    epoch_count: clean_epochs,
-                    trust_tier: entry.trust_tier.clone(),
-                    contributor: contributor.clone(),
-                },
-            );
-        }
+                };
+                // Strict novelty honesty: require an ACTUAL fresh registry entry (`re.is_some()`)
+                // covering THIS star before certifying `NOVEL_CANDIDATE`!
+                let star_catalog_checked = re.is_some() && reg_checked_ok && !tns_err;
+                let novelty = crate::registry::map_entry_novelty_status(
+                    is_known_exo && is_vetted_pass,
+                    false,
+                    tns_hit.is_some(),
+                    is_known,
+                    reg_has_err || tns_err,
+                    !star_catalog_checked,
+                    is_vetted_pass,
+                );
+                let cand_id = re
+                    .map(|e| e.candidate_id.clone())
+                    .unwrap_or_else(|| format!("Star #{}", p.star_id));
+                let name = tns_hit
+                    .map(|t| t.name)
+                    .or(vsx_name)
+                    .or_else(|| {
+                        re.and_then(|e| e.gaia_dr3.as_ref())
+                            .map(|g| format!("Gaia DR3 {}", g.source_id))
+                    })
+                    .unwrap_or_else(|| cand_id.clone());
+                let dq_clean_count = p.light_curve.iter().filter(|pt| pt.dq_clean).count();
+                let valid_ep = p.planet_analysis.valid_epochs_used;
+                let clean_epochs = if valid_ep > 0 {
+                    valid_ep.min(dq_clean_count)
+                } else {
+                    dq_clean_count
+                };
+                let confidence = if matches!(
+                    tier,
+                    "confirmed_planet" | "known_system_redetected" | "explosion_transient"
+                ) {
+                    "HIGH".to_string()
+                } else {
+                    crate::planet::confidence_tier_for_epochs(clean_epochs).to_string()
+                };
+                let id = format!("{region_id}:{sector_id}:{}", p.star_id);
+                discoveries_by_id.insert(
+                    id.clone(),
+                    InventoryDiscovery {
+                        id,
+                        sector_id: sector_id.clone(),
+                        region_id: region_id.clone(),
+                        star_id: p.star_id,
+                        name,
+                        candidate_id: cand_id,
+                        classification: p.classification,
+                        tier: tier.to_string(),
+                        discovery_group: Some(grp.as_str().to_string()),
+                        evidence_badge: Some(badge.as_str().to_string()),
+                        novelty_status: Some(novelty.as_str().to_string()),
+                        confidence: Some(confidence),
+                        ra_deg: p.ra_deg.unwrap_or(0.0),
+                        dec_deg: p.dec_deg.unwrap_or(0.0),
+                        median_ab_mag: p.median_ab_mag,
+                        epoch_count: clean_epochs,
+                        trust_tier: entry.trust_tier.clone(),
+                        contributor: contributor.clone(),
+                    },
+                );
+            }
+        } // end if shard_wins_stellar
 
         // ZERO-TRUST TRANSIENT GATE: Load movers & new-source transients STRICTLY from freshly
-        // reanalyzed `work_dir/analysis/` AND ONLY when the verified manifest actually has
-        // enough accepted epochs with `transient_file` (never trusting stale/unbacked files!).
-        let verified_transient_epochs = manifest
-            .epochs
-            .iter()
-            .filter(|e| e.alignment_accepted && e.transient_file.is_some())
-            .count();
-
-        if manifest.transients_archived
+        // reanalyzed `work_dir/analysis/` AND ONLY when this shard owns the verified `RCTD1` channel!
+        if shard_wins_transients
+            && manifest.transients_archived
             && verified_transient_epochs >= crate::transients::MIN_MOVER_LINK_EPOCHS
         {
             let movers_src = work_dir.join("analysis").join("movers.json");
@@ -2363,7 +2427,8 @@ fn build_community_inventory_inner(
             }
         }
 
-        if manifest.transients_archived
+        if shard_wins_transients
+            && manifest.transients_archived
             && verified_transient_epochs >= crate::transients::MIN_NEW_SOURCE_EPOCHS
         {
             let trans_src = work_dir.join("analysis").join("new_sources.json");

@@ -2097,3 +2097,415 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn per_channel_rctd1_winners_and_ajour_refill_planning() {
+    use roman_star_analyzer::archive::{
+        ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile, RawStarEpoch,
+        RomanArchive, ARCHIVE_SCHEMA_VERSION,
+    };
+    use roman_star_analyzer::batch::{
+        canonical_survey_sectors, list_survey_sectors_filtered,
+        plan_contributor_batch_with_repeat_options,
+    };
+    use roman_star_analyzer::share::{
+        build_community_inventory, CommunityInventory, ContributionMetadata, InventorySector,
+        VerificationReceipt,
+    };
+    use roman_star_analyzer::timeseries::Affine2D;
+    use roman_star_analyzer::transients::{
+        Rctd1Detection, Rctd1Epoch, TRANSIENT_FLAG_BLANK_SKY, TRANSIENT_FLAG_HAS_WCS,
+    };
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let root =
+        std::env::temp_dir().join(format!("roman_per_channel_refill_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    // Helper: creates a verified shard, optionally carrying 6 verified RCTD1 frames with a real mover!
+    let make_shard = |base: &Path, contributor: &str, n_ep: usize, with_mover: bool| {
+        let dir = base.join("gbtds_f1_wfi01").join(contributor);
+        let arc = RomanArchive::open_or_create(&dir).unwrap();
+        let stars: Vec<ArchiveStar> = (0..12)
+            .map(|i| ArchiveStar {
+                id: i,
+                x_ref: 200.0 + i as f64 * 120.0,
+                y_ref: 200.0 + (i % 4) as f64 * 120.0,
+                ra_deg: Some(268.5 + i as f64 * 0.002),
+                dec_deg: Some(-28.6 + (i % 4) as f64 * 0.002),
+                ref_flux_r15: 25_000.0,
+                ref_flux_r25: 30_000.0,
+                ref_flux_r35: 31_000.0,
+                ref_snr: 450.0,
+                fwhm_px: 1.9,
+                sharpness: 0.72,
+                roundness: 0.01,
+                psf_chi2: 1.0,
+                is_extended: false,
+            })
+            .collect();
+        let cat_dig = arc.save_catalog(&stars).unwrap();
+        let mut cat_pref = [0u8; 16];
+        let cb = cat_dig.as_bytes();
+        cat_pref[..cb.len().min(16)].copy_from_slice(&cb[..cb.len().min(16)]);
+        let prof = ExtractionProfile::default();
+        let mut m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof,
+            catalog_digest: cat_dig,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(268.5),
+            dec_v1: Some(-28.6),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            stamp_size: 15,
+            master_obs_id: "r0105402002001002001_0001_wfi01_f146_cal".into(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: with_mover,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            raw_bytes_ingested_total: 1000 * n_ep as u64,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in 0..n_ep {
+            let obs_id = format!("r0105402002001002001_{:04}_wfi01_f146_cal", ei + 1);
+            let recs: Vec<RawStarEpoch> = stars
+                .iter()
+                .map(|s| RawStarEpoch {
+                    flux_r15: s.ref_flux_r15,
+                    flux_r25: s.ref_flux_r25,
+                    flux_r35: s.ref_flux_r35,
+                    err_r15: 60.0,
+                    err_r25: 60.0,
+                    err_r35: 60.0,
+                    sky_bg: 10.0,
+                    sky_rms: 0.5,
+                    dx_px: 0.0,
+                    dy_px: 0.0,
+                    dq_r15: 0,
+                    dq_r25: 0,
+                    dq_r35: 0,
+                    flags: RawStarEpoch::FLAG_IN_BOUNDS
+                        | RawStarEpoch::FLAG_CLEAN_R15
+                        | RawStarEpoch::FLAG_CLEAN_R25
+                        | RawStarEpoch::FLAG_CLEAN_R35,
+                    ..Default::default()
+                })
+                .collect();
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+            let mid_str = format!(
+                "2026-09-29T{:02}:{:02}:28Z",
+                10 + (ei * 30) / 60,
+                (ei * 30) % 60
+            );
+            let mjd_mid = roman_star_analyzer::cutout::parse_iso_seconds(&mid_str).unwrap()
+                / 86400.0
+                + 40587.0;
+            let (tf, tsha, tcnt) = if with_mover && ei >= 1 {
+                let rctd = Rctd1Epoch {
+                    mjd_mid,
+                    sky_sigma: 1.0,
+                    p_t: 6.0,
+                    catalog_digest_prefix: cat_pref,
+                    detections: vec![Rctd1Detection {
+                        x_ref: 600.0 + ei as f32 * 40.0,
+                        y_ref: 700.0 + ei as f32 * 10.0,
+                        ra_deg: 268.52 + ei as f64 * 0.0012,
+                        dec_deg: -28.60 + ei as f64 * 0.0003,
+                        flux: 350.0,
+                        snr: 18.0,
+                        ref_flux: 0.0,
+                        peak_conc: 0.35,
+                        roundness: 0.0,
+                        neg_dipole_ratio: 0.02,
+                        nearest_star_sep_px: 20.0,
+                        flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                        stamp_9x9: Vec::new(),
+                    }],
+                };
+                let (f, s) = arc.save_epoch_transients(&obs_id, &rctd).unwrap();
+                (Some(f), Some(s), Some(1))
+            } else {
+                (None, None, None)
+            };
+            m.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                ),
+                start_time: format!(
+                    "2026-09-29T{:02}:{:02}:00Z",
+                    10 + (ei * 30) / 60,
+                    (ei * 30) % 60
+                ),
+                mid_time: Some(mid_str),
+                exp_time_s: Some(56.0),
+                hours_since_start: ei as f64 * 0.5,
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{ei:064x}"),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: tf,
+                transient_sha256: tsha,
+                transient_count: tcnt,
+                affine: Affine2D::identity(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.05,
+                matched_align_stars: 12,
+                alignment_accepted: true,
+                global_sky_bg: 10.0,
+                zeropoint_r25_est: 1.0,
+            });
+        }
+        arc.save_manifest(&mut m).unwrap();
+        let meta = ContributionMetadata {
+            schema_version: 1,
+            sector_id: "gbtds_f1_wfi01".into(),
+            region_id: "milky-way-heart".into(),
+            tile_gx: Some(10),
+            tile_gy: Some(17),
+            contributor: contributor.into(),
+            exported_date_utc: "2026-12-31".into(),
+            profile_version: m.extraction_profile.algorithm_version.clone(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            epochs_count: n_ep,
+            master_stars_count: stars.len(),
+            time_span_hours: m.time_span_hours(),
+            claims_planet_candidate: false,
+            total_bytes: 5000,
+        };
+        fs::write(
+            dir.join("contribution.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let receipt = VerificationReceipt {
+            schema_version: 1,
+            sector_id: "gbtds_f1_wfi01".into(),
+            contributor: contributor.into(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            trust_tier: "ci_replay_verified".into(),
+            epochs_replayed: 1,
+            all_exact_payload_match: true,
+            replay_passed: true,
+            verified_at: "2026-12-31T00:00:00Z".into(),
+        };
+        fs::write(
+            dir.join("verification.json"),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Order A: deep 18-ep non-RCTD1 `alice` + shallow 7-ep RCTD1 mover `bob`
+    let dir_a = root.join("per_chan_a");
+    make_shard(&dir_a, "alice", 18, false);
+    make_shard(&dir_a, "bob", 7, true);
+    let inv_a = build_community_inventory(&[dir_a], &root.join("inv_pa.json")).unwrap();
+    assert_eq!(inv_a.sectors[0].epochs_count, 18);
+    assert_eq!(inv_a.sectors[0].transient_epochs_count, 6);
+    assert_eq!(
+        inv_a.sectors[0].trust_tier, "ci_replay_verified",
+        "Different snapshots must NOT become consensus_verified"
+    );
+    assert_eq!(inv_a.movers.len(), 1, "bob's verified RCTD1 mover MUST be published even though alice owns deeper 18-ep stellar light curves!");
+    assert_eq!(inv_a.movers[0].contributor, "bob");
+    assert!(inv_a.sectors[0].contributors.contains(&"alice".to_string()));
+    assert!(inv_a.sectors[0].contributors.contains(&"bob".to_string()));
+
+    // Order B: reversed (`bob` first as `a_bob`, `alice` second as `z_alice`) -> identical result!
+    let dir_b = root.join("per_chan_b");
+    make_shard(&dir_b, "a_bob", 7, true);
+    make_shard(&dir_b, "z_alice", 18, false);
+    let inv_b = build_community_inventory(&[dir_b], &root.join("inv_pb.json")).unwrap();
+    assert_eq!(inv_b.sectors[0].epochs_count, 18);
+    assert_eq!(inv_b.sectors[0].transient_epochs_count, 6);
+    assert_eq!(inv_b.movers.len(), 1, "Order B must preserve a_bob's verified RCTD1 mover when z_alice wins deeper stellar epochs!");
+    assert_eq!(inv_b.movers[0].contributor, "a_bob");
+    assert!(inv_b.sectors[0]
+        .contributors
+        .contains(&"z_alice".to_string()));
+    assert!(inv_b.sectors[0].contributors.contains(&"a_bob".to_string()));
+
+    // Batch planner refill, short-batch recommendation, à jour warning & `--allow-repeat` override!
+    // Build a synthetic inventory where ALL 18 LMC sectors are complete (35/35 ep),
+    // with 2 sectors missing RCTD1 transients (`transient_epochs_count == 0`).
+    let lmc_specs = canonical_survey_sectors(Some("1018"));
+    let make_lmc_inv = |missing_rctd1_count: usize| {
+        let sectors: Vec<InventorySector> = lmc_specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| InventorySector {
+                sector_id: s.sector_id.clone(),
+                region_id: s.region_id.clone(),
+                region_name: s.region_name.clone(),
+                tile_gx: Some(s.tile_gx),
+                tile_gy: Some(s.tile_gy),
+                filter: Some(s.filter.clone()),
+                detector: Some(s.detector.clone()),
+                ra_v1: Some(81.8),
+                dec_v1: Some(-69.7),
+                epochs_count: s.available_epochs,
+                transient_epochs_count: if i < missing_rctd1_count { 0 } else { 34 },
+                master_stars_count: 10_000,
+                time_span_hours: 21.0,
+                profile_digest: "p".into(),
+                catalog_digest: "c".into(),
+                snapshot_digest: format!("s{i}"),
+                detection_version: "det-v5".into(),
+                trust_tier: "ci_replay_verified".into(),
+                contributors: vec!["rokyholler".into()],
+                shard_path: format!("contributions/{}/rokyholler", s.sector_id),
+                p1_active_candidates: 0,
+                p2_unexplained_signals: 0,
+                p3_ruled_out_signals: 0,
+            })
+            .collect();
+        CommunityInventory {
+            schema_version: 2,
+            repo: "kkollsga/roman-star-analyzer".into(),
+            profile_version: "roman-l2-v4-mjy-rce3".into(),
+            profile_digest: "p".into(),
+            detection_version: "det-v5".into(),
+            updated_at: "2026-12-31T08:00:00Z".into(),
+            total_sectors: sectors.len(),
+            total_epochs: sectors.iter().map(|s| s.epochs_count).sum(),
+            total_stars_tracked: sectors.len() * 10_000,
+            total_planet_candidates: 0,
+            total_known_systems: 0,
+            total_low_confidence: 0,
+            group_counts: BTreeMap::new(),
+            contributors: vec!["rokyholler".into()],
+            sectors,
+            discoveries: Vec::new(),
+            movers: Vec::new(),
+            transients: Vec::new(),
+            skipped_shards: Vec::new(),
+        }
+    };
+
+    let mut preloaded = BTreeMap::new();
+    let mut lmc_keys = Vec::new();
+    for det_i in 1..=18usize {
+        for ep_i in 1..=10usize {
+            lmc_keys.push(format!(
+                "roman/public/1018/L2/r0101802001001001{:03}_0001_wfi{:02}_f146_cal.asdf",
+                ep_i, det_i
+            ));
+        }
+    }
+    preloaded.insert("roman/public/1018/L2/r0101802001001".to_string(), lmc_keys);
+
+    // Case 1: 2 sectors missing RCTD1, user asks for `--count 5` -> plans 2 refill sectors + recommends `--count 2`!
+    let inv_refill_path = root.join("inv_refill.json");
+    fs::write(
+        &inv_refill_path,
+        serde_json::to_vec_pretty(&make_lmc_inv(2)).unwrap(),
+    )
+    .unwrap();
+    let rep_refill =
+        list_survey_sectors_filtered(&inv_refill_path, false, true, Some("1018")).unwrap();
+    assert_eq!(rep_refill.refill_sectors, 2);
+    assert!(!rep_refill.network_up_to_date);
+    let plan_refill = plan_contributor_batch_with_repeat_options(
+        &inv_refill_path,
+        &root.join("plan_refill.json"),
+        &root.join("work_refill"),
+        5,
+        7,
+        Some("1018"),
+        false,
+        None,
+        false,
+        Some(&preloaded),
+    )
+    .unwrap();
+    assert_eq!(plan_refill.tasks.len(), 2);
+    assert_eq!(plan_refill.recommended_count, Some(2));
+    assert!(plan_refill
+        .advisory
+        .as_deref()
+        .unwrap_or("")
+        .contains("--count 2"));
+    assert!(
+        plan_refill.tasks[0].seed_archive.is_none(),
+        "Refill scan must run clean fresh RCTD1 extraction"
+    );
+
+    // Case 2: 0 sectors missing RCTD1 (network à jour!) -> fails with clear warning unless `--allow-repeat`!
+    let inv_ajour_path = root.join("inv_ajour.json");
+    fs::write(
+        &inv_ajour_path,
+        serde_json::to_vec_pretty(&make_lmc_inv(0)).unwrap(),
+    )
+    .unwrap();
+    let rep_ajour =
+        list_survey_sectors_filtered(&inv_ajour_path, false, false, Some("1018")).unwrap();
+    assert!(rep_ajour.network_up_to_date);
+    let err_ajour = plan_contributor_batch_with_repeat_options(
+        &inv_ajour_path,
+        &root.join("plan_ajour_err.json"),
+        &root.join("work_ajour"),
+        5,
+        7,
+        Some("1018"),
+        false,
+        None,
+        false,
+        Some(&preloaded),
+    )
+    .unwrap_err();
+    assert!(err_ajour.to_string().contains("à jour"));
+
+    // Case 3: User overrides with `--allow-repeat` -> succeeds with warning advisory + `allow_repeat: true`!
+    let plan_repeat = plan_contributor_batch_with_repeat_options(
+        &inv_ajour_path,
+        &root.join("plan_repeat.json"),
+        &root.join("work_repeat"),
+        3,
+        7,
+        Some("1018"),
+        false,
+        None,
+        true,
+        Some(&preloaded),
+    )
+    .unwrap();
+    assert_eq!(plan_repeat.tasks.len(), 3);
+    assert!(plan_repeat.network_up_to_date);
+    assert!(plan_repeat.allow_repeat);
+    assert!(plan_repeat
+        .advisory
+        .as_deref()
+        .unwrap_or("")
+        .contains("WARNING"));
+
+    let _ = fs::remove_dir_all(&root);
+}

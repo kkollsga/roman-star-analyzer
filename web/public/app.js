@@ -528,11 +528,33 @@ async function runRandomPlanetTileBatch(count) {
     state.planetBatchStopRequested = true;
     return;
   }
+  // Always sync the latest community inventory first to avoid double-scanning recently merged sectors!
+  try {
+    showCaption('Syncing latest community inventory from GitHub…', 1800);
+    const syncResp = await fetch('/api/inventory/sync', { method: 'POST' });
+    if (syncResp.ok) {
+      const syncData = await syncResp.json();
+      if (syncData?.newSectors > 0 || syncData?.status === 'updated') {
+        const cfgResp = await fetch('/api/config');
+        if (cfgResp.ok) {
+          const freshCfg = await cfgResp.json();
+          state.config = freshCfg;
+          if (freshCfg.scannedTiles) state.scannedTilesMap = { ...freshCfg.scannedTiles };
+        }
+      }
+    }
+  } catch {
+    // Graceful offline fallback to local inventory
+  }
+
   const { unscannedRoman, unscannedOther } = getUnscannedPlanetTiles();
   const totalAvail = unscannedRoman.length + unscannedOther.length;
   if (totalAvail === 0) {
-    showCaption('All 440 Milky Way tiles have been checked! Open Discoveries DB to review findings.', 4200);
+    showCaption('Network is up to date (à jour) with all released Roman tiles! Click any Roman tile to re-scan or inspect.', 4800);
     return;
+  }
+  if (totalAvail < count) {
+    showCaption(`Only ${totalAvail} unscanned tile${totalAvail === 1 ? '' : 's'} left — running shorter ${totalAvail}-tile scan.`, 3200);
   }
 
   // Shuffle helper (Fisher-Yates)

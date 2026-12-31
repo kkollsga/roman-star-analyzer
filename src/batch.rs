@@ -74,6 +74,12 @@ pub struct SurveySectorStatus {
     pub available_epochs: usize,
     pub remaining_epochs: usize,
     pub remaining_passes_7ep: usize,
+    /// Number of alignment-accepted epochs carrying verified `RCTD1` transient artifacts (`0` = missing asteroid/SN scan).
+    #[serde(default)]
+    pub transient_epochs: usize,
+    /// True when all stellar epochs are scanned (`remaining_epochs == 0`) but `RCTD1` asteroid/supernova coverage is missing (`transient_epochs == 0`).
+    #[serde(default)]
+    pub needs_asteroid_refill: bool,
     /// Priority Level 1: active planet candidates still in the running (no evidence against them yet).
     #[serde(default)]
     pub planet_candidates: usize,
@@ -105,7 +111,13 @@ pub struct SectorsListReport {
     pub partial_sectors: usize,
     pub complete_sectors: usize,
     pub open_sectors: usize,
+    /// Complete sectors lacking `RCTD1` asteroid/supernova transient coverage (queued for repeat refill).
+    #[serde(default)]
+    pub refill_sectors: usize,
     pub sectors_needing_work: usize,
+    /// True when 0 open, 0 partial, and 0 missing-`RCTD1` refill sectors remain (network is à jour with Roman data!).
+    #[serde(default)]
+    pub network_up_to_date: bool,
     /// Number of incomplete Priority 1 sectors (active planet candidates still in the running).
     #[serde(default)]
     pub priority_followup_sectors: usize,
@@ -157,6 +169,21 @@ pub struct BatchPlan {
     pub work_dir: String,
     pub epochs_per_sector: usize,
     pub open_sectors_at_plan_time: usize,
+    /// Number of sectors requested by the user (`--count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_count: Option<usize>,
+    /// Recommended shorter `--count` when fewer open/partial/refill sectors remain than requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_count: Option<usize>,
+    /// True when the community network is already up to date (à jour) with all released Roman datasets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_up_to_date: bool,
+    /// True when the user explicitly overrode the à jour warning via `--allow-repeat`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_repeat: bool,
+    /// Human-readable advisory (short-scan recommendation or à jour repeat-scan notice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<String>,
     pub tasks: Vec<BatchSectorTask>,
 }
 
@@ -454,6 +481,7 @@ pub fn list_survey_sectors_filtered(
     let mut partial_count = 0usize;
     let mut complete_count = 0usize;
     let mut open_count = 0usize;
+    let mut refill_sectors = 0usize;
     let mut priority_followup_sectors = 0usize;
     let mut priority_p2_unexplained_sectors = 0usize;
     let mut priority_p3_ruled_out_sectors = 0usize;
@@ -527,8 +555,17 @@ pub fn list_survey_sectors_filtered(
                 partial_count += 1;
                 "partial"
             };
+            let t_ep = sec.transient_epochs_count;
+            let needs_asteroid_refill = rem == 0 && t_ep == 0;
+            if needs_asteroid_refill {
+                refill_sectors += 1;
+            }
             let (priority_level, priority) = if rem == 0 {
-                (9u8, "complete")
+                if needs_asteroid_refill {
+                    (6u8, "asteroid_refill")
+                } else {
+                    (9u8, "complete")
+                }
             } else if p1 > 0 {
                 priority_followup_sectors += 1;
                 (1u8, "p1_active_candidate")
@@ -541,7 +578,7 @@ pub fn list_survey_sectors_filtered(
             } else {
                 (5u8, "infill")
             };
-            let include = !only_open && (!only_incomplete || rem > 0);
+            let include = !only_open && (!only_incomplete || rem > 0 || needs_asteroid_refill);
             if include {
                 rows.push(SurveySectorStatus {
                     sector_id: spec.sector_id,
@@ -557,6 +594,8 @@ pub fn list_survey_sectors_filtered(
                     available_epochs: avail,
                     remaining_epochs: rem,
                     remaining_passes_7ep: rem_passes,
+                    transient_epochs: t_ep,
+                    needs_asteroid_refill,
                     planet_candidates: p1,
                     unexplained_signals: p2,
                     ruled_out_signals: p3,
@@ -585,6 +624,8 @@ pub fn list_survey_sectors_filtered(
                 available_epochs: avail,
                 remaining_epochs: avail,
                 remaining_passes_7ep: rem_passes,
+                transient_epochs: 0,
+                needs_asteroid_refill: false,
                 planet_candidates: disc_p1,
                 unexplained_signals: 0,
                 ruled_out_signals: 0,
@@ -623,6 +664,7 @@ pub fn list_survey_sectors_filtered(
         0.0
     };
 
+    let sectors_needing_work = open_count + partial_count + refill_sectors;
     Ok(SectorsListReport {
         inventory_path: inventory_path.display().to_string(),
         total_sectors: verified_count + open_count,
@@ -630,7 +672,9 @@ pub fn list_survey_sectors_filtered(
         partial_sectors: partial_count,
         complete_sectors: complete_count,
         open_sectors: open_count,
-        sectors_needing_work: open_count + partial_count,
+        refill_sectors,
+        sectors_needing_work,
+        network_up_to_date: sectors_needing_work == 0,
         priority_followup_sectors,
         priority_p2_unexplained_sectors,
         priority_p3_ruled_out_sectors,
@@ -800,15 +844,31 @@ pub fn select_spaced_urls(keys: &[String], limit: usize) -> Vec<String> {
 fn find_compatible_seed_archive(
     spec: &SurveySectorSpec,
     work_dir: &Path,
+    inventory_path: &Path,
 ) -> Option<(PathBuf, usize, BTreeSet<String>)> {
     let mut candidates = Vec::new();
     let local_work = work_dir.join(&spec.sector_id);
     if local_work.join("manifest.json").is_file() {
         candidates.push(local_work);
     }
-    let mut contrib_dirs = vec![PathBuf::from("contributions").join(&spec.sector_id)];
+    let contrib_root = match inventory_path.parent() {
+        Some(p)
+            if matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("inventory") | Some("out")
+            ) =>
+        {
+            p.parent()
+                .filter(|gp| !gp.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("contributions")
+        }
+        Some(p) if !p.as_os_str().is_empty() => p.join("contributions"),
+        _ => PathBuf::from("contributions"),
+    };
+    let mut contrib_dirs = vec![contrib_root.join(&spec.sector_id)];
     if spec.program_id == "1018" {
-        contrib_dirs.push(PathBuf::from("contributions").join(format!("{}_21h", spec.sector_id)));
+        contrib_dirs.push(contrib_root.join(format!("{}_21h", spec.sector_id)));
     }
     for contrib_sec_dir in contrib_dirs {
         if let Ok(rd) = fs::read_dir(&contrib_sec_dir) {
@@ -1087,7 +1147,38 @@ pub fn plan_contributor_batch_with_priority(
     max_priority: Option<u8>,
     preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
 ) -> io::Result<BatchPlan> {
-    let report = list_survey_sectors_filtered(inventory_path, false, true, program_filter)?;
+    plan_contributor_batch_with_repeat_options(
+        inventory_path,
+        out_plan_path,
+        work_dir,
+        count,
+        epochs_per_sector,
+        program_filter,
+        deepen,
+        max_priority,
+        false,
+        preloaded_keys,
+    )
+}
+
+/// Full batch planner supporting priority scheduling, automatic asteroid/transient (`RCTD1`)
+/// refill of older pre-`RCTD1` complete sectors, short-batch recommendations when fewer sectors
+/// remain, and explicit `--allow-repeat` overrides when the community network is à jour with
+/// all currently released NASA Roman datasets.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_contributor_batch_with_repeat_options(
+    inventory_path: &Path,
+    out_plan_path: &Path,
+    work_dir: &Path,
+    count: usize,
+    epochs_per_sector: usize,
+    program_filter: Option<&str>,
+    deepen: bool,
+    max_priority: Option<u8>,
+    allow_repeat: bool,
+    preloaded_keys: Option<&BTreeMap<String, Vec<String>>>,
+) -> io::Result<BatchPlan> {
+    let report = list_survey_sectors_filtered(inventory_path, false, false, program_filter)?;
     let global_open_sectors = if program_filter.is_some() {
         list_survey_sectors(inventory_path, true, None)?.open_sectors
     } else {
@@ -1108,6 +1199,9 @@ pub fn plan_contributor_batch_with_priority(
     //      - 20% chance -> Level 3 (`p3_ruled_out_review`) if any exist
     //      - 30% chance -> Open discovery (`open_discovery`) / quiet `infill`
     //      (If the rolled bucket is empty, falls back cleanly: P2 -> P3 -> Open -> Infill.)
+    //   3. Level 6 (`asteroid_refill`): Complete sectors missing `RCTD1` asteroid/supernova
+    //      transients are scheduled automatically once open/partial sectors run short.
+    //   4. Level 9 (`complete`): Only scheduled if the user explicitly passes `--allow-repeat`.
     let sort_bucket = |v: &mut Vec<SurveySectorStatus>| {
         v.sort_by(|a, b| {
             b.planet_candidates
@@ -1120,34 +1214,48 @@ pub fn plan_contributor_batch_with_priority(
         });
     };
 
-    let filtered: Vec<SurveySectorStatus> = if let Some(max_p) = max_priority {
-        report
-            .sectors
-            .into_iter()
-            .filter(|s| s.priority_level >= 1 && s.priority_level <= max_p)
-            .collect()
-    } else if deepen || report.open_sectors < target_count {
-        report.sectors
-    } else {
-        report
-            .sectors
-            .into_iter()
-            .filter(|s| s.status == "open")
-            .collect()
-    };
-
     let mut b_p1 = Vec::new();
     let mut b_p2 = Vec::new();
     let mut b_p3 = Vec::new();
     let mut b_open = Vec::new();
     let mut b_infill = Vec::new();
-    for s in filtered {
+    let mut b_refill = Vec::new();
+    let mut b_repeat = Vec::new();
+    for s in report.sectors {
+        if let Some(max_p) = max_priority {
+            if s.priority_level >= 1 && s.priority_level <= max_p {
+                match s.priority_level {
+                    1 => b_p1.push(s),
+                    2 => b_p2.push(s),
+                    _ => b_p3.push(s),
+                }
+            }
+            continue;
+        }
         match s.priority_level {
-            1 => b_p1.push(s),
-            2 => b_p2.push(s),
-            3 => b_p3.push(s),
+            1 => {
+                if deepen || report.open_sectors < target_count {
+                    b_p1.push(s);
+                }
+            }
+            2 => {
+                if deepen || report.open_sectors < target_count {
+                    b_p2.push(s);
+                }
+            }
+            3 => {
+                if deepen || report.open_sectors < target_count {
+                    b_p3.push(s);
+                }
+            }
             4 => b_open.push(s),
-            _ => b_infill.push(s),
+            5 => {
+                if deepen || report.open_sectors < target_count {
+                    b_infill.push(s);
+                }
+            }
+            6 => b_refill.push(s),
+            _ => b_repeat.push(s),
         }
     }
     sort_bucket(&mut b_p1);
@@ -1155,6 +1263,18 @@ pub fn plan_contributor_batch_with_priority(
     sort_bucket(&mut b_p3);
     sort_bucket(&mut b_open);
     sort_bucket(&mut b_infill);
+    b_refill.sort_by(|a, b| {
+        a.transient_epochs
+            .cmp(&b.transient_epochs)
+            .then(a.sector_id.cmp(&b.sector_id))
+    });
+    // Prefer sectors not yet `consensus_verified` / fewest contributors for repeat scans!
+    b_repeat.sort_by(|a, b| {
+        a.contributors
+            .len()
+            .cmp(&b.contributors.len())
+            .then(a.sector_id.cmp(&b.sector_id))
+    });
 
     // Deterministic-friendly xorshift64 PRNG seeded from wall-clock nanos (or `ROMAN_PLAN_SEED` env var for tests)
     let mut rng_state: u64 = std::env::var("ROMAN_PLAN_SEED")
@@ -1220,6 +1340,12 @@ pub fn plan_contributor_batch_with_priority(
             break;
         }
     }
+    // Stage 3: Sectors marked for `RCTD1` asteroid/supernova refill come after open & partial sectors
+    ordered.append(&mut b_refill);
+    // Stage 4: Explicit repeat/consensus scans ONLY when the user opts in via `--allow-repeat`
+    if allow_repeat {
+        ordered.append(&mut b_repeat);
+    }
 
     let mut keys_cache: BTreeMap<String, Vec<String>> = preloaded_keys.cloned().unwrap_or_default();
     let mut tasks = Vec::new();
@@ -1237,14 +1363,19 @@ pub fn plan_contributor_batch_with_priority(
             let fetched = fetch_stsci_s3_keys(&spec.s3_prefix, 100)?;
             keys_cache.insert(spec.s3_prefix.clone(), fetched);
         }
-        let (seed_archive, seed_epochs, existing_obs_ids) = if cand.verified_epochs > 0 {
-            match find_compatible_seed_archive(spec, work_dir) {
-                Some((p, n, ids)) => (Some(p.display().to_string()), n, ids),
-                None => (None, 0, BTreeSet::new()),
-            }
-        } else {
-            (None, 0, BTreeSet::new())
-        };
+        // Complete sectors queued for `RCTD1` asteroid refill or explicit `--allow-repeat` run a
+        // fresh clean extraction (no pre-`RCTD1` seed) so full transient frames are generated!
+        let is_fresh_rescan =
+            cand.needs_asteroid_refill || (allow_repeat && cand.remaining_epochs == 0);
+        let (seed_archive, seed_epochs, existing_obs_ids) =
+            if cand.verified_epochs > 0 && !is_fresh_rescan {
+                match find_compatible_seed_archive(spec, work_dir, inventory_path) {
+                    Some((p, n, ids)) => (Some(p.display().to_string()), n, ids),
+                    None => (None, 0, BTreeSet::new()),
+                }
+            } else {
+                (None, 0, BTreeSet::new())
+            };
         let matching: Vec<String> = keys_cache
             .get(&spec.s3_prefix)
             .into_iter()
@@ -1268,7 +1399,9 @@ pub fn plan_contributor_batch_with_priority(
             continue;
         }
         let pick_n = if seed_epochs == 0 {
-            target_epochs.max(DEFAULT_MIN_EPOCHS_PER_SECTOR)
+            target_epochs
+                .max(DEFAULT_MIN_EPOCHS_PER_SECTOR)
+                .min(matching.len())
         } else {
             target_epochs.min(matching.len())
         };
@@ -1293,10 +1426,38 @@ pub fn plan_contributor_batch_with_priority(
     }
 
     if tasks.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "No open or incomplete survey sectors with unscanned public STScI L2 exposures were found",
-        ));
+        let msg = if report.network_up_to_date {
+            "Network is up to date (à jour) with all currently released NASA Roman datasets! \
+             No unscanned, partial, or missing-asteroid (RCTD1) sectors remain. \
+             Re-run with `--allow-repeat` to intentionally run a repeat/consensus scan."
+        } else {
+            "No open, incomplete, or missing-asteroid survey sectors with public STScI L2 exposures were found"
+        };
+        eprintln!("[plan] {msg}");
+        return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+    }
+
+    let mut recommended_count = None;
+    let mut advisory = None;
+    if report.network_up_to_date && allow_repeat {
+        let msg = format!(
+            "WARNING: Network is already up to date (à jour) with all currently released NASA Roman datasets. \
+             Proceeding with `--allow-repeat` repeat/consensus scan ({} sector(s)); any new observations or independent replications will still be credited.",
+            tasks.len()
+        );
+        eprintln!("[plan] {msg}");
+        advisory = Some(msg);
+    } else if tasks.len() < target_count {
+        recommended_count = Some(tasks.len());
+        let msg = format!(
+            "Only {} sector(s) still need new epochs or asteroid/transient (RCTD1) refill (requested {}). \
+             Recommended shorter scan: `--count {}` (or pass `--allow-repeat` to include consensus repeats).",
+            tasks.len(),
+            target_count,
+            tasks.len()
+        );
+        eprintln!("[plan] {msg}");
+        advisory = Some(msg);
     }
 
     let plan = BatchPlan {
@@ -1304,6 +1465,11 @@ pub fn plan_contributor_batch_with_priority(
         work_dir: work_dir.display().to_string(),
         epochs_per_sector: target_epochs,
         open_sectors_at_plan_time: global_open_sectors,
+        requested_count: Some(target_count),
+        recommended_count,
+        network_up_to_date: report.network_up_to_date,
+        allow_repeat,
+        advisory,
         tasks,
     };
 
