@@ -225,6 +225,8 @@ const state = {
   selectedDiscoveryId: null,
   renderedDiscoveryPins: [],
   renderedMoverObsMarkers: [],
+  renderedClusterBadges: [],
+  lastDiscoveryLabelBoxes: [],
   hoveredMoverObs: null, // { entryId, obsIndex }
   selectedMoverObs: null, // { entry, obsIndex }
   mode: 'idle', // 'idle' | 'scanning' | 'paused' | 'complete'
@@ -2431,6 +2433,8 @@ function drawOverlayPass(now) {
   } else {
     state.renderedDiscoveryPins = [];
     state.renderedMoverObsMarkers = [];
+    state.renderedClusterBadges = [];
+    state.lastDiscoveryLabelBoxes = [];
   }
 
   ctx.restore();
@@ -2509,15 +2513,25 @@ function projectDiscoveryToSkyUv(entry) {
 
 function formatDiscoverySkyLabel(entry, st) {
   const grp = entry.discoveryGroup || 'unexplained_signal';
-  const baseName = String(entry.name || entry.candidateId || 'Discovery')
+  const compact = state.vw <= 640;
+  let baseName = String(entry.name || entry.candidateId || 'Discovery')
     .replace(/^Roman\s+/i, '')
     .replace(/^gbtds_/i, '')
     .replace(/^lmc_1018_/i, 'LMC ');
-  const shortName = baseName.length > 22 ? `${baseName.slice(0, 21)}…` : baseName;
+  if (compact && grp === 'solar_system_mover') {
+    const detMatch = baseName.match(/\(([^)]+)\)/);
+    const numMatch = baseName.match(/#(\d+)/);
+    if (detMatch) {
+      baseName = numMatch && numMatch[1] !== '1' ? `${detMatch[1]} #${numMatch[1]}` : detMatch[1];
+    }
+  }
+  const maxLen = compact ? 15 : 22;
+  const shortName = baseName.length > maxLen ? `${baseName.slice(0, maxLen - 1)}…` : baseName;
   if (grp === 'solar_system_mover' && Number.isFinite(entry.speedArcsecHr) && entry.speedArcsecHr > 0) {
     const nObs = Array.isArray(entry.trackPoints) && entry.trackPoints.length >= 2
       ? entry.trackPoints.length
       : Number(entry.epochCount || 0);
+    if (compact) return `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr`;
     return nObs > 0
       ? `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr (${nObs} obs)`
       : `${st.icon} ${shortName} · ${Number(entry.speedArcsecHr).toFixed(1)}"/hr`;
@@ -2533,15 +2547,32 @@ function drawDiscoveryPinsOnSky(ctx, now) {
   const entries = getSkyOverlayDiscoveries();
   const rendered = [];
   const obsMarkers = [];
+  const clusterBadges = [];
   if (entries.length === 0) {
     state.renderedDiscoveryPins = rendered;
     state.renderedMoverObsMarkers = obsMarkers;
+    state.renderedClusterBadges = clusterBadges;
+    state.lastDiscoveryLabelBoxes = [];
     return false;
+  }
+
+  // Collapse dense LMC MEDIUM mover pile into ONE clean zoom-to-expand cluster badge when zoomed out!
+  const collapseLmcMovers =
+    state.skyDiscoveryType === 'solar_system_mover' &&
+    state.cam.scale < 3.2;
+  const lmcCollapsedEntries = [];
+  const activeEntries = [];
+  for (const e of entries) {
+    if (collapseLmcMovers && e.regionId === 'lmc' && String(e.confidence || '').toUpperCase() !== 'HIGH') {
+      lmcCollapsedEntries.push(e);
+    } else {
+      activeEntries.push(e);
+    }
   }
 
   // Sort by scientific priority so top discoveries get pins on top and first pick of label slots
   const confRank = { HIGH: 0, MEDIUM: 1, LOW: 2 };
-  const sorted = entries.map((entry) => {
+  const sorted = activeEntries.map((entry) => {
     const grp = entry.discoveryGroup || 'unexplained_signal';
     const isMover = grp === 'solar_system_mover';
     const trackScreenPts = [];
@@ -2559,11 +2590,17 @@ function drawDiscoveryPinsOnSky(ctx, now) {
           const uv = projectDiscoveryToSkyUv(entry);
           return worldToScreen(uv.u, uv.v);
         })();
+    const spanPx = trackScreenPts.length >= 2
+      ? Math.hypot(
+          trackScreenPts[trackScreenPts.length - 1].x - trackScreenPts[0].x,
+          trackScreenPts[trackScreenPts.length - 1].y - trackScreenPts[0].y
+        )
+      : 0;
     const st = DISCOVERY_PIN_STYLE[grp] || DISCOVERY_PIN_STYLE.unexplained_signal;
     const isWin = entry.tier === 'confirmed_planet' || entry.tier === 'known_system_redetected';
     const isHovered = entry.id === state.hoveredDiscoveryId || state.hoveredMoverObs?.entryId === entry.id;
     const isSelected = entry.id === state.selectedDiscoveryId || state.selectedMoverObs?.entry?.id === entry.id;
-    return { entry, pt: anchorPt, trackScreenPts, st, isWin, isMover, isHovered, isSelected };
+    return { entry, pt: anchorPt, trackScreenPts, spanPx, st, isWin, isMover, isHovered, isSelected };
   }).filter(({ pt, trackScreenPts }) => {
     if (trackScreenPts.length >= 2) {
       return trackScreenPts.some((p) => p.x >= -40 && p.x <= state.vw + 40 && p.y >= -40 && p.y <= state.vh + 40);
@@ -2585,17 +2622,39 @@ function drawDiscoveryPinsOnSky(ctx, now) {
   // First pass: paint all visible discovery markers & asteroid trajectories (lowest priority first so highest sit on top)
   const pulse = 0.55 + 0.45 * Math.sin(now * 0.004);
   for (let i = sorted.length - 1; i >= 0; i--) {
-    const { entry, pt, trackScreenPts, st, isWin, isMover, isHovered, isSelected } = sorted[i];
+    const { entry, pt, trackScreenPts, spanPx, st, isWin, isMover, isHovered, isSelected } = sorted[i];
     const col = isWin ? '#7CE2B2' : st.color;
     const isFocused = isHovered || isSelected;
     const isHigh = String(entry.confidence || '').toUpperCase() === 'HIGH';
     const isPriority = st.prio <= 4 || isWin;
 
-    // Asteroids / Solar System Movers: plot as a trajectory line with individual clickable markers per observation!
+    // Asteroids / Solar System Movers: clean single marker when zoomed out (<16px), full line + spaced observation markers as you zoom in!
     if (isMover && trackScreenPts.length >= 2) {
       ctx.save();
-      const lineAlpha = isFocused ? 1.0 : isHigh ? 0.96 : 0.74;
+      const lineAlpha = isFocused ? 1.0 : isHigh ? 0.96 : 0.72;
       ctx.globalAlpha = lineAlpha;
+
+      if (spanPx < 16) {
+        // Zoomed-out overview: render ONE crisp glowing marker (avoid muddy pile of 22 overlapping circles!)
+        const r = isFocused ? 5.6 : isHigh ? 4.4 : 3.2;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r + (isFocused ? 5.0 : 2.8 * pulse), 0, Math.PI * 2);
+        ctx.strokeStyle = isFocused ? '#FFF0D6' : '#FFB85C';
+        ctx.globalAlpha = isFocused ? 0.85 : 0.38;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        ctx.globalAlpha = lineAlpha;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = isFocused ? '#FFF0D6' : '#FFB85C';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(7, 9, 13, 0.92)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+        continue;
+      }
 
       // Dark contrast backing for trajectory line
       ctx.beginPath();
@@ -2604,45 +2663,50 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         ctx.lineTo(trackScreenPts[k].x, trackScreenPts[k].y);
       }
       ctx.strokeStyle = 'rgba(7, 9, 13, 0.85)';
-      ctx.lineWidth = isFocused ? 5.2 : isHigh ? 4.2 : 3.0;
+      ctx.lineWidth = isFocused ? 5.0 : isHigh ? 4.0 : 2.8;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.stroke();
 
       // Glowing amber trajectory stroke
-      ctx.strokeStyle = isFocused ? '#FFF0D6' : isHigh ? '#FFB85C' : 'rgba(255, 184, 92, 0.85)';
-      ctx.lineWidth = isFocused ? 2.6 : isHigh ? 2.2 : 1.5;
+      ctx.strokeStyle = isFocused ? '#FFF0D6' : isHigh ? '#FFB85C' : 'rgba(255, 184, 92, 0.82)';
+      ctx.lineWidth = isFocused ? 2.5 : isHigh ? 2.1 : 1.4;
       ctx.stroke();
 
-      // Subtle directional arrowhead at the final observation when track is visibly elongated
-      const firstPt = trackScreenPts[0];
+      // Subtle directional arrowhead at the final observation
       const lastPt = trackScreenPts[trackScreenPts.length - 1];
-      const spanPx = Math.hypot(lastPt.x - firstPt.x, lastPt.y - firstPt.y);
-      if (spanPx >= 14) {
-        const prevPt = trackScreenPts[trackScreenPts.length - 2];
-        const ang = Math.atan2(lastPt.y - prevPt.y, lastPt.x - prevPt.x);
-        const headLen = isFocused ? 9 : 7;
-        ctx.beginPath();
-        ctx.moveTo(lastPt.x, lastPt.y);
-        ctx.lineTo(lastPt.x - headLen * Math.cos(ang - 0.45), lastPt.y - headLen * Math.sin(ang - 0.45));
-        ctx.lineTo(lastPt.x - headLen * Math.cos(ang + 0.45), lastPt.y - headLen * Math.sin(ang + 0.45));
-        ctx.closePath();
-        ctx.fillStyle = isFocused ? '#FFF0D6' : '#FFB85C';
-        ctx.fill();
-      }
+      const prevPt = trackScreenPts[trackScreenPts.length - 2];
+      const ang = Math.atan2(lastPt.y - prevPt.y, lastPt.x - prevPt.x);
+      const headLen = isFocused ? 9 : 7;
+      ctx.beginPath();
+      ctx.moveTo(lastPt.x, lastPt.y);
+      ctx.lineTo(lastPt.x - headLen * Math.cos(ang - 0.45), lastPt.y - headLen * Math.sin(ang - 0.45));
+      ctx.lineTo(lastPt.x - headLen * Math.cos(ang + 0.45), lastPt.y - headLen * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fillStyle = isFocused ? '#FFF0D6' : '#FFB85C';
+      ctx.fill();
 
-      // Individual clickable observation marker for every observation along the trajectory
+      // Spacing-filtered clickable observation markers (all dots separate cleanly as you zoom in!)
+      let lastDrawnX = -1e9;
+      let lastDrawnY = -1e9;
       for (let k = 0; k < trackScreenPts.length; k++) {
         const tp = trackScreenPts[k];
         const isFirst = k === 0;
         const isLast = k === trackScreenPts.length - 1;
         const isObsSelected = state.selectedMoverObs?.entry?.id === entry.id && state.selectedMoverObs?.obsIndex === k;
         const isObsHovered = state.hoveredMoverObs?.entryId === entry.id && state.hoveredMoverObs?.obsIndex === k;
+        const distPrev = Math.hypot(tp.x - lastDrawnX, tp.y - lastDrawnY);
+        if (!isFirst && !isLast && !isObsSelected && !isObsHovered && distPrev < 7.5) {
+          continue;
+        }
+        lastDrawnX = tp.x;
+        lastDrawnY = tp.y;
+
         const dotR = isObsSelected || isObsHovered
           ? 5.2
           : (isFirst || isLast)
-            ? (isFocused || isHigh ? 4.0 : 3.2)
-            : (isFocused || isHigh ? 3.2 : 2.5);
+            ? (isFocused || isHigh ? 3.8 : 3.0)
+            : (isFocused || isHigh ? 3.0 : 2.3);
 
         if (isObsSelected || isObsHovered) {
           ctx.beginPath();
@@ -2663,7 +2727,7 @@ function drawDiscoveryPinsOnSky(ctx, now) {
               : '#FFB85C';
         ctx.fill();
         ctx.strokeStyle = isFirst ? '#FFB85C' : 'rgba(7, 9, 13, 0.92)';
-        ctx.lineWidth = isFirst ? 1.8 : 1.25;
+        ctx.lineWidth = isFirst ? 1.8 : 1.2;
         ctx.stroke();
 
         obsMarkers.push({
@@ -2724,12 +2788,17 @@ function drawDiscoveryPinsOnSky(ctx, now) {
 
   // Second pass: ONLY ONE collision-avoided frosted-glass callout label per discovery / asteroid
   const s = state.cam.scale;
-  const maxLabels = s >= 6 ? 26 : s >= 3.2 ? 18 : s >= 1.8 ? 12 : 8;
+  const isCompact = state.vw <= 640;
+  const maxLabels = isCompact
+    ? (s >= 10 ? 10 : s >= 3.2 ? 6 : 3)
+    : (s >= 6 ? 24 : s >= 3.2 ? 16 : s >= 1.8 ? 10 : 6);
   const placedBoxes = [];
   let labelsDrawn = 0;
 
   ctx.save();
-  ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+  ctx.font = isCompact
+    ? '600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif'
+    : '600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
   ctx.textBaseline = 'middle';
 
   const offsets = [
@@ -2739,26 +2808,27 @@ function drawDiscoveryPinsOnSky(ctx, now) {
     { dx: -16, dy: 16, left: true },
     { dx: 0, dy: -28, center: true },
     { dx: 0, dy: 28, center: true },
-    { dx: 42, dy: -32 },
-    { dx: -42, dy: -32, left: true },
-    { dx: 42, dy: 32 },
-    { dx: -42, dy: 32, left: true },
+    { dx: 34, dy: -34 },
+    { dx: -34, dy: -34, left: true },
+    { dx: 34, dy: 34 },
+    { dx: -34, dy: 34, left: true },
   ];
 
   // Reserve screen regions for top controls, bottom HUD, and open right-hand ledger
-  const minY = state.vw <= 640 ? 116 : 74;
-  const maxY = state.vh - (state.vw <= 640 ? 196 : 154);
-  const maxX = state.discoveriesOpen ? Math.max(320, state.vw - 440) : state.vw - 24;
+  const minX = 12;
+  const minY = isCompact ? 132 : 74;
+  const maxY = state.vh - (isCompact ? 196 : 162);
+  const maxX = state.discoveriesOpen ? Math.max(300, state.vw - 440) : state.vw - 12;
 
   for (const item of sorted) {
-    const { entry, pt, st, isWin, isHovered, isSelected } = item;
+    const { entry, pt, spanPx, st, isWin, isMover, isHovered, isSelected } = item;
     const isFocused = isHovered || isSelected;
     let labelBox = null;
 
     if (isFocused || labelsDrawn < maxLabels) {
       const label = formatDiscoverySkyLabel(entry, st);
       const tw = ctx.measureText(label).width;
-      const pillW = tw + 16;
+      const pillW = Math.min(maxX - minX, tw + 16);
       const pillH = 22;
 
       for (const off of offsets) {
@@ -2766,20 +2836,30 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         if (off.left) bx = pt.x + off.dx - pillW;
         else if (off.center) bx = pt.x - pillW * 0.5;
         else bx = pt.x + off.dx;
-        const by = pt.y + off.dy - pillH * 0.5;
+        let by = pt.y + off.dy - pillH * 0.5;
+        if (isFocused) {
+          bx = Math.max(minX, Math.min(maxX - pillW, bx));
+          by = Math.max(minY, Math.min(maxY - pillH, by));
+        }
         const box = { x0: bx, y0: by, x1: bx + pillW, y1: by + pillH };
 
-        if (!isFocused && (box.x0 < 20 || box.x1 > maxX || box.y0 < minY || box.y1 > maxY)) {
+        if (!isFocused && (box.x0 < minX || box.x1 > maxX || box.y0 < minY || box.y1 > maxY)) {
           continue;
         }
-        const pad = 4;
-        const collides = !isFocused && placedBoxes.some((b) =>
+        const pad = 5;
+        const collides = placedBoxes.some((b) =>
           !(box.x1 + pad < b.x0 || box.x0 - pad > b.x1 || box.y1 + pad < b.y0 || box.y0 - pad > b.y1)
         );
         if (!collides) {
           labelBox = box;
           break;
         }
+      }
+      // If focused and all offsets collided, still clamp cleanly on screen without running off edge
+      if (!labelBox && isFocused) {
+        const bx = Math.max(minX, Math.min(maxX - pillW, pt.x - pillW * 0.5));
+        const by = Math.max(minY, Math.min(maxY - pillH, pt.y - 32));
+        labelBox = { x0: bx, y0: by, x1: bx + pillW, y1: by + pillH };
       }
 
       if (labelBox) {
@@ -2799,7 +2879,7 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         ctx.stroke();
 
         // Frosted dark pill
-        ctx.fillStyle = isFocused ? 'rgba(20, 25, 36, 0.96)' : 'rgba(10, 13, 20, 0.84)';
+        ctx.fillStyle = isFocused ? 'rgba(20, 25, 36, 0.96)' : 'rgba(10, 13, 20, 0.86)';
         ctx.beginPath();
         ctx.roundRect(labelBox.x0, labelBox.y0, labelBox.x1 - labelBox.x0, labelBox.y1 - labelBox.y0, 11);
         ctx.fill();
@@ -2815,6 +2895,8 @@ function drawDiscoveryPinsOnSky(ctx, now) {
 
     rendered.push({
       entry,
+      isMover,
+      spanPx,
       x: pt.x,
       y: pt.y,
       r: isFocused ? 16 : 13,
@@ -2822,19 +2904,76 @@ function drawDiscoveryPinsOnSky(ctx, now) {
     });
   }
 
+  // Render ONE clean zoom-to-expand cluster badge for the collapsed LMC MEDIUM movers when zoomed out
+  if (lmcCollapsedEntries.length > 0) {
+    const lmcU = (15 + 0.5) / GRID_COLS;
+    const lmcV = (16 + 0.5) / GRID_ROWS;
+    const cpt = worldToScreen(lmcU, lmcV);
+    if (cpt.x >= -20 && cpt.x <= state.vw + 20 && cpt.y >= -20 && cpt.y <= state.vh + 20) {
+      // Soft glowing cluster ring
+      ctx.beginPath();
+      ctx.arc(cpt.x, cpt.y, 11 + 2.5 * pulse, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 184, 92, 0.52)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cpt.x, cpt.y, 8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 184, 92, 0.24)';
+      ctx.fill();
+      ctx.strokeStyle = '#FFB85C';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      const lbl = isCompact
+        ? `☄ LMC · ${lmcCollapsedEntries.length} MED (zoom)`
+        : `☄ LMC · ${lmcCollapsedEntries.length} MEDIUM tracks · Click to zoom`;
+      const tw = ctx.measureText(lbl).width;
+      const pillW = tw + 16;
+      const pillH = 22;
+      const bx = Math.max(minX, Math.min(maxX - pillW, cpt.x - pillW * 0.5));
+      let by = cpt.y - 30;
+      if (by < minY) by = cpt.y + 18;
+      by = Math.max(minY, Math.min(maxY - pillH, by));
+      const box = { x0: bx, y0: by, x1: bx + pillW, y1: by + pillH };
+      placedBoxes.push(box);
+
+      ctx.fillStyle = 'rgba(14, 17, 25, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(box.x0, box.y0, pillW, pillH, 11);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 184, 92, 0.58)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.fillStyle = '#FFE4B8';
+      ctx.fillText(lbl, box.x0 + 8, (box.y0 + box.y1) * 0.5 + 0.5);
+
+      clusterBadges.push({ u: lmcU, v: lmcV, targetScale: 8.5, x: cpt.x, y: cpt.y, box });
+    }
+  }
+
   ctx.restore();
   state.renderedDiscoveryPins = rendered;
   state.renderedMoverObsMarkers = obsMarkers;
+  state.renderedClusterBadges = clusterBadges;
+  state.lastDiscoveryLabelBoxes = placedBoxes;
   return true;
 }
 
 function hitTestDiscoveryPin(sx, sy) {
   if (!state.showDiscoveriesOnSky) return null;
+  // 0. Check zoom-to-expand cluster badges (e.g. collapsed LMC MEDIUM movers)
+  for (const cb of state.renderedClusterBadges || []) {
+    const b = cb.box;
+    if ((b && sx >= b.x0 - 2 && sx <= b.x1 + 2 && sy >= b.y0 - 2 && sy <= b.y1 + 2) ||
+        Math.hypot(cb.x - sx, cb.y - sy) <= 18) {
+      return { kind: 'cluster', u: cb.u, v: cb.v, targetScale: cb.targetScale };
+    }
+  }
   // 1. Check label pills first (highest priority entries are earlier in renderedDiscoveryPins)
   for (const pin of state.renderedDiscoveryPins) {
     const b = pin.labelBox;
     if (b && sx >= b.x0 - 2 && sx <= b.x1 + 2 && sy >= b.y0 - 2 && sy <= b.y1 + 2) {
-      return { kind: 'entry', entry: pin.entry };
+      return { kind: 'entry', entry: pin.entry, isMover: pin.isMover, spanPx: pin.spanPx };
     }
   }
   // 2. Check individual asteroid observation markers (returns specific tapped observation!)
@@ -2863,10 +3002,10 @@ function hitTestDiscoveryPin(sx, sy) {
     const d2 = dx * dx + dy * dy;
     if (d2 <= bestDist2) {
       bestDist2 = d2;
-      best = pin.entry;
+      best = pin;
     }
   }
-  return best ? { kind: 'entry', entry: best } : null;
+  return best ? { kind: 'entry', entry: best.entry, isMover: best.isMover, spanPx: best.spanPx } : null;
 }
 
 function getMaxVisibleTier() {
@@ -2964,15 +3103,18 @@ function drawFamousStars(ctx, now) {
       const ly = pt.y;
       const box = { x0: lx - 4, y0: ly - 10, x1: lx + textW + 6, y1: ly + 10 };
 
-      // Keep clear of HUD and top chrome
+      // Keep clear of HUD, top chrome, and active discovery labels so star names never clash with discovery pills
       const clearOfChrome =
-        ly > 72 &&
-        ly < state.vh - 155 &&
+        ly > (state.vw <= 640 ? 132 : 72) &&
+        ly < state.vh - (state.vw <= 640 ? 196 : 155) &&
         box.x1 < state.vw - 24;
 
-      const collides = !isFocused && placedBoxes.some((b) =>
-        !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1)
+      const collidesWithDiscovery = !isFocused && state.showDiscoveriesOnSky && (state.lastDiscoveryLabelBoxes || []).some((b) =>
+        !(box.x1 + 6 < b.x0 || box.x0 - 6 > b.x1 || box.y1 + 6 < b.y0 || box.y0 - 6 > b.y1)
       );
+      const collides = collidesWithDiscovery || (!isFocused && placedBoxes.some((b) =>
+        !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1)
+      ));
 
       if (isFocused || (clearOfChrome && !collides)) {
         placedBoxes.push(box);
@@ -3816,8 +3958,9 @@ skyStage.addEventListener('pointermove', (e) => {
 
   // Hover detection: discovery markers & labels first (when toggled ON), then famous star pins
   const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
-  const newHoverDisc = hitDisc?.kind === 'entry' ? hitDisc.entry.id : (hitDisc?.kind === 'obs' ? hitDisc.entry.id : null);
+  const newHoverDisc = hitDisc?.kind === 'entry' || hitDisc?.kind === 'obs' ? hitDisc.entry.id : null;
   const newHoverObs = hitDisc?.kind === 'obs' ? { entryId: hitDisc.entry.id, obsIndex: hitDisc.obsIndex } : null;
+  const hitCluster = hitDisc?.kind === 'cluster';
   const hitStar = hitDisc ? null : hitTestFamousStar(e.clientX, e.clientY);
   const newHoverStar = hitStar ? hitStar.id : null;
   const obsChanged =
@@ -3827,8 +3970,10 @@ skyStage.addEventListener('pointermove', (e) => {
     state.hoveredDiscoveryId = newHoverDisc;
     state.hoveredMoverObs = newHoverObs;
     state.hoveredStarId = newHoverStar;
-    skyStage.style.cursor = (newHoverDisc || newHoverObs || newHoverStar) ? 'pointer' : 'grab';
+    skyStage.style.cursor = (newHoverDisc || newHoverObs || hitCluster || newHoverStar) ? 'pointer' : 'grab';
     requestRender();
+  } else if (hitCluster) {
+    skyStage.style.cursor = 'pointer';
   }
 });
 
@@ -3866,8 +4011,16 @@ skyStage.addEventListener('pointerup', (e) => {
   // 0. Check marked & labeled discovery hit first when discoveries overlay is ON
   const hitDisc = hitTestDiscoveryPin(e.clientX, e.clientY);
   if (hitDisc) {
-    if (hitDisc.kind === 'obs') {
+    if (hitDisc.kind === 'cluster') {
+      animateCameraTo(hitDisc.u, hitDisc.v, hitDisc.targetScale, 680);
+    } else if (hitDisc.kind === 'obs') {
       openMoverObservationCard(hitDisc.entry, hitDisc.obsIndex, e.clientX, e.clientY);
+    } else if (hitDisc.isMover && hitDisc.spanPx < 16 && state.cam.scale < 12) {
+      // Zoom smoothly into a tiny zoomed-out asteroid track so its line & observation dots separate cleanly!
+      const uv = projectDiscoveryToSkyUv(hitDisc.entry);
+      state.selectedDiscoveryId = hitDisc.entry.id;
+      animateCameraTo(uv.u, uv.v, 36.0, 680);
+      showCaption(`${hitDisc.entry.name} · Tap any observation dot along the track for details`, 3200);
     } else {
       openDiscoveryDetailFromSky(hitDisc.entry);
     }
