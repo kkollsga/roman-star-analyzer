@@ -1,0 +1,109 @@
+{
+  "detector": "WFI06",
+  "filter": "F146",
+  "framesScanned": 20,
+  "baselineHours": 20.155,
+  "transientsPerFrame": [
+    1094,
+    1074,
+    804,
+    1516,
+    1568,
+    1701,
+    1416,
+    1980,
+    1948,
+    1586,
+    1800,
+    1833,
+    1819,
+    1716,
+    1666,
+    2000,
+    1578,
+    1913,
+    1816,
+    1397
+  ],
+  "tracks": [
+    {
+      "trackId": 1,
+      "matchedFrames": 5,
+      "totalFrames": 20,
+      "speedPxPerHour": 181.92,
+      "speedArcsecPerHour": 20.01,
+      "vxPxPerHour": 112.54,
+      "vyPxPerHour": -142.93,
+      "totalDisplacementPx": 1348.73,
+      "totalDisplacementArcsec": 148.36,
+      "linearRmsPx": 0.695,
+      "medianSnr": 31.1,
+      "midX": 2147.39,
+      "midY": 1878.76,
+      "midRaDeg": 79.917254,
+      "midDecDeg": -69.294709,
+      "points": [
+        {
+          "frameIndex": 7,
+          "obsId": "r0101802001001002044_0001_wfi06_f146_cal",
+          "startTime": "2026-11-30T07:53:31.345Z",
+          "hours": 7.4522,
+          "x": 1789.73,
+          "y": 2333.13,
+          "raDeg": 79.943719,
+          "decDeg": -69.308614,
+          "peakSnr": 60.7,
+          "flux": 27.3
+        },
+        {
+          "frameIndex": 8,
+          "obsId": "r0101802001001002076_0001_wfi06_f146_cal",
+          "startTime": "2026-11-30T08:56:59.248Z",
+          "hours": 8.5099,
+          "x": 1908.78,
+          "y": 2181.71,
+          "raDeg": 79.934925,
+          "decDeg": -69.303992,
+          "peakSnr": 69.2,
+          "flux": 29.3
+        },
+        {
+          "frameIndex": 10,
+          "obsId": "r0101802001001002141_0001_wfi06_f146_cal",
+          "startTime": "2026-11-30T11:04:30.058Z",
+          "hours": 10.6352,
+          "x": 2148.22,
+          "y": 1877.0,
+          "raDeg": 79.917254,
+          "decDeg": -69.294709,
+          "peakSnr": 31.1,
+          "flux": 14.5
+        },
+        {
+          "frameIndex": 11,
+          "obsId": "r0101802001001002173_0001_wfi06_f146_cal",
+          "startTime": "2026-11-30T12:07:41.960Z",
+          "hours": 11.6885,
+          "x": 2266.26,
+          "y": 1728.56,
+          "raDeg": 79.908709,
+          "decDeg": -69.290152,
+          "peakSnr": 17.0,
+          "flux": 9.0
+        },
+        {
+          "frameIndex": 14,
+          "obsId": "r0101802001001003054_0001_wfi06_f146_cal",
+          "startTime": "2026-11-30T15:18:15.773Z",
+          "hours": 14.8645,
+          "x": 2623.98,
+          "y": 1273.37,
+          "raDeg": 79.88248,
+          "decDeg": -69.276318,
+          "peakSnr": 15.4,
+          "flux": 10.0
+        }
+      ]
+    }
+  ]
+}
