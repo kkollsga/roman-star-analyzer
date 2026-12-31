@@ -266,6 +266,50 @@ body.static-pages #hud {
   color: #FFF0D6;
 }
 
+.sky-type-bar {
+  position: fixed;
+  top: max(76px, calc(env(safe-area-inset-top) + 56px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
+  max-width: calc(100vw - 40px);
+}
+.sky-type-bar[hidden] {
+  display: none !important;
+}
+.static-conf-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding-left: 8px;
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+}
+.conf-mini-pill {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--tertiary);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+.conf-mini-pill:hover { color: var(--primary); }
+.conf-mini-pill.active {
+  background: rgba(124, 226, 178, 0.18);
+  border-color: rgba(124, 226, 178, 0.5);
+  color: #7CE2B2;
+}
+
 .detail-reported-bar {
   display: flex;
   align-items: center;

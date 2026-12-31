@@ -115,6 +115,7 @@ const aboutContributorsList = document.getElementById('about-contributors-list')
 const staticDockHeadline = document.getElementById('static-dock-headline');
 const staticDockSubline = document.getElementById('static-dock-subline');
 const staticFilterRow = document.getElementById('static-filter-row');
+const skyTypeBar = document.getElementById('sky-type-bar');
 const discoveriesSheet = document.getElementById('discoveries-sheet');
 const discoveriesCloseBtn = document.getElementById('discoveries-close-btn');
 const discoveriesBody = document.getElementById('discoveries-body');
@@ -196,7 +197,9 @@ const state = {
   // Full Discovery Database sheet & Sky Overlay state
   discoveriesOpen: false,
   discoveriesData: null,
-  discoveriesFilter: 'all', // 'all' | 'medium_confidence' | 'low_confidence' | group keys | 'local'
+  discoveriesFilter: 'planet_or_lens', // Default to Planets & Lenses (single type on sky, never dumping all 700+ at once!)
+  skyDiscoveryType: 'planet_or_lens', // Active discovery type displayed on the large sky image
+  skyConfidenceFilter: 'all', // 'all' | 'HIGH' | 'MEDIUM' | 'LOW'
   showDiscoveriesOnSky: false,
   hoveredDiscoveryId: null,
   selectedDiscoveryId: null,
@@ -745,10 +748,95 @@ function syncDiscoveriesToggleUi() {
   if (discoveriesToggleCount) {
     const visible = getSkyOverlayDiscoveries();
     const sum = state.discoveriesData?.summary || state.config.discoverySummary || {};
-    const fallbackCount = Number(sum.highConfidenceDiscoveries ?? sum.totalDiscoveries ?? 0);
+    const gcH = sum.groupCountsHigh || sum.groupCounts || {};
+    const gcM = sum.groupCountsMedium || {};
+    const gcL = sum.groupCountsLow || {};
+    const activeType = state.skyDiscoveryType || 'planet_or_lens';
+    const fallbackCount = (gcH[activeType] || 0) + (gcM[activeType] || 0) + (gcL[activeType] || 0);
     const n = state.discoveriesData ? visible.length : fallbackCount;
-    discoveriesToggleCount.textContent = n > 0 ? String(n) : '0';
-    discoveriesToggleCount.hidden = n <= 0;
+    discoveriesToggleCount.textContent = String(n);
+    discoveriesToggleCount.hidden = !state.discoveriesData && n <= 0;
+  }
+  renderSkyTypeControls();
+}
+
+const SKY_DISCOVERY_TYPES = [
+  { id: 'planet_or_lens', label: 'Planets & Lenses', icon: '✦' },
+  { id: 'solar_system_mover', label: 'Asteroids', icon: '☄' },
+  { id: 'explosion_transient', label: 'Transients', icon: '✴' },
+  { id: 'stellar_flare', label: 'Flares', icon: '✧' },
+  { id: 'eclipsing_binary', label: 'Eclipsing Binaries', icon: '◎' },
+  { id: 'pulsating_rotating_variable', label: 'Variable Stars', icon: '•' },
+  { id: 'unexplained_signal', label: 'Unexplained', icon: '◈' },
+];
+
+function selectSkyDiscoveryType(typeId) {
+  state.skyDiscoveryType = typeId;
+  state.discoveriesFilter = typeId;
+  if (!state.showDiscoveriesOnSky) state.showDiscoveriesOnSky = true;
+  renderDiscoveriesLedger();
+  syncDiscoveriesToggleUi();
+  renderStaticDock();
+  requestRender();
+}
+
+function selectSkyConfidenceFilter(conf) {
+  state.skyConfidenceFilter = conf;
+  if (!state.showDiscoveriesOnSky) state.showDiscoveriesOnSky = true;
+  renderDiscoveriesLedger();
+  syncDiscoveriesToggleUi();
+  renderStaticDock();
+  requestRender();
+}
+
+function populateTypeSwitcherContainer(container) {
+  if (!container) return;
+  const s = state.discoveriesData?.summary || state.config.discoverySummary || {};
+  const gcH = s.groupCountsHigh || s.groupCounts || {};
+  const gcM = s.groupCountsMedium || {};
+  const gcL = s.groupCountsLow || {};
+  const grpCount = (k) => {
+    if (state.skyConfidenceFilter === 'HIGH') return gcH[k] || 0;
+    if (state.skyConfidenceFilter === 'MEDIUM') return gcM[k] || 0;
+    if (state.skyConfidenceFilter === 'LOW') return gcL[k] || 0;
+    return (gcH[k] || 0) + (gcM[k] || 0) + (gcL[k] || 0);
+  };
+
+  container.innerHTML = '';
+  for (const td of SKY_DISCOVERY_TYPES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `static-filter-chip${state.skyDiscoveryType === td.id ? ' active' : ''}`;
+    b.textContent = `${td.icon} ${td.label} (${grpCount(td.id)})`;
+    b.addEventListener('click', () => selectSkyDiscoveryType(td.id));
+    container.appendChild(b);
+  }
+
+  const confWrap = document.createElement('div');
+  confWrap.className = 'static-conf-row';
+  for (const cf of [
+    { id: 'all', label: 'All' },
+    { id: 'HIGH', label: 'HIGH' },
+    { id: 'MEDIUM', label: 'MED' },
+    { id: 'LOW', label: 'LOW' },
+  ]) {
+    const cb = document.createElement('button');
+    cb.type = 'button';
+    cb.className = `conf-mini-pill${state.skyConfidenceFilter === cf.id ? ' active' : ''}`;
+    cb.textContent = cf.label;
+    cb.addEventListener('click', () => selectSkyConfidenceFilter(cf.id));
+    confWrap.appendChild(cb);
+  }
+  container.appendChild(confWrap);
+}
+
+function renderSkyTypeControls() {
+  if (skyTypeBar) {
+    const showLocalBar = !IS_STATIC_PAGES && state.showDiscoveriesOnSky;
+    skyTypeBar.hidden = !showLocalBar;
+    if (showLocalBar) {
+      populateTypeSwitcherContainer(skyTypeBar);
+    }
   }
 }
 
@@ -847,40 +935,11 @@ function renderStaticDock() {
 
   staticDockHeadline.textContent = `${totalEp.toLocaleString()} / ${availEp.toLocaleString()} Roman epochs (${covPct}%) · ${highN} HIGH · ${medN} MEDIUM · ${lowN} LOW`;
   if (staticDockSubline) {
-    staticDockSubline.textContent = `${completeSec}/${totalSec} sectors complete · ${(starsTracked / 1e6).toFixed(2)}M Roman stars · 69.1M Milky Way stars · Click any discovery on the sky to inspect`;
+    const activeMeta = SKY_DISCOVERY_TYPES.find((x) => x.id === state.skyDiscoveryType) || SKY_DISCOVERY_TYPES[0];
+    staticDockSubline.textContent = `Showing ${activeMeta.label} on sky · Switch type below or click any glowing marker to inspect light curves`;
   }
 
-  const gcH = s.groupCountsHigh || {};
-  const gcM = s.groupCountsMedium || {};
-  const gcL = s.groupCountsLow || {};
-  const grpTotal = (k) => (gcH[k] || 0) + (gcM[k] || 0) + (gcL[k] || 0);
-  const defs = [
-    { id: 'all', label: `HIGH (${highN})` },
-    { id: 'planet_or_lens', label: `Planets & Lenses (${grpTotal('planet_or_lens')})` },
-    { id: 'solar_system_mover', label: `Asteroids (${grpTotal('solar_system_mover')})` },
-    { id: 'explosion_transient', label: `Transients (${grpTotal('explosion_transient')})` },
-    { id: 'stellar_flare', label: `Flares (${grpTotal('stellar_flare')})` },
-    { id: 'eclipsing_binary', label: `Binaries (${grpTotal('eclipsing_binary')})` },
-    { id: 'pulsating_rotating_variable', label: `Variables (${grpTotal('pulsating_rotating_variable')})` },
-    { id: 'medium_confidence', label: `MEDIUM (${medN})` },
-    { id: 'low_confidence', label: `LOW (${lowN})` },
-  ];
-  staticFilterRow.innerHTML = '';
-  for (const d of defs) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = `static-filter-chip${state.discoveriesFilter === d.id ? ' active' : ''}`;
-    b.textContent = d.label;
-    b.addEventListener('click', () => {
-      state.discoveriesFilter = d.id;
-      if (!state.showDiscoveriesOnSky) state.showDiscoveriesOnSky = true;
-      renderDiscoveriesLedger();
-      syncDiscoveriesToggleUi();
-      renderStaticDock();
-      requestRender();
-    });
-    staticFilterRow.appendChild(b);
-  }
+  populateTypeSwitcherContainer(staticFilterRow);
 }
 
 async function openAboutModal() {
@@ -1150,8 +1209,18 @@ function renderDiscoveriesLedger() {
     b.textContent = td.label;
     b.addEventListener('click', () => {
       state.discoveriesFilter = td.id;
+      if (SKY_DISCOVERY_TYPES.some((x) => x.id === td.id)) {
+        state.skyDiscoveryType = td.id;
+      } else if (td.id === 'all') {
+        state.skyConfidenceFilter = 'HIGH';
+      } else if (td.id === 'medium_confidence') {
+        state.skyConfidenceFilter = 'MEDIUM';
+      } else if (td.id === 'low_confidence') {
+        state.skyConfidenceFilter = 'LOW';
+      }
       renderDiscoveriesLedger();
       syncDiscoveriesToggleUi();
+      renderStaticDock();
       if (state.showDiscoveriesOnSky) requestRender();
     });
     tabs.appendChild(b);
@@ -2121,16 +2190,14 @@ function getSkyOverlayDiscoveries() {
     const c = String(d.confidence || '').trim().toUpperCase();
     return (c === 'HIGH' || c === 'MEDIUM' || c === 'LOW' || c === 'VETOED' || c === 'INSUFFICIENT') ? c : 'LOW';
   };
+  const activeType = state.skyDiscoveryType || 'planet_or_lens';
+  const activeConf = state.skyConfidenceFilter || 'all';
   return rawList.filter((d) => {
     const c = normConf(d);
     if (c !== 'HIGH' && c !== 'MEDIUM' && c !== 'LOW') return false;
-    if (state.discoveriesFilter === 'medium_confidence') return c === 'MEDIUM';
-    if (state.discoveriesFilter === 'low_confidence') return c === 'LOW';
-    if (state.discoveriesFilter === 'all') return c === 'HIGH';
-    if (state.discoveriesFilter === 'local') return Boolean(d.discoveredBy?.isLocalSystem);
-    if (state.discoveriesFilter === 'planet_candidate') return c === 'HIGH' && d.tier === 'planet_candidate';
-    if (state.discoveriesFilter === 'confirmed_planet') return c === 'HIGH' && d.tier === 'confirmed_planet';
-    return (d.discoveryGroup || 'unexplained_signal') === state.discoveriesFilter;
+    if ((d.discoveryGroup || 'unexplained_signal') !== activeType) return false;
+    if (activeConf !== 'all' && c !== activeConf) return false;
+    return true;
   });
 }
 
