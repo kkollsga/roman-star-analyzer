@@ -306,6 +306,12 @@ pub struct AsdfMetadata {
     /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft velocity `[vx, vy, vz]` in km/s from `meta.ephemeris`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacecraft_vxyz_kms: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeris_reference_frame: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeris_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeris_type: Option<String>,
     pub wcs: Option<AsdfWcs>,
     pub arrays: Vec<AsdfNdarrayMeta>,
     pub blocks: Vec<AsdfBlockInfo>,
@@ -331,6 +337,9 @@ pub struct AsdfScienceImage {
     pub spacecraft_xyz_km: Option<[f64; 3]>,
     /// Exact NASA Roman `DEFINITIVE` ICRS/BCRS spacecraft velocity `[vx, vy, vz]` in km/s from `meta.ephemeris`.
     pub spacecraft_vxyz_kms: Option<[f64; 3]>,
+    pub ephemeris_reference_frame: Option<String>,
+    pub ephemeris_time: Option<String>,
+    pub ephemeris_type: Option<String>,
     pub wcs: Option<AsdfWcs>,
     pub data: Vec<f32>,
     /// Optional Roman L2 `dumo` plane (uniform-weight minus optimal-weight jump-corrected ramp,
@@ -476,6 +485,9 @@ pub fn inspect_asdf(path: &Path) -> io::Result<AsdfMetadata> {
         dec_v1: parsed.dec_v1,
         spacecraft_xyz_km: parsed.spacecraft_xyz_km,
         spacecraft_vxyz_kms: parsed.spacecraft_vxyz_kms,
+        ephemeris_reference_frame: parsed.ephemeris_reference_frame,
+        ephemeris_time: parsed.ephemeris_time,
+        ephemeris_type: parsed.ephemeris_type,
         wcs,
         arrays: parsed.arrays,
         blocks,
@@ -614,6 +626,9 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         dec_v1: parsed.dec_v1,
         spacecraft_xyz_km: parsed.spacecraft_xyz_km,
         spacecraft_vxyz_kms: parsed.spacecraft_vxyz_kms,
+        ephemeris_reference_frame: parsed.ephemeris_reference_frame,
+        ephemeris_time: parsed.ephemeris_time,
+        ephemeris_type: parsed.ephemeris_type,
         wcs,
         data,
         dumo,
@@ -987,6 +1002,9 @@ struct ParsedYaml {
     dec_v1: Option<f64>,
     spacecraft_xyz_km: Option<[f64; 3]>,
     spacecraft_vxyz_kms: Option<[f64; 3]>,
+    ephemeris_reference_frame: Option<String>,
+    ephemeris_time: Option<String>,
+    ephemeris_type: Option<String>,
     wcs: Option<AsdfWcs>,
     arrays: Vec<AsdfNdarrayMeta>,
 }
@@ -1013,6 +1031,9 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
     let mut vel_x = None;
     let mut vel_y = None;
     let mut vel_z = None;
+    let mut eph_ref_frame = None;
+    let mut eph_time = None;
+    let mut eph_type = None;
     let mut wcs = None;
     let mut arrays = Vec::new();
     let mut in_exposure_block: Option<usize> = None;
@@ -1171,6 +1192,18 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             if vel_z.is_none() {
                 vel_z = extract_yaml_f64(trimmed, "velocity_z:");
             }
+            if eph_ref_frame.is_none() {
+                eph_ref_frame = extract_yaml_str(trimmed, "ephemeris_reference_frame:")
+                    .or_else(|| extract_yaml_str(trimmed, "frame:"));
+            }
+            if eph_time.is_none() {
+                eph_time = extract_yaml_str(trimmed, "ephemeris_time:")
+                    .or_else(|| extract_yaml_str(trimmed, "time:"));
+            }
+            if eph_type.is_none() {
+                eph_type = extract_yaml_str(trimmed, "type:")
+                    .or_else(|| extract_yaml_str(trimmed, "ephemeris_type:"));
+            }
             if in_ephemeris_flow && trimmed.contains('}') {
                 in_ephemeris_flow = false;
                 in_ephemeris_block = None;
@@ -1273,9 +1306,34 @@ fn parse_yaml_summary(yaml: &str) -> ParsedYaml {
             (Some(vx), Some(vy), Some(vz)) => Some([vx, vy, vz]),
             _ => None,
         },
+        ephemeris_reference_frame: eph_ref_frame,
+        ephemeris_time: eph_time,
+        ephemeris_type: eph_type,
         wcs,
         arrays,
     }
+}
+
+fn extract_yaml_str(trimmed: &str, key_with_colon: &str) -> Option<String> {
+    let idx = trimmed.find(key_with_colon)?;
+    if idx > 0 {
+        let prev = trimmed.as_bytes()[idx - 1];
+        if !matches!(prev, b' ' | b'\t' | b'{' | b',') {
+            return None;
+        }
+    }
+    let after = trimmed[idx + key_with_colon.len()..].trim();
+    let tok = after
+        .split([',', '}'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"');
+    if tok.is_empty() || tok.starts_with('[') || tok.starts_with('{') || tok.starts_with('!') {
+        return None;
+    }
+    Some(tok.to_string())
 }
 
 fn extract_yaml_f64(trimmed: &str, key_with_colon: &str) -> Option<f64> {

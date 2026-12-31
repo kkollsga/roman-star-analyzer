@@ -104,6 +104,13 @@ impl ApertureChoice {
 /// across all verified `RCE3` shards without touching NASA STScI S3!
 pub const DETECTION_ALGORITHM_VERSION: &str = "det-v8-three-tier-evidence";
 
+/// Legacy canonical extraction profile version (all 147 historical V2/V3 shards).
+pub const PROFILE_VERSION_V4: &str = "roman-l2-v4-mjy-rce3";
+
+/// Additive Phase 2 future-scan extraction profile (`ROMAN-SNAPSHOT-V4`, smart 256-stamp
+/// prioritization, `saturated_cores`, per-epoch ephemeris/seeing telemetry, strict V4 replay).
+pub const PROFILE_VERSION_V5: &str = "roman-l2-v5-mjy-rce3";
+
 /// Legacy per-chip star catalog cap retained for backwards verification of existing 10k shards.
 pub const CANONICAL_MAX_STARS: usize = 10_000;
 
@@ -149,10 +156,35 @@ impl ExtractionProfile {
         Self::for_options(max_stars_cap, false)
     }
 
-    /// Builds a deterministic extraction profile binding both `max_stars_cap` and `use_dumo`.
+    /// Builds a deterministic extraction profile binding both `max_stars_cap` and `use_dumo`
+    /// under the legacy `roman-l2-v4-mjy-rce3` version (100% bit-identical to existing shards).
     pub fn for_options(max_stars_cap: usize, use_dumo: bool) -> Self {
+        Self::for_version_and_options(PROFILE_VERSION_V4, max_stars_cap, use_dumo)
+    }
+
+    /// Builds a Phase 2 additive `roman-l2-v5-mjy-rce3` extraction profile (`ROMAN-SNAPSHOT-V4`).
+    pub fn for_options_v5(max_stars_cap: usize, use_dumo: bool) -> Self {
+        Self::for_version_and_options(PROFILE_VERSION_V5, max_stars_cap, use_dumo)
+    }
+
+    /// Reconstructs the canonical extraction profile matching a manifest's declared profile version
+    /// (`v4` or `v5`), `max_stars_cap`, and `use_dumo`.
+    pub fn for_manifest_profile(p: &ExtractionProfile) -> Self {
+        let ver = if p.is_v5() {
+            PROFILE_VERSION_V5
+        } else {
+            PROFILE_VERSION_V4
+        };
+        Self::for_version_and_options(ver, p.max_stars_cap, p.use_dumo)
+    }
+
+    pub fn for_version_and_options(
+        algorithm_version: &str,
+        max_stars_cap: usize,
+        use_dumo: bool,
+    ) -> Self {
         Self {
-            algorithm_version: "roman-l2-v4-mjy-rce3".to_string(),
+            algorithm_version: algorithm_version.to_string(),
             aperture_radii_px: [1.5, 2.5, 3.5],
             sky_annulus_px: [5.5, 8.0],
             dq_fatal_mask: 0x0000_0003,
@@ -165,13 +197,22 @@ impl ExtractionProfile {
         }
     }
 
-    /// Returns true if `digest` matches an accepted canonical profile:
-    /// legacy 10k community (`(10_000, false)`), uncapped standard (`(0, false)`),
+    #[inline]
+    pub fn is_v5(&self) -> bool {
+        self.algorithm_version == PROFILE_VERSION_V5
+    }
+
+    /// Returns true if `digest` matches an accepted canonical profile across either
+    /// legacy `v4` (`roman-l2-v4-mjy-rce3`) or Phase 2 `v5` (`roman-l2-v5-mjy-rce3`):
+    /// 10k community (`(10_000, false)`), uncapped standard (`(0, false)`),
     /// or uncapped `DATA + DUMO` research (`(0, true)`).
     pub fn is_accepted_canonical_digest(digest: &str) -> bool {
         digest == Self::for_options(UNCAPPED_MAX_STARS, false).digest()
             || digest == Self::for_options(UNCAPPED_MAX_STARS, true).digest()
             || digest == Self::for_options(CANONICAL_MAX_STARS, false).digest()
+            || digest == Self::for_options_v5(UNCAPPED_MAX_STARS, false).digest()
+            || digest == Self::for_options_v5(UNCAPPED_MAX_STARS, true).digest()
+            || digest == Self::for_options_v5(CANONICAL_MAX_STARS, false).digest()
     }
 
     pub fn digest(&self) -> String {
@@ -437,6 +478,49 @@ pub struct ArchiveEpochEntry {
     pub alignment_accepted: bool,
     pub global_sky_bg: f32,
     pub zeropoint_r25_est: f64,
+    /// Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`): exact Roman `meta.ephemeris` spacecraft
+    /// position `[x, y, z]` in km (ICRS/BCRS) for true L2 observer-state MPC ADES & orbit fitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacecraft_pos_km: Option<[f64; 3]>,
+    /// Phase 2: exact Roman `meta.ephemeris` spacecraft velocity `[vx, vy, vz]` in km/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacecraft_vel_kms: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeris_reference_frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeris_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeris_type: Option<String>,
+    /// Phase 2: per-epoch median empirical PSF FWHM (px) measured from isolated unsaturated stars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_fwhm_px: Option<f32>,
+    /// Phase 2: reproducible per-epoch background scatter (`sky_rms`, MJy/sr).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_rms: Option<f32>,
+    /// Phase 2: total `>6σ` difference-image detections before the `RCTD1` 2,000-detection cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_total_detected: Option<usize>,
+    /// Phase 2: faintest retained detection SNR inside `transient_file` (completeness telemetry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_min_retained_snr: Option<f32>,
+    /// Phase 2: exact reference-frame multiplicity (`1` = master bootstrap, `5` = 5-frame median)
+    /// used to extract `transient_file`, eliminating dual-reference replay ambiguity on `V4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_ref_frames: Option<u32>,
+}
+
+/// One 8-connected saturated/invalid bright-star core footprint (`area >= 240 px`) extracted once
+/// from the unwarped master exposure DQ/validity plane (`Phase 2` / `ROMAN-SNAPSHOT-V4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaturatedCoreFootprint {
+    pub centroid_x: f64,
+    pub centroid_y: f64,
+    pub r_eq_px: f64,
+    pub area_px: usize,
+    pub bbox: [usize; 4],
+    pub cause: String,
+    pub edge_touch: bool,
 }
 
 fn default_true() -> bool {
@@ -484,6 +568,11 @@ pub struct ArchiveManifest {
     /// interleaved `--deepen` infill never changes which 5 frames replay reconstructs!
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_diff_bootstrap_obs_ids: Option<Vec<String>>,
+    /// Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`): 8-connected saturated/invalid bright-star
+    /// cores (`area >= 240 px`) extracted once from the unwarped master exposure. Legacy V2/V3
+    /// archives omit this field (`None`) and fall back to archive-only halo proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturated_cores: Option<Vec<SaturatedCoreFootprint>>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -512,18 +601,33 @@ impl ArchiveManifest {
     /// Archives carrying `RCTD1` transient artifacts or midpoint/exposure timing upgrade to
     /// `ROMAN-SNAPSHOT-V3`, cryptographically binding every epoch's timing and transient hash/count!
     pub fn compute_snapshot_digest(&self) -> String {
-        let uses_v3 = self.transients_archived
-            || self.ref_diff_bootstrap_obs_ids.is_some()
+        let uses_v4 = self.extraction_profile.is_v5()
+            || self.saturated_cores.is_some()
             || self.epochs.iter().any(|e| {
-                e.transient_file.is_some()
-                    || e.transient_sha256.is_some()
-                    || e.transient_count.is_some()
-                    || e.mid_time.is_some()
-                    || e.exp_time_s.is_some()
+                e.spacecraft_pos_km.is_some()
+                    || e.spacecraft_vel_kms.is_some()
+                    || e.ephemeris_reference_frame.is_some()
+                    || e.ephemeris_time.is_some()
+                    || e.ephemeris_type.is_some()
+                    || e.median_fwhm_px.is_some()
+                    || e.sky_rms.is_some()
+                    || e.transient_total_detected.is_some()
+                    || e.transient_min_retained_snr.is_some()
+                    || e.transient_ref_frames.is_some()
             });
+        let uses_v3 = !uses_v4
+            && (self.transients_archived
+                || self.ref_diff_bootstrap_obs_ids.is_some()
+                || self.epochs.iter().any(|e| {
+                    e.transient_file.is_some()
+                        || e.transient_sha256.is_some()
+                        || e.transient_count.is_some()
+                        || e.mid_time.is_some()
+                        || e.exp_time_s.is_some()
+                }));
 
         let mut h = Sha256::new();
-        if !uses_v3 {
+        if !uses_v3 && !uses_v4 {
             h.update(b"ROMAN-SNAPSHOT-V2\n");
             h.update(self.catalog_digest.as_bytes());
             h.update(b"\n");
@@ -552,7 +656,11 @@ impl ArchiveManifest {
                 h.update(if ok { b"|1\n" } else { b"|0\n" });
             }
         } else {
-            h.update(b"ROMAN-SNAPSHOT-V3\n");
+            h.update(if uses_v4 {
+                b"ROMAN-SNAPSHOT-V4\n"
+            } else {
+                b"ROMAN-SNAPSHOT-V3\n"
+            });
             h.update(self.catalog_digest.as_bytes());
             h.update(b"\n");
             h.update(self.profile_digest.as_bytes());
@@ -571,6 +679,36 @@ impl ArchiveManifest {
                     h.update(bid.as_bytes());
                 }
                 h.update(b"\n");
+            }
+            if uses_v4 {
+                if let Some(ref cores) = self.saturated_cores {
+                    let mut sc_sorted: Vec<&SaturatedCoreFootprint> = cores.iter().collect();
+                    sc_sorted.sort_by(|a, b| {
+                        b.area_px
+                            .cmp(&a.area_px)
+                            .then_with(|| a.centroid_x.total_cmp(&b.centroid_x))
+                            .then_with(|| a.centroid_y.total_cmp(&b.centroid_y))
+                    });
+                    h.update(format!("satcores:{}\n", sc_sorted.len()).as_bytes());
+                    for c in sc_sorted {
+                        h.update(
+                            format!(
+                                "{:.2}|{:.2}|{:.2}|{}|{},{},{},{}|{}|{}\n",
+                                c.centroid_x,
+                                c.centroid_y,
+                                c.r_eq_px,
+                                c.area_px,
+                                c.bbox[0],
+                                c.bbox[1],
+                                c.bbox[2],
+                                c.bbox[3],
+                                c.cause,
+                                u8::from(c.edge_touch)
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
             }
 
             let mut sorted: Vec<&ArchiveEpochEntry> = self.epochs.iter().collect();
@@ -607,6 +745,48 @@ impl ArchiveManifest {
                 h.update(b"|");
                 if let Some(cnt) = e.transient_count {
                     h.update(cnt.to_string().as_bytes());
+                }
+                if uses_v4 {
+                    h.update(b"|");
+                    if let Some(pos) = e.spacecraft_pos_km {
+                        h.update(format!("{:.3},{:.3},{:.3}", pos[0], pos[1], pos[2]).as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(vel) = e.spacecraft_vel_kms {
+                        h.update(format!("{:.6},{:.6},{:.6}", vel[0], vel[1], vel[2]).as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(ref rf) = e.ephemeris_reference_frame {
+                        h.update(rf.as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(ref et) = e.ephemeris_time {
+                        h.update(et.as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(ref ty) = e.ephemeris_type {
+                        h.update(ty.as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(fw) = e.median_fwhm_px {
+                        h.update(format!("{fw:.3}").as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(sr) = e.sky_rms {
+                        h.update(format!("{sr:.5}").as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(tot) = e.transient_total_detected {
+                        h.update(tot.to_string().as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(msnr) = e.transient_min_retained_snr {
+                        h.update(format!("{msnr:.2}").as_bytes());
+                    }
+                    h.update(b"|");
+                    if let Some(rf_n) = e.transient_ref_frames {
+                        h.update(rf_n.to_string().as_bytes());
+                    }
                 }
                 h.update(b"\n");
             }
@@ -653,6 +833,11 @@ pub struct ArchiveStatusReport {
     pub master_dia_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_diff_bootstrap_obs_ids: Option<Vec<String>>,
+    /// Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`): 8-connected saturated/invalid bright-star
+    /// cores (`area >= 240 px`) extracted once from the unwarped master exposure. Legacy V2/V3
+    /// archives omit this field (`None`) and fall back to archive-only halo proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturated_cores: Option<Vec<SaturatedCoreFootprint>>,
     pub raw_bytes_ingested_total: u64,
     pub archive_bytes_total: u64,
     pub compression_ratio: f64,
@@ -1516,6 +1701,74 @@ impl RomanArchive {
             }
         }
 
+        // Phase 2 (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`) structural & finite-value checks
+        if let Some(ref cores) = manifest.saturated_cores {
+            if cores.len() > 256 {
+                errors.push(format!(
+                    "saturatedCores length {} exceeds safety limit 256",
+                    cores.len()
+                ));
+            }
+            for (ci, c) in cores.iter().enumerate() {
+                if !c.centroid_x.is_finite()
+                    || !c.centroid_y.is_finite()
+                    || !c.r_eq_px.is_finite()
+                    || c.r_eq_px <= 0.0
+                    || c.area_px < 240
+                    || c.bbox[0] > c.bbox[2]
+                    || c.bbox[1] > c.bbox[3]
+                {
+                    errors.push(format!("saturatedCores[{ci}] has invalid geometry/area"));
+                }
+            }
+        }
+        for ep in &manifest.epochs {
+            if let Some(pos) = ep.spacecraft_pos_km {
+                if !pos.iter().all(|v| v.is_finite()) {
+                    errors.push(format!("Epoch {} non-finite spacecraftPosKm", ep.obs_id));
+                }
+            }
+            if let Some(vel) = ep.spacecraft_vel_kms {
+                if !vel.iter().all(|v| v.is_finite()) {
+                    errors.push(format!("Epoch {} non-finite spacecraftVelKmS", ep.obs_id));
+                }
+            }
+            if let Some(fw) = ep.median_fwhm_px {
+                if !fw.is_finite() || fw <= 0.0 || fw > 30.0 {
+                    errors.push(format!("Epoch {} invalid medianFwhmPx {fw}", ep.obs_id));
+                }
+            }
+            if let Some(sr) = ep.sky_rms {
+                if !sr.is_finite() || sr < 0.0 {
+                    errors.push(format!("Epoch {} invalid skyRms {sr}", ep.obs_id));
+                }
+            }
+            if let Some(rf_n) = ep.transient_ref_frames {
+                if rf_n != 1 && rf_n != 5 {
+                    errors.push(format!(
+                        "Epoch {} invalid transientRefFrames {rf_n} (expected 1 or 5)",
+                        ep.obs_id
+                    ));
+                }
+            }
+            if let (Some(tot), Some(cnt)) = (ep.transient_total_detected, ep.transient_count) {
+                if tot < cnt {
+                    errors.push(format!(
+                        "Epoch {} transientTotalDetected ({tot}) < transientCount ({cnt})",
+                        ep.obs_id
+                    ));
+                }
+            }
+            if let Some(msnr) = ep.transient_min_retained_snr {
+                if !msnr.is_finite() || msnr < 0.0 {
+                    errors.push(format!(
+                        "Epoch {} invalid transientMinRetainedSnr {msnr}",
+                        ep.obs_id
+                    ));
+                }
+            }
+        }
+
         Ok(ValidationReport {
             archive_dir: self.root.display().to_string(),
             schema_version: manifest.schema_version,
@@ -1564,6 +1817,7 @@ impl RomanArchive {
             ref_frame_digest: m.ref_frame_digest,
             master_dia_digest: m.master_dia_digest,
             ref_diff_bootstrap_obs_ids: m.ref_diff_bootstrap_obs_ids,
+            saturated_cores: m.saturated_cores,
             raw_bytes_ingested_total: m.raw_bytes_ingested_total,
             archive_bytes_total: m.archive_bytes_total,
             compression_ratio,

@@ -134,6 +134,7 @@ fn build_synthetic_shard(
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: (epoch_indices.len() as u64) * 200_000_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -224,6 +225,16 @@ fn build_synthetic_shard(
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: zp_true as f64,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     archive.save_manifest(&mut manifest).unwrap();
@@ -485,6 +496,16 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
 
@@ -510,6 +531,7 @@ fn rce3_identical_exposures_produce_zero_scatter_across_all_modes() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 2_000_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -863,6 +885,7 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 1_000_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -936,6 +959,16 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc_q.save_manifest(&mut manifest).unwrap();
@@ -1036,6 +1069,16 @@ fn reanalyze_separate_queues_and_epoch_systematics_veto() {
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc_s.save_manifest(&mut manifest_s).unwrap();
@@ -1107,6 +1150,7 @@ fn candidate_stamps_store_populates_isolated_epoch_frames_without_full_rcs1() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 8000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1187,6 +1231,16 @@ fn candidate_stamps_store_populates_isolated_epoch_frames_without_full_rcs1() {
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
         let mut raw_stamp = vec![50.0f32; 15 * 15]; // bright neighbor in corners!
         raw_stamp[center_px] = 200.0 * sc;
@@ -1287,6 +1341,7 @@ fn periodic_variables_never_starve_rubin_szapudi_microlensing_in_top_12() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 100_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1384,6 +1439,16 @@ fn periodic_variables_never_starve_rubin_szapudi_microlensing_in_top_12() {
             alignment_accepted: true,
             global_sky_bg: 5.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc.save_manifest(&mut manifest).unwrap();
@@ -1469,6 +1534,7 @@ fn reanalyze_export_csv_and_dia_fail_closed_without_dia_records() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 8000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1537,6 +1603,16 @@ fn reanalyze_export_csv_and_dia_fail_closed_without_dia_records() {
             alignment_accepted: true,
             global_sky_bg: 1.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc.save_manifest(&mut manifest).unwrap();
@@ -1761,6 +1837,7 @@ fn reanalyze_detrend_pass3_removes_spatial_zp_tilt_with_low_depth_bias() {
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 48_000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -1847,6 +1924,16 @@ fn reanalyze_detrend_pass3_removes_spatial_zp_tilt_with_low_depth_bias() {
             alignment_accepted: true,
             global_sky_bg: 5.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc.save_manifest(&mut manifest).unwrap();
@@ -1962,6 +2049,7 @@ fn blind_reanalyze_ranks_faint_isolated_fspl_first_ahead_of_40_bright_smooth_var
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 10000,
         archive_bytes_total: 0,
         compression_ratio: 0.0,
@@ -2053,6 +2141,16 @@ fn blind_reanalyze_ranks_faint_isolated_fspl_first_ahead_of_40_bright_smooth_var
             alignment_accepted: true,
             global_sky_bg: 1.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc.save_manifest(&mut manifest).unwrap();
@@ -2153,6 +2251,7 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
         ref_frame_digest: None,
         master_dia_digest: None,
         ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
         raw_bytes_ingested_total: 20_000,
         archive_bytes_total: 0,
         compression_ratio: 10.0,
@@ -2258,6 +2357,16 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
             alignment_accepted: true,
             global_sky_bg: 10.0,
             zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
         });
     }
     arc.save_manifest(&mut manifest).unwrap();

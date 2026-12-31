@@ -1134,6 +1134,232 @@ pub fn extract_diff_transients(
     )
 }
 
+/// Result of Phase 2 (`roman-l2-v5`) difference-image transient extraction including pre-truncation
+/// completeness telemetry (`total_detected`, `min_retained_snr`).
+#[derive(Debug, Clone)]
+pub struct DiffExtractionResult {
+    pub epoch: Rctd1Epoch,
+    pub total_detected: usize,
+    pub min_retained_snr: Option<f32>,
+}
+
+/// Extracts 8-connected saturated/invalid bright-star core footprints (`area >= 240 px`) once
+/// from the unwarped master exposure DQ & validity planes (`Phase 2` / `ROMAN-SNAPSHOT-V4`).
+pub fn extract_saturated_cores(
+    valid: &[u8],
+    dq: Option<&[u32]>,
+    w: usize,
+    h: usize,
+) -> Vec<crate::archive::SaturatedCoreFootprint> {
+    let n = w * h;
+    if w == 0 || h == 0 || valid.len() != n {
+        return Vec::new();
+    }
+    const SAT_DQ_BIT: u32 = 0x0000_0002;
+    const MIN_CORE_AREA: usize = 240;
+    let mut bad = vec![0u8; n]; // 0 = ok, 1 = invalid, 2 = saturated
+    for i in 0..n {
+        let is_sat = dq.is_some_and(|d| (d[i] & SAT_DQ_BIT) != 0);
+        if is_sat {
+            bad[i] = 2;
+        } else if valid[i] == 0 {
+            bad[i] = 1;
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    let mut cores = Vec::new();
+
+    for y0 in 0..h {
+        for x0 in 0..w {
+            let idx0 = y0 * w + x0;
+            if bad[idx0] == 0 || visited[idx0] {
+                continue;
+            }
+            visited[idx0] = true;
+            queue.clear();
+            queue.push((x0, y0));
+            let mut q_head = 0usize;
+            let mut area = 0usize;
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut xmin = x0;
+            let mut xmax = x0;
+            let mut ymin = y0;
+            let mut ymax = y0;
+            let mut has_sat = bad[idx0] == 2;
+            let mut edge_touch = x0 == 0 || y0 == 0 || x0 + 1 == w || y0 + 1 == h;
+
+            while q_head < queue.len() {
+                let (cx, cy) = queue[q_head];
+                q_head += 1;
+                area += 1;
+                sx += cx as f64;
+                sy += cy as f64;
+                xmin = xmin.min(cx);
+                xmax = xmax.max(cx);
+                ymin = ymin.min(cy);
+                ymax = ymax.max(cy);
+                if cx == 0 || cy == 0 || cx + 1 == w || cy + 1 == h {
+                    edge_touch = true;
+                }
+                let y_lo = cy.saturating_sub(1);
+                let y_hi = (cy + 1).min(h - 1);
+                let x_lo = cx.saturating_sub(1);
+                let x_hi = (cx + 1).min(w - 1);
+                for ny in y_lo..=y_hi {
+                    let nrow = ny * w;
+                    for nx in x_lo..=x_hi {
+                        let ni = nrow + nx;
+                        if bad[ni] != 0 && !visited[ni] {
+                            visited[ni] = true;
+                            if bad[ni] == 2 {
+                                has_sat = true;
+                            }
+                            queue.push((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            if area >= MIN_CORE_AREA {
+                let cx = (sx / area as f64 * 100.0).round() / 100.0;
+                let cy = (sy / area as f64 * 100.0).round() / 100.0;
+                let r_eq = ((area as f64 / std::f64::consts::PI).sqrt() * 100.0).round() / 100.0;
+                cores.push(crate::archive::SaturatedCoreFootprint {
+                    centroid_x: cx,
+                    centroid_y: cy,
+                    r_eq_px: r_eq,
+                    area_px: area,
+                    bbox: [xmin, ymin, xmax, ymax],
+                    cause: if has_sat {
+                        "saturated".to_string()
+                    } else {
+                        "invalid_core".to_string()
+                    },
+                    edge_touch,
+                });
+            }
+        }
+    }
+
+    cores.sort_by(|a, b| {
+        b.area_px
+            .cmp(&a.area_px)
+            .then_with(|| a.centroid_x.total_cmp(&b.centroid_x))
+            .then_with(|| a.centroid_y.total_cmp(&b.centroid_y))
+    });
+    cores.truncate(128);
+    cores
+}
+
+/// Deterministic smart 256-stamp selector (`Phase 2` / `roman-l2-v5`):
+/// allocates `64` top-SNR + `128` blank-sky (8×8 spatial round-robin) + `64` near-extended
+/// (8×8 spatial round-robin), then backfills unused slots up to `RCTD1_MAX_STAMPS` by SNR.
+pub fn select_smart_stamp_indices(dets: &[Rctd1Detection], w: usize, h: usize) -> Vec<usize> {
+    let n = dets.len();
+    let max_s = RCTD1_MAX_STAMPS.min(n);
+    if max_s == 0 {
+        return Vec::new();
+    }
+    let mut selected = vec![false; n];
+    let mut order = Vec::with_capacity(max_s);
+
+    // Pool A: top 64 by SNR (dets is already sorted descending by SNR)
+    let pool_a_cap = 64usize.min(max_s);
+    for (i, sel) in selected.iter_mut().enumerate().take(pool_a_cap) {
+        *sel = true;
+        order.push(i);
+    }
+
+    let cell_w = ((w.max(8)) as f32 / 8.0).max(1.0);
+    let cell_h = ((h.max(8)) as f32 / 8.0).max(1.0);
+    let pick_spatial_pool =
+        |flag_mask: u16, quota: usize, selected: &mut [bool], order: &mut Vec<usize>| {
+            let mut cells: Vec<Vec<usize>> = vec![Vec::new(); 64];
+            for (i, d) in dets.iter().enumerate() {
+                if selected[i] || (d.flags & flag_mask) == 0 {
+                    continue;
+                }
+                let gx = ((d.x_ref / cell_w).floor() as isize).clamp(0, 7) as usize;
+                let gy = ((d.y_ref / cell_h).floor() as isize).clamp(0, 7) as usize;
+                cells[gy * 8 + gx].push(i);
+            }
+            let mut cursors = [0usize; 64];
+            let mut added = 0usize;
+            while added < quota && order.len() < max_s {
+                let mut progressed = false;
+                for c in 0..64 {
+                    if added >= quota || order.len() >= max_s {
+                        break;
+                    }
+                    if cursors[c] < cells[c].len() {
+                        let idx = cells[c][cursors[c]];
+                        cursors[c] += 1;
+                        if !selected[idx] {
+                            selected[idx] = true;
+                            order.push(idx);
+                            added += 1;
+                            progressed = true;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        };
+
+    // Pool B: up to 128 blank-sky detections via 8×8 spatial round-robin
+    pick_spatial_pool(TRANSIENT_FLAG_BLANK_SKY, 128, &mut selected, &mut order);
+    // Pool C: up to 64 near-extended detections via 8×8 spatial round-robin
+    pick_spatial_pool(TRANSIENT_FLAG_NEAR_EXTENDED, 64, &mut selected, &mut order);
+
+    // Backfill remaining slots up to RCTD1_MAX_STAMPS in descending SNR order
+    for (i, sel) in selected.iter_mut().enumerate() {
+        if order.len() >= max_s {
+            break;
+        }
+        if !*sel {
+            *sel = true;
+            order.push(i);
+        }
+    }
+    order.sort_unstable();
+    order
+}
+
+/// Phase 2 (`roman-l2-v5`) difference-image transient extractor using smart 256-stamp
+/// prioritization and returning pre-truncation completeness telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_diff_transients_v5(
+    aligned: &[f32],
+    aligned_valid: &[u8],
+    ref_frame: &RefDiffFrame,
+    p_t: f32,
+    mjd_mid: f64,
+    affine: Affine2D,
+    wcs: Option<&AsdfWcs>,
+    catalog: &[ArchiveStar],
+    catalog_digest: &str,
+    max_detections: usize,
+) -> DiffExtractionResult {
+    extract_diff_transients_core(
+        aligned,
+        aligned_valid,
+        ref_frame,
+        p_t,
+        mjd_mid,
+        affine,
+        wcs,
+        catalog,
+        catalog_digest,
+        max_detections,
+        true,
+    )
+}
+
 /// Same difference-image transient extractor with a configurable detection cap.
 /// Replay verification passes `usize::MAX` so borderline #2000/#2001 SNR ties across
 /// architectures or zeropoint rounding never falsely evict a genuine archived detection.
@@ -1150,6 +1376,36 @@ pub fn extract_diff_transients_with_limit(
     catalog_digest: &str,
     max_detections: usize,
 ) -> Rctd1Epoch {
+    extract_diff_transients_core(
+        aligned,
+        aligned_valid,
+        ref_frame,
+        p_t,
+        mjd_mid,
+        affine,
+        wcs,
+        catalog,
+        catalog_digest,
+        max_detections,
+        false,
+    )
+    .epoch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_diff_transients_core(
+    aligned: &[f32],
+    aligned_valid: &[u8],
+    ref_frame: &RefDiffFrame,
+    p_t: f32,
+    mjd_mid: f64,
+    affine: Affine2D,
+    wcs: Option<&AsdfWcs>,
+    catalog: &[ArchiveStar],
+    catalog_digest: &str,
+    max_detections: usize,
+    smart_stamp_priority: bool,
+) -> DiffExtractionResult {
     let w = ref_frame.width;
     let h = ref_frame.height;
     let n_px = w * h;
@@ -1324,13 +1580,27 @@ pub fn extract_diff_transients_with_limit(
         }
     }
 
-    // Keep top max_detections by SNR and attach 9x9 difference stamps to top RCTD1_MAX_STAMPS
-    dets.sort_by(|a, b| b.snr.total_cmp(&a.snr));
+    // Keep top max_detections by SNR (with deterministic spatial tie-break) and attach 9x9 stamps
+    dets.sort_by(|a, b| {
+        b.snr
+            .total_cmp(&a.snr)
+            .then_with(|| a.x_ref.total_cmp(&b.x_ref))
+            .then_with(|| a.y_ref.total_cmp(&b.y_ref))
+    });
+    let total_detected = dets.len();
     if max_detections < dets.len() {
         dets.truncate(max_detections);
     }
+    let min_retained_snr = dets.last().map(|d| (d.snr * 100.0).round() / 100.0);
+
+    let stamp_indices: Vec<usize> = if smart_stamp_priority {
+        select_smart_stamp_indices(&dets, w, h)
+    } else {
+        (0..dets.len().min(RCTD1_MAX_STAMPS)).collect()
+    };
     let half = (RCTD1_STAMP_SIZE / 2) as isize;
-    for det in dets.iter_mut().take(RCTD1_MAX_STAMPS) {
+    for idx in stamp_indices {
+        let det = &mut dets[idx];
         let cx = det.x_ref.round() as isize;
         let cy = det.y_ref.round() as isize;
         let mut st = Vec::with_capacity(RCTD1_STAMP_SIZE * RCTD1_STAMP_SIZE);
@@ -1350,13 +1620,88 @@ pub fn extract_diff_transients_with_limit(
     let n_copy = bytes.len().min(16);
     prefix[..n_copy].copy_from_slice(&bytes[..n_copy]);
 
-    Rctd1Epoch {
-        mjd_mid,
-        sky_sigma: base_sig,
-        p_t,
-        catalog_digest_prefix: prefix,
-        detections: dets,
+    DiffExtractionResult {
+        epoch: Rctd1Epoch {
+            mjd_mid,
+            sky_sigma: base_sig,
+            p_t,
+            catalog_digest_prefix: prefix,
+            detections: dets,
+        },
+        total_detected,
+        min_retained_snr,
     }
+}
+
+/// Checks if a reference-frame pixel `(x_ref, y_ref)` falls inside any saturated bright-star
+/// halo recorded in `manifest.saturated_cores`.
+fn inside_saturated_core_halo(
+    cores: Option<&[crate::archive::SaturatedCoreFootprint]>,
+    x_ref: f64,
+    y_ref: f64,
+    r_mult: f64,
+    pad_px: f64,
+) -> bool {
+    let Some(list) = cores else {
+        return false;
+    };
+    list.iter().any(|c| {
+        let r = r_mult * c.r_eq_px + pad_px;
+        (x_ref - c.centroid_x).powi(2) + (y_ref - c.centroid_y).powi(2) <= r * r
+    })
+}
+
+/// Selects spatially diversified mover-seeding indices per exposure: top `top_snr_cap` by SNR
+/// plus up to `total_cap - top_snr_cap` additional detections distributed via 8×8 spatial
+/// round-robin so bright-star halos never starve fainter moving asteroids across the chip!
+fn select_diverse_mover_seeds(
+    dets: &[Rctd1Detection],
+    top_snr_cap: usize,
+    total_cap: usize,
+) -> Vec<usize> {
+    let n = dets.len();
+    let limit = total_cap.min(n);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut selected = vec![false; n];
+    let mut out = Vec::with_capacity(limit);
+    let top_n = top_snr_cap.min(limit);
+    for (i, s) in selected.iter_mut().enumerate().take(top_n) {
+        *s = true;
+        out.push(i);
+    }
+    if out.len() >= limit {
+        return out;
+    }
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); 64];
+    for (i, d) in dets.iter().enumerate().skip(top_n) {
+        let gx = ((d.x_ref / 511.0).floor() as isize).clamp(0, 7) as usize;
+        let gy = ((d.y_ref / 511.0).floor() as isize).clamp(0, 7) as usize;
+        cells[gy * 8 + gx].push(i);
+    }
+    let mut cursors = [0usize; 64];
+    while out.len() < limit {
+        let mut progressed = false;
+        for c in 0..64 {
+            if out.len() >= limit {
+                break;
+            }
+            if cursors[c] < cells[c].len() {
+                let idx = cells[c][cursors[c]];
+                cursors[c] += 1;
+                if !selected[idx] {
+                    selected[idx] = true;
+                    out.push(idx);
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
 }
 
 /// Mask of `(epoch_idx / obs_id, x_ref, y_ref)` Solar System mover positions used to veto
@@ -1675,15 +2020,30 @@ pub fn link_movers_from_archive(
         }
         let dets_a = &epochs_data[fa].detections;
         let dets_b = &epochs_data[fb].detections;
-        let cap_a = dets_a.len().min(300);
-        let cap_b = dets_b.len().min(300);
+        let seeds_a = select_diverse_mover_seeds(dets_a, 200, 400);
+        let seeds_b = select_diverse_mover_seeds(dets_b, 200, 400);
+        let sat_cores = manifest.saturated_cores.as_deref();
 
-        for (ia, da) in dets_a.iter().take(cap_a).enumerate() {
+        for &ia in &seeds_a {
             if det_idx.det_recurs_3plus[fa][ia] {
                 continue;
             }
-            for (ib, db) in dets_b.iter().take(cap_b).enumerate() {
+            let da = &dets_a[ia];
+            if inside_saturated_core_halo(sat_cores, da.x_ref as f64, da.y_ref as f64, 1.15, 4.0) {
+                continue;
+            }
+            for &ib in &seeds_b {
                 if det_idx.det_recurs_3plus[fb][ib] {
+                    continue;
+                }
+                let db = &dets_b[ib];
+                if inside_saturated_core_halo(
+                    sat_cores,
+                    db.x_ref as f64,
+                    db.y_ref as f64,
+                    1.15,
+                    4.0,
+                ) {
                     continue;
                 }
                 let vx = (db.x_ref - da.x_ref) as f64 / dt_ab;
@@ -2216,6 +2576,13 @@ pub fn find_new_source_transients(
             if d.neg_dipole_ratio >= 0.35
                 || d.ref_flux < -0.5
                 || det_idx.det_tracks_dither[ei][di]
+                || inside_saturated_core_halo(
+                    manifest.saturated_cores.as_deref(),
+                    d.x_ref as f64,
+                    d.y_ref as f64,
+                    1.35,
+                    6.0,
+                )
                 || d.x_ref < 20.0
                 || d.y_ref < 20.0
                 || d.x_ref > 4068.0

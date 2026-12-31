@@ -510,7 +510,7 @@ pub fn utc_iso_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
-fn check_shard_size_limits(root: &Path) -> io::Result<(u64, Vec<String>)> {
+pub fn check_shard_size_limits(root: &Path) -> io::Result<(u64, Vec<String>)> {
     let mut total = 0u64;
     let mut errs = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -787,10 +787,7 @@ pub fn export_contribution_shard_with_options(
         ));
     }
     let manifest = src.load_manifest()?;
-    let expected_profile = ExtractionProfile::for_options(
-        manifest.extraction_profile.max_stars_cap,
-        manifest.extraction_profile.use_dumo,
-    );
+    let expected_profile = ExtractionProfile::for_manifest_profile(&manifest.extraction_profile);
     let expected_digest = expected_profile.digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
@@ -922,18 +919,7 @@ pub fn export_contribution_shard_with_options(
     }
 
     let claims_planet = packets_claim_planet(&packets, reg_opt.as_ref());
-    let (mut total_bytes, size_errs) = check_shard_size_limits(&stage_dir)?;
-    if !size_errs.is_empty() {
-        let hint = if manifest.stamps_archived {
-            " (hint: ingest without --stamps to keep community shards under the 25 MiB GitHub limit)"
-        } else {
-            ""
-        };
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}{hint}", size_errs.join("; ")),
-        ));
-    }
+    let (pre_total_bytes, _) = check_shard_size_limits(&stage_dir)?;
 
     let mut meta = ContributionMetadata {
         schema_version: 1,
@@ -953,16 +939,51 @@ pub fn export_contribution_shard_with_options(
         master_stars_count: manifest.master_stars_count,
         time_span_hours: manifest.time_span_hours(),
         claims_planet_candidate: claims_planet,
-        total_bytes,
+        total_bytes: pre_total_bytes,
     };
 
-    let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
-    total_bytes += meta_bytes.len() as u64;
-    meta.total_bytes = total_bytes;
+    let meta_path = stage_dir.join("contribution.json");
+    let meta_bytes_est = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
+    meta.total_bytes = pre_total_bytes + meta_bytes_est.len() as u64;
     fs::write(
-        stage_dir.join("contribution.json"),
+        &meta_path,
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+
+    // Post-`contribution.json` 32 MiB hard-limit recheck (Phase 2): guarantees that writing
+    // `contribution.json` itself can NEVER push the finalized shard over the GitHub PR limit,
+    // and updates `meta.total_bytes` to the exact on-disk staged size!
+    let (final_total_bytes, final_size_errs) = check_shard_size_limits(&stage_dir)?;
+    if final_total_bytes != meta.total_bytes {
+        meta.total_bytes = final_total_bytes;
+        fs::write(
+            &meta_path,
+            serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
+        )?;
+        let (recheck_bytes, recheck_errs) = check_shard_size_limits(&stage_dir)?;
+        if !recheck_errs.is_empty() {
+            let hint = if manifest.stamps_archived {
+                " (hint: ingest without --stamps to keep community shards under the 32 MiB GitHub limit)"
+            } else {
+                ""
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}{hint}", recheck_errs.join("; ")),
+            ));
+        }
+        meta.total_bytes = recheck_bytes;
+    } else if !final_size_errs.is_empty() {
+        let hint = if manifest.stamps_archived {
+            " (hint: ingest without --stamps to keep community shards under the 32 MiB GitHub limit)"
+        } else {
+            ""
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}{hint}", final_size_errs.join("; ")),
+        ));
+    }
 
     // Commit staged shard into `out_dir` with recoverable backup swap (never delete `out_dir`
     // before the replacement succeeds!).
@@ -1166,11 +1187,8 @@ fn verify_contribution_shard_inner(
     }
 
     let manifest = archive.load_manifest()?;
-    let expected_manifest_digest = ExtractionProfile::for_options(
-        manifest.extraction_profile.max_stars_cap,
-        manifest.extraction_profile.use_dumo,
-    )
-    .digest();
+    let expected_manifest_digest =
+        ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
     // Enforce cap consistency: a 10k-truncated catalog relabeled as uncapped (cap=0 where
     // totalDetectedRefStars > masterStarsCount) or a catalog exceeding its declared cap is invalid!
     let cap_consistent = if manifest.extraction_profile.max_stars_cap == 0 {
@@ -1485,11 +1503,8 @@ pub fn write_verification_receipt(
         ));
     }
     let manifest = archive.load_manifest()?;
-    let expected_digest = ExtractionProfile::for_options(
-        manifest.extraction_profile.max_stars_cap,
-        manifest.extraction_profile.use_dumo,
-    )
-    .digest();
+    let expected_digest =
+        ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
     {
@@ -1546,11 +1561,8 @@ pub fn write_verification_receipt_from_report(
     }
     let archive = RomanArchive::open_existing(shard_dir)?;
     let manifest = archive.load_manifest()?;
-    let expected_digest = ExtractionProfile::for_options(
-        manifest.extraction_profile.max_stars_cap,
-        manifest.extraction_profile.use_dumo,
-    )
-    .digest();
+    let expected_digest =
+        ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
     if manifest.profile_digest != expected_digest
         || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
     {
@@ -1966,11 +1978,8 @@ fn build_community_inventory_inner(
                 continue;
             }
         };
-        let expected_shard_digest = ExtractionProfile::for_options(
-            manifest.extraction_profile.max_stars_cap,
-            manifest.extraction_profile.use_dumo,
-        )
-        .digest();
+        let expected_shard_digest =
+            ExtractionProfile::for_manifest_profile(&manifest.extraction_profile).digest();
         if manifest.profile_digest != expected_shard_digest
             || !ExtractionProfile::is_accepted_canonical_digest(&manifest.profile_digest)
         {
