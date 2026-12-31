@@ -56,6 +56,10 @@
       "midY": 768.67,
       "midRaDeg": 268.485289,
       "midDecDeg": -28.66337,
+      "hasWcs": true,
+      "cleanStampCount": 8,
+      "confidence": "HIGH",
+      "confidencePolicyVersion": 1,
       "points": [
         {
           "frameIndex": 24,
