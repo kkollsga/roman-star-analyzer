@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "storage": "github_release",
+  "releaseTag": "roman-archive-data-v1",
+  "assetName": "lmc_1018_wfi13__rokyholler__76e7465c9269.rcab.gz",
+  "downloadUrl": "https://github.com/kkollsga/roman-star-analyzer/releases/download/roman-archive-data-v1/lmc_1018_wfi13__rokyholler__76e7465c9269.rcab.gz",
+  "sha256": "aa21dbafe00f202e466ecaa7cf405f5f173a4daf0c38a2336aaa60538aaac74e",
+  "bytes": 23684128,
+  "snapshotDigest": "76e7465c9269a2743d010cec7e29d561bc1b8545e22e3b3650e17d4e5a747fbb",
+  "catalogDigest": "f9809946ce0663caf72d181717d676ea3326bc8ba856d9d124a59f08bbedef64",
+  "epochsCount": 35
+}
