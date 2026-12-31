@@ -17,17 +17,19 @@
 
   <div id="sky-scrim" aria-hidden="true"></div>
 
-  <!-- Top-Left Sky Menu Pill -->
-  <div class="top-left top-chrome chrome">
-    <button id="sky-menu-btn" class="pill-btn glass" type="button" aria-haspopup="true" aria-expanded="false">
-      <span class="sparkle" aria-hidden="true">✦</span>
-      <span>Milky Way</span>
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M6 9l6 6 6-6" />
-      </svg>
-    </button>
+  <!-- Whisper-quiet caption above HUD -->
+  <div id="sky-caption" class="glass" role="status" aria-live="polite"></div>
 
-    <div id="sky-menu" class="sky-menu glass" role="menu">
+  <!-- Fullscreen discreet progress pill when chrome auto-hides during scan -->
+  <div id="fs-mini-pill" class="glass" aria-hidden="true"></div>
+
+  <!-- Floating Sky Discovery Type Switcher (Visible in local app when Discoveries overlay is ON) -->
+  <div id="sky-type-bar" class="glass chrome sky-type-bar" data-requires-backend="true" hidden role="tablist" aria-label="Discovery type on sky"></div>
+
+  <!-- Floating Bottom HUD (Single Unified Interface — Zero Top Bar, Natural Scroll/Pinch Zoom) -->
+  <section id="hud" class="glass chrome" aria-label="Survey overview and explorer controls">
+    <!-- Local Backend Mode Switcher & Menu Popover (opens upward above HUD) -->
+    <div id="sky-menu" class="sky-menu glass" role="menu" data-requires-backend="true">
       <div id="sky-menu-main">
         <div class="menu-section-label">Explore</div>
         <button id="menu-discoveries-btn" class="menu-item" type="button">
@@ -117,11 +119,8 @@
         <div id="famous-list" class="famous-list"></div>
       </div>
     </div>
-  </div>
 
-  <!-- Top-Center Mode Switcher & Discovery Controls -->
-  <div class="top-center top-chrome chrome">
-    <div id="mode-switcher" class="mode-switcher glass" role="tablist" aria-label="Explorer mode" data-requires-backend="true">
+    <div id="mode-switcher" class="mode-switcher glass hud-mode-switcher" role="tablist" aria-label="Explorer mode" data-requires-backend="true">
       <button id="mode-btn-stars" class="mode-tab active" type="button" role="tab" aria-selected="true">
         <span aria-hidden="true">★</span>
         <span>Star Count</span>
@@ -135,48 +134,6 @@
         <span>Sgr A* Black Hole</span>
       </button>
     </div>
-    <button id="btn-toggle-discoveries" class="pill-btn glass discoveries-sky-toggle" type="button" aria-pressed="false" title="Mark and label discoveries directly on the Milky Way sky">
-      <span class="sparkle" aria-hidden="true">✦</span>
-      <span>Discoveries</span>
-      <span id="discoveries-toggle-count" class="discoveries-toggle-count" hidden>0</span>
-    </button>
-    <button id="btn-open-ledger" class="pill-btn glass discoveries-sky-toggle" type="button" data-static-only="true" title="Browse the verified Discovery Ledger">
-      <span>Ledger</span>
-    </button>
-    <button id="btn-open-about" class="pill-btn glass discoveries-sky-toggle" type="button" title="See how much Roman data we've scanned, what's ahead, and community contributors">
-      <span>About Roman</span>
-    </button>
-    <a id="btn-fork-pages" class="pill-btn glass discoveries-sky-toggle" data-static-only="true" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;" title="Fork the repository to run local Rust scans">
-      <span>Fork to Scan ↗</span>
-    </a>
-  </div>
-
-  <!-- Top-Right Zoom Controls -->
-  <div class="top-right top-chrome chrome">
-    <div class="zoom-group glass" role="group" aria-label="Zoom controls">
-      <button id="btn-zoom-out" class="icon-btn" type="button" title="Zoom out (-)" aria-label="Zoom out">
-        <svg viewBox="0 0 24 24"><path d="M5 12h14" /></svg>
-      </button>
-      <button id="btn-reset-view" class="icon-btn" type="button" title="Whole sky (0)" aria-label="Reset view">
-        <svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5" /><path d="M5.5 9.5V20h13V9.5" /></svg>
-      </button>
-      <button id="btn-zoom-in" class="icon-btn" type="button" title="Zoom in (+)" aria-label="Zoom in">
-        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
-      </button>
-    </div>
-  </div>
-
-  <!-- Whisper-quiet caption above HUD -->
-  <div id="sky-caption" class="glass" role="status" aria-live="polite"></div>
-
-  <!-- Fullscreen discreet progress pill when chrome auto-hides during scan -->
-  <div id="fs-mini-pill" class="glass" aria-hidden="true"></div>
-
-  <!-- Floating Sky Discovery Type Switcher (Visible in local app when Discoveries overlay is ON) -->
-  <div id="sky-type-bar" class="glass chrome sky-type-bar" data-requires-backend="true" hidden role="tablist" aria-label="Discovery type on sky"></div>
-
-  <!-- Floating Bottom HUD -->
-  <section id="hud" class="glass chrome" aria-label="Survey overview and explorer controls">
     <div class="hud-top" data-requires-backend="true">
       <div class="hud-hero">
         <span id="hud-count">Explore the Milky Way</span>
@@ -237,21 +194,29 @@
       </button>
     </div>
 
-    <!-- Read-Only GitHub Pages Survey & Discovery Filter Dock (Single Unified HUD) -->
-    <div id="hud-static-dock" class="static-dock" data-static-only="true">
+    <!-- Unified Survey & Discovery Dock (Shared by GitHub Pages Viewer & Local Explorer) -->
+    <div id="hud-static-dock" class="static-dock">
       <div class="static-dock-head">
-        <div class="static-dock-titles">
+        <div class="static-dock-titles" data-static-only="true">
           <span id="static-dock-headline" class="static-dock-headline">Loading verified Roman Space Telescope discoveries…</span>
-          <span id="static-dock-subline" class="static-dock-subline">Scroll or drag to explore · Click any marked discovery on the sky to inspect real light curves</span>
+          <span id="static-dock-subline" class="static-dock-subline">Scroll or pinch to zoom · Tap any discovery on the sky to inspect real light curves</span>
         </div>
         <div class="static-dock-jumps">
           <button id="static-jump-bulge" class="static-chip-btn" type="button">Bulge</button>
           <button id="static-jump-lmc" class="static-chip-btn" type="button">LMC</button>
           <button id="static-jump-full" class="static-chip-btn" type="button">Full Sky</button>
-          <button id="static-open-about" class="static-chip-btn accent" type="button">Survey &amp; Mission</button>
+          <button id="btn-toggle-discoveries" class="static-chip-btn dock-pins-toggle" type="button" aria-pressed="false" title="Show or hide discovery pins on the sky">
+            <span aria-hidden="true">✦</span>
+            <span>Pins</span>
+            <span id="discoveries-toggle-count" class="discoveries-toggle-count" hidden>0</span>
+          </button>
+          <button id="btn-open-ledger" class="static-chip-btn" type="button" title="Browse the verified Discovery Ledger">Ledger</button>
+          <button id="btn-open-about" class="static-chip-btn accent" type="button" title="Survey progress, mission timeline, and contributors">About Roman</button>
+          <a id="btn-fork-pages" class="static-chip-btn" data-static-only="true" href="https://github.com/kkollsga/roman-star-analyzer" target="_blank" rel="noopener noreferrer" style="text-decoration:none;" title="Fork the repository to run local Rust scans">Fork ↗</a>
+          <button id="sky-menu-btn" class="static-chip-btn" type="button" data-requires-backend="true" aria-haspopup="true" aria-expanded="false" title="Explorer menu">Menu ▴</button>
         </div>
       </div>
-      <div id="static-filter-row" class="static-filter-row" role="tablist" aria-label="Filter discoveries on sky"></div>
+      <div id="static-filter-row" class="static-filter-row" data-static-only="true" role="tablist" aria-label="Filter discoveries on sky"></div>
     </div>
   </section>
 

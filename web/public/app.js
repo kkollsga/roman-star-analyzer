@@ -528,10 +528,10 @@ function clampCamera() {
   const halfU = (state.vw * 0.5) / imgWpx;
   const halfV = (state.vh * 0.5) / imgHpx;
 
-  // Pixel-accurate overscroll margins so users can pan the full Milky Way clear of the top chrome & bottom HUD/dock
+  // Pixel-accurate overscroll margins so users can pan the full Milky Way clear of the bottom HUD/dock
   const hudRect = hudEl ? hudEl.getBoundingClientRect() : null;
-  const hudH = (hudRect && hudRect.height > 20) ? hudRect.height : (state.vw <= 640 ? 185 : 138);
-  const topMarginPx = state.vw <= 640 ? 118 : 82;
+  const hudH = (hudRect && hudRect.height > 20) ? hudRect.height : (state.vw <= 640 ? 175 : 138);
+  const topMarginPx = state.vw <= 640 ? 34 : 24;
   const bottomMarginPx = Math.min(state.vh * 0.45, hudH + 38);
   const sideMarginPx = Math.min(state.vw * 0.16, 68);
 
@@ -2819,10 +2819,10 @@ function drawDiscoveryPinsOnSky(ctx, now) {
     { dx: -34, dy: 34, left: true },
   ];
 
-  // Reserve screen regions for top controls, bottom HUD, and open right-hand ledger
+  // Reserve screen regions for safe top edge, bottom HUD, and open right-hand ledger
   const minX = 12;
-  const minY = isCompact ? 132 : 74;
-  const maxY = state.vh - (isCompact ? 196 : 162);
+  const minY = isCompact ? 38 : 22;
+  const maxY = state.vh - (isCompact ? 186 : 162);
   const maxX = state.discoveriesOpen ? Math.max(300, state.vw - 440) : state.vw - 12;
 
   for (const item of sorted) {
@@ -3450,10 +3450,10 @@ function updateFamousListDom() {
 }
 
 function closeSkyMenu() {
-  skyMenu.classList.remove('open');
-  skyMenuBtn.setAttribute('aria-expanded', 'false');
-  famousDrawer.classList.remove('open');
-  skyMenuMain.hidden = false;
+  skyMenu?.classList.remove('open');
+  skyMenuBtn?.setAttribute('aria-expanded', 'false');
+  famousDrawer?.classList.remove('open');
+  if (skyMenuMain) skyMenuMain.hidden = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -3879,9 +3879,9 @@ function resetIdleChromeTimer() {
   if (!state.isFullscreen) return;
   // Don't hide chrome while an overlay/menu is open
   if (
-    skyMenu.classList.contains('open') ||
-    tileCard.classList.contains('open') ||
-    starCard.classList.contains('open') ||
+    skyMenu?.classList.contains('open') ||
+    tileCard?.classList.contains('open') ||
+    starCard?.classList.contains('open') ||
     state.planetOpen
   ) {
     return;
@@ -4088,46 +4088,47 @@ skyStage.addEventListener('wheel', (e) => {
 // ---------------------------------------------------------------------------
 // Button & Keyboard Bindings
 // ---------------------------------------------------------------------------
-skyMenuBtn.addEventListener('click', (e) => {
+skyMenuBtn?.addEventListener('click', (e) => {
   e.stopPropagation();
+  if (!skyMenu) return;
   const isOpen = skyMenu.classList.toggle('open');
   skyMenuBtn.setAttribute('aria-expanded', String(isOpen));
   if (isOpen) {
-    famousDrawer.classList.remove('open');
-    skyMenuMain.hidden = false;
+    famousDrawer?.classList.remove('open');
+    if (skyMenuMain) skyMenuMain.hidden = false;
   }
 });
 
-document.getElementById('menu-open-saved').addEventListener('click', () => {
+document.getElementById('menu-open-saved')?.addEventListener('click', () => {
   closeSkyMenu();
   loadPresavedInstant();
 });
 
-document.getElementById('menu-replay').addEventListener('click', () => {
+document.getElementById('menu-replay')?.addEventListener('click', () => {
   closeSkyMenu();
   startReplayScan();
 });
 
-document.getElementById('menu-live-scan').addEventListener('click', () => {
+document.getElementById('menu-live-scan')?.addEventListener('click', () => {
   closeSkyMenu();
   startLiveRustScan();
 });
 
-document.getElementById('menu-famous-btn').addEventListener('click', () => {
-  skyMenuMain.hidden = true;
-  famousDrawer.classList.add('open');
+document.getElementById('menu-famous-btn')?.addEventListener('click', () => {
+  if (skyMenuMain) skyMenuMain.hidden = true;
+  famousDrawer?.classList.add('open');
   updateFamousListDom();
-  famousSearch.focus();
+  famousSearch?.focus();
 });
 
-famousBackBtn.addEventListener('click', () => {
-  famousDrawer.classList.remove('open');
-  skyMenuMain.hidden = false;
+famousBackBtn?.addEventListener('click', () => {
+  famousDrawer?.classList.remove('open');
+  if (skyMenuMain) skyMenuMain.hidden = false;
 });
 
-famousSearch.addEventListener('input', updateFamousListDom);
+famousSearch?.addEventListener('input', updateFamousListDom);
 
-document.getElementById('menu-planets-btn').addEventListener('click', () => {
+document.getElementById('menu-planets-btn')?.addEventListener('click', () => {
   openPlanetSheet();
 });
 
@@ -4229,15 +4230,15 @@ document.getElementById('menu-share-sector-btn')?.addEventListener('click', asyn
   }
 });
 
-document.getElementById('btn-zoom-in').addEventListener('click', () => {
+document.getElementById('btn-zoom-in')?.addEventListener('click', () => {
   animateCameraTo(state.cam.u, state.cam.v, state.cam.scale * 1.8, 340);
 });
 
-document.getElementById('btn-zoom-out').addEventListener('click', () => {
+document.getElementById('btn-zoom-out')?.addEventListener('click', () => {
   animateCameraTo(state.cam.u, state.cam.v, state.cam.scale / 1.8, 340);
 });
 
-document.getElementById('btn-reset-view').addEventListener('click', () => {
+document.getElementById('btn-reset-view')?.addEventListener('click', () => {
   animateCameraTo(0.5, 0.55, 1.0, 520);
 });
 
@@ -4324,10 +4325,10 @@ btnTertiary.addEventListener('click', () => {
   if (state.mode === 'complete') {
     if (state.config.hasLiveScan) {
       startLiveRustScan();
-    } else {
+    } else if (skyMenu) {
       skyMenu.classList.add('open');
-      skyMenuMain.hidden = true;
-      famousDrawer.classList.add('open');
+      if (skyMenuMain) skyMenuMain.hidden = true;
+      famousDrawer?.classList.add('open');
       updateFamousListDom();
     }
   } else {
@@ -4419,7 +4420,7 @@ planetCloseBtn.addEventListener('click', closePlanetSheet);
 
 // Close dropdown if clicking outside
 document.addEventListener('click', (e) => {
-  if (skyMenu.classList.contains('open') && !skyMenu.contains(e.target) && !skyMenuBtn.contains(e.target)) {
+  if (skyMenu?.classList.contains('open') && !skyMenu.contains(e.target) && !skyMenuBtn?.contains(e.target)) {
     closeSkyMenu();
   }
 });
@@ -4463,7 +4464,7 @@ document.addEventListener('keydown', (e) => {
     else if (theater.isDetailOpen?.()) theater.closeDetail();
     else if (theater.isOpen()) theater.close();
     else if (state.discoveriesOpen) closeDiscoveriesLedger();
-    else if (skyMenu.classList.contains('open')) closeSkyMenu();
+    else if (skyMenu?.classList.contains('open')) closeSkyMenu();
     else if (state.planetOpen) closePlanetSheet();
     else if (starCard.classList.contains('open')) closeStarCard();
     else if (moverObsCard?.classList.contains('open')) closeMoverObsCard();

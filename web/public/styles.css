@@ -959,19 +959,36 @@ body.static-pages #hud {
   stroke-linejoin: round;
 }
 
-/* Top-Left Sky Dropdown Menu */
+/* Bottom-Anchored Sky Popover Menu (local backend mode only) */
 .sky-menu {
   position: absolute;
-  top: 54px;
-  left: 0;
+  bottom: calc(100% + 12px);
+  right: 0;
   width: 310px;
   border-radius: var(--radius-card);
   padding: 10px;
   opacity: 0;
-  transform: translateY(-8px) scale(0.97);
+  transform: translateY(8px) scale(0.97);
   pointer-events: none;
   transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
   z-index: 40;
+}
+
+.hud-mode-switcher {
+  margin-bottom: 10px;
+  align-self: flex-start;
+}
+
+.dock-pins-toggle.active {
+  background: rgba(244, 217, 172, 0.22);
+  border-color: rgba(244, 217, 172, 0.55);
+  color: #FFF0D6;
+}
+
+body:not(.static-pages) #hud-static-dock {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .sky-menu.open {
@@ -4697,28 +4714,9 @@ body.static-pages #hud {
 
 /* Reduced motion & mobile responsiveness */
 @media (max-width: 640px) {
-  .top-left { top: max(12px, env(safe-area-inset-top)); left: 10px; }
-  .top-right { top: max(12px, env(safe-area-inset-top)); right: 10px; }
-  .top-center {
-    top: max(60px, calc(env(safe-area-inset-top) + 48px));
-    left: 10px;
-    right: 10px;
-    transform: none;
-    max-width: calc(100vw - 20px);
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    justify-content: flex-start;
-    padding-bottom: 2px;
-  }
-  .top-center::-webkit-scrollbar,
-  .static-filter-row::-webkit-scrollbar {
+  .static-filter-row::-webkit-scrollbar,
+  .static-dock-jumps::-webkit-scrollbar {
     display: none;
-  }
-  .discoveries-sky-toggle {
-    padding: 6px 11px;
-    font-size: 12.5px;
-    flex-shrink: 0;
   }
   #hud,
   body.static-pages #hud {
@@ -4817,7 +4815,7 @@ body.static-pages #hud {
   .sky-credit {
     right: 10px;
     bottom: auto;
-    top: max(106px, calc(env(safe-area-inset-top) + 94px));
+    top: max(10px, env(safe-area-inset-top));
     height: auto;
     font-size: 9.5px;
     padding: 3px 8px;
@@ -4835,7 +4833,7 @@ body.static-pages #hud {
     border-radius: 22px;
   }
   .sky-type-bar {
-    top: max(106px, calc(env(safe-area-inset-top) + 94px));
+    top: max(10px, env(safe-area-inset-top));
     max-width: calc(100vw - 20px);
     flex-wrap: nowrap;
     overflow-x: auto;
