@@ -1,0 +1,253 @@
+{
+  "detector": "WFI12",
+  "filter": "F146",
+  "framesScanned": 34,
+  "baselineHours": 20.583,
+  "transientsPerFrame": [
+    842,
+    1161,
+    990,
+    1353,
+    1639,
+    2000,
+    1479,
+    1865,
+    1440,
+    1472,
+    2000,
+    1650,
+    1455,
+    1795,
+    1787,
+    1497,
+    1406,
+    1911,
+    1459,
+    1372,
+    1772,
+    1428,
+    1548,
+    1841,
+    1751,
+    1860,
+    2000,
+    2000,
+    2000,
+    1483,
+    1393,
+    1309,
+    1596,
+    1604
+  ],
+  "tracks": [
+    {
+      "trackId": 1,
+      "matchedFrames": 5,
+      "totalFrames": 34,
+      "speedPxPerHour": 58.75,
+      "speedArcsecPerHour": 6.46,
+      "vxPxPerHour": -31.01,
+      "vyPxPerHour": 49.9,
+      "totalDisplacementPx": 843.27,
+      "totalDisplacementArcsec": 92.76,
+      "linearRmsPx": 0.776,
+      "medianSnr": 9.7,
+      "midX": 3439.65,
+      "midY": 1788.49,
+      "midRaDeg": 79.652819,
+      "midDecDeg": -69.511498,
+      "hasWcs": true,
+      "cleanStampCount": 0,
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "MODERATE_MOVER_QUALITY"
+      ],
+      "confidencePolicyVersion": 1,
+      "orbitReadiness": {
+        "readyForOrbitFit": false,
+        "hasMidTime": true,
+        "hasObserverState": false,
+        "hasReferenceFrame": false,
+        "hasAstrometricRms": true,
+        "hasMultiTrackletArc": true,
+        "arcHours": 14.339,
+        "trackletCount": 3,
+        "missingRequirements": [
+          "missing_observer_state_vector",
+          "missing_ephemeris_reference_frame"
+        ],
+        "threatStatusPolicy": "Unassessed · Needs Orbit (external orbit determination required before NEO/PHA classification)"
+      },
+      "points": [
+        {
+          "frameIndex": 10,
+          "obsId": "r0101802001001001210_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T06:15:20.446Z",
+          "hours": 6.244,
+          "x": 3748.96,
+          "y": 1291.34,
+          "raDeg": 79.614098,
+          "decDeg": -69.495113,
+          "peakSnr": 9.7,
+          "flux": 7.3
+        },
+        {
+          "frameIndex": 25,
+          "obsId": "r0101802001001003063_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T15:35:39.456Z",
+          "hours": 15.5826,
+          "x": 3458.1,
+          "y": 1757.36,
+          "raDeg": 79.643107,
+          "decDeg": -69.507424,
+          "peakSnr": 8.9,
+          "flux": 6.2
+        },
+        {
+          "frameIndex": 30,
+          "obsId": "r0101802001001003158_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T18:42:35.991Z",
+          "hours": 18.6983,
+          "x": 3362.55,
+          "y": 1912.28,
+          "raDeg": 79.652819,
+          "decDeg": -69.511498,
+          "peakSnr": 23.4,
+          "flux": 16.5
+        },
+        {
+          "frameIndex": 32,
+          "obsId": "r0101802001001003196_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T19:56:41.385Z",
+          "hours": 19.9332,
+          "x": 3324.38,
+          "y": 1973.65,
+          "raDeg": 79.656652,
+          "decDeg": -69.513114,
+          "peakSnr": 29.8,
+          "flux": 20.8
+        },
+        {
+          "frameIndex": 33,
+          "obsId": "r0101802001001003216_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T20:35:40.058Z",
+          "hours": 20.5828,
+          "x": 3304.27,
+          "y": 2007.83,
+          "raDeg": 79.658817,
+          "decDeg": -69.513983,
+          "peakSnr": 7.9,
+          "flux": 3.3
+        }
+      ]
+    },
+    {
+      "trackId": 2,
+      "matchedFrames": 5,
+      "totalFrames": 34,
+      "speedPxPerHour": 284.46,
+      "speedArcsecPerHour": 31.29,
+      "vxPxPerHour": 172.12,
+      "vyPxPerHour": -226.48,
+      "totalDisplacementPx": 1766.7,
+      "totalDisplacementArcsec": 194.34,
+      "linearRmsPx": 1.052,
+      "medianSnr": 15.7,
+      "midX": 2907.45,
+      "midY": 2328.07,
+      "midRaDeg": 79.684007,
+      "midDecDeg": -69.533286,
+      "hasWcs": true,
+      "cleanStampCount": 1,
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "MODERATE_MOVER_QUALITY"
+      ],
+      "confidencePolicyVersion": 1,
+      "morphology": {
+        "axisRatio": 1.054,
+        "trailAngleDeg": 75.93,
+        "fwhmMajorPx": 2.064,
+        "fwhmMinorPx": 1.958,
+        "trailed": false
+      },
+      "orbitReadiness": {
+        "readyForOrbitFit": false,
+        "hasMidTime": true,
+        "hasObserverState": false,
+        "hasReferenceFrame": false,
+        "hasAstrometricRms": true,
+        "hasMultiTrackletArc": true,
+        "arcHours": 6.208,
+        "trackletCount": 2,
+        "missingRequirements": [
+          "missing_observer_state_vector",
+          "missing_ephemeris_reference_frame"
+        ],
+        "threatStatusPolicy": "Unassessed · Needs Orbit (external orbit determination required before NEO/PHA classification)"
+      },
+      "points": [
+        {
+          "frameIndex": 22,
+          "obsId": "r0101802001001003006_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T13:44:10.885Z",
+          "hours": 13.7247,
+          "x": 2565.9,
+          "y": 2778.7,
+          "raDeg": 79.700778,
+          "decDeg": -69.541861,
+          "peakSnr": 25.5,
+          "flux": 43.0
+        },
+        {
+          "frameIndex": 23,
+          "obsId": "r0101802001001003025_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T14:21:20.095Z",
+          "hours": 14.3439,
+          "x": 2672.0,
+          "y": 2635.64,
+          "raDeg": 79.692188,
+          "decDeg": -69.537573,
+          "peakSnr": 7.2,
+          "flux": 3.4
+        },
+        {
+          "frameIndex": 24,
+          "obsId": "r0101802001001003044_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T14:58:45.852Z",
+          "hours": 14.9677,
+          "x": 2779.69,
+          "y": 2497.22,
+          "raDeg": 79.684007,
+          "decDeg": -69.533286,
+          "peakSnr": 50.1,
+          "flux": 52.8
+        },
+        {
+          "frameIndex": 25,
+          "obsId": "r0101802001001003063_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T15:35:39.456Z",
+          "hours": 15.5826,
+          "x": 2885.33,
+          "y": 2357.12,
+          "raDeg": 79.675663,
+          "decDeg": -69.529037,
+          "peakSnr": 15.7,
+          "flux": 12.6
+        },
+        {
+          "frameIndex": 32,
+          "obsId": "r0101802001001003196_0001_wfi12_f146_cal",
+          "startTime": "2026-11-30T19:56:41.385Z",
+          "hours": 19.9332,
+          "x": 3634.33,
+          "y": 1371.69,
+          "raDeg": 79.617475,
+          "decDeg": -69.499088,
+          "peakSnr": 8.5,
+          "flux": 5.5
+        }
+      ]
+    }
+  ]
+}

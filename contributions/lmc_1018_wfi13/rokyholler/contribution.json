@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "sectorId": "lmc_1018_wfi13",
+  "regionId": "lmc",
+  "tileGx": 15,
+  "tileGy": 16,
+  "contributor": "rokyholler",
+  "exportedDateUtc": "2026-12-31",
+  "profileVersion": "roman-l2-v4-mjy-rce3",
+  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "catalogDigest": "f9809946ce0663caf72d181717d676ea3326bc8ba856d9d124a59f08bbedef64",
+  "snapshotDigest": "76e7465c9269a2743d010cec7e29d561bc1b8545e22e3b3650e17d4e5a747fbb",
+  "filter": "F146",
+  "detector": "WFI13",
+  "epochsCount": 35,
+  "masterStarsCount": 10000,
+  "timeSpanHours": 21.2057,
+  "claimsPlanetCandidate": false,
+  "totalBytes": 27448467
+}
