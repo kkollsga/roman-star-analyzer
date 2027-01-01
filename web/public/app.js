@@ -2640,22 +2640,24 @@ function drawDiscoveryPinsOnSky(ctx, now) {
       ctx.globalAlpha = lineAlpha;
 
       if (spanPx < 16) {
-        // Zoomed-out overview: render ONE crisp glowing marker (avoid muddy pile of 22 overlapping circles!)
-        const r = isFocused ? 5.6 : isHigh ? 4.4 : 3.2;
+        // Zoomed-out overview: render ONE crisp hollow reticle ring (never hides the star/object underneath!)
+        const r = isFocused ? 7.2 : isHigh ? 5.6 : 4.4;
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, r + (isFocused ? 5.0 : 2.8 * pulse), 0, Math.PI * 2);
-        ctx.strokeStyle = isFocused ? '#FFF0D6' : '#FFB85C';
-        ctx.globalAlpha = isFocused ? 0.85 : 0.38;
-        ctx.lineWidth = 1.4;
+        ctx.arc(pt.x, pt.y, r + (isFocused ? 4.5 : 2.6 * pulse), 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255, 184, 92, 0.42)';
+        ctx.lineWidth = 1.2;
         ctx.stroke();
 
         ctx.globalAlpha = lineAlpha;
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-        ctx.fillStyle = isFocused ? '#FFF0D6' : '#FFB85C';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(7, 9, 13, 0.92)';
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = 'rgba(7, 9, 13, 0.90)';
+        ctx.lineWidth = 3.0;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+        ctx.strokeStyle = isFocused ? '#FFF0D6' : '#FFB85C';
+        ctx.lineWidth = isFocused ? 2.0 : 1.5;
         ctx.stroke();
         ctx.restore();
         continue;
@@ -2708,31 +2710,33 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         lastDrawnY = tp.y;
 
         const dotR = isObsSelected || isObsHovered
-          ? 5.2
+          ? 6.2
           : (isFirst || isLast)
-            ? (isFocused || isHigh ? 3.8 : 3.0)
-            : (isFocused || isHigh ? 3.0 : 2.3);
+            ? (isFocused || isHigh ? 4.8 : 4.0)
+            : (isFocused || isHigh ? 4.0 : 3.2);
 
         if (isObsSelected || isObsHovered) {
           ctx.beginPath();
-          ctx.arc(tp.x, tp.y, dotR + 4.5, 0, Math.PI * 2);
+          ctx.arc(tp.x, tp.y, dotR + 4.0, 0, Math.PI * 2);
           ctx.strokeStyle = '#FFF0D6';
-          ctx.lineWidth = 1.8;
+          ctx.lineWidth = 1.6;
           ctx.stroke();
         }
 
+        // Hollow observation ring (transparent center so exact sky pixels stay visible!)
         ctx.beginPath();
         ctx.arc(tp.x, tp.y, dotR, 0, Math.PI * 2);
-        ctx.fillStyle = isObsSelected || isObsHovered
+        ctx.strokeStyle = 'rgba(7, 9, 13, 0.92)';
+        ctx.lineWidth = 2.8;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, dotR, 0, Math.PI * 2);
+        ctx.strokeStyle = isObsSelected || isObsHovered
           ? '#FFFFFF'
-          : isFirst
-            ? '#0B0E16'
-            : isLast
-              ? '#FFF0D6'
-              : '#FFB85C';
-        ctx.fill();
-        ctx.strokeStyle = isFirst ? '#FFB85C' : 'rgba(7, 9, 13, 0.92)';
-        ctx.lineWidth = isFirst ? 1.8 : 1.2;
+          : isLast
+            ? '#FFF0D6'
+            : '#FFB85C';
+        ctx.lineWidth = (isFirst || isLast || isObsSelected || isObsHovered) ? 1.8 : 1.35;
         ctx.stroke();
 
         obsMarkers.push({
@@ -2749,23 +2753,24 @@ function drawDiscoveryPinsOnSky(ctx, now) {
       continue;
     }
 
-    const baseR = isFocused ? 6.5 : isPriority ? 4.6 : 3.2;
+    const baseR = isFocused ? 8.2 : isPriority ? 6.0 : 4.6;
+    const isCatalogMatched = Boolean(entry.officialId);
 
     ctx.save();
-    ctx.globalAlpha = isFocused ? 1.0 : isPriority ? 0.94 : 0.68;
+    ctx.globalAlpha = isFocused ? 1.0 : isPriority ? 0.95 : 0.78;
 
-    // Soft halo for priority or focused discoveries
-    if (isFocused || isPriority) {
+    // Soft outer halo for focused, priority, or GWCS catalog-matched stars
+    if (isFocused || isPriority || (isCatalogMatched && state.cam.scale >= 6)) {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, baseR + (isFocused ? 5.5 : 3.0 * pulse), 0, Math.PI * 2);
-      ctx.strokeStyle = col;
-      ctx.globalAlpha = isFocused ? 0.85 : 0.34;
-      ctx.lineWidth = isFocused ? 1.8 : 1.1;
+      ctx.arc(pt.x, pt.y, baseR + (isFocused ? 5.0 : 2.8 * pulse), 0, Math.PI * 2);
+      ctx.strokeStyle = isCatalogMatched && !isFocused ? '#7CE2B2' : col;
+      ctx.globalAlpha = isFocused ? 0.82 : 0.36;
+      ctx.lineWidth = isFocused ? 1.6 : 1.1;
       ctx.stroke();
-      ctx.globalAlpha = isFocused ? 1.0 : 0.94;
+      ctx.globalAlpha = isFocused ? 1.0 : isPriority ? 0.95 : 0.78;
     }
 
-    // Dark contrast backing + colored marker shape
+    // Hollow astronomical reticle (transparent center so the exact target star is never obscured!)
     if (isMover) {
       ctx.beginPath();
       ctx.moveTo(pt.x, pt.y - baseR - 1.5);
@@ -2773,19 +2778,37 @@ function drawDiscoveryPinsOnSky(ctx, now) {
       ctx.lineTo(pt.x, pt.y + baseR + 1.5);
       ctx.lineTo(pt.x - baseR - 1.5, pt.y);
       ctx.closePath();
-      ctx.fillStyle = col;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(7, 9, 13, 0.9)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(7, 9, 13, 0.88)';
+      ctx.lineWidth = 3.0;
+      ctx.stroke();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = isFocused ? 2.0 : 1.5;
       ctx.stroke();
     } else {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, baseR, 0, Math.PI * 2);
-      ctx.fillStyle = col;
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(7, 9, 13, 0.9)';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(7, 9, 13, 0.88)';
+      ctx.lineWidth = 3.0;
       ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, baseR, 0, Math.PI * 2);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = isFocused ? 2.0 : 1.5;
+      ctx.stroke();
+
+      // Open exterior crosshair ticks when focused or zoomed in (never crossing center!)
+      if (isFocused || (isPriority && state.cam.scale >= 8)) {
+        const t0 = baseR + 2.5;
+        const t1 = baseR + (isFocused ? 6.5 : 4.8);
+        ctx.beginPath();
+        ctx.moveTo(pt.x - t1, pt.y); ctx.lineTo(pt.x - t0, pt.y);
+        ctx.moveTo(pt.x + t0, pt.y); ctx.lineTo(pt.x + t1, pt.y);
+        ctx.moveTo(pt.x, pt.y - t1); ctx.lineTo(pt.x, pt.y - t0);
+        ctx.moveTo(pt.x, pt.y + t0); ctx.lineTo(pt.x, pt.y + t1);
+        ctx.strokeStyle = isFocused ? '#FFFFFF' : col;
+        ctx.lineWidth = isFocused ? 1.5 : 1.1;
+        ctx.stroke();
+      }
     }
 
     ctx.restore();
@@ -3035,9 +3058,10 @@ function drawFamousStars(ctx, now) {
   const placedBoxes = [];
   let labelsDrawn = 0;
 
-  // Prioritize selected, hovered, then Tier 1 -> 2 -> 3
+  // Only plot astrometrically matched stars on the sky (never decorative un-matched guide stars!)
   const visible = [];
   for (const star of state.famousStars) {
+    if (!star || star.verifiedCatalogMatch !== true) continue;
     const unlockedAt = state.famousUnlockedAt.get(star.id);
     if (unlockedAt === undefined) continue;
     const isFocused = star.id === state.selectedStarId || star.id === state.hoveredStarId;
@@ -3147,6 +3171,7 @@ function hitTestFamousStar(sx, sy) {
   let bestDist2 = 22 * 22; // 44px invisible Apple touch target!
 
   for (const star of state.famousStars) {
+    if (!star || star.verifiedCatalogMatch !== true) continue;
     if (!state.famousUnlockedAt.has(star.id)) continue;
     const isFocused = star.id === state.selectedStarId;
     if (!isFocused && star.tier > maxTier) continue;
