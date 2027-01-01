@@ -687,14 +687,32 @@ fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
         build_jpl_sbident_query_params, parse_jpl_sbident_response,
     };
 
-    // 1. Southern Galactic Bulge coordinates: hyphen-delimited sexagesimal + M-prefix negative Dec
-    let params =
-        build_jpl_sbident_query_params(266.4000, -29.0000, "2026-09-29T12:30:00Z", 2.0).unwrap();
+    let l2_pos = [1_500_000.0, -240_000.0, 85_000.0];
+    let l2_vel = Some([0.25, -0.18, 0.04]);
+
+    // 1. Southern Galactic Bulge coordinates: verified L2 xobs, whole-second obs-time (fractional
+    //    seconds rounded), hyphen-delimited sexagesimal + M-prefix negative Dec.
+    let params = build_jpl_sbident_query_params(
+        266.4000,
+        -29.0000,
+        "2026-09-29T12:30:00.744Z",
+        2.0,
+        l2_pos,
+        l2_vel,
+    )
+    .unwrap();
     let map: std::collections::HashMap<_, _> = params.into_iter().collect();
-    assert_eq!(map.get("mpc-code").map(String::as_str), Some("289"));
+    assert!(
+        !map.contains_key("mpc-code"),
+        "Must use xobs state vector instead of unsupported mpc-code=289"
+    );
+    assert_eq!(
+        map.get("xobs").map(String::as_str),
+        Some("1500000.000,-240000.000,85000.000,0.250000,-0.180000,0.040000")
+    );
     assert_eq!(
         map.get("obs-time").map(String::as_str),
-        Some("2026-09-29 12:30:00")
+        Some("2026-09-29_12:30:01")
     );
     assert_eq!(
         map.get("fov-ra-center").map(String::as_str),
@@ -708,10 +726,25 @@ fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
     let dec_hw: f64 = map["fov-dec-hwidth"].parse().unwrap();
     assert!(ra_hw > dec_hw, "RA half-width must account for 1/cos(dec)");
 
-    // 2. Positive declination (no M prefix) and RA wrap seam near 360 deg
-    let params_pos =
-        build_jpl_sbident_query_params(359.99999, 12.5, "2026-10-01T00:00:00Z", 2.0).unwrap();
+    // 2. Positive declination (no M prefix), position-only xobs, and RA wrap seam near 360 deg
+    let params_pos = build_jpl_sbident_query_params(
+        359.99999,
+        12.5,
+        "2026-10-01T00:00:00.123Z",
+        2.0,
+        l2_pos,
+        None,
+    )
+    .unwrap();
     let map_pos: std::collections::HashMap<_, _> = params_pos.into_iter().collect();
+    assert_eq!(
+        map_pos.get("xobs").map(String::as_str),
+        Some("1500000.000,-240000.000,85000.000")
+    );
+    assert_eq!(
+        map_pos.get("obs-time").map(String::as_str),
+        Some("2026-10-01_00:00:00")
+    );
     assert_eq!(
         map_pos.get("fov-ra-center").map(String::as_str),
         Some("00-00-00.00")
@@ -721,35 +754,142 @@ fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
         Some("12-30-00.0")
     );
 
-    // 3. Invalid inputs fail closed
-    assert!(build_jpl_sbident_query_params(10.0, 95.0, "2026-10-01T00:00:00Z", 2.0).is_err());
-    assert!(build_jpl_sbident_query_params(10.0, 10.0, "", 2.0).is_err());
+    // 3. Invalid inputs fail closed (bad dec, empty/garbage timestamp, degenerate/NaN xobs)
+    assert!(
+        build_jpl_sbident_query_params(10.0, 95.0, "2026-10-01T00:00:00Z", 2.0, l2_pos, None)
+            .is_err()
+    );
+    assert!(build_jpl_sbident_query_params(10.0, 10.0, "", 2.0, l2_pos, None).is_err());
+    assert!(build_jpl_sbident_query_params(
+        10.0,
+        10.0,
+        "2026-10-05T00:24:00:bogusZ",
+        2.0,
+        l2_pos,
+        None
+    )
+    .is_err());
+    assert!(build_jpl_sbident_query_params(
+        10.0,
+        10.0,
+        "2026-10-01T00:00:00Z",
+        2.0,
+        [0.0, 0.0, 0.0],
+        None
+    )
+    .is_err());
+    assert!(build_jpl_sbident_query_params(
+        10.0,
+        10.0,
+        "2026-10-01T00:00:00Z",
+        2.0,
+        [f64::NAN, 1.0, 1.0],
+        None
+    )
+    .is_err());
 
     // 4. Error payload MUST return Err (never collapse to Ok(None)!)
-    let err_json = br#"{"code":"400","message":"invalid observer code 289"}"#;
+    let err_json = br#"{"code":"400","message":"Observatory code 289 not in obscode file"}"#;
     let err = parse_jpl_sbident_response(err_json, 266.4, -29.0, 2.0)
         .expect_err("JPL API error payload must return Err");
     assert!(err.to_string().contains("400"));
 
-    // 5. Missing both data and count fields MUST return Err
+    // 5. Malformed/incomplete payloads MUST fail closed as Err:
+    //    - empty JSON object
+    //    - declared n_first_pass > 0 with missing data array
+    //    - positive data row without fields_first definitions
+    //    - rows with zero parseable coordinates
     assert!(parse_jpl_sbident_response(b"{}", 266.4, -29.0, 2.0).is_err());
+    assert!(
+        parse_jpl_sbident_response(br#"{"n_first_pass":1}"#, 266.4, -29.0, 2.0).is_err(),
+        "n_first_pass=1 without data_first_pass must fail closed"
+    );
+    assert!(
+        parse_jpl_sbident_response(
+            br#"{"n_first_pass":1,"data_first_pass":[["(433) Eros","17:45:36","-29 00'00\""]]}"#,
+            266.4,
+            -29.0,
+            2.0
+        )
+        .is_err(),
+        "Headerless rows without fields_first must fail closed"
+    );
+    assert!(
+        parse_jpl_sbident_response(
+            br#"{"fields_first":["Object name","Astrometric RA (hh:mm:ss)","Astrometric Dec (dd mm'ss\")"],"data_first_pass":[["BadObj","not-an-ra","not-a-dec"]]}"#,
+            266.4,
+            -29.0,
+            2.0
+        )
+        .is_err(),
+        "Non-empty rows with zero parseable coordinates must fail closed"
+    );
 
     // 6. Explicit zero-match response returns Ok(None)
-    let empty_json = br#"{"n_first_pass":0,"data_first_pass":[]}"#;
-    assert!(parse_jpl_sbident_response(empty_json, 266.4, -29.0, 2.0)
-        .unwrap()
-        .is_none());
+    assert!(
+        parse_jpl_sbident_response(br#"{"n_first_pass":0}"#, 266.4, -29.0, 2.0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(parse_jpl_sbident_response(
+        br#"{"n_first_pass":0,"data_first_pass":[]}"#,
+        266.4,
+        -29.0,
+        2.0
+    )
+    .unwrap()
+    .is_none());
 
-    // 7. Valid asteroid match parses cleanly
-    let hit_json = br#"{
-        "fields_first": ["Object name", "Astrometric RA (hh:mm:ss)", "Astrometric Dec (dd'mm\"ss)", "dRA*cos(Dec)", "dDec", "Vmag"],
-        "data_first_pass": [["(433) Eros", "17:45:36.2", "-29:00:05.0", "18.0", "24.0", "17.4"]]
+    // 7. Recorded live NASA JPL `sb_ident.api` response fixture (exact `fields_first` schema,
+    //    `dd mm'ss"` declination punctuation, `Visual magnitude (V)`, scientific-notation rates).
+    let live_jpl_fixture = br#"{
+        "n_first_pass": 3,
+        "fields_first": [
+            "Object name",
+            "Astrometric RA (hh:mm:ss)",
+            "Astrometric Dec (dd mm'ss\")",
+            "Dist. from center RA (\")",
+            "Dist. from center Dec (\")",
+            "Dist. from center Norm (\")",
+            "Visual magnitude (V)",
+            "RA rate (\"/h)",
+            "Dec rate (\"/h)",
+            "Est. error RA (\")",
+            "Est. error Dec (\")"
+        ],
+        "data_first_pass": [
+            ["3056 INAG (1978 VD1)", "17:43:29", "-28 51'12\"", "-2.E3", "528.", "1744.", "17.4", "5.439E+01", "3.074E+00", "36.84", "36.84"],
+            ["719 Albert (A911 TB)", "09:26:25", "+02 44'52\"", "0.", "0.", "0.", "18.2", "-1.200E+01", "1.600E+01", "5.00", "5.00"],
+            ["894 Erda (A918 LA)", "09:18:54", "+01 30'04\"", "-7.E3", "-4.E3", "8110.", "14.8", "-2.678E+01", "1.311E+01", "9868.", "9868."]
+        ]
     }"#;
-    let m = parse_jpl_sbident_response(hit_json, 266.4, -29.0, 2.0)
+    // Exact coordinates of 719 Albert: 09:26:25 = 141.6041667 deg, +02 44'52" = +2.7477778 deg
+    let ra_albert = (9.0 + 26.0 / 60.0 + 25.0 / 3600.0) * 15.0;
+    let dec_albert = 2.0 + 44.0 / 60.0 + 52.0 / 3600.0;
+    let m_albert = parse_jpl_sbident_response(live_jpl_fixture, ra_albert, dec_albert, 2.0)
         .unwrap()
-        .expect("Should parse matching asteroid");
-    assert_eq!(m.name, "(433) Eros");
-    assert_eq!(m.v_mag, Some(17.4));
-    assert_eq!(m.rate_arcsec_hr, Some(30.0));
-    assert!(m.sep_arcsec < 10.0);
+        .expect("Must parse genuine JPL +dd mm'ss\" declination match for 719 Albert");
+    assert_eq!(m_albert.name, "719 Albert (A911 TB)");
+    assert!(
+        m_albert.sep_arcsec < 0.05,
+        "Expected 0.0 arcsec match, got {}",
+        m_albert.sep_arcsec
+    );
+    assert_eq!(m_albert.v_mag, Some(18.2));
+    assert_eq!(m_albert.rate_arcsec_hr, Some(20.0));
+
+    // Exact coordinates of southern Bulge match 3056 INAG: 17:43:29, -28 51'12"
+    let ra_inag = (17.0 + 43.0 / 60.0 + 29.0 / 3600.0) * 15.0;
+    let dec_inag = -(28.0 + 51.0 / 60.0 + 12.0 / 3600.0);
+    let m_inag = parse_jpl_sbident_response(live_jpl_fixture, ra_inag, dec_inag, 2.0)
+        .unwrap()
+        .expect("Must parse southern JPL -dd mm'ss\" match for 3056 INAG");
+    assert_eq!(m_inag.name, "3056 INAG (1978 VD1)");
+    assert!(m_inag.sep_arcsec < 0.05);
+    assert_eq!(m_inag.v_mag, Some(17.4));
+    assert!(
+        (m_inag.rate_arcsec_hr.unwrap() - 54.48).abs() < 0.05,
+        "Expected ~54.48 \"/hr from scientific-notation JPL rates, got {:?}",
+        m_inag.rate_arcsec_hr
+    );
 }

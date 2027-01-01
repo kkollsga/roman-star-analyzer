@@ -2936,14 +2936,85 @@ fn main() {
                     eprintln!("Invalid --aperture '{aperture}' (expected r15, r25, r35, psf, dia)");
                     std::process::exit(2);
                 });
+            let archive_canon = std::fs::canonicalize(&archive).unwrap_or_else(|e| {
+                eprintln!("Failed to resolve archive path {}: {e}", archive.display());
+                std::process::exit(2);
+            });
+            if let Some(ref out_p) = out_json {
+                // Strictly refuse writing `--out-json` inside or symlinked into `--archive`.
+                if let Ok(meta) = std::fs::symlink_metadata(out_p) {
+                    if meta.file_type().is_symlink() {
+                        eprintln!(
+                            "Refusing to write --out-json through symlink {}",
+                            out_p.display()
+                        );
+                        std::process::exit(2);
+                    }
+                    if let Ok(target_canon) = std::fs::canonicalize(out_p) {
+                        if target_canon.starts_with(&archive_canon) {
+                            eprintln!(
+                                "Refusing to write --out-json inside input archive directory: {}",
+                                out_p.display()
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let out_abs = if out_p.is_absolute() {
+                    out_p.clone()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                        .join(out_p)
+                };
+                let mut ancestor = out_abs.parent();
+                while let Some(anc) = ancestor {
+                    if anc.exists() {
+                        if let Ok(anc_canon) = std::fs::canonicalize(anc) {
+                            if anc_canon.starts_with(&archive_canon) {
+                                eprintln!(
+                                    "Refusing to write --out-json inside input archive directory: {}",
+                                    out_p.display()
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                        break;
+                    }
+                    ancestor = anc.parent();
+                }
+            }
+            let mut disposable_cache: Option<std::path::PathBuf> = None;
             let hydrated_path = if roman_star_analyzer::blob::is_thin_shard(&archive) {
-                match roman_star_analyzer::blob::hydrate_shard_to_cache(
-                    &archive,
-                    std::path::Path::new("out/blob_cache"),
-                    true,
-                ) {
+                // Never hydrate into a path overlapping `--archive` (e.g. when CWD is inside the shard).
+                let existing_default = std::path::Path::new("out/blob_cache");
+                let reusable_cache = existing_default
+                    .exists()
+                    .then(|| std::fs::canonicalize(existing_default).ok())
+                    .flatten()
+                    .filter(|c| !c.starts_with(&archive_canon) && !archive_canon.starts_with(c));
+                let cache_dir = if let Some(c) = reusable_cache {
+                    c
+                } else {
+                    let uniq = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let tmp_cache = std::env::temp_dir().join(format!(
+                        "roman_bench_cache_{}_{}",
+                        std::process::id(),
+                        uniq
+                    ));
+                    disposable_cache = Some(tmp_cache.clone());
+                    tmp_cache
+                };
+                match roman_star_analyzer::blob::hydrate_shard_to_cache(&archive, &cache_dir, true)
+                {
                     Ok(p) => p,
                     Err(e) => {
+                        if let Some(ref dc) = disposable_cache {
+                            let _ = std::fs::remove_dir_all(dc);
+                        }
                         eprintln!("Failed to hydrate thin shard {}: {e}", archive.display());
                         std::process::exit(1);
                     }
@@ -2953,6 +3024,9 @@ fn main() {
             };
             let arc = roman_star_analyzer::archive::RomanArchive::open_existing(&hydrated_path)
                 .unwrap_or_else(|e| {
+                    if let Some(ref dc) = disposable_cache {
+                        let _ = std::fs::remove_dir_all(dc);
+                    }
                     eprintln!("Failed to open archive {}: {e}", hydrated_path.display());
                     std::process::exit(1);
                 });
@@ -2962,11 +3036,14 @@ fn main() {
                 seed,
                 ..Default::default()
             };
-            let report = roman_star_analyzer::timeseries::benchmark_archive_recovery(&arc, &bcfg)
-                .unwrap_or_else(|e| {
-                    eprintln!("benchmark-archive failed: {e}");
-                    std::process::exit(1);
-                });
+            let report = roman_star_analyzer::timeseries::benchmark_archive_recovery(&arc, &bcfg);
+            if let Some(ref dc) = disposable_cache {
+                let _ = std::fs::remove_dir_all(dc);
+            }
+            let report = report.unwrap_or_else(|e| {
+                eprintln!("benchmark-archive failed: {e}");
+                std::process::exit(1);
+            });
             let json = serde_json::to_string_pretty(&report).unwrap_or_default();
             if let Some(out_p) = out_json {
                 if let Err(e) = std::fs::write(&out_p, &json) {
@@ -3002,15 +3079,32 @@ fn main() {
                 std::process::exit(1);
             });
             if enrich_jpl {
+                let manifest = arc.load_manifest().unwrap_or_else(|e| {
+                    eprintln!("Failed to load archive manifest for JPL enrichment: {e}");
+                    std::process::exit(1);
+                });
                 let mut matches = Vec::new();
                 for tr in &report.tracks {
                     if let Some(mid_pt) = tr.points.get(tr.points.len() / 2) {
                         if mid_pt.ra_deg.abs() > 1e-6 || mid_pt.dec_deg.abs() > 1e-6 {
+                            let ep_opt = manifest.epochs.iter().find(|e| e.obs_id == mid_pt.obs_id);
+                            let Some(pos_km) = ep_opt.and_then(|e| e.spacecraft_pos_km) else {
+                                matches.push(serde_json::json!({
+                                    "trackId": tr.track_id,
+                                    "jplStatus": "UNAVAILABLE_NO_EPHEMERIS",
+                                    "jplMatch": serde_json::Value::Null,
+                                    "jplError": "Epoch lacks verified roman-l2-v5 geocentric ICRF spacecraft position vector required for JPL sb_ident.api xobs query",
+                                }));
+                                continue;
+                            };
+                            let vel_kms = ep_opt.and_then(|e| e.spacecraft_vel_kms);
                             match roman_star_analyzer::registry::query_jpl_sbident_l2(
                                 mid_pt.ra_deg,
                                 mid_pt.dec_deg,
                                 &mid_pt.start_time,
                                 2.0,
+                                pos_km,
+                                vel_kms,
                             ) {
                                 Ok(Some(hit)) => matches.push(serde_json::json!({
                                     "trackId": tr.track_id,

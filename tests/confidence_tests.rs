@@ -2533,6 +2533,14 @@ fn phase3_benchmark_archive_and_weighted_tangent_mover_refit() {
     .unwrap();
     assert_eq!(brep.classes.len(), 6);
     assert_eq!(brep.quiet_pool_size, 25);
+    assert!(
+        brep.benchmark_scope.contains("psf_dia_aperture_centroid")
+            && brep
+                .benchmark_scope
+                .contains("excluding_chip_and_neighbor_correlation"),
+        "benchmark_scope must accurately qualify single-star vetting scope: {}",
+        brep.benchmark_scope
+    );
     assert_eq!(
         fs::read_dir(dir_b.join("analysis")).unwrap().count(),
         0,
@@ -2555,6 +2563,35 @@ fn phase3_benchmark_archive_and_weighted_tangent_mover_refit() {
             );
         }
     }
+
+    // 1b. Astra Gate 3 P1 #4: CLI `benchmark-archive --out-json <archive>/manifest.json` MUST
+    //     fail closed (exit 2) without mutating `manifest.json`!
+    let manifest_bytes_before = fs::read(dir_b.join("manifest.json")).unwrap();
+    let bin = env!("CARGO_BIN_EXE_roman-star-analyzer");
+    let out_self = std::process::Command::new(bin)
+        .args([
+            "benchmark-archive",
+            "--archive",
+            dir_b.to_str().unwrap(),
+            "--trials",
+            "2",
+            "--out-json",
+            dir_b.join("manifest.json").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run benchmark-archive CLI");
+    assert_eq!(
+        out_self.status.code(),
+        Some(2),
+        "Writing --out-json inside input archive must fail closed with exit 2, stderr={}",
+        String::from_utf8_lossy(&out_self.stderr)
+    );
+    assert_eq!(
+        fs::read(dir_b.join("manifest.json")).unwrap(),
+        manifest_bytes_before,
+        "Input archive manifest.json must remain byte-identical after rejected --out-json"
+    );
+
     let _ = fs::remove_dir_all(&dir_b);
 
     // 2. Inverse-variance SNR^2-weighted gnomonic TAN tangent-plane mover refit across RA 359.99->0.01

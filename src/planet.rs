@@ -2528,24 +2528,39 @@ pub fn fit_periodic_wave(
     }
 
     // Local curvature period uncertainty: sigma_f = sqrt(2 * s2 / (d2 chi2 / df2)), sigma_P = sigma_f / f^2.
-    let h_curv = ((hi2 - lo2) / n_fine2 as f64).max(best_freq * 1e-3);
-    let f_lo_c = (best_freq - h_curv).max(f_min * 0.5);
-    let f_hi_c = best_freq + h_curv;
-    let period_uncertainty_hr = match (eval_sinusoid(f_lo_c), eval_sinusoid(f_hi_c)) {
-        (Some((c_lo, _)), Some((c_hi, _))) => {
-            let step_eff = 0.5 * (f_hi_c - f_lo_c);
-            let d2 = (c_lo + c_hi - 2.0 * best_c2) / (step_eff * step_eff).max(1e-18);
-            if d2.is_finite() && d2 > 1e-9 {
-                let dof = (m as f64 - 4.0).max(1.0);
-                let s2 = (best_c2 / dof).max(1.0);
-                let sigma_f = (2.0 * s2 / d2).sqrt();
-                let sigma_p = (sigma_f / (best_freq * best_freq)).clamp(1e-5, period_hr);
-                Some((sigma_p * 10_000.0).round() / 10_000.0)
-            } else {
-                None
+    // Omit uncertainty if best_freq sits on a search boundary (curvature is one-sided there), and
+    // format positive uncertainty to 4 significant digits so tiny real uncertainties never collapse to 0.0.
+    let at_boundary = best_freq <= f_min * 1.001 || best_freq >= f_max * 0.999;
+    let period_uncertainty_hr = if at_boundary {
+        None
+    } else {
+        let h_curv = ((hi2 - lo2) / n_fine2 as f64).max(best_freq * 1e-3);
+        let f_lo_c = (best_freq - h_curv).max(f_min);
+        let f_hi_c = (best_freq + h_curv).min(f_max);
+        match (eval_sinusoid(f_lo_c), eval_sinusoid(f_hi_c)) {
+            (Some((c_lo, _)), Some((c_hi, _))) => {
+                let d_lo = best_freq - f_lo_c;
+                let d_hi = f_hi_c - best_freq;
+                if d_lo > 0.0 && d_hi > 0.0 && c_lo >= best_c2 && c_hi >= best_c2 {
+                    let d2 =
+                        2.0 * ((c_hi - best_c2) / d_hi + (c_lo - best_c2) / d_lo) / (d_lo + d_hi);
+                    if d2.is_finite() && d2 > 1e-9 {
+                        let dof = (m as f64 - 4.0).max(1.0);
+                        let s2 = (best_c2 / dof).max(1.0);
+                        let sigma_f = (2.0 * s2 / d2).sqrt();
+                        let sigma_p = (sigma_f / (best_freq * best_freq)).clamp(1e-7, period_hr);
+                        let exp10 = sigma_p.abs().log10().floor();
+                        let scale = 10.0_f64.powf(3.0 - exp10);
+                        Some((sigma_p * scale).round() / scale)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
+            _ => None,
         }
-        _ => None,
     };
 
     // Normalized spectral window function power W(f) in [0, 1] at winning frequency (Deeming 1975 /
@@ -2723,42 +2738,124 @@ pub fn fit_geometric_eb_model(
     }
 
     // Step 2: Compare competing second-order EB components (Mowlavi+ 2023 nested-model order):
-    //   - Model E: Primary Gaussian + out-of-eclipse ellipsoidal cosine (`c_ell * cos(...)`)
-    //   - Model S: Primary Gaussian + distinct secondary inverted Gaussian (`>= 2.5 * s1` away)
-    // Evaluating ellipsoidal cosine BEFORE committing a secondary Gaussian ensures a smooth
-    // ellipsoidal cosine trough is never misfit as a detached secondary eclipse!
-    let inv2s1 = 0.5 / (best_s1 * best_s1);
+    //   - Model E: Jointly optimized Primary Gaussian + out-of-eclipse ellipsoidal cosine
+    //              `F(t) = B - d1 * g1(t; s1) + c_ell * cos(2*pi*(t - t1) / P_ell)` across a
+    //              dense log-spaced period grid `[max(4*med_cad, 0.25*span), 2.5*span]` plus
+    //              local refinement and `s1` width adjustment.
+    //   - Model S: Primary Gaussian + distinct secondary inverted Gaussian (`>= 2.5 * s1` away,
+    //              `>= 2` clean points inside `1.5 * s2`) which must beat BOTH primary-only AND
+    //              jointly-optimized Model E by `>= 16.0` in chi-squared.
+    let inv2s1_init = 0.5 / (best_s1 * best_s1);
     let mut ell_only_c2 = best_c2;
+    let mut ell_only_b = best_b;
+    let mut ell_only_d1 = best_d1;
+    let mut ell_only_s1 = best_s1;
     let mut ell_only_amp = 0.0f64;
     let mut ell_only_period = span * 2.0;
-    for &pe in &[span * 0.6, span, span * 1.5, span * 2.0] {
+    let mut ell_only_won = false;
+
+    let eval_joint_ell = |pe: f64, s1_try: f64| -> Option<(f64, f64, f64, f64)> {
         if pe <= med_cad * 4.0 {
-            continue;
+            return None;
         }
+        let inv2s = 0.5 / (s1_try * s1_try);
         let omega = std::f64::consts::TAU / pe;
-        let mut num = 0.0;
-        let mut den = 0.0;
+        let mut a = [[0.0f64; 3]; 3];
+        let mut rhs = [0.0f64; 3];
         for i in 0..m {
-            let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
-            let pred0 = best_b - best_d1 * g1;
-            let basis = (omega * (vt[i] - best_t1)).cos();
-            num += vw[i] * basis * (vf[i] - pred0);
-            den += vw[i] * basis * basis;
-        }
-        if den > 1e-12 {
-            let c_e = num / den;
-            if c_e.abs() / best_b >= 0.01 && c_e.abs() / best_b <= 0.25 {
-                let mut c2_e = 0.0;
-                for i in 0..m {
-                    let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
-                    let pred = best_b - best_d1 * g1 + c_e * (omega * (vt[i] - best_t1)).cos();
-                    let r = (vf[i] - pred) / vsig[i];
-                    c2_e += r * r;
+            let dt = vt[i] - best_t1;
+            let g1 = (-dt * dt * inv2s).exp();
+            let cs = (omega * dt).cos();
+            let basis = [1.0, -g1, cs];
+            let w = vw[i];
+            for r in 0..3 {
+                rhs[r] += w * basis[r] * vf[i];
+                for col in 0..3 {
+                    a[r][col] += w * basis[r] * basis[col];
                 }
-                if c2_e + 9.0 < ell_only_c2 {
+            }
+        }
+        for (r, row) in a.iter_mut().enumerate() {
+            row[r] += 1e-10;
+        }
+        let coef = solve_3x3(a, rhs)?;
+        let (bf, d1f, ce) = (coef[0], coef[1], coef[2]);
+        if !bf.is_finite()
+            || !d1f.is_finite()
+            || !ce.is_finite()
+            || bf <= 0.1
+            || d1f < 0.05 * bf
+            || d1f > 0.98 * bf
+            || ce.abs() / bf < 0.01
+            || ce.abs() / bf > 0.30
+        {
+            return None;
+        }
+        let mut c2 = 0.0;
+        for i in 0..m {
+            let dt = vt[i] - best_t1;
+            let g1 = (-dt * dt * inv2s).exp();
+            let pred = bf - d1f * g1 + ce * (omega * dt).cos();
+            let r = (vf[i] - pred) / vsig[i];
+            c2 += r * r;
+        }
+        Some((c2, bf, d1f, ce))
+    };
+
+    let p_ell_min = (med_cad * 4.0).max(span * 0.25);
+    let p_ell_max = (span * 2.5).max(p_ell_min * 1.5);
+    let n_ell_grid = 36usize;
+    let s1_scales = [
+        (best_s1 * 0.70).clamp(s_min, s_max),
+        best_s1,
+        (best_s1 * 1.40).clamp(s_min, s_max),
+    ];
+    let mut best_ell_raw_c2 = f64::INFINITY;
+    let mut best_ell_pe = p_ell_max;
+    for pi in 0..=n_ell_grid {
+        let frac = pi as f64 / n_ell_grid as f64;
+        let pe = p_ell_min * (p_ell_max / p_ell_min).powf(frac);
+        for &s1_try in &s1_scales {
+            if let Some((c2_e, bf, d1f, ce)) = eval_joint_ell(pe, s1_try) {
+                if c2_e < best_ell_raw_c2 {
+                    best_ell_raw_c2 = c2_e;
+                    best_ell_pe = pe;
+                }
+                if c2_e + 9.0 < best_c2 && c2_e < ell_only_c2 {
                     ell_only_c2 = c2_e;
-                    ell_only_amp = c_e;
+                    ell_only_b = bf;
+                    ell_only_d1 = d1f;
+                    ell_only_s1 = s1_try;
+                    ell_only_amp = ce;
                     ell_only_period = pe;
+                    ell_only_won = true;
+                }
+            }
+        }
+    }
+    if best_ell_raw_c2.is_finite() {
+        let ratio_step = (p_ell_max / p_ell_min).powf(1.5 / n_ell_grid as f64);
+        let p_lo = (best_ell_pe / ratio_step).max(p_ell_min);
+        let p_hi = (best_ell_pe * ratio_step).min(p_ell_max);
+        let n_ref = 16usize;
+        let s1_fine = [
+            (ell_only_s1 * 0.85).clamp(s_min, s_max),
+            ell_only_s1,
+            (ell_only_s1 * 1.15).clamp(s_min, s_max),
+        ];
+        for ri in 0..=n_ref {
+            let pe = p_lo + (ri as f64 / n_ref as f64) * (p_hi - p_lo);
+            for &s1_try in &s1_fine {
+                if let Some((c2_e, bf, d1f, ce)) = eval_joint_ell(pe, s1_try) {
+                    if c2_e + 9.0 < best_c2 && c2_e < ell_only_c2 {
+                        ell_only_c2 = c2_e;
+                        ell_only_b = bf;
+                        ell_only_d1 = d1f;
+                        ell_only_s1 = s1_try;
+                        ell_only_amp = ce;
+                        ell_only_period = pe;
+                        ell_only_won = true;
+                    }
                 }
             }
         }
@@ -2771,7 +2868,7 @@ pub fn fit_geometric_eb_model(
         if (vt[i] - best_t1).abs() < (2.5 * best_s1).max(med_cad * 2.0) {
             continue;
         }
-        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_init).exp();
         let res = vf[i] - (best_b - best_d1 * g1);
         if res < worst_sec_res {
             worst_sec_res = res;
@@ -2783,16 +2880,21 @@ pub fn fit_geometric_eb_model(
     let mut d2_opt: Option<f64> = None;
     if let Some(si2) = best_sec_idx {
         let t2 = vt[si2];
-        // Secondary Gaussian must beat BOTH the primary-only AND ellipsoidal-only models by >= 9.0!
-        let mut best_c2_sec = best_c2.min(ell_only_c2);
+        // Secondary Gaussian must beat BOTH primary-only AND jointly-optimized ellipsoidal Model E by >= 16.0!
+        let sec_bar = best_c2.min(ell_only_c2);
+        let mut best_c2_sec = sec_bar;
         let mut best_sec_params: Option<(f64, f64, f64, f64)> = None;
         for &mult in &[0.6, 1.0, 1.4] {
             let s2 = (best_s1 * mult).clamp(s_min, s_max);
+            let n_in_sec = vt.iter().filter(|&&t| (t - t2).abs() <= 1.5 * s2).count();
+            if n_in_sec < 2 {
+                continue;
+            }
             let inv2s2 = 0.5 / (s2 * s2);
             let mut a = [[0.0f64; 3]; 3];
             let mut rhs = [0.0f64; 3];
             for i in 0..m {
-                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_init).exp();
                 let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
                 let basis = [1.0, -g1, -g2];
                 let w = vw[i];
@@ -2814,14 +2916,29 @@ pub fn fit_geometric_eb_model(
                     && d1f <= 0.98 * bf
                     && d2f <= d1f * 1.15
                 {
+                    // Require >= 2 genuinely dipped exposures inside the secondary trough so a
+                    // single isolated outlier can never fabricate a detached secondary eclipse.
+                    let n_sec_dipped = (0..m)
+                        .filter(|&i| {
+                            if (vt[i] - t2).abs() > 1.5 * s2 {
+                                return false;
+                            }
+                            let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_init).exp();
+                            let drop_below = (bf - d1f * g1) - vf[i];
+                            drop_below >= (0.20 * d2f).max(2.0 * vsig[i])
+                        })
+                        .count();
+                    if n_sec_dipped < 2 {
+                        continue;
+                    }
                     let mut c2 = 0.0;
                     for i in 0..m {
-                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_init).exp();
                         let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
                         let r = (vf[i] - (bf - d1f * g1 - d2f * g2)) / vsig[i];
                         c2 += r * r;
                     }
-                    if c2 + 9.0 < best_c2_sec {
+                    if c2 + 16.0 < sec_bar && c2 < best_c2_sec {
                         best_c2_sec = c2;
                         best_sec_params = Some((bf, d1f, d2f, s2));
                     }
@@ -2843,13 +2960,18 @@ pub fn fit_geometric_eb_model(
     let mut ell_amp = 0.0f64;
     let mut ell_period = span * 2.0;
     let inv2s2 = 0.5 / (s2_val * s2_val);
-    if t2_opt.is_none() && ell_only_amp.abs() > 0.0 {
+    if t2_opt.is_none() && ell_only_won {
         best_c2 = ell_only_c2;
+        best_b = ell_only_b;
+        best_d1 = ell_only_d1;
+        best_s1 = ell_only_s1;
         ell_amp = ell_only_amp;
         ell_period = ell_only_period;
     } else if let Some(t2) = t2_opt {
+        let inv2s1_cur = 0.5 / (best_s1 * best_s1);
         for &pe in &[
-            span * 0.6,
+            span * 0.5,
+            span * 0.8,
             span,
             span * 1.5,
             span * 2.0,
@@ -2862,7 +2984,7 @@ pub fn fit_geometric_eb_model(
             let mut num = 0.0;
             let mut den = 0.0;
             for i in 0..m {
-                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_cur).exp();
                 let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
                 let pred0 = best_b - best_d1 * g1 - d2_opt.unwrap_or(0.0) * g2;
                 let basis = (omega * (vt[i] - best_t1)).cos();
@@ -2874,14 +2996,14 @@ pub fn fit_geometric_eb_model(
                 if c_e.abs() / best_b >= 0.01 && c_e.abs() / best_b <= 0.25 {
                     let mut c2_e = 0.0;
                     for i in 0..m {
-                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1_cur).exp();
                         let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
                         let pred = best_b - best_d1 * g1 - d2_opt.unwrap_or(0.0) * g2
                             + c_e * (omega * (vt[i] - best_t1)).cos();
                         let r = (vf[i] - pred) / vsig[i];
                         c2_e += r * r;
                     }
-                    if c2_e + 9.0 < best_c2 {
+                    if c2_e + 12.0 < best_c2 {
                         best_c2 = c2_e;
                         ell_amp = c_e;
                         ell_period = pe;
@@ -2891,6 +3013,14 @@ pub fn fit_geometric_eb_model(
         }
     }
 
+    // Must decisively beat a 2-level permanent step discontinuity (e.g. detector gain/zeropoint jump).
+    if let Some(chi2_step) = fit_step_jump_chi2(&vt, &vf, &vsig, &vw) {
+        if chi2_step <= best_c2 + 9.0 {
+            return None;
+        }
+    }
+
+    let inv2s1 = 0.5 / (best_s1 * best_s1);
     let omega_ell = std::f64::consts::TAU / ell_period;
     let eval_model = |t: f64| -> f64 {
         let g1 = (-(t - best_t1).powi(2) * inv2s1).exp();

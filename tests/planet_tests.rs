@@ -1315,4 +1315,98 @@ fn phase3_adaptive_periodic_refinement_window_alias_and_geometric_eb_fitter() {
         .map(|&t| if (4.4..=5.2).contains(&t) { 0.99 } else { 1.0 })
         .collect();
     assert!(fit_geometric_eb_model(&hrs_eb, &rel_planet, &err_eb, &val_eb).is_none());
+
+    //    (e) Astra Gate 3 P1 #3: Permanent 25% step jump (1.0 -> 0.75) MUST return None!
+    let rel_step: Vec<f32> = hrs_eb
+        .iter()
+        .map(|&t| if t >= 5.0 { 0.75 } else { 1.0 })
+        .collect();
+    assert!(
+        fit_geometric_eb_model(&hrs_eb, &rel_step, &err_eb, &val_eb).is_none(),
+        "Permanent step discontinuity 1.0 -> 0.75 must NOT be fit as an eclipsing binary"
+    );
+
+    //    (f) Astra Gate 3 P1 #3: Sweep 81 primary positions across P = 5h, 6h, 8h on a 10h span
+    //        for both 35 and 101 samples — jointly optimized Model E MUST prevent false detached
+    //        secondary eclipses on EVERY position!
+    for &n_samp in &[35usize, 101usize] {
+        let hs: Vec<f64> = (0..n_samp)
+            .map(|i| i as f64 * (10.0 / (n_samp - 1) as f64))
+            .collect();
+        let es = vec![0.005f32; n_samp];
+        let vs = vec![true; n_samp];
+        for &p_ell in &[5.0f64, 6.0f64, 8.0f64] {
+            let mut false_sec = 0usize;
+            for k in 0..81 {
+                let t1 = 1.0 + 8.0 * (k as f64 / 80.0);
+                let ys: Vec<f32> = hs
+                    .iter()
+                    .map(|&t| {
+                        let g1 = (-0.5 * ((t - t1) / 0.35).powi(2)).exp();
+                        let ell = -0.04 * (std::f64::consts::TAU * (t - t1) / p_ell).cos();
+                        (1.0 - 0.30 * g1 + ell) as f32
+                    })
+                    .collect();
+                let fit = fit_geometric_eb_model(&hs, &ys, &es, &vs)
+                    .expect("Ellipsoidal binary must still be fit");
+                if fit.t_secondary_hr.is_some() || fit.morphology == "detached_double" {
+                    false_sec += 1;
+                }
+            }
+            assert_eq!(
+                false_sec, 0,
+                "Ellipsoidal binary (n={n_samp}, P={p_ell}h) invented {false_sec}/81 false secondary eclipses"
+            );
+        }
+    }
+
+    //    (g) Single-point outlier away from primary eclipse must NOT invent a detached secondary
+    let mut rel_one_out = rel_single.clone();
+    rel_one_out[40] = 0.80;
+    let eb_one = fit_geometric_eb_model(&hrs_eb, &rel_one_out, &err_eb, &val_eb)
+        .expect("Primary eclipse with 1 isolated outlier should still fit primary");
+    assert!(
+        eb_one.t_secondary_hr.is_none(),
+        "Single-point outlier must NOT invent a detached secondary eclipse"
+    );
+
+    // 3. Astra Gate 3 P2: High-SNR short-period (0.26 h) sinusoid must preserve non-zero positive
+    //    period uncertainty (4 sig figs, never rounded to 0.0), and boundary-pegged frequency must
+    //    omit curvature uncertainty (`None`).
+    let m_fast = 200usize;
+    let h_fast: Vec<f64> = (0..m_fast).map(|i| i as f64 * 0.02).collect(); // 3.98h span, 0.02h cad
+    let e_fast = vec![0.002f32; m_fast];
+    let v_fast = vec![true; m_fast];
+    let y_fast: Vec<f32> = h_fast
+        .iter()
+        .map(|&t| (1.0 + 0.08 * (std::f64::consts::TAU * t / 0.26).sin()) as f32)
+        .collect();
+    let pf_fast =
+        fit_periodic_wave(&h_fast, &y_fast, &e_fast, &v_fast).expect("Must fit 0.26h sinusoid");
+    let u_fast = pf_fast
+        .period_uncertainty_hr
+        .expect("Interior high-SNR 0.26h sinusoid must report positive uncertainty");
+    assert!(
+        u_fast > 0.0,
+        "High-SNR 0.26h sinusoid uncertainty must not round to 0.0, got {u_fast}"
+    );
+
+    // Boundary-pegged long period (P = 20h on 5h span -> hits f_min boundary)
+    let h_bnd: Vec<f64> = (0..40).map(|i| i as f64 * (5.0 / 39.0)).collect();
+    let e_bnd = vec![0.003f32; 40];
+    let v_bnd = vec![true; 40];
+    let y_bnd: Vec<f32> = h_bnd
+        .iter()
+        .map(|&t| (1.0 + 0.08 * (std::f64::consts::TAU * t / 12.0).sin()) as f32)
+        .collect();
+    if let Some(pf_bnd) = fit_periodic_wave(&h_bnd, &y_bnd, &e_bnd, &v_bnd) {
+        let p_max = 5.0 / 0.7;
+        if (pf_bnd.period_hr - p_max).abs() < 0.05 {
+            assert!(
+                pf_bnd.period_uncertainty_hr.is_none(),
+                "Boundary-pegged period fit must omit curvature uncertainty, got {:?}",
+                pf_bnd.period_uncertainty_hr
+            );
+        }
+    }
 }

@@ -2423,7 +2423,7 @@ pub struct TnsMatch {
 }
 
 /// Closest known Solar System body returned by NASA JPL Small-Body Identification (`sb_ident.api`)
-/// from Roman's L2 vantage point (`mpc-code=289` / Horizons `-211`).
+/// from Roman's L2 vantage point using verified spacecraft ephemeris (`xobs=x,y,z[,vx,vy,vz]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JplMoverMatch {
@@ -2437,11 +2437,15 @@ pub struct JplMoverMatch {
 }
 
 fn parse_sexagesimal_deg(s: &str, is_ra: bool) -> Option<f64> {
-    let t = s.trim().trim_matches('"');
+    let mut t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t = t[1..t.len() - 1].trim();
+    }
     if t.is_empty() {
         return None;
     }
-    if !t.contains(':') && !t.contains(' ') {
+    if !t.contains(':') && !t.contains(char::is_whitespace) && !t.contains('\'') && !t.contains('"')
+    {
         let v = t.parse::<f64>().ok()?;
         if !v.is_finite() {
             return None;
@@ -2459,10 +2463,36 @@ fn parse_sexagesimal_deg(s: &str, is_ra: bool) -> Option<f64> {
     let clean = t
         .strip_prefix('+')
         .or_else(|| t.strip_prefix('-'))
-        .unwrap_or(t);
-    let raw_parts: Vec<&str> = if clean.contains(':') {
+        .unwrap_or(t)
+        .trim();
+    let raw_parts: Vec<&str> = if clean.contains('\'') {
+        // NASA JPL `sb_ident.api` declination format: `+02 44'52"` or `-28 51'12"` (and `dd mm'ss.s"`).
+        if is_ra || clean.contains(':') || clean.matches('\'').count() != 1 {
+            return None;
+        }
+        let no_quote = clean.strip_suffix('"').unwrap_or(clean);
+        if no_quote.contains('"') {
+            return None;
+        }
+        let (deg_min, sec_part) = no_quote.split_once('\'')?;
+        let mut parts: Vec<&str> = deg_min.split_whitespace().collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        let sec_trimmed = sec_part.trim();
+        if !sec_trimmed.is_empty() {
+            parts.push(sec_trimmed);
+        }
+        parts
+    } else if clean.contains(':') {
+        if clean.contains('"') {
+            return None;
+        }
         clean.split(':').collect()
     } else {
+        if clean.contains('"') {
+            return None;
+        }
         clean.split_whitespace().collect()
     };
     if !(2..=3).contains(&raw_parts.len()) {
@@ -2658,13 +2688,16 @@ fn format_jpl_dec_sexagesimal(dec_deg: f64) -> String {
 
 /// Builds validated query parameters for NASA JPL Small-Body Identification (`sb_ident.api`)
 /// using the center + half-width FOV convention (`fov-ra-center`, `fov-dec-center`,
-/// `fov-ra-hwidth`, `fov-dec-hwidth`), which avoids `0h/24h` RA seam wrap issues and follows
-/// JPL's hyphen-delimited sexagesimal + `M`-prefix negative declination format.
+/// `fov-ra-hwidth`, `fov-dec-hwidth`), whole-second UTC `obs-time` (`YYYY-MM-DD_HH:MM:SS`), and
+/// Roman's verified geocentric ICRF spacecraft state vector (`xobs=x,y,z[,vx,vy,vz]`, km & km/s)
+/// because MPC code `289` is not yet registered in JPL's `obscode` table.
 pub fn build_jpl_sbident_query_params(
     ra_deg: f64,
     dec_deg: f64,
     obs_time_utc: &str,
     fov_arcmin: f64,
+    observer_pos_km: [f64; 3],
+    observer_vel_kms: Option<[f64; 3]>,
 ) -> io::Result<Vec<(String, String)>> {
     if !ra_deg.is_finite() || !dec_deg.is_finite() || !(-90.0..=90.0).contains(&dec_deg) {
         return Err(io::Error::new(
@@ -2672,23 +2705,62 @@ pub fn build_jpl_sbident_query_params(
             format!("Invalid coordinates for JPL sb_ident query: ra={ra_deg}, dec={dec_deg}"),
         ));
     }
-    let obs_clean = obs_time_utc
-        .trim()
-        .replace('T', " ")
-        .trim_end_matches('Z')
-        .to_string();
-    if obs_clean.is_empty() {
+    if !observer_pos_km.iter().all(|v| v.is_finite()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Empty observation timestamp for JPL sb_ident query",
+            "Non-finite spacecraft position vector for JPL sb_ident xobs query",
         ));
     }
+    let pos_norm =
+        (observer_pos_km[0].powi(2) + observer_pos_km[1].powi(2) + observer_pos_km[2].powi(2))
+            .sqrt();
+    if pos_norm < 100.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Degenerate spacecraft position vector (norm={pos_norm:.2} km) for JPL sb_ident xobs query"
+            ),
+        ));
+    }
+    let xobs = match observer_vel_kms {
+        Some(v) => {
+            if !v.iter().all(|c| c.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Non-finite spacecraft velocity vector for JPL sb_ident xobs query",
+                ));
+            }
+            format!(
+                "{:.3},{:.3},{:.3},{:.6},{:.6},{:.6}",
+                observer_pos_km[0], observer_pos_km[1], observer_pos_km[2], v[0], v[1], v[2]
+            )
+        }
+        None => format!(
+            "{:.3},{:.3},{:.3}",
+            observer_pos_km[0], observer_pos_km[1], observer_pos_km[2]
+        ),
+    };
+    let normalized_in = obs_time_utc.trim().replace(' ', "T");
+    let Some(t_sec) = crate::cutout::parse_iso_seconds(&normalized_in) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid UTC observation timestamp for JPL sb_ident query: '{obs_time_utc}'"),
+        ));
+    };
+    // JPL `sb_ident.api` rejects fractional seconds; round to nearest whole UTC second (`YYYY-MM-DD_HH:MM:SS`).
+    let iso_whole = crate::cutout::format_iso_utc_from_seconds(t_sec.round());
+    let obs_jpl = iso_whole
+        .split('.')
+        .next()
+        .unwrap_or(&iso_whole)
+        .trim_end_matches('Z')
+        .replace('T', "_");
     let dec_hwidth_deg = (fov_arcmin.clamp(0.5, 30.0) / 120.0).max(0.01);
     let cos_dec = dec_deg.to_radians().cos().abs().max(0.1);
     let ra_hwidth_deg = (dec_hwidth_deg / cos_dec).min(5.0);
     Ok(vec![
-        ("mpc-code".to_string(), "289".to_string()),
-        ("obs-time".to_string(), obs_clean),
+        ("xobs".to_string(), xobs),
+        ("obs-time".to_string(), obs_jpl),
         (
             "fov-ra-center".to_string(),
             format_jpl_ra_sexagesimal(ra_deg),
@@ -2704,7 +2776,8 @@ pub fn build_jpl_sbident_query_params(
 }
 
 /// Parses a NASA JPL `sb_ident.api` JSON response, surfacing API error payloads (`message`/`code`)
-/// as explicit `Err` instead of collapsing failed requests to `Ok(None)`.
+/// and malformed/incomplete responses (e.g. non-zero declared match counts without `data`, or
+/// headerless rows without `fields`) as explicit `Err` instead of collapsing them to `Ok(None)`.
 pub fn parse_jpl_sbident_response(
     body: &[u8],
     ra_deg: f64,
@@ -2726,34 +2799,123 @@ pub fn parse_jpl_sbident_response(
             "JPL sb_ident.api error ({code}): {msg}"
         )));
     }
-    let Some(rows) = val
-        .get("data_first_pass")
-        .or_else(|| val.get("data"))
-        .and_then(|v| v.as_array())
-    else {
-        // Explicit zero-match responses carry `n_first_pass == 0` or `n_second_pass == 0`.
-        let has_count = val.get("n_first_pass").is_some() || val.get("n_second_pass").is_some();
-        if has_count {
-            return Ok(None);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "JPL sb_ident.api response missing data and count fields",
-        ));
+    let (rows_opt, fields_val) = if let Some(r) = val.get("data_second_pass") {
+        (r.as_array(), val.get("fields_second"))
+    } else if let Some(r) = val.get("data_first_pass") {
+        (r.as_array(), val.get("fields_first"))
+    } else if let Some(r) = val.get("data") {
+        (
+            r.as_array(),
+            val.get("fields")
+                .or_else(|| val.get("fields_first"))
+                .or_else(|| val.get("fields_second")),
+        )
+    } else {
+        (None, None)
     };
-    let fields: Vec<&str> = val
-        .get("fields_first")
-        .or_else(|| val.get("fields"))
+    let Some(rows) = rows_opt else {
+        // Explicit zero-match responses carry `n_first_pass == 0` or `n_second_pass == 0` with no data array.
+        // Any declared count > 0 without data rows MUST fail closed as `InvalidData`.
+        let n1 = val.get("n_first_pass");
+        let n2 = val.get("n_second_pass");
+        if n1.is_none() && n2.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JPL sb_ident.api response missing data and count fields",
+            ));
+        }
+        for (label, opt) in [("n_first_pass", n1), ("n_second_pass", n2)] {
+            if let Some(cv) = opt {
+                match cv.as_u64() {
+                    Some(0) => {}
+                    Some(n) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "JPL sb_ident.api response declares {label}={n} but omits data rows"
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("JPL sb_ident.api response has non-integer {label}"),
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    };
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let fields: Vec<&str> = fields_val
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
-    let idx_name = fields.iter().position(|&f| f == "Object name").unwrap_or(0);
-    let idx_ra = fields.iter().position(|&f| f.contains("RA")).unwrap_or(1);
-    let idx_dec = fields.iter().position(|&f| f.contains("Dec")).unwrap_or(2);
-    let idx_vmag = fields.iter().position(|&f| f == "Vmag");
-    let idx_dra = fields.iter().position(|&f| f.contains("dRA"));
-    let idx_ddec = fields.iter().position(|&f| f.contains("dDec"));
+    if fields.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JPL sb_ident.api response contains data rows without field definitions",
+        ));
+    }
+    let idx_name = fields
+        .iter()
+        .position(|&f| {
+            let l = f.to_ascii_lowercase();
+            l == "object name" || l.contains("object") || l == "name"
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JPL sb_ident.api fields missing Object name column",
+            )
+        })?;
+    let idx_ra = fields
+        .iter()
+        .position(|&f| {
+            let l = f.to_ascii_lowercase();
+            (l.contains("astrometric ra") || l == "ra" || l.starts_with("ra "))
+                && !l.contains("dist")
+                && !l.contains("rate")
+                && !l.contains("err")
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JPL sb_ident.api fields missing Astrometric RA column",
+            )
+        })?;
+    let idx_dec = fields
+        .iter()
+        .position(|&f| {
+            let l = f.to_ascii_lowercase();
+            (l.contains("astrometric dec") || l == "dec" || l.starts_with("dec "))
+                && !l.contains("dist")
+                && !l.contains("rate")
+                && !l.contains("err")
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JPL sb_ident.api fields missing Astrometric Dec column",
+            )
+        })?;
+    let idx_vmag = fields.iter().position(|&f| {
+        let l = f.to_ascii_lowercase();
+        l == "vmag" || (l.contains("magnitude") && !l.contains("err"))
+    });
+    let idx_dra = fields.iter().position(|&f| {
+        let l = f.to_ascii_lowercase();
+        (l.contains("ra rate") || l.contains("dra")) && !l.contains("err")
+    });
+    let idx_ddec = fields.iter().position(|&f| {
+        let l = f.to_ascii_lowercase();
+        (l.contains("dec rate") || l.contains("ddec")) && !l.contains("err")
+    });
 
+    let mut parsed_rows = 0usize;
     let mut best: Option<JplMoverMatch> = None;
     for row in rows {
         let Some(arr) = row.as_array() else {
@@ -2773,23 +2935,20 @@ pub fn parse_jpl_sbident_response(
         ) else {
             continue;
         };
+        parsed_rows += 1;
         let sep = angular_sep_arcsec(ra_deg, dec_deg, ra, dec);
         if sep <= fov_arcmin * 60.0 && best.as_ref().is_none_or(|b| sep < b.sep_arcsec) {
-            let v_mag = idx_vmag.and_then(|i| arr.get(i)).and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .or_else(|| v.as_f64())
-            });
-            let dra = idx_dra.and_then(|i| arr.get(i)).and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .or_else(|| v.as_f64())
-            });
-            let ddec = idx_ddec.and_then(|i| arr.get(i)).and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .or_else(|| v.as_f64())
-            });
+            let parse_num = |idx_opt: Option<usize>| -> Option<f64> {
+                idx_opt.and_then(|i| arr.get(i)).and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .or_else(|| v.as_f64())
+                        .filter(|x| x.is_finite())
+                })
+            };
+            let v_mag = parse_num(idx_vmag);
+            let dra = parse_num(idx_dra);
+            let ddec = parse_num(idx_ddec);
             let rate = match (dra, ddec) {
                 (Some(a), Some(b)) => Some((a.hypot(b) * 100.0).round() / 100.0),
                 _ => None,
@@ -2803,18 +2962,34 @@ pub fn parse_jpl_sbident_response(
             });
         }
     }
+    if parsed_rows == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JPL sb_ident.api response contained rows but zero parseable RA/Dec coordinates",
+        ));
+    }
     Ok(best)
 }
 
-/// Queries NASA JPL Small-Body Identification (`sb_ident.api`) from Roman L2 (`mpc-code=289`)
-/// to test whether a detected moving track matches a known asteroid, Trojan, or TNO.
+/// Queries NASA JPL Small-Body Identification (`sb_ident.api`) from Roman's verified L2
+/// geocentric ICRF state (`xobs=x,y,z[,vx,vy,vz]`) to test whether a detected moving track
+/// matches a known asteroid, Trojan, or TNO.
 pub fn query_jpl_sbident_l2(
     ra_deg: f64,
     dec_deg: f64,
     obs_time_utc: &str,
     fov_arcmin: f64,
+    observer_pos_km: [f64; 3],
+    observer_vel_kms: Option<[f64; 3]>,
 ) -> io::Result<Option<JplMoverMatch>> {
-    let params = build_jpl_sbident_query_params(ra_deg, dec_deg, obs_time_utc, fov_arcmin)?;
+    let params = build_jpl_sbident_query_params(
+        ra_deg,
+        dec_deg,
+        obs_time_utc,
+        fov_arcmin,
+        observer_pos_km,
+        observer_vel_kms,
+    )?;
     let mut cmd = Command::new("curl");
     cmd.args(["-sSL", "--max-time", "20", "-G", "-w", "\n%{http_code}"]);
     for (k, v) in &params {
