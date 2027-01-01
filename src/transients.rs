@@ -1464,20 +1464,55 @@ fn extract_diff_transients_core(
 
     let (_, cur_sky_sig) = estimate_sky_sigma(aligned, aligned_valid);
     let base_sig = cur_sky_sig.max(ref_frame.sky_sigma).max(1e-4);
+    let n_threads = crate::timeseries::configured_worker_threads().min(8);
 
-    for i in 0..n_px {
-        if aligned_valid[i] != 0 && ref_frame.valid[i] != 0 {
-            let rv = ref_frame.ref_med[i];
-            let d = aligned[i] - p_t * rv;
-            if d.is_finite() {
-                diff[i] = d;
-                let s = base_sig
-                    .max(2.0 * ref_frame.ref_mad[i])
-                    .max(0.10 * rv.abs());
-                sig_map[i] = s;
-                ok_map[i] = 1;
+    if n_threads <= 1 || n_px < 65_536 {
+        for i in 0..n_px {
+            if aligned_valid[i] != 0 && ref_frame.valid[i] != 0 {
+                let rv = ref_frame.ref_med[i];
+                let d = aligned[i] - p_t * rv;
+                if d.is_finite() {
+                    diff[i] = d;
+                    let s = base_sig
+                        .max(2.0 * ref_frame.ref_mad[i])
+                        .max(0.10 * rv.abs());
+                    sig_map[i] = s;
+                    ok_map[i] = 1;
+                }
             }
         }
+    } else {
+        let chunk = n_px.div_ceil(n_threads).max(4096);
+        std::thread::scope(|s| {
+            let mut offset = 0usize;
+            for ((d_sub, s_sub), o_sub) in diff
+                .chunks_mut(chunk)
+                .zip(sig_map.chunks_mut(chunk))
+                .zip(ok_map.chunks_mut(chunk))
+            {
+                let start = offset;
+                let len = d_sub.len();
+                offset += len;
+                let al_s = &aligned[start..start + len];
+                let av_s = &aligned_valid[start..start + len];
+                let rv_s = &ref_frame.valid[start..start + len];
+                let rm_s = &ref_frame.ref_med[start..start + len];
+                let rmd_s = &ref_frame.ref_mad[start..start + len];
+                s.spawn(move || {
+                    for j in 0..len {
+                        if av_s[j] != 0 && rv_s[j] != 0 {
+                            let rv = rm_s[j];
+                            let d = al_s[j] - p_t * rv;
+                            if d.is_finite() {
+                                d_sub[j] = d;
+                                s_sub[j] = base_sig.max(2.0 * rmd_s[j]).max(0.10 * rv.abs());
+                                o_sub[j] = 1;
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     let positions: Vec<(f64, f64)> = catalog.iter().map(|s| (s.x_ref, s.y_ref)).collect();
@@ -1490,141 +1525,167 @@ fn extract_diff_transients_core(
     let mut dets: Vec<Rctd1Detection> = Vec::new();
     let margin = 8usize;
     if w > 2 * margin && h > 2 * margin {
-        for y in margin..(h - margin) {
-            let row = y * w;
-            for x in margin..(w - margin) {
-                let idx = row + x;
-                if ok_map[idx] == 0 {
-                    continue;
-                }
-                let dv = diff[idx];
-                let sv = sig_map[idx];
-                if dv < 6.0 * sv {
-                    continue;
-                }
-                // Must be strict local maximum in 5x5 neighborhood
-                let mut is_max = true;
-                let mut min_5x5 = dv;
-                'nbr: for ny in (y - 2)..=(y + 2) {
-                    let nrow = ny * w;
-                    for nx in (x - 2)..=(x + 2) {
-                        if nx == x && ny == y {
-                            continue;
-                        }
-                        let ni = nrow + nx;
-                        if ok_map[ni] == 0 {
-                            is_max = false;
-                            break 'nbr;
-                        }
-                        let nv = diff[ni];
-                        if nv > dv {
-                            is_max = false;
-                            break 'nbr;
-                        }
-                        if nv < min_5x5 {
-                            min_5x5 = nv;
+        let scan_rows = |y0: usize, y1: usize| -> Vec<Rctd1Detection> {
+            let mut local_dets = Vec::new();
+            for y in y0..y1 {
+                let row = y * w;
+                for x in margin..(w - margin) {
+                    let idx = row + x;
+                    if ok_map[idx] == 0 {
+                        continue;
+                    }
+                    let dv = diff[idx];
+                    let sv = sig_map[idx];
+                    if dv < 6.0 * sv {
+                        continue;
+                    }
+                    // Must be strict local maximum in 5x5 neighborhood
+                    let mut is_max = true;
+                    let mut min_5x5 = dv;
+                    'nbr: for ny in (y - 2)..=(y + 2) {
+                        let nrow = ny * w;
+                        for nx in (x - 2)..=(x + 2) {
+                            if nx == x && ny == y {
+                                continue;
+                            }
+                            let ni = nrow + nx;
+                            if ok_map[ni] == 0 {
+                                is_max = false;
+                                break 'nbr;
+                            }
+                            let nv = diff[ni];
+                            if nv > dv {
+                                is_max = false;
+                                break 'nbr;
+                            }
+                            if nv < min_5x5 {
+                                min_5x5 = nv;
+                            }
                         }
                     }
-                }
-                if !is_max {
-                    continue;
-                }
-
-                // Cosmic-ray veto: >= 2 of 4-connected neighbors > 0.08 * dv AND peak_conc <= 0.62
-                let n4 = [diff[idx - 1], diff[idx + 1], diff[idx - w], diff[idx + w]];
-                let support = n4.iter().filter(|&&v| v > 0.08 * dv).count();
-                if support < 2 {
-                    continue;
-                }
-                let mut f_3x3 = 0.0f32;
-                let mut sx_sum = 0.0f64;
-                let mut sy_sum = 0.0f64;
-                let mut w_sum = 0.0f64;
-                for ny in (y - 1)..=(y + 1) {
-                    let nrow = ny * w;
-                    for nx in (x - 1)..=(x + 1) {
-                        let v = diff[nrow + nx].max(0.0);
-                        f_3x3 += v;
-                        sx_sum += nx as f64 * v as f64;
-                        sy_sum += ny as f64 * v as f64;
-                        w_sum += v as f64;
+                    if !is_max {
+                        continue;
                     }
-                }
-                if f_3x3 <= 0.0 || w_sum <= 0.0 {
-                    continue;
-                }
-                let peak_conc = dv / f_3x3;
-                if peak_conc > 0.62 {
-                    continue;
-                }
 
-                // Dipole veto (rejects high-PM / slight registration residuals on bright stars)
-                let neg_dipole_ratio = ((-min_5x5).max(0.0)) / dv.max(1e-6);
-                let ref_at_pos = ref_frame.ref_med[idx];
-                if neg_dipole_ratio >= 0.45 && ref_at_pos.abs() > 5.0 * base_sig {
-                    continue;
-                }
+                    // Cosmic-ray veto: >= 2 of 4-connected neighbors > 0.08 * dv AND peak_conc <= 0.62
+                    let n4 = [diff[idx - 1], diff[idx + 1], diff[idx - w], diff[idx + w]];
+                    let support = n4.iter().filter(|&&v| v > 0.08 * dv).count();
+                    if support < 2 {
+                        continue;
+                    }
+                    let mut f_3x3 = 0.0f32;
+                    let mut sx_sum = 0.0f64;
+                    let mut sy_sum = 0.0f64;
+                    let mut w_sum = 0.0f64;
+                    for ny in (y - 1)..=(y + 1) {
+                        let nrow = ny * w;
+                        for nx in (x - 1)..=(x + 1) {
+                            let v = diff[nrow + nx].max(0.0);
+                            f_3x3 += v;
+                            sx_sum += nx as f64 * v as f64;
+                            sy_sum += ny as f64 * v as f64;
+                            w_sum += v as f64;
+                        }
+                    }
+                    if f_3x3 <= 0.0 || w_sum <= 0.0 {
+                        continue;
+                    }
+                    let peak_conc = dv / f_3x3;
+                    if peak_conc > 0.62 {
+                        continue;
+                    }
 
-                // Simple roundness from horizontal vs vertical neighbors
-                let hx = (n4[0].max(0.0) + n4[1].max(0.0)).max(1e-5);
-                let vy = (n4[2].max(0.0) + n4[3].max(0.0)).max(1e-5);
-                let roundness = (hx - vy) / (hx + vy);
+                    // Dipole veto (rejects high-PM / slight registration residuals on bright stars)
+                    let neg_dipole_ratio = ((-min_5x5).max(0.0)) / dv.max(1e-6);
+                    let ref_at_pos = ref_frame.ref_med[idx];
+                    if neg_dipole_ratio >= 0.45 && ref_at_pos.abs() > 5.0 * base_sig {
+                        continue;
+                    }
 
-                let cx = sx_sum / w_sum;
-                let cy = sy_sum / w_sum;
-                // Sub-10 mas astrometry via exact current-frame GWCS (`affine.apply` maps ref -> det!)
-                // Explicitly flag `TRANSIENT_FLAG_HAS_WCS` ONLY when valid GWCS exists!
-                let (ra_deg, dec_deg, has_wcs) = if let Some(w_k) = wcs {
-                    let (dx_det, dy_det) = affine.apply(cx, cy);
-                    let (ra, dec) = w_k.pixel_to_sky(dx_det, dy_det);
-                    if ra.is_finite() && dec.is_finite() {
-                        (ra, dec, true)
+                    // Simple roundness from horizontal vs vertical neighbors
+                    let hx = (n4[0].max(0.0) + n4[1].max(0.0)).max(1e-5);
+                    let vy = (n4[2].max(0.0) + n4[3].max(0.0)).max(1e-5);
+                    let roundness = (hx - vy) / (hx + vy);
+
+                    let cx = sx_sum / w_sum;
+                    let cy = sy_sum / w_sum;
+                    // Sub-10 mas astrometry via exact current-frame GWCS (`affine.apply` maps ref -> det!)
+                    // Explicitly flag `TRANSIENT_FLAG_HAS_WCS` ONLY when valid GWCS exists!
+                    let (ra_deg, dec_deg, has_wcs) = if let Some(w_k) = wcs {
+                        let (dx_det, dy_det) = affine.apply(cx, cy);
+                        let (ra, dec) = w_k.pixel_to_sky(dx_det, dy_det);
+                        if ra.is_finite() && dec.is_finite() {
+                            (ra, dec, true)
+                        } else {
+                            (0.0, 0.0, false)
+                        }
                     } else {
                         (0.0, 0.0, false)
-                    }
-                } else {
-                    (0.0, 0.0, false)
-                };
+                    };
 
-                // Scene context via StarSpatialIndex
-                let mut nearest_sep = 99.0f32;
-                let mut flags = 0u16;
-                if has_wcs {
-                    flags |= TRANSIENT_FLAG_HAS_WCS;
-                }
-                if ref_at_pos < 3.0 * base_sig {
-                    flags |= TRANSIENT_FLAG_BLANK_SKY;
-                }
-                if let Some(ref sp) = spatial {
-                    let nbrs = sp.neighbors_within(usize::MAX, cx, cy, &positions, 20.0, 8);
-                    for (j, ox, oy) in nbrs {
-                        let sep = (ox - cx).hypot(oy - cy) as f32;
-                        if sep < nearest_sep {
-                            nearest_sep = sep;
-                        }
-                        if catalog[j].is_extended
-                            && sep <= 15.0 / ROMAN_NATIVE_PIXSCALE_ARCSEC as f32
-                        {
-                            flags |= TRANSIENT_FLAG_NEAR_EXTENDED;
+                    // Scene context via StarSpatialIndex
+                    let mut nearest_sep = 99.0f32;
+                    let mut flags = 0u16;
+                    if has_wcs {
+                        flags |= TRANSIENT_FLAG_HAS_WCS;
+                    }
+                    if ref_at_pos < 3.0 * base_sig {
+                        flags |= TRANSIENT_FLAG_BLANK_SKY;
+                    }
+                    if let Some(ref sp) = spatial {
+                        let nbrs = sp.neighbors_within(usize::MAX, cx, cy, &positions, 20.0, 8);
+                        for (j, ox, oy) in nbrs {
+                            let sep = (ox - cx).hypot(oy - cy) as f32;
+                            if sep < nearest_sep {
+                                nearest_sep = sep;
+                            }
+                            if catalog[j].is_extended
+                                && sep <= 15.0 / ROMAN_NATIVE_PIXSCALE_ARCSEC as f32
+                            {
+                                flags |= TRANSIENT_FLAG_NEAR_EXTENDED;
+                            }
                         }
                     }
-                }
 
-                dets.push(Rctd1Detection {
-                    x_ref: cx as f32,
-                    y_ref: cy as f32,
-                    ra_deg,
-                    dec_deg,
-                    flux: f_3x3,
-                    snr: dv / sv,
-                    ref_flux: ref_at_pos,
-                    peak_conc,
-                    roundness,
-                    neg_dipole_ratio,
-                    nearest_star_sep_px: nearest_sep,
-                    flags,
-                    stamp_9x9: Vec::new(),
-                });
+                    local_dets.push(Rctd1Detection {
+                        x_ref: cx as f32,
+                        y_ref: cy as f32,
+                        ra_deg,
+                        dec_deg,
+                        flux: f_3x3,
+                        snr: dv / sv,
+                        ref_flux: ref_at_pos,
+                        peak_conc,
+                        roundness,
+                        neg_dipole_ratio,
+                        nearest_star_sep_px: nearest_sep,
+                        flags,
+                        stamp_9x9: Vec::new(),
+                    });
+                }
+            }
+            local_dets
+        };
+
+        let y_start = margin;
+        let y_end = h - margin;
+        let total_rows = y_end - y_start;
+        if n_threads <= 1 || total_rows < 64 {
+            dets = scan_rows(y_start, y_end);
+        } else {
+            let band = total_rows.div_ceil(n_threads).max(16);
+            let mut per_band: Vec<Vec<Rctd1Detection>> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut y0 = y_start;
+                while y0 < y_end {
+                    let y1 = (y0 + band).min(y_end);
+                    handles.push(s.spawn(move || scan_rows(y0, y1)));
+                    y0 = y1;
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for mut b in per_band.drain(..) {
+                dets.append(&mut b);
             }
         }
     }

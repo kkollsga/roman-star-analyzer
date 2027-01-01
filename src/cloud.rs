@@ -31,8 +31,9 @@ pub const CLOUD_PLAN_SCHEMA_VERSION: u32 = 1;
 pub const STSCI_S3_BASE_URL: &str = "https://stpubdata.s3.amazonaws.com/";
 pub const AVG_L2_ASDF_MB: f64 = 207.3;
 pub const DEFAULT_GCP_ZONE: &str = "us-east4-a";
-pub const DEFAULT_GCP_MACHINE_TYPE: &str = "n2-standard-32";
-pub const DEFAULT_GCP_DISK_GB: u32 = 300;
+pub const DEFAULT_GCP_MACHINE_TYPE: &str = "n2-highcpu-16";
+pub const DEFAULT_GCP_DISK_GB: u32 = 200;
+pub const DEFAULT_GCP_DISK_TYPE: &str = "pd-balanced";
 pub const DEFAULT_MAX_HOURS: u32 = 6;
 pub const DEFAULT_CHUNK_SIZE: usize = 32;
 pub const DEFAULT_REPO_URL: &str = "https://github.com/kkollsga/roman-star-analyzer.git";
@@ -157,6 +158,7 @@ pub struct GcpLaunchOptions {
     pub zone: String,
     pub machine_type: String,
     pub disk_gb: u32,
+    pub disk_type: String,
     pub workers: usize,
     pub max_hours: u32,
     pub spot: bool,
@@ -454,6 +456,42 @@ pub fn resolve_preset_specs(
                 specs.push((s, vg));
             }
         }
+        "all-commissioning" => {
+            for s in canonical_survey_sectors(Some("1054")) {
+                let vg = s.sector_id.clone();
+                specs.push((s, vg));
+            }
+            for s in extended_program_sectors("1018_nov17") {
+                let vg = format!("lmc_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+            for s in canonical_survey_sectors(Some("1018")) {
+                let vg = format!("lmc_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+        }
+        "all-commissioning-plus" => {
+            for s in canonical_survey_sectors(Some("1054")) {
+                let vg = s.sector_id.clone();
+                specs.push((s, vg));
+            }
+            for s in extended_program_sectors("1018_nov17") {
+                let vg = format!("lmc_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+            for s in canonical_survey_sectors(Some("1018")) {
+                let vg = format!("lmc_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+            for s in extended_program_sectors("1043") {
+                let vg = format!("ngc6811_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+            for s in extended_program_sectors("1055") {
+                let vg = format!("m13_{}", s.detector.to_ascii_lowercase());
+                specs.push((s, vg));
+            }
+        }
         "custom" => {
             let prefix = opts
                 .custom_s3_prefix
@@ -629,6 +667,65 @@ pub fn build_cloud_work_plan(opts: &CloudPlanOptions) -> io::Result<CloudWorkPla
         targets,
         estimate,
     })
+}
+
+/// Splits a `CloudWorkPlan` into `shards` balanced sub-plans for parallel multi-VM execution
+/// using Longest-Processing-Time-first (LPT) bin packing by `visit_group`. Paired multi-visit
+/// targets (e.g. Nov 17 + Nov 29 on the same detector) are guaranteed to stay on the same VM so
+/// cross-visit linking (`link-visits`) runs automatically without inter-VM data movement.
+pub fn split_work_plan_for_fleet(plan: &CloudWorkPlan, shards: usize) -> Vec<CloudWorkPlan> {
+    let mut by_group: BTreeMap<String, Vec<CloudTarget>> = BTreeMap::new();
+    for t in &plan.targets {
+        by_group
+            .entry(t.visit_group.clone())
+            .or_default()
+            .push(t.clone());
+    }
+    let mut groups: Vec<(usize, String, Vec<CloudTarget>)> = by_group
+        .into_iter()
+        .map(|(vg, ts)| {
+            let exps: usize = ts.iter().map(|t| t.exposure_urls.len()).sum();
+            (exps, vg, ts)
+        })
+        .collect();
+    groups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let n = shards.max(1).min(groups.len().max(1));
+    let mut bins: Vec<(usize, Vec<CloudTarget>)> = (0..n).map(|_| (0, Vec::new())).collect();
+    for (exps, _vg, mut ts) in groups {
+        let best_idx = bins
+            .iter()
+            .enumerate()
+            .min_by_key(|&(i, (load, _))| (*load, i))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        bins[best_idx].0 += exps;
+        bins[best_idx].1.append(&mut ts);
+    }
+
+    bins.into_iter()
+        .enumerate()
+        .filter(|(_, (_, ts))| !ts.is_empty())
+        .map(|(i, (_, ts))| {
+            let shard_id = format!("{}-s{:02}", plan.plan_id, i + 1);
+            let estimate = estimate_cloud_workload(&ts, plan.max_stars, 16);
+            CloudWorkPlan {
+                schema_version: plan.schema_version,
+                plan_id: shard_id.chars().take(64).collect(),
+                preset: plan.preset.clone(),
+                created_at_utc: plan.created_at_utc.clone(),
+                contributor: plan.contributor.clone(),
+                aperture: plan.aperture.clone(),
+                max_stars: plan.max_stars,
+                use_dumo: plan.use_dumo,
+                top_candidates: plan.top_candidates,
+                chunk_size: plan.chunk_size,
+                link_visits: plan.link_visits,
+                targets: ts,
+                estimate,
+            }
+        })
+        .collect()
 }
 
 pub fn load_cloud_work_plan(path: &Path) -> io::Result<CloudWorkPlan> {
@@ -1531,6 +1628,16 @@ pub fn launch_gcp_cloud_run(
     let tmp_script = std::env::temp_dir().join(format!("roman_gcp_startup_{run_id}.sh"));
     fs::write(&tmp_script, &startup_script)?;
 
+    let disk_type = opts.disk_type.as_str();
+    if !matches!(disk_type, "pd-balanced" | "pd-standard" | "pd-ssd") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unsupported disk_type '{disk_type}' (allowed: pd-balanced, pd-standard, pd-ssd)"
+            ),
+        ));
+    }
+
     // 3. Create VM instance with compute-rw + storage-rw scopes (needed for self-delete + GCS).
     let mut args = vec![
         "compute".to_string(),
@@ -1543,7 +1650,7 @@ pub fn launch_gcp_cloud_run(
         "--image-family=ubuntu-2404-lts-amd64".to_string(),
         "--image-project=ubuntu-os-cloud".to_string(),
         format!("--boot-disk-size={}GB", opts.disk_gb.max(50)),
-        "--boot-disk-type=pd-balanced".to_string(),
+        format!("--boot-disk-type={disk_type}"),
         "--scopes=storage-rw,compute-rw".to_string(),
         format!(
             "--metadata-from-file=startup-script={}",

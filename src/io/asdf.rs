@@ -535,72 +535,83 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
         .checked_mul(height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ASDF dimension overflow"))?;
 
-    let mut data = decode_float_plane(&mut file, &blocks, target, width, height)?;
+    let scale_c: Option<f32> = if parsed.is_level2 {
+        parsed
+            .conversion_megajanskys
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(|c| c as f32)
+    } else {
+        None
+    };
 
-    // Propagate decode errors on present optional planes rather than silently dropping damaged DQ/err.
-    let mut err = match parsed.arrays.iter().find(|a| {
+    let err_meta = parsed.arrays.iter().find(|a| {
         a.name == "err"
             && a.shape == [height, width]
             && (a.datatype == "float32" || a.datatype == "float16")
-    }) {
-        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
-        None => None,
-    };
-
-    let weight = match parsed.arrays.iter().find(|a| {
+    });
+    let weight_meta = parsed.arrays.iter().find(|a| {
         a.name == "weight"
             && a.shape == [height, width]
             && (a.datatype == "float32" || a.datatype == "float16")
-    }) {
-        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
-        None => None,
-    };
-
-    let mut dumo = match parsed.arrays.iter().find(|a| {
+    });
+    let dumo_meta = parsed.arrays.iter().find(|a| {
         a.name == "dumo"
             && a.shape == [height, width]
             && (a.datatype == "float32" || a.datatype == "float16")
-    }) {
-        Some(meta) => Some(decode_float_plane(&mut file, &blocks, meta, width, height)?),
-        None => None,
-    };
-
-    let dq = match parsed
+    });
+    let dq_meta = parsed
         .arrays
         .iter()
-        .find(|a| a.name == "dq" && a.shape == [height, width] && a.datatype == "uint32")
-    {
-        Some(meta) => Some(decode_u32_plane(&mut file, &blocks, meta, width, height)?),
+        .find(|a| a.name == "dq" && a.shape == [height, width] && a.datatype == "uint32");
+
+    // Pre-read raw compressed block slices sequentially from disk, then decompress, byte-swap,
+    // and apply L2 MJy/sr calibration across all present planes in parallel (bit-exact).
+    let data_raw = read_block_raw(&mut file, &blocks, target.source_block)?;
+    let err_raw = match err_meta {
+        Some(m) => Some((m, read_block_raw(&mut file, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let weight_raw = match weight_meta {
+        Some(m) => Some((m, read_block_raw(&mut file, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let dumo_raw = match dumo_meta {
+        Some(m) => Some((m, read_block_raw(&mut file, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let dq_raw = match dq_meta {
+        Some(m) => Some((m, read_block_raw(&mut file, &blocks, m.source_block)?)),
         None => None,
     };
 
-    // Convert L2 DN/s into calibrated MJy/sr using STScI `photometry.conversion_megajanskys`.
-    if parsed.is_level2 {
-        if let Some(conv) = parsed.conversion_megajanskys {
-            if conv.is_finite() && conv > 0.0 {
-                let c = conv as f32;
-                for v in &mut data {
-                    if v.is_finite() {
-                        *v *= c;
-                    }
-                }
-                if let Some(ref mut e_plane) = err {
-                    for e in e_plane.iter_mut() {
-                        if e.is_finite() {
-                            *e *= c;
-                        }
-                    }
-                }
-                if let Some(ref mut d_plane) = dumo {
-                    for u in d_plane.iter_mut() {
-                        if u.is_finite() {
-                            *u *= c;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (data_res, err_res, weight_res, dumo_res, dq_res) = std::thread::scope(|s| {
+        let h_data =
+            s.spawn(|| decode_float_plane_from_raw(data_raw, target, width, height, scale_c));
+        let h_err = err_raw.map(|(m, raw)| {
+            s.spawn(move || decode_float_plane_from_raw(raw, m, width, height, scale_c))
+        });
+        let h_weight = weight_raw.map(|(m, raw)| {
+            s.spawn(move || decode_float_plane_from_raw(raw, m, width, height, None))
+        });
+        let h_dumo = dumo_raw.map(|(m, raw)| {
+            s.spawn(move || decode_float_plane_from_raw(raw, m, width, height, scale_c))
+        });
+        let h_dq = dq_raw
+            .map(|(m, raw)| s.spawn(move || decode_u32_plane_from_raw(raw, m, width, height)));
+
+        let data_r = h_data.join().unwrap();
+        let err_r = h_err.map(|h| h.join().unwrap()).transpose();
+        let weight_r = h_weight.map(|h| h.join().unwrap()).transpose();
+        let dumo_r = h_dumo.map(|h| h.join().unwrap()).transpose();
+        let dq_r = h_dq.map(|h| h.join().unwrap()).transpose();
+        (data_r, err_r, weight_r, dumo_r, dq_r)
+    });
+
+    let data = data_res?;
+    let err = err_res?;
+    let weight = weight_res?;
+    let dumo = dumo_res?;
+    let dq = dq_res?;
 
     let wcs = parsed
         .wcs
@@ -699,23 +710,69 @@ fn resolve_binary_fits_wcs(
     })
 }
 
-fn decode_float_plane(
+fn read_block_raw<'a>(
     file: &mut File,
-    blocks: &[AsdfBlockInfo],
+    blocks: &'a [AsdfBlockInfo],
+    source_block: usize,
+) -> io::Result<(&'a AsdfBlockInfo, Vec<u8>)> {
+    let blk = blocks.get(source_block).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Referenced ASDF block {source_block} out of range"),
+        )
+    })?;
+    if blk.used_size as usize > MAX_ASDF_BLOCK_BYTES
+        || blk.data_size as usize > MAX_ASDF_BLOCK_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ASDF block {} exceeds safety limit ({} / {} bytes > {})",
+                blk.index, blk.used_size, blk.data_size, MAX_ASDF_BLOCK_BYTES
+            ),
+        ));
+    }
+    file.seek(SeekFrom::Start(blk.offset))?;
+    let mut compressed = vec![0u8; blk.used_size as usize];
+    file.read_exact(&mut compressed)?;
+    Ok((blk, compressed))
+}
+
+fn decompress_block_payload(blk: &AsdfBlockInfo, compressed: Vec<u8>) -> io::Result<Vec<u8>> {
+    match blk.compression.as_str() {
+        "none" => Ok(compressed),
+        "zlib" => {
+            let max_out = (blk.data_size as usize).min(MAX_ASDF_BLOCK_BYTES);
+            let mut dec = ZlibDecoder::new(compressed.as_slice()).take((max_out + 1) as u64);
+            let mut out = Vec::with_capacity(max_out);
+            dec.read_to_end(&mut out)?;
+            if out.len() > max_out {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ASDF zlib block decompressed past declared data_size",
+                ));
+            }
+            Ok(out)
+        }
+        "lz4" => decompress_asdf_lz4(&compressed, blk.data_size as usize),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Unsupported ASDF block compression '{other}'"),
+        )),
+    }
+}
+
+fn decode_float_plane_from_raw(
+    raw_blk: (&AsdfBlockInfo, Vec<u8>),
     meta: &AsdfNdarrayMeta,
     width: usize,
     height: usize,
+    scale: Option<f32>,
 ) -> io::Result<Vec<f32>> {
-    let blk = blocks.get(meta.source_block).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Referenced ASDF block {} out of range", meta.source_block),
-        )
-    })?;
-
+    let (blk, compressed) = raw_blk;
     let elem_bytes = if meta.datatype == "float16" { 2 } else { 4 };
     let expected_bytes = width * height * elem_bytes;
-    let raw_bytes = read_block_payload(file, blk)?;
+    let raw_bytes = decompress_block_payload(blk, compressed)?;
     if raw_bytes.len() < expected_bytes {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -731,13 +788,40 @@ fn decode_float_plane(
     let big_endian = meta.byteorder == "big";
     let mut out = Vec::with_capacity(width * height);
     if elem_bytes == 2 {
-        for &arr in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
-            let bits = if big_endian {
-                u16::from_be_bytes(arr)
+        if let Some(c) = scale {
+            for &arr in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
+                let bits = if big_endian {
+                    u16::from_be_bytes(arr)
+                } else {
+                    u16::from_le_bytes(arr)
+                };
+                let mut val = f16_bits_to_f32(bits);
+                if val.is_finite() {
+                    val *= c;
+                }
+                out.push(val);
+            }
+        } else {
+            for &arr in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
+                let bits = if big_endian {
+                    u16::from_be_bytes(arr)
+                } else {
+                    u16::from_le_bytes(arr)
+                };
+                out.push(f16_bits_to_f32(bits));
+            }
+        }
+    } else if let Some(c) = scale {
+        for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
+            let mut val = if big_endian {
+                f32::from_be_bytes(arr)
             } else {
-                u16::from_le_bytes(arr)
+                f32::from_le_bytes(arr)
             };
-            out.push(f16_bits_to_f32(bits));
+            if val.is_finite() {
+                val *= c;
+            }
+            out.push(val);
         }
     } else {
         for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
@@ -752,21 +836,15 @@ fn decode_float_plane(
     Ok(out)
 }
 
-fn decode_u32_plane(
-    file: &mut File,
-    blocks: &[AsdfBlockInfo],
+fn decode_u32_plane_from_raw(
+    raw_blk: (&AsdfBlockInfo, Vec<u8>),
     meta: &AsdfNdarrayMeta,
     width: usize,
     height: usize,
 ) -> io::Result<Vec<u32>> {
-    let blk = blocks.get(meta.source_block).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Referenced ASDF block {} out of range", meta.source_block),
-        )
-    })?;
+    let (blk, compressed) = raw_blk;
     let expected_bytes = width * height * 4;
-    let raw_bytes = read_block_payload(file, blk)?;
+    let raw_bytes = decompress_block_payload(blk, compressed)?;
     if raw_bytes.len() < expected_bytes {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -948,7 +1026,8 @@ fn read_block_payload(file: &mut File, blk: &AsdfBlockInfo) -> io::Result<Vec<u8
 /// with strict aggregate output bounds to prevent decompression bombs.
 fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>> {
     let max_out = expected_size.min(MAX_ASDF_BLOCK_BYTES);
-    let mut out = Vec::with_capacity(max_out.min(16 * 1024 * 1024));
+    let mut out = vec![0u8; max_out];
+    let mut out_len = 0usize;
     let mut pos = 0usize;
 
     while pos < input.len() {
@@ -967,23 +1046,32 @@ fn decompress_asdf_lz4(input: &[u8], expected_size: usize) -> io::Result<Vec<u8>
             ));
         }
         let orig_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
-        if out.len().saturating_add(orig_len) > max_out {
+        if out_len.saturating_add(orig_len) > max_out {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("ASDF lz4 aggregate output exceeds declared bound ({max_out} bytes)"),
             ));
         }
         let payload = &input[pos + 4..pos + chunk_len];
-        let decoded = lz4_flex::block::decompress(payload, orig_len).map_err(|e| {
-            io::Error::new(
+        let written =
+            lz4_flex::block::decompress_into(payload, &mut out[out_len..out_len + orig_len])
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("LZ4 block decompression failed: {e}"),
+                    )
+                })?;
+        if written != orig_len {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("LZ4 block decompression failed: {e}"),
-            )
-        })?;
-        out.extend_from_slice(&decoded);
+                format!("ASDF lz4 chunk decoded {written} bytes, expected {orig_len}"),
+            ));
+        }
+        out_len += written;
         pos += chunk_len;
     }
 
+    out.truncate(out_len);
     Ok(out)
 }
 

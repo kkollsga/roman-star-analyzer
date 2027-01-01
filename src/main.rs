@@ -1068,9 +1068,13 @@ enum CloudAction {
         #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_MACHINE_TYPE)]
         machine_type: String,
 
-        /// Boot SSD size in GB (default: 300)
+        /// Boot disk size in GB (default: 200)
         #[arg(long, default_value_t = roman_star_analyzer::cloud::DEFAULT_GCP_DISK_GB)]
         disk_gb: u32,
+
+        /// Boot disk type (`pd-balanced`, `pd-standard`, or `pd-ssd`; use `pd-standard` for large multi-VM fleets)
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_DISK_TYPE)]
+        disk_type: String,
 
         /// Parallel detector workers inside the VM (`0` = auto-tuned from vCPUs)
         #[arg(long, default_value_t = 0)]
@@ -1148,6 +1152,21 @@ enum CloudAction {
         /// Also download full compressed binary archive tarballs (`archives/*.tar.gz`)
         #[arg(long, default_value_t = false)]
         include_archives: bool,
+    },
+
+    /// Split a `cloud_plan.json` into N balanced multi-VM fleet shard plans (keeping paired visits together)
+    FleetSplit {
+        /// Input `cloud_plan.json`
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Number of parallel VM shards (e.g. `12`)
+        #[arg(long)]
+        shards: usize,
+
+        /// Output directory for `shard_01.json .. shard_N.json` and `fleet_manifest.json`
+        #[arg(long, default_value = "out/cloud_fleet")]
+        out_dir: PathBuf,
     },
 
     /// Immediately delete a GCP worker VM (manual kill switch)
@@ -3618,6 +3637,7 @@ fn main() {
                 zone,
                 machine_type,
                 disk_gb,
+                disk_type,
                 workers,
                 max_hours,
                 spot,
@@ -3636,6 +3656,7 @@ fn main() {
                     zone,
                     machine_type,
                     disk_gb,
+                    disk_type,
                     workers,
                     max_hours,
                     spot,
@@ -3709,6 +3730,54 @@ fn main() {
                         "runId": run_id,
                     }))
                     .unwrap_or_default()
+                );
+            }
+
+            CloudAction::FleetSplit {
+                plan,
+                shards,
+                out_dir,
+            } => {
+                let loaded = roman_star_analyzer::cloud::load_cloud_work_plan(&plan)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Failed to load cloud plan {}: {e}", plan.display());
+                        std::process::exit(1);
+                    });
+                let parts = roman_star_analyzer::cloud::split_work_plan_for_fleet(&loaded, shards);
+                if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                    eprintln!("Failed to create {}: {e}", out_dir.display());
+                    std::process::exit(1);
+                }
+                let mut manifest_shards = Vec::new();
+                for (i, sub) in parts.iter().enumerate() {
+                    let fname = format!("shard_{:02}.json", i + 1);
+                    let path = out_dir.join(&fname);
+                    let json = serde_json::to_string_pretty(sub).unwrap_or_default();
+                    if let Err(e) = std::fs::write(&path, &json) {
+                        eprintln!("Failed to write {}: {e}", path.display());
+                        std::process::exit(1);
+                    }
+                    manifest_shards.push(serde_json::json!({
+                        "shardIndex": i + 1,
+                        "planId": sub.plan_id,
+                        "planPath": path.display().to_string(),
+                        "targets": sub.targets.len(),
+                        "totalExposures": sub.estimate.total_exposures,
+                        "estimatedDownloadGb": sub.estimate.estimated_download_gb,
+                    }));
+                }
+                let manifest = serde_json::json!({
+                    "parentPlanId": loaded.plan_id,
+                    "preset": loaded.preset,
+                    "shards": manifest_shards,
+                });
+                let _ = std::fs::write(
+                    out_dir.join("fleet_manifest.json"),
+                    serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&manifest).unwrap_or_default()
                 );
             }
 

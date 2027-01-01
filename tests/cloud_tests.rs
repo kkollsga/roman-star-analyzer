@@ -158,8 +158,9 @@ fn cloud_security_validators_estimate_and_dry_run_gcp_launch() {
     let launch_opts = GcpLaunchOptions {
         project: "roman-star-analyzer-2027".to_string(),
         zone: "us-east4-a".to_string(),
-        machine_type: "n2-standard-32".to_string(),
-        disk_gb: 300,
+        machine_type: "n2-highcpu-16".to_string(),
+        disk_gb: 200,
+        disk_type: "pd-standard".to_string(),
         workers: 0,
         max_hours: 4,
         spot: false,
@@ -195,6 +196,57 @@ fn cloud_security_validators_estimate_and_dry_run_gcp_launch() {
     assert!(summary.status_command.contains("gcp-status"));
     assert!(summary.fetch_command.contains("gcp-fetch"));
     assert!(summary.destroy_command.contains("gcp-destroy"));
+
+    // Fleet LPT splitting keeps paired visit_group targets on the same shard.
+    let mut multi = plan.clone();
+    multi.targets = vec![
+        CloudTarget {
+            target_id: "lmc_nov17_wfi04".to_string(),
+            sector_id: "lmc_nov17_wfi04".to_string(),
+            program_id: "1018".to_string(),
+            region_id: "lmc".to_string(),
+            detector: "WFI04".to_string(),
+            filter: "F146".to_string(),
+            tile_gx: 0,
+            tile_gy: 0,
+            visit_group: "lmc_wfi04".to_string(),
+            s3_prefix: "roman/public/1018/L2/".to_string(),
+            exposure_urls: vec![plan.targets[0].exposure_urls[0].clone(); 216],
+        },
+        CloudTarget {
+            target_id: "lmc_nov29_wfi04".to_string(),
+            sector_id: "lmc_nov29_wfi04".to_string(),
+            program_id: "1018".to_string(),
+            region_id: "lmc".to_string(),
+            detector: "WFI04".to_string(),
+            filter: "F146".to_string(),
+            tile_gx: 0,
+            tile_gy: 0,
+            visit_group: "lmc_wfi04".to_string(),
+            s3_prefix: "roman/public/1018/L2/".to_string(),
+            exposure_urls: vec![plan.targets[0].exposure_urls[0].clone(); 648],
+        },
+        CloudTarget {
+            target_id: "gbtds_f1_wfi01".to_string(),
+            sector_id: "gbtds_f1_wfi01".to_string(),
+            program_id: "1054".to_string(),
+            region_id: "milky-way-heart".to_string(),
+            detector: "WFI01".to_string(),
+            filter: "F146".to_string(),
+            tile_gx: 1,
+            tile_gy: 1,
+            visit_group: "gbtds_f1_wfi01".to_string(),
+            s3_prefix: "roman/public/1054/L2/".to_string(),
+            exposure_urls: vec![plan.targets[0].exposure_urls[0].clone(); 35],
+        },
+    ];
+    let split = roman_star_analyzer::cloud::split_work_plan_for_fleet(&multi, 2);
+    assert_eq!(split.len(), 2);
+    assert_eq!(split[0].targets.len(), 2);
+    assert_eq!(split[0].targets[0].visit_group, "lmc_wfi04");
+    assert_eq!(split[0].targets[1].visit_group, "lmc_wfi04");
+    assert_eq!(split[1].targets.len(), 1);
+    assert_eq!(split[1].targets[0].sector_id, "gbtds_f1_wfi01");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

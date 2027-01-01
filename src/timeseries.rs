@@ -7099,25 +7099,84 @@ fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<Mater
 
 fn preprocess_l2_frame(img: &AsdfScienceImage, use_dumo: bool) -> (Vec<f32>, Vec<u8>, f32) {
     let n = img.width * img.height;
-    let dumo_owned = if use_dumo {
-        Some(img.data_plus_dumo())
+    let dumo_slice = if use_dumo {
+        img.dumo.as_deref().filter(|d| d.len() == n)
     } else {
         None
     };
-    let src: &[f32] = dumo_owned.as_deref().unwrap_or(&img.data);
+    let data = &img.data;
+    let dq = img.dq.as_deref();
     let mut clean = vec![0.0f32; n];
     let mut valid = vec![0u8; n];
+    let n_threads = configured_worker_threads().min(8);
     let mut sample = Vec::with_capacity(n / 64 + 1);
 
-    for i in 0..n {
-        let v = src[i];
-        let dq_ok = img.dq.as_ref().is_none_or(|dq| (dq[i] & 0x0000_0003) == 0);
-        if v.is_finite() && dq_ok {
-            clean[i] = v;
-            valid[i] = 1;
-            if (i & 63) == 0 {
-                sample.push(v);
+    if n_threads <= 1 || n < 65_536 {
+        for i in 0..n {
+            let v = match dumo_slice {
+                Some(dm) => {
+                    let u = dm[i];
+                    if u.is_finite() {
+                        data[i] + u
+                    } else {
+                        data[i]
+                    }
+                }
+                None => data[i],
+            };
+            let dq_ok = dq.is_none_or(|d| (d[i] & 0x0000_0003) == 0);
+            if v.is_finite() && dq_ok {
+                clean[i] = v;
+                valid[i] = 1;
+                if (i & 63) == 0 {
+                    sample.push(v);
+                }
             }
+        }
+    } else {
+        // Align chunk boundaries to multiples of 64 so `(i & 63) == 0` sampling stays bit-exact.
+        let chunk = ((n / n_threads) + 63) & !63;
+        let chunk = chunk.max(64);
+        let mut chunk_samples: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            let mut offset = 0usize;
+            for (c_slice, v_slice) in clean.chunks_mut(chunk).zip(valid.chunks_mut(chunk)) {
+                let start = offset;
+                let len = c_slice.len();
+                offset += len;
+                handles.push(s.spawn(move || {
+                    let mut local_s = Vec::with_capacity(len / 64 + 1);
+                    let d_sub = &data[start..start + len];
+                    let dm_sub = dumo_slice.map(|dm| &dm[start..start + len]);
+                    let dq_sub = dq.map(|d| &d[start..start + len]);
+                    for j in 0..len {
+                        let v = match dm_sub {
+                            Some(dm) => {
+                                let u = dm[j];
+                                if u.is_finite() {
+                                    d_sub[j] + u
+                                } else {
+                                    d_sub[j]
+                                }
+                            }
+                            None => d_sub[j],
+                        };
+                        let dq_ok = dq_sub.is_none_or(|d| (d[j] & 0x0000_0003) == 0);
+                        if v.is_finite() && dq_ok {
+                            c_slice[j] = v;
+                            v_slice[j] = 1;
+                            if ((start + j) & 63) == 0 {
+                                local_s.push(v);
+                            }
+                        }
+                    }
+                    local_s
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for mut ls in chunk_samples.drain(..) {
+            sample.append(&mut ls);
         }
     }
     let bg = if sample.is_empty() {
