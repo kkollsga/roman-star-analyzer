@@ -1,47 +1,51 @@
 # Supernovae & Transients (`explosion_transient`)
 
-> **Code modules:** [`src/transients.rs`](../../src/transients.rs) · [`src/timeseries.rs`](../../src/timeseries.rs) · [`tests/phase3_science_tests.rs`](../../tests/phase3_science_tests.rs)
+> **Code modules:** [`src/transients.rs`](../../src/transients.rs) · [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/confidence.rs`](../../src/confidence.rs) · [`src/share.rs`](../../src/share.rs) · [`tests/phase3_forced_multivisit_tests.rs`](../../tests/phase3_forced_multivisit_tests.rs)
 
 ---
 
-## 1. Plain-Language Overview
+## 1. Observer Overview
 
-Supernovae, classical novae, and tidal disruption events are cosmic explosions where a faint or previously invisible source suddenly lights up and stays bright for days, weeks, or months.
+Supernovae, novae, and other eruptive transients suddenly brighten — sometimes on blank sky where no star was previously cataloged — and stay bright over many exposures.
 
-Because these explosions often appear on blank sky or inside a faint background galaxy — with no star in the initial catalog — they require difference-image detection rather than standard star-catalog photometry.
-
----
-
-## 2. How the Algorithm Detects Transients
-
-1. **Stationary clustering in `RCTD1`:** After moving objects and detector artifacts are filtered out, the engine clusters stationary residual detections at fixed sky coordinates (using circular vector averaging to avoid RA `0°/360°` wrap bugs).
-2. **Minimum recurrence gate:** A stationary new-source transient must appear in at least **`MIN_NEW_SOURCE_EPOCHS = 3`** distinct accepted epochs (`src/transients.rs`), ruling out single-frame cosmic rays.
-3. **Host context tagging:** Each detection records whether it falls on blank sky (`TRANSIENT_FLAG_BLANK_SKY`) or near an extended host source (`TRANSIENT_FLAG_NEAR_EXTENDED`).
-4. **Pre-explosion forced photometry (`Phase 3A`):** When enabled (`--forced-photometry`), the engine measures `r25` aperture flux at the transient's exact sky position across *all* historical epochs — including pre-explosion frames where the object was not yet visible — producing complete upper-limit + rise light curves.
-5. **Multi-visit & multiband linking (`Phase 3C`):** Across separate visits and Roman filters (such as `F146` and `F213`), the linker calibrates inter-visit flux zeropoints from ≥ 25 matched high-SNR steady stars (`SNR ≥ 40`) before validating whether a source was genuinely absent earlier (`sensitivityValidated`, `sameFilterValidated`). If calibration stars are unavailable, the zeropoint ratio is explicitly reported as `null` rather than assumed to be `1.0`.
-6. **Sustained stellar outbursts (`P1.2`):** For cataloged stars that jump by `> 2×` and stay bright across the majority of visits (like a nova), `estimate_robust_baseline_flux()` applies a matched-aperture sustained-outburst floor guard so the quiescent pre-eruption flux stays anchored as the baseline.
+This discovery group collects **stationary transient candidates** from difference images and **large sustained outbursts** (`≥ 0.8 mag`) on cataloged stars. The pipeline does not perform spectroscopic or light-curve supernova subclassification (Type Ia vs core-collapse).
 
 ---
 
-## 3. How We Reject False Positives
+## 2. Technical Detection Pipeline (`src/transients.rs`, `src/timeseries.rs`)
 
-- **Stamp integrity check:** Every supporting epoch stamp is inspected for dipole structure, edge truncation, and negative-ring artifacts; bad stamps veto the cluster.
-- **Saturated-core and diffraction-spike masking:** Residuals near saturated stars are rejected automatically.
-- **Historical digest verification:** Forced-photometry backfill verifies the SHA-256 hash of every historical ASDF input before measuring pre-explosion flux.
-- **External catalog check:** Candidates are cross-matched against the Transient Name Server (TNS), Gaia DR3, and AAVSO VSX to identify known novae or variables.
+1. **Stationary `RCTD1` clustering (`transients.rs:2667–2796`):**
+   - After moving tracks and recurring detector artifacts are removed, `RCTD1` (`≥ 6σ` scalar-scaled difference) detections are clustered within a **`0.75 px`** reference-coordinate radius, using circular vector averaging for sky RA coordinates.
+   - Clusters require at least **`MIN_NEW_SOURCE_EPOCHS = 3`** distinct epochs, positional scatter `< 0.35 px`, and qualifying stamp evidence.
+   - Blank-sky (`TRANSIENT_FLAG_BLANK_SKY`) and near-extended (`TRANSIENT_FLAG_NEAR_EXTENDED`) flags are recorded. In the inventory, `isNewSource` is copied from `TRANSIENT_FLAG_BLANK_SKY` (`share.rs:2634`) and is not by itself proof of an earlier non-detection.
+2. **Optional forced photometry (`--forced-new-sources`, default `false` — `main.rs:308`, `transients.rs:3371–3668`):**
+   - When enabled, the engine measures local advisory `r25` aperture photometry at each stationary cluster's registered centroid across archived exposures, reporting `3σ` upper limits as `3 × flux_err`.
+   - Historical ASDF inputs are SHA-256 verified whenever an expected manifest digest is present; unavailable historical files emit explicit `valid: false` placeholders.
+3. **Cross-visit & multiband linking (`transients.rs:4045–4305`):**
+   - Matches catalog stars across visits within `0.25″` (`reference SNR ≥ 40`, positive flux, non-extended) and computes the median flux ratio as `interVisitZpRatio`. *(Note: the current code accepts any non-empty matched set rather than enforcing a minimum star count; if zero stars match, `zpRatio` is `null` and `sensitivityValidated = false`. Earlier-visit sensitivity uses the 10th percentile of extrapolated `8σ` stellar flux limits as a field-level proxy.)*
+   - Cross-filter visits (e.g., `F146` vs `F213`) cannot set `sameFilterValidated = true`.
+4. **Catalog-star sustained outbursts (`timeseries.rs:5338–5364`):**
+   - For cataloged stars with amplitude `≥ 0.8 mag`, median flux `> 1.8×` minimum flux, a reference anchor logarithmically closer to minimum than maximum, and `≥ 2` floor points `≤ 2×` minimum flux, `estimate_robust_baseline_flux()` anchors the baseline to the quiescent floor so sustained eruptions are not inverted into fake dips.
 
 ---
 
-## 4. Confidence Tiers & Current Limits
+## 3. Quality-Control Checks & Catalog Status
 
-- **`HIGH`:** Requires `≥ 5` clean stationary new-source detections with verified `isNewSource = true` and clean `9×9` stamps, or a vetted sustained outburst with `≥ 16` clean epochs.
-- **`MEDIUM`:** Genuine `3–4` epoch stationary new-source detection (such as our `gbtds_f3_wfi16` candidate) or a cross-visit candidate awaiting deeper multi-filter confirmation.
-- **`LOW`:** Sparse coverage or single-visit marginal signal.
+- **Stamp & saturation screening:** Supporting `9×9` stamps are checked for dipole structure and artifacts; master-frame saturated-core circular masks reject nearby residuals.
+- **External catalog matching (`share.rs:2574`):** Stationary transients optionally check a local Transient Name Server (TNS) CSV cache within `2.5″`. They do **not** automatically query Gaia DR3 or AAVSO VSX per stationary detection, and the current inventory entry in `gbtds_f3_wfi16` (`4` detections, peak SNR `6.9`, `MEDIUM`) carries `UNVERIFIED_CATALOG_SKIPPED`.
 
 ---
 
-## 5. Peer-Reviewed References
+## 4. Authoritative Confidence Policy (`src/confidence.rs:417–444, 605–677`)
 
-1. **Roman supernova survey design:** Hounsell, R., Scolnic, D., Foley, R. J., et al. (2018), *Simulations of the WFIRST Supernova Survey and Forecasts of Cosmological Constraints*, *The Astrophysical Journal*, 867, 23 — [DOI:10.3847/1538-4357/aac08b](https://doi.org/10.3847/1538-4357/aac08b).
-2. **Proper image subtraction for transient discovery:** Zackay, B., Ofek, E. O., & Gal-Yam, A. (2016), *Proper Image Subtraction—Optimal Transient Detection, Photometry, and Hypothesis Testing*, *ApJ*, 830, 27 — [DOI:10.3847/0004-637X/830/1/27](https://doi.org/10.3847/0004-637X/830/1/27).
-3. **Optimal image subtraction (DIA):** Alard, C., & Lupton, R. H. (1998), *A Method for Optimal Image Subtraction*, *ApJ*, 503, 325 — [DOI:10.1086/305984](https://doi.org/10.1086/305984).
+- **Stationary new-source `HIGH`:** Requires **`≥ 6` detections**, **`≥ 3` distinct detector placements** (dithers), valid WCS, position scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, and reference flux `≤ 1.5`.
+- **Stationary new-source `MEDIUM` / `LOW`:** `4–5` detections (or `≥ 6` missing one `HIGH` cut) map to `MEDIUM`; `3` detections map to `LOW`.
+- **Catalog-star outburst `HIGH`:** Requires `≥ 16` clean epochs, no hard vetoes, `multi_channel_ok`, amplitude `≥ 0.8 mag`, no accepted periodic or flare fit, and no ambiguity flag.
+
+---
+
+## 5. Literature References
+
+1. **Roman supernova survey design:** Hounsell, R., Scolnic, D., Foley, R. J., et al. (2018), *Simulations of the WFIRST Supernova Survey and Forecasts of Cosmological Constraints*, *ApJ*, 867, 23 — [DOI:10.3847/1538-4357/aac08b](https://doi.org/10.3847/1538-4357/aac08b).
+2. **Proper image subtraction:** Zackay, B., Ofek, E. O., & Gal-Yam, A. (2016), *Proper Image Subtraction—Optimal Transient Detection, Photometry, and Hypothesis Testing*, *ApJ*, 830, 27 — [DOI:10.3847/0004-637X/830/1/27](https://doi.org/10.3847/0004-637X/830/1/27).
+3. **Optimal image subtraction:** Alard, C., & Lupton, R. H. (1998), *A Method for Optimal Image Subtraction*, *ApJ*, 503, 325 — [DOI:10.1086/305984](https://doi.org/10.1086/305984).

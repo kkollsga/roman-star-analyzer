@@ -1,62 +1,74 @@
 # Roman Star Analyzer — Algorithm & Methodology Guide
 
-This guide explains how **Roman Star Analyzer** finds, checks, and classifies astronomical signals in public NASA Nancy Grace Roman Space Telescope data.
+This guide explains how **Roman Star Analyzer** extracts, vets, and ranks candidate signals in public NASA Nancy Grace Roman Space Telescope commissioning data.
 
-We write this documentation for two readers at the same time:
-- **Curious observers and citizen scientists** who want to understand how each discovery works in plain language.
-- **Professional astronomers and reviewers** who want to audit our exact detection rules, false-positive vetoes, source modules, and peer-reviewed references.
+We structure every guide in two layers:
+- **Observer overview:** short, plain sentences explaining what the astronomical signal looks like (inspired by ASD-STE100 Simplified Technical English).
+- **Technical specification:** exact thresholds, conditional fallbacks, emitted reason codes, source modules, and literature references for professional quality control (QC).
 
-> **Writing Standard:** These pages follow **ASD-STE100 (Simplified Technical English)** to roughly **85%**: short active sentences, consistent terms, and clear structure, while keeping standard astrophysical and statistical terminology (defined on first use).
+> **Important Scope Note:** NASA's Roman Space Telescope launched on **August 30, 2026**. The current 126-sector benchmark uses public STScI commissioning time-series exposures spanning **5.01–5.37 hours** per Galactic Bulge sector (`108` sectors, 35 exposures each) and **21.21 hours** in the Large Magellanic Cloud (`18` sectors, 35 of 579 exposures). STScI documents that these early commissioning sequences preceded the first telescope focus adjustment and include a 0.1 Hz attitude oscillation and dither anomalies. Accordingly, the current inventory is a **ranked commissioning-data candidate catalog**, not a statistically calibrated discovery survey.
 
 ---
 
 ## Discovery Types (Per-Class Methodology Pages)
 
-| # | Discovery Type | What It Measures | Guide |
+| # | Discovery Type | What the Code Measures | Guide |
 |---|---|---|---|
-| 1 | **Planets & Microlensing** | Periodic transit dips (BLS) and gravitational microlensing brightenings (Paczyński / FSPL) | [planets-and-lenses.md](planets-and-lenses.md) |
-| 2 | **Asteroids & Solar System Movers** | Moving point sources linked across difference images (`RCTD1`) and across detector chips | [asteroids-and-movers.md](asteroids-and-movers.md) |
-| 3 | **Supernovae & Transients** | Stationary new-source outbursts, forced photometry, and cross-visit brightening | [supernovae-and-transients.md](supernovae-and-transients.md) |
-| 4 | **Stellar Flares** | Rapid fast-rise, exponential-decay (FRED) brightenings on existing stars | [stellar-flares.md](stellar-flares.md) |
-| 5 | **Eclipsing Binaries** | Symmetric and partial-edge stellar eclipses under uneven Roman cadence (`det-v9`) | [eclipsing-binaries.md](eclipsing-binaries.md) |
-| 6 | **Pulsating & Rotating Variables** | Periodic and quasi-periodic brightness cycles across multiple apertures | [variable-stars.md](variable-stars.md) |
-| 7 | **Unexplained Signals** | Real, vetted anomalies that do not match a standard physical template yet | [unexplained-signals.md](unexplained-signals.md) |
+| 1 | **Planets & Microlensing** | Weighted BLS (single-event `< 6 h`, periodic `≥ 6 h`) and numerical Paczyński / uniform-disk FSPL | [planets-and-lenses.md](planets-and-lenses.md) |
+| 2 | **Asteroids & Solar System Movers** | Scalar-scaled `RCTD1` (`≥ 6σ`) reference-pixel track linking and tangent-plane cross-chip stitching | [asteroids-and-movers.md](asteroids-and-movers.md) |
+| 3 | **Supernovae & Transients** | Stationary `RCTD1` clusters, optional `--forced-new-sources` photometry, and sustained catalog-star outbursts | [supernovae-and-transients.md](supernovae-and-transients.md) |
+| 4 | **Stellar Flares** | Two-sided exponential FRED fits with model competition and conditional chip-wide spike vetoes | [stellar-flares.md](stellar-flares.md) |
+| 5 | **Eclipsing Binaries** | Clock-time Voronoi visit-weighted baseline, wide-eclipse continuum guard, and shoulder recovery checks (`det-v9`) | [eclipsing-binaries.md](eclipsing-binaries.md) |
+| 6 | **Pulsating & Rotating Variables** | Floating-mean 65-frequency sinusoidal fitting and von Neumann smoothness screening | [variable-stars.md](variable-stars.md) |
+| 7 | **Unexplained Signals** | Conservative fallback bucket for vetted candidates without a physical template winner (`HIGH` disabled) | [unexplained-signals.md](unexplained-signals.md) |
 
 ---
 
 ## Shared Pipeline Architecture (Zero-Rescan Design)
 
-The pipeline separates **immutable raw extraction** from **re-runnable scientific classification**. This split lets us upgrade detection algorithms across all 126 sectors in seconds without re-downloading terabytes from NASA STScI S3.
+The pipeline separates **immutable archive extraction** from **offline reclassification**. Reanalysis runs directly on archived `RCE3` photometry and `RCTD1` transient binaries without re-downloading original `.asdf` exposures from NASA STScI S3.
 
-### Stage 1 — Calibration and Extraction (`roman-l2-v5` / `ROMAN-SNAPSHOT-V4`)
-1. **Stream and delete:** The Rust engine downloads one Roman Level-2 `.asdf` exposure (`~210–330 MB`) at a time, extracts calibrated measurements, and deletes the raw file immediately via RAII guards.
-2. **Coordinate registration:** Each exposure aligns to the sector master frame (`±64 px` coarse shift plus sub-pixel affine transform) and reads the exact Generalized World Coordinate System (GWCS) solution.
-3. **Multi-channel photometry (`RCE3`):** For up to 10,000 catalog stars per detector, the engine records three concentric circular apertures (`r15 = 1.5 px`, `r25 = 2.5 px`, `r35 = 3.5 px`), 2D empirical Point-Spread Function (PSF) photometry, Difference-Image Analysis (DIA) flux, Data Quality (DQ) flags, and local sky RMS in physical `MJy/sr` units.
-4. **Difference-image transients (`RCTD1`):** The engine builds a 4-basis Alard–Lupton / Bramich convolution kernel against the median reference frame and stores every `≥ 5σ` residual peak, its `9×9` pixel stamp, shape moments, and dipole score.
-5. **Postage stamps (`candidate_stamps.json`):** The engine retains real `15×15` pixel cutouts (`1.65″ × 1.65″` at Roman's `0.11″/px` scale) for top candidates (`CANDIDATE_STAMP_BUFFER = 36` on ingest, plus parallel `backfill-stamps` for complete ledger coverage).
-6. **Provenance metadata (`roman-l2-v5`):** Each epoch stores exact spacecraft ephemeris position/velocity (`ICRS`), exposure time, saturated-core geometry, and IEEE-754 bit-exact SHA-256 snapshot digests (`src/archive.rs`, `src/io/asdf.rs`).
+### Stage 1 — Extraction & Provenance (`src/timeseries.rs`, `src/archive.rs`, `src/io/asdf.rs`)
+1. **Temporary raw handling:** By default, downloaded Roman Level-2 `.asdf` exposures are deleted via RAII guards after extraction (`--keep-raw` and local input paths retain files).
+2. **Alignment & GWCS:** Coarse `±64 px` translation voting plus affine refinement (`≥ 15` matched stars and RMS `≤ 0.75 px` under the standard profile). GWCS parsing is optional when missing from headers.
+3. **Catalog-star photometry (`RCE3`):** Canonical extraction tracks up to `10,000` catalog stars per detector (uncapped mode also exists). Each star record stores three circular apertures (`r15 = 1.5 px`, `r25 = 2.5 px`, `r35 = 3.5 px`), 2D empirical PSF photometry (a `2×2` spatial ePSF grid built when `≥ 16` catalog stars and `≥ 10` usable training stars exist, fitting up to 4 neighbors within `4.5 px`; falling back to Gaussian-weighted or `r25` flux otherwise), catalog-star DIA flux, sky statistics, centroid offsets, and DQ bitfields.
+   - The fatal DQ mask is `0x0000_0003` (missing DQ arrays are permitted).
+   - Aperture sums inherit image surface-brightness units (`MJy/sr`); conversion to Jy multiplies by pixel solid angle.
+4. **Two distinct Difference-Image Analysis (DIA) pipelines (`src/timeseries.rs:940`):**
+   - **Catalog-star DIA (`timeseries.rs:6708`):** Uses a **4-basis convolution kernel** ($K = c_0 B_0 + c_1 B_x + c_2 B_y + c_3 B_{\mathrm{diag}}$) fit on `≥ 10` eligible stars (`SNR ≥ 40`, falling back to scalar scaling) against the master reference with Lanczos-3 resampling. `flux_dia` stores reconstructed total flux $F_{\mathrm{ref}} + \Delta F / p_t$ when the DIA availability flag is set.
+   - **`RCTD1` transient extraction (`transients.rs:1419`):** Uses **scalar photometric scaling** ($D_i = I_i - p_t R_i$) against a 1-frame bootstrap (then 5-frame median) reference, requiring $D_i \ge 6 s_i$ where $s_i = \max(\sigma_I, \sigma_R, 10^{-4}, 2\,\mathrm{MAD}_{R,i}, 0.10 |R_i|)$, a valid `5×5` neighborhood, `≥ 2` supporting neighbors `> 8%` of peak, concentration `≤ 0.62`, and conditional dipole rejection. Storage is capped at **`2,000` detections and `256` `9×9` stamps per epoch**. Note: `RCTD1` coverage across the 126-sector inventory is partial (sectors upgraded via later PRs carry 34 transient epochs; older stellar-only shards carry 0).
+5. **Postage stamps (`candidate_stamps.json`):** Ingest retains `15×15` cutouts for up to `CANDIDATE_STAMP_BUFFER = 36` top candidates (extended by `backfill-stamps`). Retained stamps apply a radial taper from `3.6` to `5.0 px`, zero pixels beyond `5.0 px`, and round values to two decimal places (`timeseries.rs:392`). Some entries or epochs can lack stamps.
+6. **Profiles & digests:** Existing committed shards preserve `roman-l2-v4-mjy-rce3`; newly ingested shards default to `roman-l2-v5` (which adds optional spacecraft ICRS ephemeris vectors when present in ASDF headers, master-frame saturated-core geometry at manifest level, and `ROMAN-SNAPSHOT-V4` manifest-level SHA-256 commitments).
 
-### Stage 2 — Baseline Estimation and Vetting (`det-v9-visit-baseline-eb-morphology`)
-- **Clock-time Voronoi visit-weighted baseline:** Roman surveys often group exposures into uneven visits (for example, 5 exposures per visit early and 2 exposures per visit later). An unweighted median locks onto the densest visits and creates false drops or false outbursts. `estimate_robust_baseline_flux()` (`src/timeseries.rs`) groups epochs by timestamp gaps (`VISIT_GAP_HOURS = 0.15 h`) and weights each visit by its trapezoidal/Voronoi clock-time interval.
-- **Zero-trust verification:** Every community contribution PR undergoes automated replay against the live NASA STScI S3 archive (`verify-contribution.yml`) before GitHub Actions mints trusted receipts and updates `inventory/community_inventory.json`.
+### Stage 2 — Selection Function, Baselines & Verification (`src/timeseries.rs`, `src/confidence.rs`, `src/share.rs`)
+- **Selection function disclosure:** Reanalysis requires `≥ ~75%` usable measurements before template fitting, applies a bounded shortlist quota, and truncates per-sector output (`timeseries.rs:3136, 3443, 4731`). Inventory counts therefore reflect a ranked candidate shortlist, not an unbiased completeness-corrected survey census.
+- **Clock-time Voronoi visit-weighted baseline (`timeseries.rs:5042`):** Epochs split into visits on timestamp gaps `> 0.15 h`. With `≥ 4` usable visits, each clean visit median receives a Voronoi/trapezoidal clock-time weight (falling back to a standard clean median otherwise).
+- **Multi-channel confirmation rule (`confidence.rs:275`):** The authoritative check is `!psf_available || psf_confirmed || dia_confirmed`. It does **not** mandate simultaneous 3-channel agreement when PSF is unavailable or only one of PSF/DIA confirms.
+- **Three distinct verification concepts:**
+  1. *Extraction reproducibility:* CI runs `verify-contribution.yml` with `--replay 1` on ordinary PRs (full-epoch replay for planet claims), producing `ci_replay_verified` or `full_replay_verified` trust tiers.
+  2. *Candidate observational confidence:* `HIGH`, `MEDIUM`, or `LOW` from `src/confidence.rs` (vetoed and insufficient records are excluded from public discovery counts).
+  3. *Astrophysical confirmation & catalog verification:* External catalog matching is **not** universally completed across the committed inventory (`UNVERIFIED_CATALOG_SKIPPED` / `UNVERIFIED_CATALOG_ERROR` remain common). Persistent Gaia DR3 (`484` matches, `0.034″` median) and AAVSO VSX (`12` matches, `0.195″` median) associations (`496` combined, `0.035″` median) live in `inventory/discovery_catalog_ids.json` and represent positional associations for that matched subset, not universal astrometric calibration.
 
 ---
 
-## Confidence Tiers (Strict Scientific Honesty)
+## Authoritative Confidence Policy Summary (`src/confidence.rs`)
 
-Every published candidate receives one of three visible tiers (vetoed and insufficient records are excluded from public discovery counts):
-
-| Tier | Meaning | Standard Requirements |
-|---|---|---|
-| **`HIGH`** | Strong, clean astrophysical signal | `≥ 16` DQ-clean epochs (or `≥ 5` epochs for moving objects), passes all systematic/blend/PSF vetoes, and has complete event morphology. |
-| **`MEDIUM`** | Real signal that needs follow-up or longer baseline | Passes vetting, but shows partial edge coverage (`PARTIAL_ECLIPSE_EDGE`), a single non-repeating transit/lens event in a short 5-day baseline, or an unsolved asteroid orbit (`Unassessed · Needs Orbit`). |
-| **`LOW`** | Sparse-coverage watchlist | Valid detection in `< 16` clean epochs (`SPARSE_COVERAGE`), held honestly until additional exposures deepen the sector. |
+| Tier | Stellar Channels (`RCE3`) | Moving Objects (`RCTD1`) | Stationary Transients (`RCTD1`) |
+|---|---|---|---|
+| **Excluded** | Hard vetoes (`VETOED`) or `< 6` clean epochs (`INSUFFICIENT`) | `< 5` linked frames or failed quality gates | `< 3` detections or failed stamp/scatter gates |
+| **`LOW`** | `6–15` clean epochs (`SPARSE_COVERAGE`), or `≥ 16` epochs failing `MEDIUM` thresholds (e.g. unexplained `< 6σ`) | — | `3` clean detections |
+| **`MEDIUM`** | `≥ 16` clean epochs passing vetoes, with ambiguity cap (e.g. `PARTIAL_ECLIPSE_EDGE`, `LENS_VS_HARMONIC`, `CADENCE_LIMITED_2PT`, `INCOMPLETE_PERIOD`, or `unexplained_signal ≥ 6σ`) | `5–6` frames, or `≥ 7` frames failing one `HIGH` quality cut | `4–5` detections, or `≥ 6` detections failing one `HIGH` cut |
+| **`HIGH`** | `≥ 16` clean epochs passing class-specific criteria in `confidence.rs` (disabled for `unexplained_signal`) | `≥ 7` frames, WCS, RMS `≤ 1 px`, displacement `≥ 12 px`, disp/RMS `≥ 25`, median SNR `≥ 8`, and `0` or `≥ 2` clean stamps | `≥ 6` detections, `≥ 3` detector placements, WCS, scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, reference flux `≤ 1.5` |
 
 ---
 
 ## Core Pipeline References
 
-- **Roman Space Telescope & Wide Field Instrument:** Spergel, D., Gehrels, N., Baltay, C., et al. (2015), *Wide-Field InfraRed Survey Telescope—Astrophysics Focused Telescope Assets (WFIRST-AFTA) 2015 Report*, [arXiv:1503.03757](https://arxiv.org/abs/1503.03757).
+### Peer-Reviewed Journal Articles
 - **Crowded-field PSF and aperture photometry:** Stetson, P. B. (1987), *DAOPHOT: A computer program for crowded-field stellar photometry*, *PASP*, 99, 191 — [DOI:10.1086/131977](https://doi.org/10.1086/131977).
-- **Optimal image subtraction (DIA):** Alard, C., & Lupton, R. H. (1998), *A Method for Optimal Image Subtraction*, *ApJ*, 503, 325 — [DOI:10.1086/305984](https://doi.org/10.1086/305984); Zackay, B., Ofek, E. O., & Gal-Yam, A. (2016), *Proper Image Subtraction—Optimal Transient Detection, Photometry, and Hypothesis Testing*, *ApJ*, 830, 27 — [DOI:10.3847/0004-637X/830/1/27](https://doi.org/10.3847/0004-637X/830/1/27).
+- **Optimal image subtraction (kernel basis background):** Alard, C., & Lupton, R. H. (1998), *A Method for Optimal Image Subtraction*, *ApJ*, 503, 325 — [DOI:10.1086/305984](https://doi.org/10.1086/305984); Zackay, B., Ofek, E. O., & Gal-Yam, A. (2016), *Proper Image Subtraction—Optimal Transient Detection, Photometry, and Hypothesis Testing*, *ApJ*, 830, 27 — [DOI:10.3847/0004-637X/830/1/27](https://doi.org/10.3847/0004-637X/830/1/27).
 - **Astrometric reference catalog:** Gaia Collaboration, Vallenari, A., et al. (2023), *Gaia Data Release 3: Summary of the content and survey properties*, *A&A*, 674, A1 — [DOI:10.1051/0004-6361/202243940](https://doi.org/10.1051/0004-6361/202243940).
+
+### Mission Study Reports & Official STScI Documentation
+- **Mission design report (non-refereed study report):** Spergel, D., Gehrels, N., Baltay, C., et al. (2015), *Wide-Field InfraRed Survey Telescope—Astrophysics Focused Telescope Assets (WFIRST-AFTA) 2015 Report*, [arXiv:1503.03757](https://arxiv.org/abs/1503.03757).
+- **Commissioning time-series datasets & caveats:** STScI Roman Documentation — [High-Cadence Time-Series Commissioning Datasets](https://roman-docs.stsci.edu/roman-news-hub/roman-commissioning-datasets/high-cadence-time-series-datasets).

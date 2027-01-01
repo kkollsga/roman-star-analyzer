@@ -585,7 +585,7 @@ function deriveConfidenceTier({ confidence, epochCount, tier, isNewSourceTransie
     (tier === 'explosion_transient' && isNewSourceTransient === true);
   if (isTransientChannel) {
     if (norm === 'HIGH' || norm === 'MEDIUM' || norm === 'LOW') return norm;
-    return 'HIGH';
+    return 'MEDIUM';
   }
   if (norm === 'LOW') return 'LOW';
   const hasEp = epochCount !== null && epochCount !== undefined && epochCount !== '';

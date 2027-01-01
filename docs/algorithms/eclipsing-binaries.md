@@ -1,50 +1,53 @@
 # Eclipsing Binaries (`eclipsing_binary`)
 
-> **Code modules:** [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/lookup.rs`](../../src/lookup.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
+> **Code modules:** [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/lookup.rs`](../../src/lookup.rs) · [`src/confidence.rs`](../../src/confidence.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
 
 ---
 
-## 1. Plain-Language Overview
+## 1. Observer Overview
 
-An eclipsing binary is a pair of stars orbiting each other in a plane aligned nearly edge-on to Earth. Every time one star passes in front of its partner, the combined light drops sharply — often by `10%` to `65%` — and then recovers once the eclipse ends.
+An eclipsing binary is a pair of stars orbiting nearly edge-on to Earth. When one star passes in front of its partner, the combined light drops sharply (often by `10%` to `65%`) and recovers as the eclipse ends.
 
-Because binary stars are common throughout the Milky Way Bulge and Large Magellanic Cloud, eclipsing binaries are the single largest class of genuine astrophysical detections in Roman's 5-day preview dataset.
-
----
-
-## 2. How the Algorithm Detects Eclipsing Binaries (`det-v9`)
-
-Uneven space-telescope sampling creates a classic trap for eclipsing binaries: in Roman's Bulge preview, visits V1–V5 contain 5 exposures per visit while visits V6–V10 contain 2 exposures per visit. An unweighted median anchors to the dense early half and misclassifies wide or early eclipses.
-
-Our **`det-v9-visit-baseline-eb-morphology`** algorithm solves this cleanly across all three entry points (`reanalyze_archive`, `lookup_object`, and `compute_star_curve_stats_with_hours`):
-
-1. **Clock-time Voronoi visit-weighted baseline:** Exposures are clustered into visits using timestamp gaps (`VISIT_GAP_HOURS = 0.15 h`). Each visit receives a weight proportional to its local clock-time interval (Voronoi/trapezoidal spacing), eliminating dense-visit bias.
-2. **Time-reversal-symmetric wide-eclipse continuum guard:** When a deep eclipse lasts across more than 40% of the observing window, a plain weighted median can sink into the eclipse trough. If the minimum lies strictly inside the window with `≥ 15%` recovery on *both* flanks and a multi-visit bright continuum plateau (`≥ 88%` of maximum), the baseline anchors to the bright out-of-eclipse continuum. This rule is invariant under time reversal and never triggers on monotonic outbursts.
-3. **Deep / V-shaped / multi-point eclipse classification:** Strong dips confirmed across aperture, 2D PSF, and DIA photometry (including deep 2-point eclipses in short visits) are classified as `eclipsing_binary` rather than falling through to `planet_or_lens`.
-4. **Partial-edge eclipse morphology check (`PARTIAL_ECLIPSE_EDGE`):** Following Kepler, TESS, and Gaia DR3 eclipsing binary catalog standards, the engine tests whether the light curve captures **both ingress and egress** (a complete eclipse bracketed by continuum on both sides) or only a **partial one-sided edge drop** at the start or end of the 5-day window.
+In Roman's current **5.0–5.4 hour** Bulge and **21.2 hour** LMC commissioning sequences, eclipsing-binary candidates are the largest single population. Many binaries have orbital periods longer than 5 hours, so we separate eclipses that show recovery on both flanks from partial one-sided drops at the edge of the observing window.
 
 ---
 
-## 3. How We Reject False Positives
+## 2. Technical Detection Pipeline (`det-v9`, `src/timeseries.rs`)
 
-- **Blended-neighbor PSF check (`PSF_MISMATCH`):** A `BLENDED_BINARY` label cannot bypass `PSF_MISMATCH` when a deep `r15` aperture dip is contradicted by flat PSF and flat DIA fluxes.
-- **Aperture growth check (`APERTURE_BLEND`):** Compares `r15`, `r25`, and `r35` depths on DQ-clean epochs to flag nearby blended eclipsing stars contaminating the outer aperture ring.
-- **Chip-wide and comparison-star vetoes:** `EPOCH_SYSTEMATIC` and `COMPARISON_CORRELATED` reject synchronized detector drops.
-- **Real pixel-stamp confirmation:** Every discovery carries `15×15` Roman F146 cutouts across all epochs so reviewers can visually confirm an isolated point source physically dimming and recovering.
+Roman's Bulge commissioning sequence packs 5 exposures per visit early (V1–V5) and 2 exposures per visit late (V6–V10). An unweighted median locks onto the denser early visits and distorts baselines. `estimate_robust_baseline_flux()` (`timeseries.rs:5042–5368`, shared by `reanalyze_archive`, `lookup_object`, and `compute_star_curve_stats_with_hours`) addresses this in three steps:
+
+1. **Clock-time Voronoi visit-weighted baseline (`timeseries.rs:5042–5159`):**
+   - Splits exposures into visits whenever consecutive timestamps are separated by `> 0.15 hours` (`VISIT_GAP_HOURS`).
+   - Computes clean positive visit medians. When `≥ 4` usable visits exist, assigns centered trapezoidal clock-time weights internally and half-neighbor weights at the boundary visits (falling back to a standard clean median otherwise).
+2. **Time-reversal-symmetric wide-eclipse continuum guard (`timeseries.rs:5220–5328`):**
+   - Triggers when raw amplitude is `≥ 0.65 mag`, initial weighted baseline sits `< 85%` of maximum flux, bright plateau samples (`≥ 88%` of maximum) span `≥ 2` visits (or `≥ 4` samples in the short-visit fallback), and the minimum lies strictly inside the window with `≥ 15%` flux-range recovery on *both* sides.
+   - Anchors the continuum to the bright out-of-eclipse plateau. This guard is invariant under time reversal and does not trigger on monotonic outbursts.
+3. **Classification & shoulder-recovery check (`timeseries.rs:5373–5495, 5729`):**
+   - Deep dips confirmed by BLS (`> 22 R_Earth` / secondary / odd-even criteria), blended-binary criteria, or dominant `≥ 6σ` dips (`timeseries.rs:5729`, without a separate physical eclipse model fit) classify as `eclipsing_binary`. *(Note: uncached `lookup_object` shares baseline estimation, though full archive reanalysis runs the complete sector-level systematic pipeline.)*
+   - Unless periodic BLS already succeeds with `SNR ≥ 8`, `is_partial_edge_eclipse()` tests whether both shoulders recover by at least `25%` of the larger shoulder depth and `≥ 3σ`. One-sided edge drops receive **`PARTIAL_ECLIPSE_EDGE`** (a project-specific shoulder-recovery rule inspired by Kepler, TESS, and Gaia EB catalog practices).
 
 ---
 
-## 4. Confidence Tiers & Current Limits
+## 3. Emitted Vetting Codes & Visual Stamp Notes (`src/timeseries.rs`)
 
-- **`HIGH`:** Requires `≥ 16` DQ-clean epochs, all vetoes passed, and a **complete eclipse** (recovery observed on both sides of minimum).
-- **`MEDIUM` (`PARTIAL_ECLIPSE_EDGE`):** Genuine deep eclipse whose ingress or egress falls outside the observing window (only one side of the dip is observed). Kept honestly in `MEDIUM` until longer Roman baselines capture the full orbital period.
-- **`LOW`:** Sparse coverage (`< 16` clean epochs).
+- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`, `timeseries.rs:4333–4355`):** Evaluated *before* `BLENDED_BINARY` promotion so an aperture-only `r15` dip contradicted by flat PSF (`< 35%` of primary depth) and flat DIA cannot bypass vetting.
+- **`APERTURE_BLEND` (`timeseries.rs:4360`):** Flags dips where `r15 < 45%` of primary depth or `r35 > 2.2× r15` with `r15 < 50%` of primary on DQ-clean epochs.
+- **`EPOCH_SYSTEMATIC` & `COMPARISON_CORRELATED`:** Reject synchronized detector drops and neighbor-correlated dips.
+- **Postage stamps:** Retained `15×15` cutouts (`candidate_stamps.json`, radially tapered from `3.6` to `5.0 px` and rounded to 2 decimals) aid visual inspection when present; individual frames or entries may be absent in older shards.
 
 ---
 
-## 5. Peer-Reviewed References
+## 4. Authoritative Confidence Policy (`src/confidence.rs:445–472`)
 
-1. **Kepler Eclipsing Binary Catalog:** Kirk, B., Conroy, K., Prša, A., et al. (2016), *Kepler Eclipsing Binary Stars. VII. The Catalog of Eclipsing Binaries Found in the Entire Kepler Data-Set*, *The Astronomical Journal*, 151, 68 — [DOI:10.3847/0004-6256/151/3/68](https://doi.org/10.3847/0004-6256/151/3/68).
-2. **TESS Eclipsing Binary Catalog:** Prša, A., Kochoska, A., Conroy, K. E., et al. (2022), *TESS Eclipsing Binary Stars. I. Short Cadence Observations of 4584 Eclipsing Binaries in Sectors 1–26*, *ApJS*, 258, 16 — [DOI:10.3847/1538-4365/ac324a](https://doi.org/10.3847/1538-4365/ac324a).
-3. **Gaia DR3 Eclipsing Binary Catalog:** Mowlavi, N., Holl, B., Lecoeur-Taïbi, I., et al. (2023), *Gaia Data Release 3. The first Gaia catalogue of eclipsing binary candidates*, *Astronomy & Astrophysics*, 674, A16 — [DOI:10.1051/0004-6361/202245330](https://doi.org/10.1051/0004-6361/202245330).
-4. **Background blend & centroid vetting:** Bryson, S. T., et al. (2013), *Identification of Background False Positives from Kepler Data*, *PASP*, 125, 889–923 — [DOI:10.1086/671767](https://doi.org/10.1086/671767).
+- **`HIGH`:** Requires `≥ 16` clean epochs, no hard vetoes, `multi_channel_ok`, **at least one** of `{periodic BLS SNR ≥ 8, amplitude ≥ 0.12 mag, or BLENDED_BINARY}`, and no active ambiguity cap (so `PARTIAL_ECLIPSE_EDGE` caps non-periodic edge drops at `MEDIUM`).
+- **`MEDIUM`:** Passes vetoes with `≥ 16` clean epochs, but carries `PARTIAL_ECLIPSE_EDGE` or another ambiguity cap.
+- **`LOW`:** `6–15` clean epochs (`SPARSE_COVERAGE`).
+
+---
+
+## 5. Literature Precedents
+
+1. **Kepler Eclipsing Binary Catalog:** Kirk, B., Conroy, K., Prša, A., et al. (2016), *Kepler Eclipsing Binary Stars. VII.*, *AJ*, 151, 68 — [DOI:10.3847/0004-6256/151/3/68](https://doi.org/10.3847/0004-6256/151/3/68).
+2. **TESS Eclipsing Binary Catalog:** Prša, A., Kochoska, A., Conroy, K. E., et al. (2022), *TESS Eclipsing Binary Stars. I.*, *ApJS*, 258, 16 — [DOI:10.3847/1538-4365/ac324a](https://doi.org/10.3847/1538-4365/ac324a).
+3. **Gaia DR3 Eclipsing Binary Catalog:** Mowlavi, N., Holl, B., Lecoeur-Taïbi, I., et al. (2023), *Gaia Data Release 3: The first Gaia catalogue of eclipsing binary candidates*, *A&A*, 674, A16 — [DOI:10.1051/0004-6361/202245330](https://doi.org/10.1051/0004-6361/202245330).
+4. **Background blend vetting:** Bryson, S. T., et al. (2013), *Identification of Background False Positives from Kepler Data*, *PASP*, 125, 889–923 — [DOI:10.1086/671767](https://doi.org/10.1086/671767).

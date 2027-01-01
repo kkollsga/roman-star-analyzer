@@ -41,15 +41,42 @@ function safeReadJson(p) {
 }
 
 function deriveMoverRegime(speedArcsecHr, existingRegime = null, existingThreat = null, orbitProven = false) {
-  const spd = Number(speedArcsecHr || 0);
   if (orbitProven && existingRegime && existingThreat) {
-    return { orbitalRegime: existingRegime, threatClass: existingThreat };
+    return { orbitalRegime: String(existingRegime), threatClass: String(existingThreat) };
   }
-  if (spd < 5) return { orbitalRegime: 'Outer Solar System / KBO-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
-  if (spd < 15) return { orbitalRegime: 'Trojan / Outer Belt Rate', threatClass: 'Unassessed · Needs Orbit' };
-  if (spd < 55) return { orbitalRegime: 'Main-Belt-Like Rate', threatClass: 'Unassessed · Needs Orbit' };
-  if (spd < 150) return { orbitalRegime: 'Fast Rate · Possible NEO', threatClass: 'Unassessed · Needs Orbit' };
-  return { orbitalRegime: 'Very Fast Rate · Possible Close NEO', threatClass: 'Unassessed · Needs Orbit' };
+  const s = Number(speedArcsecHr);
+  if (!Number.isFinite(s) || s <= 0) {
+    return { orbitalRegime: 'Unknown Rate', threatClass: 'Unassessed · Needs Orbit' };
+  }
+  let orbitalRegime;
+  if (s < 8.0) {
+    orbitalRegime = 'Slow / Outer-Belt Rate';
+  } else if (s <= 55.0) {
+    orbitalRegime = 'Main-Belt-Like Rate';
+  } else if (s <= 110.0) {
+    orbitalRegime = 'Elevated Rate';
+  } else {
+    orbitalRegime = 'Fast Rate · Possible NEO';
+  }
+  return { orbitalRegime, threatClass: 'Unassessed · Needs Orbit' };
+}
+
+function circularMidRaDeg(raA, raB) {
+  const aOk = Number.isFinite(raA);
+  const bOk = Number.isFinite(raB);
+  if (aOk && bOk) {
+    const r1 = (raA * Math.PI) / 180;
+    const r2 = (raB * Math.PI) / 180;
+    const sx = Math.cos(r1) + Math.cos(r2);
+    const sy = Math.sin(r1) + Math.sin(r2);
+    if (Math.hypot(sx, sy) > 1e-12) {
+      let deg = (Math.atan2(sy, sx) * 180) / Math.PI;
+      if (deg < 0) deg += 360;
+      return deg;
+    }
+    return ((raA % 360) + 360) % 360;
+  }
+  return aOk ? ((raA % 360) + 360) % 360 : (bOk ? ((raB % 360) + 360) % 360 : 0);
 }
 
 function normalizeConfidence(raw, epochCount, isTransientChannel) {
@@ -127,16 +154,27 @@ function extractEpochStamps(csObj, manifest, pkt) {
 
 function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null) {
   const rawCurve = Array.isArray(pkt.lightCurve) ? pkt.lightCurve : [];
-  const lightCurve = rawCurve.map((pt, idx) => ({
-    epoch: idx + 1,
-    hours: Math.round(Number(pt.hoursSinceStart ?? pt.hours ?? 0) * 1000) / 1000,
-    relFlux: Math.round(Number(pt.relFlux ?? 1) * 10000) / 10000,
-    relFluxErr: Math.round(Number(pt.relFluxErr ?? pt.relErr ?? 0.01) * 10000) / 10000,
-    modelFlux: Number.isFinite(pt.modelFlux) ? Math.round(Number(pt.modelFlux) * 10000) / 10000 : null,
-    dxPx: Math.round(Number(pt.dxPx ?? 0) * 1000) / 1000,
-    dyPx: Math.round(Number(pt.dyPx ?? 0) * 1000) / 1000,
-    clean: pt.dqClean !== false && pt.clean !== false,
-  }));
+  const lightCurve = rawCurve.map((pt, idx) => {
+    const relFlux = Number.isFinite(Number(pt.relFlux)) ? Number(pt.relFlux) : 1;
+    let relFluxErr = null;
+    if (Number.isFinite(pt.relFluxErr)) relFluxErr = Number(pt.relFluxErr);
+    else if (Number.isFinite(pt.relErr)) relFluxErr = Number(pt.relErr);
+    else if (Number.isFinite(pt.fluxErr) && Number.isFinite(pt.flux) && Math.abs(pt.flux) > 1e-9) {
+      relFluxErr = Math.abs(Number(pt.fluxErr) / Number(pt.flux)) * Math.abs(relFlux);
+    } else {
+      relFluxErr = 0.01;
+    }
+    return {
+      epoch: idx + 1,
+      hours: Math.round(Number(pt.hoursSinceStart ?? pt.hours ?? 0) * 1000) / 1000,
+      relFlux: Math.round(relFlux * 10000) / 10000,
+      relFluxErr: Math.round(relFluxErr * 10000) / 10000,
+      modelFlux: Number.isFinite(pt.modelFlux) ? Math.round(Number(pt.modelFlux) * 10000) / 10000 : null,
+      dxPx: Math.round(Number(pt.dxPx ?? 0) * 1000) / 1000,
+      dyPx: Math.round(Number(pt.dyPx ?? 0) * 1000) / 1000,
+      clean: pt.dqClean !== false && pt.clean !== false,
+    };
+  });
 
   const rawComps = Array.isArray(pkt.comparisonStars) ? pkt.comparisonStars : [];
   const comparisonCurves = rawComps.slice(0, 6).map((c) => ({
@@ -147,14 +185,15 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
   }));
 
   const pa = pkt.planetAnalysis || {};
-  const bls = pa.bls || {};
+  const bls = pa.transit || pa.bls || {};
   const lens = pa.microlensing || {};
   const flare = pa.flare || {};
   const vsx = regEntry?.vsx || null;
-  const gaia = regEntry?.gaia || null;
-  const nasa = regEntry?.nasaExoplanet || null;
+  const gaia = regEntry?.gaiaDr3 || regEntry?.gaia || null;
+  const nasa = regEntry?.confirmedExoplanet || regEntry?.nasaExoplanet || null;
   let catalogLabel = entry.catalogLabel || 'No catalog match yet';
-  if (nasa?.planetName) catalogLabel = `NASA Exoplanet Archive: ${nasa.planetName}`;
+  const exoName = nasa?.planetName || nasa?.name || null;
+  if (exoName) catalogLabel = `NASA Exoplanet Archive: ${exoName}`;
   else if (vsx?.name) catalogLabel = `AAVSO VSX: ${vsx.name}${vsx.varType ? ` (${vsx.varType})` : ''}`;
   else if (gaia?.sourceId) catalogLabel = `Gaia DR3 ${gaia.sourceId}${gaia.variableFlag ? ' (Variable)' : ''}`;
 
@@ -214,7 +253,9 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
       centroidShiftPx: Number.isFinite(centroidShift) ? Math.round(centroidShift * 1000) / 1000 : null,
       vettingStatus: pkt.vettingStatus || 'PASS',
       blsSnr: Number.isFinite(bls.blsSnr) ? Math.round(bls.blsSnr * 10) / 10 : null,
-      blsDepthPct: Number.isFinite(bls.depthFrac) ? Math.round(bls.depthFrac * 1000) / 10 : null,
+      blsDepthPct: Number.isFinite(bls.depth)
+        ? Math.round(bls.depth * 1000) / 10
+        : (Number.isFinite(bls.depthFrac) ? Math.round(bls.depthFrac * 1000) / 10 : null),
       lensAMax: Number.isFinite(lens.aMax) ? Math.round(lens.aMax * 100) / 100 : null,
       lensDeltaChi2: Number.isFinite(lens.deltaChi2) ? Math.round(lens.deltaChi2 * 10) / 10 : null,
       flareDeltaChi2: Number.isFinite(flare.deltaChi2) ? Math.round(flare.deltaChi2 * 10) / 10 : null,
@@ -610,9 +651,10 @@ function main() {
     const tileGx = Number.isFinite(sec.tileGx) ? sec.tileGx : (regionId === 'lmc' ? 15 : 10);
     const tileGy = Number.isFinite(sec.tileGy) ? sec.tileGy : (regionId === 'lmc' ? 16 : 17);
     const { orbitalRegime, threatClass } = deriveMoverRegime(m.speedArcsecHr, m.orbitalRegime, m.threatClass, false);
-    const raMid = Number.isFinite(m.startRaDeg) && Number.isFinite(m.endRaDeg)
-      ? (Number(m.startRaDeg) + Number(m.endRaDeg)) * 0.5
-      : Number(m.startRaDeg || 0);
+    const raMid = circularMidRaDeg(
+      Number.isFinite(m.startRaDeg) ? Number(m.startRaDeg) : NaN,
+      Number.isFinite(m.endRaDeg) ? Number(m.endRaDeg) : NaN
+    );
     const decMid = Number.isFinite(m.startDecDeg) && Number.isFinite(m.endDecDeg)
       ? (Number(m.startDecDeg) + Number(m.endDecDeg)) * 0.5
       : Number(m.startDecDeg || 0);
@@ -770,7 +812,10 @@ function main() {
       if (entry.discoveryGroup === 'solar_system_mover') {
         const track = trackById.get(Number(entry.starId));
         if (track) detail = compactMoverDetail(track, movReport, entry, entry.trackPoints || null);
-      } else if (entry.discoveryGroup === 'explosion_transient') {
+      } else if (
+        entry.discoveryGroup === 'explosion_transient' &&
+        (entry.classification === 'new_source_transient' || entry.evidenceBadge === 'NEW_SOURCE_TRANSIENT')
+      ) {
         const tr = transById.get(Number(entry.starId));
         if (tr) detail = compactTransientDetail(tr, entry);
       } else {
@@ -781,6 +826,9 @@ function main() {
             entry.fluxChangePct = detail.peakPctChange;
             entry.isDip = detail.isDip;
           }
+        } else if (entry.discoveryGroup === 'explosion_transient') {
+          const tr = transById.get(Number(entry.starId));
+          if (tr) detail = compactTransientDetail(tr, entry);
         }
       }
       if (!detail) detail = buildMetadataFallbackDetail(entry);
@@ -935,4 +983,8 @@ function main() {
   );
 }
 
-main();
+export { deriveMoverRegime, circularMidRaDeg, compactPacketDetail, normalizeConfidence };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main();
+}

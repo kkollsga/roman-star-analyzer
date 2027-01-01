@@ -1,60 +1,66 @@
 # Planets & Microlensing (`planet_or_lens`)
 
-> **Code modules:** [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/lookup.rs`](../../src/lookup.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
+> **Code modules:** [`src/planet.rs`](../../src/planet.rs) · [`src/confidence.rs`](../../src/confidence.rs) · [`src/timeseries.rs`](../../src/timeseries.rs) · [`tests/planet_tests.rs`](../../tests/planet_tests.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
 
 ---
 
-## 1. Plain-Language Overview
+## 1. Observer Overview
 
-Roman searches for distant worlds in two complementary ways:
+Roman looks for distant worlds using two different light patterns:
 
-- **Transiting exoplanets:** A planet passes directly in front of its host star from our viewpoint. The star dims slightly in a flat-bottomed box shape for a few hours, then returns to normal brightness on a repeating orbit.
-- **Gravitational microlensing:** A foreground star or rogue planet drifts almost directly in front of a distant Galactic Bulge star. The foreground object's gravity bends and focuses the background starlight like a lens, causing a smooth, symmetric brightening that rises and falls once.
+- **Transit-like dips:** A planet passes across the face of its star, blocking a small fraction of starlight for a few hours.
+- **Microlensing brightenings:** A foreground star or rogue planet drifts near the line of sight to a distant background star, bending and magnifying the background starlight into a smooth, symmetric rise and fall.
 
----
-
-## 2. How the Algorithm Detects Candidates
-
-### Channel A — Periodic Transit Search (Box Least Squares)
-1. **Baseline normalization:** The engine computes a clock-time Voronoi visit-weighted baseline (`estimate_robust_baseline_flux()`) on DQ-clean exposures so uneven visit spacing does not distort the continuum.
-2. **Box-fitting search (BLS):** The detector evaluates box-shaped dips across trial periods, transit durations, and epochs, maximizing the signal-to-noise ratio ($\Delta\chi^2$) of in-transit flux drops against out-of-transit baseline scatter.
-3. **Minimum sampling gate:** A transit candidate requires **at least 3 DQ-clean in-transit observations** (`det-v7`) to eliminate 1–2 point cosmic-ray or detector dropouts.
-4. **Shape check:** Shallow, flat-bottomed dips (`≤ ~3–5%` depth) separate planetary transits from deep, V-shaped eclipsing binaries.
-
-### Channel B — Gravitational Microlensing (Paczyński / FSPL)
-1. **Template fitting:** Positive brightening curves are fit against a **Paczyński point-source point-lens (PSPL)** profile and a **uniform-disk finite-source point-lens (FSPL)** model parameterized by peak time $t_0$, Einstein crossing time $t_E$, impact parameter $u_0$, and angular source radius $\rho$.
-2. **Symmetry test:** True single-lens microlensing is time-symmetric around $t_0$. Fast-rise, slow-decay profiles route to `stellar_flare` instead of `planet_or_lens`.
-3. **Multi-channel agreement:** The brightening must appear consistently in aperture photometry (`r15`/`r25`), 2D PSF photometry, and difference-image flux (`DIA`).
+Because our current Roman commissioning sequences span only **5.0–5.4 hours** (Galactic Bulge) and **21.2 hours** (LMC), short observed events are **transit-like or lens-like candidates**, not confirmed exoplanets.
 
 ---
 
-## 3. How We Reject False Positives
+## 2. Technical Detection Pipeline (`src/planet.rs`)
 
-Every candidate must pass five independent quality-control vetoes:
+### Channel A — Weighted Box Least Squares (BLS)
+1. **Baseline:** `estimate_robust_baseline_flux()` computes a Voronoi clock-time visit-weighted baseline on DQ-clean exposures (`src/timeseries.rs:5042`).
+2. **Two-level weighted box statistic:** For each trial box, the code computes the inverse-variance weighted flux drop significance:
+   $$S = \frac{\bar{F}_{\mathrm{out}} - \bar{F}_{\mathrm{in}}}{\sqrt{1/W_{\mathrm{in}} + 1/W_{\mathrm{out}}}}$$
+   (corresponding to $\Delta\chi^2 = S^2$ for white Gaussian noise), then divides $S$ by an empirical red-noise factor (`planet.rs:707, 952`).
+3. **Single-event vs periodic mode (`planet.rs:682–844`):**
+   - Periodic BLS requires **`≥ 6 hours`** of span, searches `128` phase bins and `7` fractional widths across a nonuniform frequency grid, and requires `≥ 3` in-box measurements and `≥ 2` sampled cycles.
+   - Because all 108 current Galactic Bulge commissioning sectors span `5.01–5.37 hours` (`< 6 h`), Bulge BLS runs through the **single-event pathway**.
+4. **Planetary vs EB separation (`planet.rs:1030–1083`):** The code does not run a physical limb-darkened ingress/egress shape classifier. Instead, it separates the EB regime using estimated companion radius `> 22 R_Earth` (assuming a `1 R_Sun` host star at `timeseries.rs:3801`), secondary-eclipse evidence (`SNR ≥ 4`), and odd/even depth mismatch.
+5. **2-point cadence edge case:** Non-EB 2-point transit fits can still be retained at **`MEDIUM`** under `CADENCE_LIMITED_2PT` (`timeseries.rs:4547`), whereas `HIGH` requires `≥ 3` valid in-transit points.
 
-| Veto Code | What It Catches | How It Works |
-|---|---|---|
-| `EPOCH_SYSTEMATIC` | Chip-wide zero-point jumps or stray light | Flags epochs where a large fraction of bright detector stars dip or spike together. |
-| `COMPARISON_CORRELATED` | Local background or flat-field drift | Compares the target against DQ-clean nearby steady comparison stars of similar brightness. |
-| `APERTURE_BLEND` | Background eclipsing binary contaminating the outer ring | Checks whether the fractional dip grows strongly between `r15`, `r25`, and `r35` apertures. |
-| `PSF_MISMATCH` | Centroid shift or crowded-field neighbor contamination | Rejects aperture dips that are contradicted by flat PSF and flat DIA fluxes. |
-| `RED_NOISE` / `STEP_JUMP` | Correlated instrumental drift (AR(1) red noise) | Validated by the locked `benchmark-recovery` suite (`83.33%` shallow transit recovery, `100%` FSPL recovery, `0` false positives across flares, steps, and AR(1) red noise). |
+### Channel B — Gravitational Microlensing (PSPL & Uniform-Disk FSPL)
+1. **Point-source point-lens (PSPL):** Fits $u(t) = \sqrt{u_0^2 + ((t - t_0)/t_E)^2}$ and $A(u) = (u^2 + 2) / (u\sqrt{u^2 + 4})$ with source flux and optional blend flux (`planet.rs:1474`).
+2. **Finite-source point-lens (FSPL):** Evaluates uniform-disk magnification via numerical quadrature precomputed on a `241 × 97` interpolation table, switching to PSPL for $u / \rho \ge 6$ (`planet.rs:2480–2629`).
+3. **Competing-model checks:** Symmetry is enforced implicitly by the PSPL/FSPL profile and by comparing $\Delta\chi^2$ margins against FRED flares, drift, and harmonic models (`confidence.rs:279–315`).
+4. **Caustic heuristic:** `BINARY_CAUSTIC` flags localized residual runs (`planet.rs:1875`) as a heuristic precursor, not a full binary-lens light-curve fit.
 
 ---
 
-## 4. Confidence Tiers & Current Limits
+## 3. Emitted Vetting Codes & Quality Controls (`src/timeseries.rs`, `src/confidence.rs`)
 
-- **`HIGH`:** Requires `≥ 16` DQ-clean epochs, all vetoes passed, AND either multiple repeating transit epochs (confirming periodicity) or a complete, well-sampled microlensing rise-and-fall curve.
-- **`MEDIUM` (Current preview ceiling):** All 12 current `planet_or_lens` candidates sit honestly in **`MEDIUM`**. The public Roman preview spans ~5 days (`35` exposures), which is too short to confirm repeating planetary periods or full multi-week Einstein crossings.
-- **`LOW`:** Sparse coverage (`< 16` clean epochs).
+- **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`):** Flags epochs where `≥ 3.5%` of `≥ 50` clean detector reference stars show qualifying dips (or `≥ 12%` drop `≥ 2%`).
+- **`COMPARISON_CORRELATED`:** Checks up to 4 quiet neighbor stars (reduced $\chi^2 < 2.2$, $|\Delta m| \le 0.8$, separation `≥ 20 px`) for correlated dip behavior on dip events (`timeseries.rs:3533, 4369`).
+- **`APERTURE_BLEND`:** Rejects dips where `r15` depth `< 45%` of primary depth, or `r35` depth `> 2.2×` `r15` with `r15 < 50%` of primary (`timeseries.rs:4360`).
+- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`):** Rejects dips `≥ 0.8%` whose measured PSF depth is `< 35%` of primary depth (`timeseries.rs:4336`).
+- **Multi-channel check (`confidence.rs:275`):** Uses `!psf_available || psf_confirmed || dia_confirmed` (availability-conditional, not a mandatory 3-way AND).
+- **Component-level synthetic benchmark (`benchmark-recovery --trials 30 --seed 2026`):** On synthetic 120-epoch / 20-hour white-noise curves (`0.35%` transit, `0.15%` noise) plus specific FSPL, flare, step, and AR(1) red-noise tests (`planet.rs:3432`), the current release binary reproduces **`83.33%`** shallow-transit recovery, **`100%`** FSPL recovery, and **`0/0/0`** false positives in 30 negative trials per nuisance class (note: 0/30 still corresponds to a ~9.5% one-sided 95% upper bound on that synthetic population and is not an end-to-end survey completeness measurement).
 
 ---
 
-## 5. Peer-Reviewed References
+## 4. Authoritative Confidence Policy (`src/confidence.rs:279–359`)
 
-1. **Box Least Squares (BLS) transit search:** Kovács, G., Zucker, S., & Mazeh, T. (2002), *A box-fitting algorithm in the search for periodic transits*, *Astronomy & Astrophysics*, 391, 369–377 — [DOI:10.1051/0004-6361:20020802](https://doi.org/10.1051/0004-6361:20020802).
-2. **Gravitational microlensing (PSPL):** Paczyński, B. (1986), *Gravitational microlensing by the galactic halo*, *The Astrophysical Journal*, 304, 1–5 — [DOI:10.1086/164140](https://doi.org/10.1086/164140).
-3. **Finite-source microlensing (FSPL):** Witt, H. J., & Mao, S. (1994), *Can lensed stars be regarded as pointlike for microlensing by MACHOs?*, *The Astrophysical Journal*, 430, 505–510 — [DOI:10.1086/174426](https://doi.org/10.1086/174426).
+- **`HIGH` (Transit):** `≥ 16` clean epochs, no hard veto, `multi_channel_ok`, `≥ 3` valid in-transit points, BLS SNR `≥ 8`, odd/even ratio `0.80–1.25` when measurable, secondary SNR `< 4`, and no ambiguity flag. *(Periodic repetition is not strictly required by `confidence.rs`.)*
+- **`HIGH` (Microlensing):** `≥ 16` clean epochs, no hard veto, `multi_channel_ok`, $\Delta\chi^2 \ge 50$, outside reduced $\chi^2 \le 3$, leave-two-out SNR `≥ 4.5`, and available flare/drift/harmonic $\Delta\chi^2$ margins `≥ 10`.
+- **`MEDIUM`:** Passes vetoes with `≥ 16` clean epochs, but carries an ambiguity cap (`CADENCE_LIMITED_2PT`, `LENS_VS_HARMONIC`, etc.). In the current 126-sector commissioning inventory, all 12 `planet_or_lens` entries sit in `MEDIUM` (5 transit candidates, 1 microlensing candidate, and 6 ambiguity-routed candidates whose underlying tier is `unexplained_signal`).
+- **`LOW`:** `6–15` clean epochs (`SPARSE_COVERAGE`).
+
+---
+
+## 5. Literature References
+
+1. **Weighted Box Least Squares (BLS):** Kovács, G., Zucker, S., & Mazeh, T. (2002), *A box-fitting algorithm in the search for periodic transits*, *A&A*, 391, 369–377 — [DOI:10.1051/0004-6361:20020802](https://doi.org/10.1051/0004-6361:20020802).
+2. **Point-source microlensing (PSPL):** Paczyński, B. (1986), *Gravitational microlensing by the galactic halo*, *ApJ*, 304, 1–5 — [DOI:10.1086/164140](https://doi.org/10.1086/164140).
+3. **Finite-source microlensing (FSPL):** Witt, H. J., & Mao, S. (1994), *Can lensed stars be regarded as pointlike for microlensing by MACHOs?*, *ApJ*, 430, 505–510 — [DOI:10.1086/174426](https://doi.org/10.1086/174426).
 4. **Roman Galactic Bulge exoplanet yield:** Penny, M. T., Gaudi, B. S., Kerins, E., et al. (2019), *Predictions of the WFIRST Microlensing Survey. I. Bound Planet Detection Rates*, *ApJS*, 241, 3 — [DOI:10.3847/1538-4365/aafb69](https://doi.org/10.3847/1538-4365/aafb69).
-5. **Red noise in transit surveys:** Pont, F., Zucker, S., & Queloz, D. (2006), *The effect of red noise on planetary transit detection*, *MNRAS*, 373, 231–242 — [DOI:10.1111/j.1365-2966.2006.11012.x](https://doi.org/10.1111/j.1365-2966.2006.11012.x).
-6. **Centroid & background blend vetting:** Bryson, S. T., Jenkins, J. M., Gilliland, R. L., et al. (2013), *Identification of Background False Positives from Kepler Data*, *PASP*, 125, 889–923 — [DOI:10.1086/671767](https://doi.org/10.1086/671767); Coughlin, J. L., et al. (2016), *Planetary Candidates Observed by Kepler. VII.*, *ApJS*, 224, 12 — [DOI:10.3847/0067-0049/224/1/12](https://doi.org/10.3847/0067-0049/224/1/12).
+5. **Correlated red noise in transit detection:** Pont, F., Zucker, S., & Queloz, D. (2006), *The effect of red noise on planetary transit detection*, *MNRAS*, 373, 231–242 — [DOI:10.1111/j.1365-2966.2006.11012.x](https://doi.org/10.1111/j.1365-2966.2006.11012.x).
+6. **Kepler background blend & automated vetting:** Bryson, S. T., et al. (2013), *Identification of Background False Positives from Kepler Data*, *PASP*, 125, 889–923 — [DOI:10.1086/671767](https://doi.org/10.1086/671767); Coughlin, J. L., et al. (2016), *Planetary Candidates Observed by Kepler. VII.*, *ApJS*, 224, 12 — [DOI:10.3847/0067-0049/224/1/12](https://doi.org/10.3847/0067-0049/224/1/12).

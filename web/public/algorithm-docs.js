@@ -1,10 +1,10 @@
 /**
  * Algorithm & Methodology Reference Data (Single Source of Truth for Web UI)
  *
- * Written to ~85% ASD-STE100 (Simplified Technical English):
- * short active sentences, consistent terms, and clear structure for curious
- * amateurs, paired with exact thresholds, vetting codes, source modules, and
- * peer-reviewed DOI citations for professional quality control.
+ * Two-layer presentation inspired by ASD-STE100 Simplified Technical English:
+ * plain-language observer overview paired with exact code-verified thresholds,
+ * emitted Rust reason codes, conditional fallbacks, and literature references.
+ * Strictly synchronized with docs/algorithms/*.md and src/{planet,timeseries,transients,confidence}.rs.
  */
 
 const REPO_DOC_BASE = 'https://github.com/kkollsga/roman-star-analyzer/blob/main/docs/algorithms';
@@ -16,24 +16,24 @@ export const ALGORITHM_DOCS = {
     title: 'Planets & Microlensing',
     kicker: 'ALGORITHM & QC · PLANET_OR_LENS',
     docUrl: `${REPO_DOC_BASE}/planets-and-lenses.md`,
-    sourceModules: ['src/timeseries.rs', 'src/lookup.rs', 'tests/confidence_tests.rs'],
+    sourceModules: ['src/planet.rs', 'src/confidence.rs', 'src/timeseries.rs', 'tests/planet_tests.rs'],
     summary:
-      'Roman finds distant worlds in two ways. A transiting planet passes in front of its star and causes a shallow, flat-bottomed dip. A foreground star or rogue planet bends background starlight by gravity (microlensing) and causes a smooth, symmetric brightening.',
+      'Roman looks for distant worlds via shallow transit-like dips or smooth, symmetric gravitational microlensing brightenings. Because current STScI commissioning sequences span only 5.0–5.4 hours (Bulge) and 21.2 hours (LMC), these entries are transit-like or lens-like candidates rather than confirmed exoplanets.',
     steps: [
-      'Compute a clock-time Voronoi visit-weighted baseline (estimate_robust_baseline_flux) on DQ-clean exposures so uneven visit spacing does not bias the continuum.',
-      'Transit channel: run Box Least Squares (BLS) across trial periods and durations. Require at least 3 DQ-clean in-transit points and a shallow, flat-bottomed dip.',
-      'Microlensing channel: fit Paczyński point-source (PSPL) and uniform-disk finite-source (FSPL) curves. Require time symmetry around peak t0 so asymmetric flares stay separated.',
-      'Confirm the signal across aperture photometry (r15/r25), 2D empirical PSF photometry, and difference-image flux (DIA).',
+      'Compute a Voronoi clock-time visit-weighted baseline (estimate_robust_baseline_flux) on DQ-clean exposures so uneven visit spacing does not bias the continuum.',
+      'Transit channel: weighted two-level BLS computes box significance S (adjusted by an empirical red-noise factor). Periodic BLS requires ≥ 6 h span (128 phase bins, ≥ 3 in-box points, ≥ 2 cycles), so all 108 Bulge sectors (5.0–5.4 h) run single-event BLS. Non-EB 2-point dips can stay MEDIUM (CADENCE_LIMITED_2PT).',
+      'Microlensing channel: fit Paczyński PSPL and numerical uniform-disk FSPL (241×97 quadrature table, PSPL for u/ρ ≥ 6), competing against flare, drift, and harmonic models. BINARY_CAUSTIC flags localized residual runs as a heuristic precursor.',
+      'Check channel consistency via multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed (availability-conditional, not a mandatory 3-way AND).',
     ],
     vetoes: [
-      { code: 'EPOCH_SYSTEMATIC', desc: 'Rejects epochs where many bright stars on the same detector dip or spike together.' },
-      { code: 'COMPARISON_CORRELATED', desc: 'Rejects trends shared with DQ-clean nearby steady comparison stars.' },
-      { code: 'APERTURE_BLEND', desc: 'Flags background eclipsing binaries whose fractional depth grows from r15 to r35.' },
-      { code: 'PSF_MISMATCH', desc: 'Rejects aperture dips contradicted by flat PSF and flat DIA fluxes.' },
-      { code: 'BENCHMARK_GATE', desc: 'Verified by benchmark-recovery: 83.3% shallow-transit recovery, 100% FSPL recovery, 0 false positives on flares, step jumps, and AR(1) red noise.' },
+      { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): flags epochs where ≥ 3.5% of ≥ 50 reference stars dip (or ≥ 12% drop ≥ 2%).' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: compares dip targets against up to 4 quiet neighbor stars (χ²_red < 2.2, |Δm| ≤ 0.8, sep ≥ 20 px).' },
+      { code: 'APERTURE_BLEND', desc: 'Emitted veto: flags dips where r15 depth < 45% of primary, or r35 > 2.2× r15 with r15 < 50% of primary.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects ≥ 0.8% dips where PSF depth < 35% of primary depth.' },
+      { code: 'Synthetic benchmark', desc: 'Component test (benchmark-recovery --trials 30 --seed 2026 on 120-pt / 20 h synthetic curves): 83.33% transit recovery, 100% FSPL, 0/30 FPs on flares/steps/AR(1) (~9.5% 95% upper bound; not full survey completeness).' },
     ],
     confidence:
-      'HIGH requires ≥ 16 clean epochs, zero vetoes, and either repeating transits or a full microlensing rise-and-fall curve. All current preview candidates sit honestly in MEDIUM because a 5-day baseline cannot confirm repeating planetary periods yet.',
+      'HIGH Transit (confidence.rs): ≥ 16 clean epochs, multi_channel_ok, ≥ 3 in-transit pts, BLS SNR ≥ 8, odd/even 0.80–1.25 (when measurable), secondary SNR < 4, no ambiguity (period optional). HIGH Microlensing: Δχ² ≥ 50, outside χ²_red ≤ 3, leave-two-out SNR ≥ 4.5, flare/drift/harmonic Δχ² margins ≥ 10. All 12 current entries sit in MEDIUM (5 transit, 1 lens, 6 ambiguity-routed).',
     references: [
       {
         citation: 'Kovács, G., Zucker, S., & Mazeh, T. (2002), A box-fitting algorithm in the search for periodic transits, A&A, 391, 369.',
@@ -51,7 +51,7 @@ export const ALGORITHM_DOCS = {
         label: 'DOI:10.1086/174426',
       },
       {
-        citation: 'Penny, M. T., et al. (2019), Predictions of the WFIRST Microlensing Survey. I. Bound Planet Detection Rates, ApJS, 241, 3.',
+        citation: 'Penny, M. T., Gaudi, B. S., et al. (2019), Predictions of the WFIRST Microlensing Survey. I. Bound Planet Detection Rates, ApJS, 241, 3.',
         url: 'https://doi.org/10.3847/1538-4365/aafb69',
         label: 'DOI:10.3847/1538-4365/aafb69',
       },
@@ -65,6 +65,11 @@ export const ALGORITHM_DOCS = {
         url: 'https://doi.org/10.1086/671767',
         label: 'DOI:10.1086/671767',
       },
+      {
+        citation: 'Coughlin, J. L., et al. (2016), Planetary Candidates Observed by Kepler. VII., ApJS, 224, 12.',
+        url: 'https://doi.org/10.3847/0067-0049/224/1/12',
+        label: 'DOI:10.3847/0067-0049/224/1/12',
+      },
     ],
   },
 
@@ -74,27 +79,27 @@ export const ALGORITHM_DOCS = {
     title: 'Asteroids & Solar System Movers',
     kicker: 'ALGORITHM & QC · SOLAR_SYSTEM_MOVER',
     docUrl: `${REPO_DOC_BASE}/asteroids-and-movers.md`,
-    sourceModules: ['src/transients.rs', 'src/share.rs', 'tests/phase3_science_tests.rs'],
+    sourceModules: ['src/transients.rs', 'src/share.rs', 'src/confidence.rs', 'src/cutout.rs', 'tests/transients_tests.rs'],
     summary:
-      'Distant stars stay fixed over hours, while Solar System asteroids step steadily across the sky. Subtracting a static reference frame removes fixed stars and reveals moving bodies as clean point-source tracks.',
+      'Distant stars stay fixed over hours, while Solar System asteroids step steadily across the sky. Subtracting a static reference removes fixed stars and reveals moving objects as straight tracks. Short 5–21 hour arcs measure sky speed only, never a solved orbit.',
     steps: [
-      'Subtract each accepted Roman exposure from the sector median reference using a 4-basis Alard–Lupton / Bramich kernel and store every ≥ 5σ residual peak with a 9×9 stamp (RCTD1).',
-      'Remove repeating detector artifacts (radius ≤ 0.45 px when sky dithers ≥ 0.75 px) and mask saturated-star cores (area ≥ 240 px) and diffraction halos.',
-      'Link detections along constant sky-plane velocity vectors (handling RA 0°/360° wrap cleanly) requiring at least 5 distinct epochs (MIN_MOVER_LINK_EPOCHS = 5).',
-      'Stitch trajectories that cross gaps between adjacent Roman WFI detectors (for example, F1/WFI10→WFI01 at 0.109″ RMS) and measure trail elongation via second-order stamp moments.',
-      'Cross-match against NASA JPL Horizons (observatory code -211 for Roman at L2) and run MPC ADES orbit-readiness checks (unique IDs, valid UTC, finite ICRS ephemeris, ≥ 2 h arc).',
+      'RCTD1 extraction (scalar scaling, separate from 4-basis catalog-star DIA): compute D = I − p_t R against a 1-frame bootstrap (then 5-frame median) reference. Require D ≥ 6s, valid 5×5 patch, ≥ 2 neighbors > 8% peak, concentration ≤ 0.62; retain up to 2,000 detections and 256 9×9 stamps per epoch.',
+      'Reject detector-pixel artifacts recurring within 0.45 px across ≥ 3 epochs, and mask optional v5 master-frame saturated cores (area ≥ 240 px) via circular halo expansion.',
+      'Single-detector linking fits linear motion in registered reference-pixel coordinates over elapsed hours (minimum 5 linked frames). Trail axis ratio and PA come from the best clean 9×9 stamp.',
+      'Cross-detector stitching (share.rs) merges non-overlapping tracks across adjacent WFI chips in RA-wrap-aware tangent-plane coordinates (gap ≤ 6 h, speed within 15%, angle within 12°, RMS ≤ 0.35″; e.g., F1/WFI10→WFI01: 19 pts, 0.109″ RMS).',
+      'Optional JPL Small-Body Identification lookup (not automatic Horizons). Orbit readiness requires ≥ 5 unique obs IDs, valid UTC, finite ICRS observer vectors, WCS, and ≥ 6 h arc or 2 tracklets ≥ 2 h apart. ADES output is marked DRAFT (omitting spacecraft vectors).',
     ],
     vetoes: [
-      { code: 'DIPOLE_VETO', desc: 'Rejects positive–negative subtraction dipoles caused by slight bright-star misalignment.' },
-      { code: 'SATURATED_HALO', desc: 'Masks saturated cores and wings across all epochs, including intermediate mover positions.' },
-      { code: 'RMS_AND_ORDER', desc: 'Rejects random alignments that violate tight linear astrometric RMS or monotonic timestamp order.' },
-      { code: 'HONEST_ORBIT_LABEL', desc: 'Apparent sky speed cannot prove an NEO orbit alone. Unmatched tracks stay labeled "Unassessed · Needs Orbit".' },
+      { code: 'Dipole filter', desc: 'Extraction check: rejects residuals with neg_dipole_ratio ≥ 0.45 over bright reference pixels.' },
+      { code: 'Detector recurrence', desc: 'Extraction check: filters static hot pixels/residuals repeating within 0.45 px across ≥ 3 epochs.' },
+      { code: 'Saturated cores', desc: 'Extraction check: circular halo mask around optional master-frame saturated components (no spike geometry).' },
+      { code: 'Neutral orbit policy', desc: 'Presentation rule: rate buckets (< 8, 8–55, 55–110, > 110″/hr) stay labeled "Unassessed · Needs Orbit" until orbital elements exist.' },
     ],
     confidence:
-      'HIGH requires ≥ 5 clean RCTD1 epochs, high SNR, tight linear astrometric RMS, and clean stamp morphology. MEDIUM marks shorter-arc or lower-SNR tracks that need multi-night linkage before orbit fitting.',
+      'HIGH (confidence.rs): ≥ 7 linked detections, WCS, RMS ≤ 1.0 px, displacement ≥ 12 px, disp/RMS ≥ 25, median SNR ≥ 8, and 0 or ≥ 2 clean stamps. MEDIUM covers 5–6 detections or ≥ 7 failing one HIGH cut. Note: RCTD1 coverage across the 126 sectors is partial.',
     references: [
       {
-        citation: 'Holler, B. J., et al. (2018), Solar system science with the Wide-Field Infrared Survey Telescope, JATIS, 4(3), 034003.',
+        citation: 'Holler, B. J., Milam, S. N., Bauer, J. M., et al. (2018), Solar system science with the Wide-Field Infrared Survey Telescope, JATIS, 4(3), 034003.',
         url: 'https://doi.org/10.1117/1.JATIS.4.3.034003',
         label: 'DOI:10.1117/1.JATIS.4.3.034003',
       },
@@ -122,24 +127,23 @@ export const ALGORITHM_DOCS = {
     title: 'Supernovae & Transients',
     kicker: 'ALGORITHM & QC · EXPLOSION_TRANSIENT',
     docUrl: `${REPO_DOC_BASE}/supernovae-and-transients.md`,
-    sourceModules: ['src/transients.rs', 'src/timeseries.rs', 'tests/phase3_science_tests.rs'],
+    sourceModules: ['src/transients.rs', 'src/timeseries.rs', 'src/confidence.rs', 'tests/phase3_forced_multivisit_tests.rs'],
     summary:
-      'Supernovae and novae are cosmic explosions where a faint or previously invisible object suddenly brightens and stays bright for days or weeks. Difference imaging detects these sources even on blank sky.',
+      'Collects stationary new-source candidates detected in scalar-scaled difference images (RCTD1) and large sustained outbursts (≥ 0.8 mag) on cataloged stars. The code identifies transient candidates without performing supernova subtype classification.',
     steps: [
-      'Cluster stationary RCTD1 residuals at fixed sky coordinates (using circular vector averaging across RA wrap) after moving objects and hot pixels are removed.',
-      'Require at least 3 distinct accepted epochs (MIN_NEW_SOURCE_EPOCHS = 3) to rule out cosmic rays and tag blank-sky vs extended-host context.',
-      'Measure pre-explosion r25 forced photometry across all historical exposures (verifying each historical ASDF SHA-256 hash) to record upper limits and rise curves.',
-      'Across multi-visit and multiband (F146/F213) runs, calibrate inter-visit zeropoints from ≥ 25 matched steady stars (SNR ≥ 40). Report null explicitly if calibration stars are absent.',
-      'For cataloged stars that brighten > 2× across most visits, apply a matched-aperture sustained-outburst floor guard so the faint pre-eruption state remains the baseline.',
+      'Cluster stationary RCTD1 (≥ 6σ) residuals within 0.75 px reference-coordinate radius (circular RA averaging), requiring ≥ 3 distinct epochs and positional scatter < 0.35 px. Inventory isNewSource copies the blank-sky flag.',
+      'Optional forced photometry (--forced-new-sources, default false): measures local advisory r25 aperture flux at registered centroids across historical frames (3σ upper limit = 3 × flux_err), verifying historical ASDF SHA-256 hashes when expected digests exist.',
+      'Cross-visit linking (Phase 3C): computes interVisitZpRatio as the median flux ratio of matched non-extended catalog stars within 0.25″ (reference SNR ≥ 40; any non-empty match set currently accepted, null if zero match). Earlier-visit sensitivity uses the 10th-percentile extrapolated 8σ stellar flux limit.',
+      'Catalog-star sustained outbursts: estimate_robust_baseline_flux applies a floor guard when amplitude ≥ 0.8 mag, median > 1.8× min, reference anchor is closer logarithmically to min than max, and ≥ 2 floor points sit ≤ 2× min.',
     ],
     vetoes: [
-      { code: 'STAMP_INTEGRITY', desc: 'Inspects every supporting 9×9 stamp for dipoles, edge clipping, or negative subtraction rings.' },
-      { code: 'SATURATED_MASK', desc: 'Rejects residuals sitting inside saturated-star cores or diffraction spikes.' },
-      { code: 'HASH_VERIFIED_BACKFILL', desc: 'Refuses forced photometry if a historical exposure fails SHA-256 digest verification.' },
-      { code: 'CATALOG_CROSSMATCH', desc: 'Checks TNS, Gaia DR3, and AAVSO VSX to separate novel transients from known variables.' },
+      { code: 'Stamp & scatter gates', desc: 'Cluster checks: inspects 9×9 stamps for dipoles/artifacts and rejects scatter ≥ 0.35 px.' },
+      { code: 'Saturated-core mask', desc: 'Extraction check: circular halo mask around optional master-frame saturated components.' },
+      { code: 'Digest-verified backfill', desc: 'Input check: verifies historical ASDF SHA-256 when expected digest is present; missing files emit valid: false placeholders.' },
+      { code: 'Optional TNS cache', desc: 'Enrichment: checks an optional local TNS CSV within 2.5″ (does not auto-query Gaia/VSX per stationary detection).' },
     ],
     confidence:
-      'HIGH requires ≥ 5 clean stationary new-source detections (with verified isNewSource = true) or a vetted sustained outburst with ≥ 16 clean epochs. MEDIUM covers genuine 3–4 epoch stationary candidates awaiting follow-up.',
+      'Stationary HIGH (confidence.rs): ≥ 6 detections, ≥ 3 detector placements, WCS, scatter ≤ 0.20 px, peak SNR ≥ 10, ≥ 2 clean stamps, reference flux ≤ 1.5. 4–5 detections → MEDIUM; 3 → LOW. Catalog outburst HIGH: ≥ 16 clean epochs, multi_channel_ok, amplitude ≥ 0.8 mag, no periodic/flare fit.',
     references: [
       {
         citation: 'Hounsell, R., et al. (2018), Simulations of the WFIRST Supernova Survey and Forecasts of Cosmological Constraints, ApJ, 867, 23.',
@@ -165,23 +169,23 @@ export const ALGORITHM_DOCS = {
     title: 'Stellar Flares',
     kicker: 'ALGORITHM & QC · STELLAR_FLARE',
     docUrl: `${REPO_DOC_BASE}/stellar-flares.md`,
-    sourceModules: ['src/timeseries.rs', 'tests/confidence_tests.rs'],
+    sourceModules: ['src/planet.rs', 'src/timeseries.rs', 'src/confidence.rs', 'tests/confidence_tests.rs'],
     summary:
-      'A stellar flare is a sudden magnetic explosion in a star\'s outer atmosphere, especially common on active red dwarfs. It produces a rapid brightness spike followed by a slower exponential fade back to normal.',
+      'A stellar flare is a rapid magnetic eruption on a star, producing a quick brightness jump followed by a slower exponential decay back to baseline.',
     steps: [
-      'Anchor the quiet stellar continuum with the clock-time Voronoi visit-weighted baseline.',
-      'Fit positive excursions with a Fast-Rise, Exponential-Decay (FRED) template and compare Δχ² against flat, symmetric microlensing, and periodic sinusoidal models.',
-      'Require clear rise-vs-decay asymmetry so smooth variables and symmetric lenses route to their proper classes.',
-      'Confirm that the brightening agrees across aperture photometry, 2D PSF photometry, and DIA flux on the exact target star.',
+      'Anchor the quiet continuum with the Voronoi clock-time visit-weighted baseline on DQ-clean exposures.',
+      'Fit positive excursions (≥ 3% peak and fitted amplitude) with a two-sided exponential FRED profile constraining rise time τ_r ≤ 0.45 τ_d (standalone fit runs when no accepted microlensing fit exists).',
+      'Require ≥ 2 event points, noise-adjusted Δχ² ≥ 25, leave-one-out SNR ≥ 4, and preference over step, quadratic drift, sinusoidal, two-harmonic, and sawtooth models.',
+      'Check channel consistency via multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed. Incomplete-baseline brightenings can route into MEDIUM without a retained FRED fit.',
     ],
     vetoes: [
-      { code: 'EPOCH_SYSTEMATIC', desc: 'Unbounded chip-wide spike veto rejects any epoch where unrelated detector stars jump upward together, regardless of amplitude.' },
-      { code: 'COMPARISON_CORRELATED', desc: 'Verifies that DQ-clean nearby steady comparison stars stay flat during the flare.' },
-      { code: 'PSF_MISMATCH', desc: 'Rejects cosmic rays or edge hot pixels that boost aperture flux without matching PSF/DIA.' },
-      { code: 'PERIODIC_VETO', desc: 'Routes smoothly repeating oscillations to Variable Stars instead of Flares.' },
+      { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): flags epochs with ≥ 5% upward detector outliers (≥ 2× dips) or ≥ 15% brightening ≥ 2%; vetoes targets when amplitude ≤ 0.15 mag or excursion ≤ 2.5× chip systematic.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects brightening events whose PSF amplitude is < 30% of primary amplitude when enough PSF samples exist.' },
+      { code: 'Mover crossing', desc: 'Veto check: rejects brightening-dominated events if a linked RCTD1 mover crosses within 3.5 px at peak epoch.' },
+      { code: 'Current limitation', desc: 'Known det-v9 gap: positive flares do not yet run a general comparison-star correlation veto (planned in det-v10).' },
     ],
     confidence:
-      'HIGH requires ≥ 16 clean epochs, multi-channel confirmation (aperture + PSF + DIA), and zero systematic or comparison-star vetoes. MEDIUM holds weaker or single-point-dominated spikes awaiting follow-up.',
+      'HIGH (confidence.rs): ≥ 16 clean epochs, no hard veto, multi_channel_ok, accepted FRED fit, Δχ² ≥ 50, leave-one-out SNR ≥ 4, and no ambiguity flag. MEDIUM holds incomplete-baseline or lower-SNR candidates; LOW marks 6–15 clean epochs.',
     references: [
       {
         citation: 'Davenport, J. R. A., Hawley, S. L., et al. (2014), Kepler Flares. II. The Temporal Morphology of White-Light Flares on GJ 1243, ApJ, 797, 122.',
@@ -207,23 +211,23 @@ export const ALGORITHM_DOCS = {
     title: 'Eclipsing Binaries',
     kicker: 'ALGORITHM & QC · ECLIPSING_BINARY (DET-V9)',
     docUrl: `${REPO_DOC_BASE}/eclipsing-binaries.md`,
-    sourceModules: ['src/timeseries.rs', 'src/lookup.rs', 'tests/confidence_tests.rs'],
+    sourceModules: ['src/timeseries.rs', 'src/lookup.rs', 'src/confidence.rs', 'tests/confidence_tests.rs'],
     summary:
-      'An eclipsing binary is a pair of stars orbiting nearly edge-on to Earth. Whenever one star passes in front of its partner, their combined light drops sharply (often 10–65%) and recovers afterward.',
+      'An eclipsing binary is a pair of stars orbiting nearly edge-on so one star periodically blocks light from the other. In 5.0–5.4 h Bulge and 21.2 h LMC sequences, we separate interior eclipses showing recovery on both flanks from partial one-sided edge drops.',
     steps: [
-      'Group exposures into visits using timestamp gaps (VISIT_GAP_HOURS = 0.15 h) and weight each visit by its Voronoi clock-time interval so dense early visits do not bias the baseline.',
-      'Apply the time-reversal-symmetric wide-eclipse continuum guard: if a deep interior minimum recovers ≥ 15% on both flanks with a bright plateau (≥ 88% max), anchor the baseline to the out-of-eclipse continuum.',
-      'Classify deep, V-shaped, or multi-point dips confirmed across aperture, PSF, and DIA photometry as eclipsing binaries (never leaking deep 2-point eclipses into planet_or_lens).',
-      'Check eclipse completeness (Kepler/TESS/Gaia standard): separate full eclipses showing both ingress and egress from one-sided edge drops (PARTIAL_ECLIPSE_EDGE).',
+      'Split exposures into visits on gaps > 0.15 h. With ≥ 4 usable visits, weight clean visit medians by centered trapezoidal clock-time intervals (falling back to a standard clean median otherwise).',
+      'Apply the time-reversal-symmetric wide-eclipse continuum guard: if raw amplitude ≥ 0.65 mag, initial baseline < 85% max, bright plateau (≥ 88% max) spans ≥ 2 visits, and interior minimum recovers ≥ 15% of range on both flanks, anchor baseline to the plateau.',
+      'Classify deep dips via BLS EB criteria (> 22 R_Earth / secondary / odd-even), blended-binary criteria, or dominant ≥ 6σ dips (without a separate physical eclipse model fit).',
+      'Unless periodic BLS succeeds at SNR ≥ 8, test shoulder recovery (≥ 25% of larger shoulder depth and ≥ 3σ on each side); one-sided edge drops receive PARTIAL_ECLIPSE_EDGE.',
     ],
     vetoes: [
-      { code: 'PSF_MISMATCH', desc: 'Blocks aperture-only dips contradicted by flat PSF and flat DIA fluxes (even when flagged BLENDED_BINARY).' },
-      { code: 'APERTURE_BLEND', desc: 'Compares r15, r25, and r35 depths on DQ-clean epochs to flag blended neighbor contamination.' },
-      { code: 'EPOCH_SYSTEMATIC', desc: 'Rejects synchronized detector-wide drops and resets confidence cleanly.' },
-      { code: 'STAMP_QC', desc: 'Retains real 15×15 Roman F146 pixel cutouts across all epochs for visual confirmation.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): runs before BLENDED_BINARY so aperture-only dips (< 35% PSF depth) cannot bypass vetting.' },
+      { code: 'APERTURE_BLEND', desc: 'Emitted veto: compares r15, r25, and r35 depths on DQ-clean epochs to flag blended neighbor eclipses.' },
+      { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): rejects synchronized detector drops and resets confidence.' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: checks up to 4 quiet nearby stars for correlated dips.' },
     ],
     confidence:
-      'HIGH requires ≥ 16 clean epochs, zero vetoes, and a complete eclipse bracketed by continuum on both sides. Partial one-sided drops at the start or end of the window are capped at MEDIUM (PARTIAL_ECLIPSE_EDGE).',
+      'HIGH (confidence.rs): ≥ 16 clean epochs, no hard vetoes, multi_channel_ok, at least one of {periodic BLS SNR ≥ 8, amplitude ≥ 0.12 mag, BLENDED_BINARY}, and no ambiguity cap. Non-periodic edge drops cap at MEDIUM (PARTIAL_ECLIPSE_EDGE).',
     references: [
       {
         citation: 'Kirk, B., Conroy, K., Prša, A., et al. (2016), Kepler Eclipsing Binary Stars. VII., AJ, 151, 68.',
@@ -254,22 +258,23 @@ export const ALGORITHM_DOCS = {
     title: 'Pulsating & Rotating Variables',
     kicker: 'ALGORITHM & QC · PULSATING_ROTATING_VARIABLE',
     docUrl: `${REPO_DOC_BASE}/variable-stars.md`,
-    sourceModules: ['src/timeseries.rs', 'src/lookup.rs'],
+    sourceModules: ['src/planet.rs', 'src/timeseries.rs', 'src/confidence.rs', 'src/lookup.rs'],
     summary:
-      'Pulsating stars (RR Lyrae, δ Scuti, Cepheids) physically expand and contract, while rotating spotted stars spin dark starspots across their face. Both create smooth, rhythmic brightness waves.',
+      'Collects periodic and smoothly varying stellar candidates (such as pulsating RR Lyrae / δ Scuti or rotating spotted stars) across our 5.0–5.4 h Bulge and 21.2 h LMC commissioning spans. Subtype classification is not yet performed.',
     steps: [
-      'Normalize each light curve with the clock-time Voronoi visit-weighted baseline so uneven sampling does not distort the mean level.',
-      'Fit uneven-cadence sinusoidal models across trial frequencies (Lomb–Scargle style harmonic least squares) and compare Δχ² against flat, box-dip, and flare templates.',
-      'Use continuous two-sided wave duty cycles to separate smooth variables from localized dips (eclipses/transits) and sharp one-sided spikes (flares).',
-      'Cross-match astrometrically (0.035″ median accuracy) against AAVSO VSX and ESA Gaia DR3, preserving known_system_redetected designations.',
+      'Normalize each light curve with the Voronoi clock-time visit-weighted baseline on DQ-clean exposures.',
+      'Fit a floating-mean weighted sinusoid across 65 trial frequencies (≥ 10 valid points, 0.2% error floor). Accept when noise-adjusted Δχ² ≥ 25 over a constant, semi-amplitude ≥ 0.004, ≥ 0.7 cycles covered, and separated from a step model.',
+      'Smoothness fallback: stars without an accepted periodic fit can still enter this group (typically MEDIUM) when von Neumann η < 1.1 and reduced χ² ≥ 2.5.',
+      'Persistent positional matches to Gaia DR3 and AAVSO VSX live in discovery_catalog_ids.json (496 archive-wide associations, 0.035″ median on that matched subset); live per-run catalog queries are often skipped.',
     ],
     vetoes: [
-      { code: 'COMPARISON_CORRELATED', desc: 'Removes slow instrumental drift shared with DQ-clean steady neighbors.' },
-      { code: 'APERTURE_BLEND', desc: 'Checks that fractional variability stays consistent across r15, r25, and 2D PSF photometry.' },
-      { code: 'EPOCH_SYSTEMATIC', desc: 'Vetoed chip-wide jumps cannot masquerade as cyclic variability.' },
+      { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): prevents synchronized detector shifts from promoting.' },
+      { code: 'APERTURE_BLEND', desc: 'Emitted veto: flags dip-like aperture discrepancies across r15/r25/r35.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects strong aperture-only dips contradicted by PSF.' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: screens dip trends correlated with DQ-clean steady neighbors.' },
     ],
     confidence:
-      'HIGH requires ≥ 16 clean epochs, strong multi-channel wave SNR, and clean vetting. MEDIUM marks smooth variability whose period exceeds the ~5-day preview baseline (incomplete phase cycle).',
+      'HIGH (confidence.rs): ≥ 16 clean epochs, no hard vetoes, multi_channel_ok, accepted periodic fit covering ≥ 1.5 cycles, and Δχ² ≥ 50. MEDIUM uses INCOMPLETE_PERIOD as the general fallback (including smooth von Neumann trends).',
     references: [
       {
         citation: 'VanderPlas, J. T. (2018), Understanding the Lomb–Scargle Periodogram, ApJS, 236, 16.',
@@ -295,22 +300,22 @@ export const ALGORITHM_DOCS = {
     title: 'Unexplained Signals',
     kicker: 'ALGORITHM & QC · UNEXPLAINED_SIGNAL',
     docUrl: `${REPO_DOC_BASE}/unexplained-signals.md`,
-    sourceModules: ['src/timeseries.rs', 'src/share.rs'],
+    sourceModules: ['src/timeseries.rs', 'src/confidence.rs', 'src/share.rs'],
     summary:
-      'Some real stars vary clearly and pass every instrumental quality check, yet do not cleanly match a transit, lens, flare, binary, or pulsation template. We keep them honestly in Unexplained Signals for review.',
+      'An unclassified variability candidate requiring human review: a vetted shortlisted star whose variation does not earn a transit, microlensing, flare, eclipsing-binary, or periodic/smooth-variable label.',
     steps: [
-      'Confirm statistically significant multi-epoch flux variation well above local photometric and comparison-star scatter.',
-      'Run full template competition across BLS transits, Paczyński/FSPL microlensing, FRED flares, eclipsing binaries, and periodic variables.',
-      'Route vetted signals with no clear physical template winner — such as irregular dippers, asymmetric brightenings, or complex outbursts — into unexplained_signal.',
+      'Screen catalog stars with ≥ ~75% usable epochs and run template fitting on a bounded per-sector shortlist (so inventory counts reflect a ranked shortlist, not an exhaustive census).',
+      'Route vetted candidates that do not match a named class into unexplained_signal as the final fallback (some ambiguous lens/flare ties route into named groups at MEDIUM).',
+      'Provide tapered 15×15 Roman F146 cutouts (where retained) and comparison-star curves for manual visual QC.',
     ],
     vetoes: [
-      { code: 'EPOCH_SYSTEMATIC', desc: 'Must clear the exact same chip-wide systematic veto as named classes.' },
-      { code: 'COMPARISON_CORRELATED', desc: 'Must stay uncorrelated with DQ-clean steady comparison stars.' },
-      { code: 'APERTURE_BLEND & PSF_MISMATCH', desc: 'Must show consistent flux behavior across apertures, PSF, and DIA.' },
-      { code: 'STAMP_INSPECTION', desc: 'Includes 15×15 Roman F146 stamps across all epochs for human visual QC.' },
+      { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): clears chip-wide systematic checks.' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: clears quiet comparison-star correlation checks on dips.' },
+      { code: 'APERTURE_BLEND', desc: 'Emitted veto: clears multi-aperture depth consistency checks on dips.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): clears PSF contradiction checks.' },
     ],
     confidence:
-      'By design, unexplained_signal entries are never promoted to HIGH. Deep (≥ 16-epoch) anomalies sit in MEDIUM until longer Roman baselines or follow-up spectra establish a physical classification.',
+      'HIGH is explicitly disabled (confidence.rs:501). MEDIUM requires ≥ 16 clean epochs, multi_channel_ok, and a maximum excursion ≥ 6σ (a single ≥ 6σ outlier can satisfy this). Otherwise LOW remains possible even with ≥ 16 epochs.',
     references: [
       {
         citation: 'Coughlin, J. L., et al. (2016), Planetary Candidates Observed by Kepler. VII., ApJS, 224, 12.',
@@ -323,7 +328,7 @@ export const ALGORITHM_DOCS = {
         label: 'DOI:10.1111/j.1365-2966.2006.11012.x',
       },
       {
-        citation: 'Spergel, D., et al. (2015), Wide-Field InfraRed Survey Telescope (WFIRST-AFTA) 2015 Report.',
+        citation: 'Spergel, D., et al. (2015), Wide-Field InfraRed Survey Telescope (WFIRST-AFTA) 2015 Report (mission study report).',
         url: 'https://arxiv.org/abs/1503.03757',
         label: 'arXiv:1503.03757',
       },

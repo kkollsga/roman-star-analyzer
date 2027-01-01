@@ -1,45 +1,47 @@
 # Pulsating & Rotating Variable Stars (`pulsating_rotating_variable`)
 
-> **Code modules:** [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/lookup.rs`](../../src/lookup.rs)
+> **Code modules:** [`src/planet.rs`](../../src/planet.rs) · [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/confidence.rs`](../../src/confidence.rs) · [`src/lookup.rs`](../../src/lookup.rs)
 
 ---
 
-## 1. Plain-Language Overview
+## 1. Observer Overview
 
-Many stars change brightness smoothly and rhythmically without another star eclipsing them:
+Many stars vary smoothly without eclipses — pulsating stars (such as RR Lyrae, δ Scuti, and Cepheids) expand and contract, while spotted stars change brightness as they rotate.
 
-- **Pulsating variables** (such as RR Lyrae, δ Scuti, and Cepheid stars) physically expand and contract, pulsing over hours to days.
-- **Rotating spotted variables** carry dark starspots across their visible face as they spin, creating smooth wave-like light curves.
-
----
-
-## 2. How the Algorithm Detects Variable Stars
-
-1. **Visit-weighted continuum normalization:** The clock-time Voronoi baseline (`estimate_robust_baseline_flux()`) centers each star's light curve without letting dense early visits bias the mean level.
-2. **Uneven-cadence sinusoidal & periodogram modeling:** Because Roman visits are spaced unevenly in time, the detector fits sinusoidal models across trial frequencies (generalized Lomb–Scargle style least-squares harmonic fitting) and compares the reduced $\chi^2$ improvement against flat-line, box-dip, and flare templates.
-3. **Smoothness & duty-cycle separation:** Continuous waves spanning both positive and negative excursions around the baseline separate smoothly varying stars from localized dips (`eclipsing_binary` / `planet_or_lens`) and one-sided spikes (`stellar_flare`).
-4. **Known-variable cross-matching:** Every target is astrometrically matched (median accuracy `0.035″`) against **AAVSO VSX** and **ESA Gaia DR3**. Previously cataloged variables retain their official designation and `known_system_redetected` tier even when they also exhibit flares or outbursts.
+In our short **5.0–5.4 hour** Bulge and **21.2 hour** LMC commissioning sequences, this group collects **periodic and smoothly varying stellar candidates**. The pipeline does not run a dedicated pulsation-vs-rotation subtype classifier yet.
 
 ---
 
-## 3. How We Reject False Positives
+## 2. Technical Detection Pipeline (`src/planet.rs`, `src/timeseries.rs`)
 
-- **Ensemble comparison-star check (`COMPARISON_CORRELATED`):** Slow instrumental drift across a 5-day window can mimic a long-period wave. Comparing the target against DQ-clean steady neighbors removes shared zero-point trends.
-- **Multi-aperture stability (`APERTURE_BLEND`):** Genuine intrinsic stellar pulsation maintains a stable fractional amplitude across `r15`, `r25`, and 2D PSF photometry, whereas seeing/focus drift or nearby bright variables produce aperture-dependent amplitude changes.
-- **Epoch-systematic screening (`EPOCH_SYSTEMATIC`):** Synchronized chip-wide shifts are vetoed before confidence assignment.
-
----
-
-## 4. Confidence Tiers & Current Limits
-
-- **`HIGH`:** Requires `≥ 16` DQ-clean epochs, high signal-to-noise continuous variability confirmed across photometry channels, and zero vetting flags.
-- **`MEDIUM`:** Real smooth variability whose apparent period is longer than the ~5-day preview baseline (incomplete phase cycle) or whose amplitude approaches crowded-field scatter limits.
-- **`LOW`:** Sparse coverage (`< 16` clean epochs).
+1. **Visit-weighted continuum:** `estimate_robust_baseline_flux()` centers the light curve on DQ-clean exposures (`timeseries.rs:5042`).
+2. **Floating-mean weighted sinusoidal fit (`planet.rs:2342–2458`):**
+   - Evaluates a Lomb–Scargle-style floating-mean model $F(t) = a + b\cos(2\pi f t) + c\sin(2\pi f t)$ across `65` trial frequencies (requiring `≥ 10` valid measurements and a `0.2%` uncertainty floor).
+   - Accepts a periodic fit when noise-adjusted $\Delta\chi^2 \ge 25$ over a constant baseline, relative semi-amplitude is `≥ 0.004`, at least `0.7` cycles are covered, and the fit separates cleanly from a permanent step jump.
+3. **Smoothness fallback (`timeseries.rs:5821–5832`):**
+   - Stars without an accepted periodic fit can still enter `pulsating_rotating_variable` (typically at `MEDIUM`) when they exhibit smooth temporal correlation via the von Neumann ratio ($\eta < 1.1$) and reduced $\chi^2 \ge 2.5$.
+4. **Catalog associations:** Persistent positional matches to Gaia DR3 and AAVSO VSX are stored in `inventory/discovery_catalog_ids.json` (`496` combined associations across the archive, `0.035″` median separation for that matched subset; `98` Gaia and `5` VSX among current variables). Live per-run catalog queries are often skipped (`UNVERIFIED_CATALOG_SKIPPED`), so absence of a catalog name does not prove novelty.
 
 ---
 
-## 5. Peer-Reviewed References
+## 3. Emitted Vetting Codes (`src/timeseries.rs`, `src/confidence.rs`)
+
+- **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`):** Vetoed synchronized detector jumps/drops cannot promote to `HIGH`.
+- **`APERTURE_BLEND` & `PSF_MISMATCH` (`PSF_CONTRADICTED`):** Reject blended-neighbor or aperture-only dips; multi-channel confirmation uses `!psf_available || psf_confirmed || dia_confirmed`.
+- **`COMPARISON_CORRELATED`:** Screens dip-dominated trends correlated with DQ-clean quiet comparison stars.
+
+---
+
+## 4. Authoritative Confidence Policy (`src/confidence.rs:474–499`)
+
+- **`HIGH`:** Requires `≥ 16` clean epochs, no hard vetoes, `multi_channel_ok`, an accepted sinusoidal periodic fit covering **`≥ 1.5` phase cycles**, and $\Delta\chi^2 \ge 50$.
+- **`MEDIUM`:** Passes vetoes with `≥ 16` clean epochs, but lacks `≥ 1.5` cycles or $\Delta\chi^2 \ge 50$ (flagged `INCOMPLETE_PERIOD` as the general fallback reason when `HIGH` periodic criteria fail, including smooth von Neumann trends).
+- **`LOW`:** `6–15` clean epochs (`SPARSE_COVERAGE`).
+
+---
+
+## 5. Literature References
 
 1. **Uneven-cadence periodograms:** VanderPlas, J. T. (2018), *Understanding the Lomb–Scargle Periodogram*, *ApJS*, 236, 16 — [DOI:10.3847/1538-4365/aab766](https://doi.org/10.3847/1538-4365/aab766).
-2. **Gaia DR3 variable star sky:** Gaia Collaboration, Vallenari, A., et al. (2023), *Gaia Data Release 3: Summary of the content and survey properties*, *A&A*, 674, A1 — [DOI:10.1051/0004-6361/202243940](https://doi.org/10.1051/0004-6361/202243940).
+2. **Gaia DR3 variability survey:** Gaia Collaboration, Vallenari, A., et al. (2023), *Gaia Data Release 3: Summary of the content and survey properties*, *A&A*, 674, A1 — [DOI:10.1051/0004-6361/202243940](https://doi.org/10.1051/0004-6361/202243940).
 3. **Crowded-field photometry:** Stetson, P. B. (1987), *DAOPHOT: A computer program for crowded-field stellar photometry*, *PASP*, 99, 191 — [DOI:10.1086/131977](https://doi.org/10.1086/131977).

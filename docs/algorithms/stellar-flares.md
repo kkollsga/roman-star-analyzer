@@ -1,47 +1,50 @@
 # Stellar Flares (`stellar_flare`)
 
-> **Code modules:** [`src/timeseries.rs`](../../src/timeseries.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
+> **Code modules:** [`src/planet.rs`](../../src/planet.rs) · [`src/timeseries.rs`](../../src/timeseries.rs) · [`src/confidence.rs`](../../src/confidence.rs) · [`tests/confidence_tests.rs`](../../tests/confidence_tests.rs)
 
 ---
 
-## 1. Plain-Language Overview
+## 1. Observer Overview
 
-A stellar flare is a sudden, intense magnetic explosion in a star's outer atmosphere — similar to a solar flare on our Sun, but often hundreds or thousands of times more energetic on active red dwarf (M-dwarf) stars.
+A stellar flare is a rapid magnetic eruption on a star, especially common on cool red dwarfs. In a light curve, a flare jumps upward quickly and then fades back down more slowly.
 
-In a Roman light curve, a classic flare shows a **sharp, fast rise** followed by a **slower exponential fade** back to the star's quiet baseline brightness.
-
----
-
-## 2. How the Algorithm Detects Flares
-
-1. **Quiescent baseline:** The engine establishes the star's quiet flux level using the clock-time Voronoi visit-weighted baseline (`estimate_robust_baseline_flux()`).
-2. **FRED template fit:** Positive excursions above the baseline are fit with a **Fast-Rise, Exponential-Decay (FRED)** model and compared against a flat constant baseline ($\Delta\chi^2_{\mathrm{FRED}}$), a symmetric Paczyński microlensing curve, and a periodic sinusoid.
-3. **Asymmetry & sharpness check:** A genuine flare rises rapidly and decays asymmetrically rather than oscillating smoothly like a pulsating star or rising symmetrically like a microlensing event.
-4. **Cross-channel confirmation:** The flare amplitude must appear consistently in aperture photometry, 2D PSF photometry, and difference-image (`DIA`) flux on the exact target star.
+Because short upward spikes can also come from detector glitches or cosmic rays, every candidate flare must pass multi-point profile fitting and detector-wide systematic checks before reaching `HIGH` confidence.
 
 ---
 
-## 3. How We Reject False Positives
+## 2. Technical Detection Pipeline (`src/planet.rs`, `src/timeseries.rs`)
 
-Short upward spikes are one of the easiest artifacts to trigger in space-telescope photometry (cosmic rays, persistence, chip-wide sky jumps, or blended neighbors). We enforce four strict vetoes:
-
-1. **Unbounded chip-wide spike veto (`det-v8`):** Any epoch where multiple unrelated stars on the same detector jump upward together is vetoed as `EPOCH_SYSTEMATIC`, regardless of flare amplitude. This removed dozens of false flares caused by synchronized detector jumps.
-2. **Comparison-star correlation veto (`COMPARISON_CORRELATED`):** Nearby DQ-clean steady comparison stars must stay flat during the flare epochs.
-3. **PSF and DIA contradiction veto (`PSF_MISMATCH`):** A cosmic ray or hot pixel hitting the edge of an aperture raises aperture flux without matching the empirical PSF or DIA core flux, triggering an immediate veto.
-4. **Periodic-variable veto:** Smoothly repeating oscillations are routed to `pulsating_rotating_variable` rather than `stellar_flare`.
-
----
-
-## 4. Confidence Tiers & Current Limits
-
-- **`HIGH`:** Requires `≥ 16` DQ-clean epochs, multi-point flare structure or strong cross-channel confirmation (`aperture + PSF + DIA`), and zero systematic or comparison-star vetoes. In the full 126-sector preview dataset, only **3 clean localized flares** earn `HIGH`.
-- **`MEDIUM`:** Passes vetting, but shows single-epoch peak dominance, weaker multi-channel SNR, or edge-of-window decay that prevents full FRED decay confirmation.
-- **`LOW`:** Sparse coverage (`< 16` clean epochs).
+1. **Quiescent baseline:** `estimate_robust_baseline_flux()` anchors the quiet flux using the clock-time Voronoi visit-weighted baseline on DQ-clean exposures (`timeseries.rs:5042`).
+2. **Two-sided exponential FRED fit (`planet.rs:2041–2105`):** Positive excursions (initial peak and fitted amplitude `≥ 3%`) are fit with a Fast-Rise, Exponential-Decay (FRED) profile:
+   $$F(t) = B + A \begin{cases} e^{(t - t_p)/\tau_r}, & t < t_p \\ e^{-(t - t_p)/\tau_d}, & t \ge t_p \end{cases}$$
+   with rise time constrained to $\tau_r \le 0.45\,\tau_d$.
+3. **Model competition & sampling requirements (`planet.rs:2187–2307`):**
+   - Standalone FRED fitting runs when no accepted microlensing fit is already present (`planet.rs:338`, so lens-vs-flare competition is asymmetric).
+   - Accepted FRED fits require **`≥ 2` event points** (single-point spikes do not pass normal FRED acceptance), noise-adjusted $\Delta\chi^2 \ge 25$, leave-one-out SNR `≥ 4`, and dominance over step, quadratic drift, sinusoidal, two-harmonic, and sawtooth models.
+4. **Ambiguity routing (`timeseries.rs:4587–4600`):** Incomplete-baseline brightening candidates can still route into `stellar_flare` at `MEDIUM` confidence without a retained FRED fit.
 
 ---
 
-## 5. Peer-Reviewed References
+## 3. Emitted Vetting Codes & Current Limitations (`src/timeseries.rs`, `src/confidence.rs`)
 
-1. **Empirical stellar flare morphology (FRED):** Davenport, J. R. A., Hawley, S. L., et al. (2014), *Kepler Flares. II. The Temporal Morphology of White-Light Flares on GJ 1243*, *ApJ*, 797, 122 — [DOI:10.1088/0004-637X/797/2/122](https://doi.org/10.1088/0004-637X/797/2/122).
-2. **Large-scale space-telescope flare catalog & vetting:** Davenport, J. R. A. (2016), *The Kepler Catalog of Stellar Flares*, *The Astrophysical Journal*, 829, 23 — [DOI:10.3847/0004-637X/829/1/23](https://doi.org/10.3847/0004-637X/829/1/23).
+- **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`, `timeseries.rs:3391, 4112`):** Flags epochs where `≥ 5%` of detector reference stars spike upward (with `≥ 2×` as many spikes as dips) or `≥ 15%` brighten `≥ 2%` with `< 5%` dips. The veto applies to a target when enough event epochs overlap flagged frames **and** either the event amplitude is `≤ 0.15 mag` or the peak excursion is `≤ 2.5×` the chip systematic amplitude.
+- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`, `timeseries.rs:4504`):** When sufficient PSF samples exist, brightening events whose PSF amplitude falls below `30%` of the primary aperture amplitude are vetoed.
+- **Moving-object crossing veto (`timeseries.rs:3852`):** Brightening-dominated events are rejected when a linked `RCTD1` moving object crosses within `3.5 px` at the peak epoch.
+- **Known limitation (comparison-star positive correlation):** The current `det-v9` brightening branch does **not** yet include a general positive-excursion comparison-star correlation veto (that check currently runs on dip events; planned for `det-v10`).
+- **Multi-channel check (`confidence.rs:275`):** Uses `!psf_available || psf_confirmed || dia_confirmed`.
+
+---
+
+## 4. Authoritative Confidence Policy (`src/confidence.rs:376–414`)
+
+- **`HIGH`:** Requires `≥ 16` clean epochs, no hard veto, `multi_channel_ok`, an accepted FRED fit, $\Delta\chi^2 \ge 50$, leave-one-out SNR `≥ 4`, and no ambiguity flag.
+- **`MEDIUM`:** Passes vetoes with `≥ 16` clean epochs, but carries an ambiguity cap (such as `INCOMPLETE_BASELINE` or `MODERATE_SIGNAL_SNR`).
+- **`LOW`:** `6–15` clean epochs (`SPARSE_COVERAGE`).
+
+---
+
+## 5. Literature References
+
+1. **Empirical flare morphology (FRED):** Davenport, J. R. A., Hawley, S. L., et al. (2014), *Kepler Flares. II. The Temporal Morphology of White-Light Flares on GJ 1243*, *ApJ*, 797, 122 — [DOI:10.1088/0004-637X/797/2/122](https://doi.org/10.1088/0004-637X/797/2/122).
+2. **Space-telescope flare catalog & vetting:** Davenport, J. R. A. (2016), *The Kepler Catalog of Stellar Flares*, *ApJ*, 829, 23 — [DOI:10.3847/0004-637X/829/1/23](https://doi.org/10.3847/0004-637X/829/1/23).
 3. **Crowded-field PSF photometry:** Stetson, P. B. (1987), *DAOPHOT: A computer program for crowded-field stellar photometry*, *PASP*, 99, 191 — [DOI:10.1086/131977](https://doi.org/10.1086/131977).

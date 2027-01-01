@@ -1089,8 +1089,8 @@ async function openAboutModal() {
       ? `: ${remList.slice(0, 8).map((r) => `${escapeHtml(r.sectorId)} (${r.epochsCount}/${r.targetEpochs || 35})`).join(', ')}${remList.length > 8 ? '…' : ''}`
       : '';
     const beyondPart = bulgeRem > 0
-      ? `Across the full public STScI F146 archive, <strong>${bulgeRem.toLocaleString()} Bulge Group-02 exposures</strong> and <strong>${lmcRem.toLocaleString()} deeper LMC exposures</strong> — plus additional infrared filters (F087–F213) — remain available before Roman's real flight data arrives.`
-      : `Beyond our 126-sector benchmark, <strong>${lmcRem.toLocaleString()} deeper LMC exposures</strong> and additional infrared filters (F087–F213) remain available on NASA STScI S3 before Roman's real flight data arrives.`;
+      ? `Across the public STScI F146 commissioning archive, <strong>${bulgeRem.toLocaleString()} Bulge Group-02 exposures</strong> and <strong>${lmcRem.toLocaleString()} deeper LMC exposures</strong> — plus additional infrared filters (F087–F213) — remain available ahead of Roman's full-season GBTDS science operations.`
+      : `Beyond our 126-sector commissioning benchmark, <strong>${lmcRem.toLocaleString()} deeper LMC commissioning exposures</strong> and additional infrared filters (F087–F213) remain available on NASA STScI S3 ahead of Roman's full-season GBTDS science operations.`;
     aboutRemainingText.innerHTML = (incompleteCount > 0 || remEp > 0)
       ? `We have <strong>${incompleteCount} ${incompleteCount === 1 ? 'sector' : 'sectors'}</strong> left to reach 100% of our 126-sector community benchmark (${remEp.toLocaleString()} exposures remaining${listPreview}). ${beyondPart}`
       : `All <strong>${totalSec} / ${totalSec}</strong> sectors of our community benchmark are complete! ${beyondPart}`;

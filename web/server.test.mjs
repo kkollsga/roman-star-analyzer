@@ -395,11 +395,12 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
       { id: 'test:mover:1', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', trackId: 1, detector: 'WFI14', detections: 6, speedArcsecHr: 44.2, startRaDeg: 268.5, startDecDeg: -28.7, discoveryGroup: 'solar_system_mover', evidenceBadge: 'MOVING_TRACK_ADES', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
     ],
     transients: [
-      { id: 'test:trans:1', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', transientId: 1, detector: 'WFI14', raDeg: 268.54, decDeg: -28.65, peakSnr: 16.5, medianFlux: 310, nDetections: 5, nearExtendedHost: false, isNewSource: true, discoveryGroup: 'explosion_transient', evidenceBadge: 'NEW_SOURCE_TRANSIENT', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
+      { id: 'test:trans:1', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', transientId: 1, detector: 'WFI14', raDeg: 268.54, decDeg: -28.65, peakSnr: 16.5, medianFlux: 310, nDetections: 6, nearExtendedHost: false, isNewSource: true, confidence: 'HIGH', discoveryGroup: 'explosion_transient', evidenceBadge: 'NEW_SOURCE_TRANSIENT', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
+      { id: 'test:trans:missing_conf', sectorId: 'test_v2_sec', regionId: 'milky-way-heart', transientId: 2, detector: 'WFI14', raDeg: 268.55, decDeg: -28.66, peakSnr: 10.2, medianFlux: 180, nDetections: 4, nearExtendedHost: false, isNewSource: true, discoveryGroup: 'explosion_transient', evidenceBadge: 'NEW_SOURCE_TRANSIENT', noveltyStatus: 'NOVEL_CANDIDATE', contributor: 'a' },
     ],
   };
   const rAdd = mergeCommunityInventoryIntoDb(invV2);
-  assert.ok(rAdd.mergedDiscoveries >= 2, 'Movers and transients from inventory v2 must merge into ledger');
+  assert.ok(rAdd.mergedDiscoveries >= 3, 'Movers and transients from inventory v2 must merge into ledger');
   const dbAfterAdd = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, 'out', 'discoveries_db.json'), 'utf8')
   );
@@ -412,7 +413,9 @@ test('7-group Discovery Ledger supports movers, transients, evidence badges, and
   const mergedTrans = dbAfterAdd.discoveries.find((d) => d.id === 'test:trans:1');
   assert.equal(mergedTrans?.isNewSource, true, 'isNewSource must persist on merged inventory transient');
   assert.equal(mergedTrans?.isInventoryTransient, true, 'isInventoryTransient must persist on merged inventory transient');
-  assert.equal(mergedTrans?.confidence, 'HIGH', 'Genuine 5-epoch inventory new-source transient must retain HIGH confidence');
+  assert.equal(mergedTrans?.confidence, 'HIGH', 'Explicitly HIGH inventory new-source transient must retain HIGH confidence');
+  const mergedTransDefault = dbAfterAdd.discoveries.find((d) => d.id === 'test:trans:missing_conf');
+  assert.equal(mergedTransDefault?.confidence, 'MEDIUM', 'Missing transient confidence must default conservatively to MEDIUM (parity with build-pages.mjs)');
   // Legacy f41fff2 safety label without orbital proof MUST downgrade to neutral Unassessed on merge!
   mergeCommunityInventoryIntoDb({
     ...invV2,
@@ -731,5 +734,66 @@ test('Algorithm documentation covers all 7 discovery groups with verified Markdo
     }
     const mdPath = path.join(REPO_ROOT, 'docs', 'algorithms', slug);
     assert.ok(fs.existsSync(mdPath), `Missing repository doc ${mdPath}`);
+    for (const mod of doc.sourceModules || []) {
+      assert.ok(fs.existsSync(path.join(REPO_ROOT, mod)), `${grp} cites missing source module ${mod}`);
+    }
   }
+});
+
+test('build-pages.mjs matches Rust proof_packet schema, circular RA midpoint, and mover rate boundaries', async () => {
+  const { deriveMoverRegime, circularMidRaDeg, compactPacketDetail, normalizeConfidence } = await import('./build-pages.mjs');
+
+  // 1. Mover regime parity with Rust transients.rs (>110"/hr for Possible NEO, <=55 Main-Belt, <=110 Elevated)
+  assert.equal(deriveMoverRegime(4.0).orbitalRegime, 'Slow / Outer-Belt Rate');
+  assert.equal(deriveMoverRegime(35.0).orbitalRegime, 'Main-Belt-Like Rate');
+  assert.equal(deriveMoverRegime(80.0).orbitalRegime, 'Elevated Rate');
+  assert.equal(deriveMoverRegime(125.0).orbitalRegime, 'Fast Rate · Possible NEO');
+  assert.equal(deriveMoverRegime(125.0).threatClass, 'Unassessed · Needs Orbit');
+
+  // 2. Circular RA midpoint across 0/360 wrap boundary
+  const wrappedMid = circularMidRaDeg(359.9, 0.1);
+  assert.ok(wrappedMid < 0.05 || wrappedMid > 359.95, `Expected wrapped RA midpoint near 0°, got ${wrappedMid}`);
+  assert.ok(Math.abs(circularMidRaDeg(267.0, 267.2) - 267.1) < 1e-6);
+
+  // 3. Rust proof_packet field names: transit/depth, fluxErr/flux, gaiaDr3, confirmedExoplanet
+  const pkt = {
+    starId: 42,
+    medianSnr: 120.4,
+    varChi2Red: 15.2,
+    vettingStatus: 'PASS',
+    planetAnalysis: {
+      transit: { blsSnr: 11.4, depth: 0.024 },
+      microlensing: { aMax: 1.0, deltaChi2: 0 },
+      flare: { deltaChi2: 0 },
+    },
+    lightCurve: [
+      { hoursSinceStart: 0.0, flux: 1000, fluxErr: 2.5, relFlux: 1.0, dqClean: true },
+      { hoursSinceStart: 1.0, flux: 976, fluxErr: 2.44, relFlux: 0.976, dqClean: true },
+    ],
+  };
+  const reg = { gaiaDr3: { sourceId: '4057437741823293952' } };
+  const entry = {
+    id: 'test:42',
+    starId: 42,
+    archiveName: 'gbtds_f1_wfi01',
+    name: 'Planet #1',
+    tier: 'planet_candidate',
+    discoveryGroup: 'planet_or_lens',
+    evidenceBadge: 'TRANSIT_DIP',
+    noveltyStatus: 'NOVEL_CANDIDATE',
+    confidence: 'MEDIUM',
+    epochCount: 35,
+    spanHours: 5.2,
+    raDeg: 268.1,
+    decDeg: -28.4,
+    medianAbMag: 18.2,
+    reportedBy: 'rokyholler',
+    trustTier: 'ci_replay_verified',
+  };
+  const detail = compactPacketDetail(pkt, reg, entry);
+  assert.equal(detail.algoMetrics.blsSnr, 11.4, 'Must read Rust pa.transit.blsSnr');
+  assert.equal(detail.algoMetrics.blsDepthPct, 2.4, 'Must read Rust pa.transit.depth');
+  assert.equal(detail.lightCurve[0].relFluxErr, 0.0025, 'Must compute real relFluxErr from fluxErr/flux instead of 1% fallback');
+  assert.equal(detail.catalogLabel, 'Gaia DR3 4057437741823293952', 'Must read Rust regEntry.gaiaDr3');
+  assert.equal(normalizeConfidence('', 5, true), 'MEDIUM', 'Missing transient confidence must default to MEDIUM');
 });
