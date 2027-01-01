@@ -15,8 +15,7 @@
 
 use crate::batch::{
     canonical_survey_sectors, extended_program_sectors, fetch_stsci_s3_keys,
-    matches_sector_pointing, select_spaced_urls, SurveySectorSpec, LMC_1018_NOV17_PREFIX,
-    LMC_1018_NOV29_PREFIX,
+    matches_sector_pointing, select_spaced_urls, SurveySectorSpec,
 };
 use crate::share::{is_valid_handle, utc_iso_now};
 use serde::{Deserialize, Serialize};
@@ -545,14 +544,8 @@ pub fn build_cloud_work_plan(opts: &CloudPlanOptions) -> io::Result<CloudWorkPla
     let mut prefix_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (spec, _) in &specs {
         if !prefix_keys.contains_key(&spec.s3_prefix) {
-            let max_pages = if spec.s3_prefix == LMC_1018_NOV29_PREFIX
-                || spec.s3_prefix == LMC_1018_NOV17_PREFIX
-            {
-                25
-            } else {
-                20
-            };
-            let keys = fetch_stsci_s3_keys(&spec.s3_prefix, max_pages)?;
+            // Paginate cleanly to completion (IsTruncated=false) even on large multi-product L2 prefixes.
+            let keys = fetch_stsci_s3_keys(&spec.s3_prefix, 200)?;
             prefix_keys.insert(spec.s3_prefix.clone(), keys);
         }
     }
