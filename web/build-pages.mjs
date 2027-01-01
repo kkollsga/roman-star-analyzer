@@ -968,7 +968,7 @@ function main() {
     communityInventory: {
       available: true,
       updatedAt: inv.updatedAt || null,
-      detectionVersion: inv.detectionVersion || 'det-v9-visit-baseline-eb-morphology',
+      detectionVersion: inv.detectionVersion || 'det-v10-empirical-noise-vetting',
       totalSectors: sectors.length,
       startedSectors: sectors.length,
       totalSurveySectors,

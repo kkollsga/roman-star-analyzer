@@ -30,10 +30,10 @@ export const ALGORITHM_DOCS = {
       { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto (det-v10): compares dip AND brightening targets on DQ-clean epochs against up to 4 quiet neighbor stars (χ²_red < 2.2, |Δm| ≤ 0.8, sep ≥ 20 px) plus local brightening pairs within 250 px (r ≥ 0.65).' },
       { code: 'APERTURE_BLEND', desc: 'Emitted veto: flags dips where r15 depth < 45% of primary, or r35 > 2.2× r15 with r15 < 50% of primary.' },
       { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects ≥ 0.8% dips where PSF depth < 35% of primary (and ≥ 1.5% brightenings where PSF amplitude < 30% of primary).' },
-      { code: 'Synthetic benchmark', desc: 'Component test (benchmark-recovery --trials 30 --seed 2026 on 120-pt / 20 h synthetic curves): 83.33% transit recovery, 100% FSPL, 0/30 FPs on flares/steps/AR(1) (~9.5% 95% upper bound; not full survey completeness).' },
+      { code: 'Real & synthetic benchmarks', desc: 'Synthetic benchmark-recovery (30 trials, 120 pt/20 h): 83.33% transit, 100% FSPL, 0/30 FPs. Real-cadence benchmark-archive (30 trials): Bulge gbtds_f1_wfi01 (5.37 h) = 0% 2.5% transit, 76.7% FSPL, 93.3% flare, 100% EB, 0% quiet null; LMC lmc_1018_wfi01 (21.21 h) = 50% 2.5% transit, 96.7% FSPL, 100% flare, 100% EB, 0% quiet null.' },
     ],
     confidence:
-      'HIGH Transit (confidence.rs): ≥ 16 clean epochs, multi_channel_ok, ≥ 3 in-transit pts, BLS SNR ≥ 8, odd/even 0.80–1.25 (when measurable), secondary SNR < 4, no ambiguity (period optional). HIGH Microlensing: Δχ² ≥ 50, outside χ²_red ≤ 3, leave-two-out SNR ≥ 4.5, flare/drift/harmonic Δχ² margins ≥ 10. All 12 current entries sit in MEDIUM (5 transit, 1 lens, 6 ambiguity-routed).',
+      'HIGH Transit (confidence.rs): ≥ 16 clean epochs, multi_channel_ok, ≥ 3 in-transit pts, BLS SNR ≥ 8, odd/even 0.80–1.25 (when measurable), secondary SNR < 4, no ambiguity (period optional). HIGH Microlensing: Δχ² ≥ 50, outside χ²_red ≤ 3, leave-two-out SNR ≥ 4.5, flare/drift/harmonic Δχ² margins ≥ 10. All 6 current det-v10 entries sit in MEDIUM (4 transit, 2 ambiguity-routed brightening).',
     references: [
       {
         citation: 'Kovács, G., Zucker, S., & Mazeh, T. (2002), A box-fitting algorithm in the search for periodic transits, A&A, 391, 369.',
@@ -85,9 +85,9 @@ export const ALGORITHM_DOCS = {
     steps: [
       'RCTD1 extraction (scalar scaling, separate from 4-basis catalog-star DIA): compute D = I − p_t R against a 1-frame bootstrap (then 5-frame median) reference. Require D ≥ 6s, valid 5×5 patch, ≥ 2 neighbors > 8% peak, concentration ≤ 0.62; retain up to 2,000 detections and 256 9×9 stamps per epoch.',
       'Reject detector-pixel artifacts recurring within 0.45 px across ≥ 3 epochs, and mask optional v5 master-frame saturated cores (area ≥ 240 px) via circular halo expansion.',
-      'Single-detector linking fits linear motion in registered reference-pixel coordinates over elapsed hours (minimum 5 linked frames). Trail axis ratio and PA come from the best clean 9×9 stamp.',
+      'Single-detector linking seeds linear motion in registered reference-pixel coordinates (≥ 5 frames) and refits surviving tracks with inverse-variance SNR² weighting on an exact RA-wrap-aware gnomonic TAN tangent plane (when GWCS is present), emitting tangentSpeedArcsecHr and tangentRmsArcsec. Trail axis ratio and PA come from the best clean 9×9 stamp.',
       'Cross-detector stitching (share.rs) merges non-overlapping tracks across adjacent WFI chips in RA-wrap-aware tangent-plane coordinates (gap ≤ 6 h, speed within 15%, angle within 12°, RMS ≤ 0.35″; e.g., F1/WFI10→WFI01: 19 pts, 0.109″ RMS).',
-      'Optional JPL Small-Body Identification lookup (not automatic Horizons). Orbit readiness requires ≥ 5 unique obs IDs, valid UTC, finite ICRS observer position & velocity vectors, WCS, bounded RMS, and ≥ 6 h arc or 2 tracklets ≥ 2 h apart. ADES output is marked DRAFT (omitting spacecraft vectors).',
+      'Optional JPL Small-Body Identification lookup (--enrich-jpl) formats center + half-width sexagesimal queries (M-prefix negative Dec, mpc-code=289) and surfaces HTTP/API errors explicitly (jplStatus: ERROR). Orbit readiness requires ≥ 5 unique obs IDs, valid UTC, finite ICRS observer position & velocity vectors, WCS, bounded RMS, and ≥ 6 h arc or 2 tracklets ≥ 2 h apart. ADES output is marked DRAFT (omitting spacecraft vectors).',
     ],
     vetoes: [
       { code: 'Dipole filter', desc: 'Extraction check: rejects residuals with neg_dipole_ratio ≥ 0.45 over bright reference pixels.' },
@@ -209,15 +209,15 @@ export const ALGORITHM_DOCS = {
     id: 'eclipsing_binary',
     icon: '◎',
     title: 'Eclipsing Binaries',
-    kicker: 'ALGORITHM & QC · ECLIPSING_BINARY (DET-V9)',
+    kicker: 'ALGORITHM & QC · ECLIPSING_BINARY (DET-V10)',
     docUrl: `${REPO_DOC_BASE}/eclipsing-binaries.md`,
-    sourceModules: ['src/timeseries.rs', 'src/lookup.rs', 'src/confidence.rs', 'tests/confidence_tests.rs'],
+    sourceModules: ['src/planet.rs', 'src/timeseries.rs', 'src/lookup.rs', 'src/confidence.rs', 'tests/confidence_tests.rs'],
     summary:
       'An eclipsing binary is a pair of stars orbiting nearly edge-on so one star periodically blocks light from the other. In 5.0–5.4 h Bulge and 21.2 h LMC sequences, we separate interior eclipses showing recovery on both flanks from partial one-sided edge drops.',
     steps: [
       'Split exposures into visits on gaps > 0.15 h. With ≥ 4 usable visits, weight clean visit medians by centered trapezoidal clock-time intervals (falling back to a standard clean median otherwise).',
       'Apply the time-reversal-symmetric wide-eclipse continuum guard: if raw amplitude ≥ 0.65 mag, initial baseline < 85% max, bright plateau (≥ 88% max) spans ≥ 2 visits, and interior minimum recovers ≥ 15% of range on both flanks, anchor baseline to the plateau.',
-      'Classify deep dips via BLS EB criteria (> 22 R_Earth / secondary / odd-even), blended-binary criteria, or dominant ≥ 6σ dips (without a separate physical eclipse model fit).',
+      'Fit a lightweight Gaia DR3-style (Mowlavi+ 2023) geometric model (primary inverted Gaussian with nested comparison against ellipsoidal cosine modulation and a distinct secondary Gaussian; detached_primary, detached_double, ellipsoidal_binary) on ≥ 6% dips alongside BLS/blended-binary/≥ 6σ dip classification.',
       'Unless periodic BLS succeeds at SNR ≥ 8, test shoulder recovery (≥ 25% of larger shoulder depth and ≥ 3σ on each side); one-sided edge drops receive PARTIAL_ECLIPSE_EDGE.',
     ],
     vetoes: [
@@ -263,7 +263,7 @@ export const ALGORITHM_DOCS = {
       'Collects periodic and smoothly varying stellar candidates (such as pulsating RR Lyrae / δ Scuti or rotating spotted stars) across our 5.0–5.4 h Bulge and 21.2 h LMC commissioning spans. Subtype classification is not yet performed.',
     steps: [
       'Normalize each light curve with the Voronoi clock-time visit-weighted baseline on DQ-clean exposures.',
-      'Fit a floating-mean weighted sinusoid across 65 trial frequencies (≥ 10 valid points, 0.2% error floor). Accept when noise-adjusted Δχ² ≥ 25 over a constant, semi-amplitude ≥ 0.004, ≥ 0.7 cycles covered, and separated from a step model.',
+      'Fit a floating-mean weighted sinusoid across 65 coarse frequencies + two-stage adaptive local refinement (≥ 10 valid points, 0.2% floor), reporting periodUncertaintyHr and spectral windowAliasPower W(f) ∈ [0, 1]. Accept when noise-adjusted Δχ² ≥ 25, semi-amplitude ≥ 0.004, ≥ 0.7 cycles covered, and separated from a step model.',
       'Smoothness fallback: stars without an accepted periodic fit can still enter this group (typically MEDIUM) when von Neumann η < 1.1 and reduced χ² ≥ 2.5.',
       'Persistent positional matches to Gaia DR3 and AAVSO VSX live in discovery_catalog_ids.json (496 archive-wide associations, 0.035″ median on that matched subset); live per-run catalog queries are often skipped.',
     ],

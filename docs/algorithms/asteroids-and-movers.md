@@ -21,15 +21,16 @@ With only a few hours of commissioning observations, we can measure an asteroid'
 2. **Artifact & saturation masking (`transients.rs:1158, 1891`):**
    - Detector-coordinate residuals recurring within `DET_RECUR_RADIUS_PX = 0.45 px` across `≥ 3` distinct epochs are filtered out before mover linking.
    - Optional `roman-l2-v5` master-frame saturated/invalid components (`SAT_DQ_BIT = 0x0002`, area `≥ 240 px`) are masked via circular halo expansion (diffraction spikes are not geometrically modeled).
-3. **Single-detector track linking (`transients.rs:2052–2089`):**
-   - Links detections in registered **reference-pixel coordinates** using linear motion over elapsed hours, requiring at least **`MIN_MOVER_LINK_EPOCHS = 5`** distinct frames.
-4. **Cross-detector trajectory stitching (`src/share.rs:2936–3081`):**
+3. **Single-detector track linking & weighted tangent-plane refit (`src/transients.rs`):**
+   - Links seed pairs in registered **reference-pixel coordinates** using linear motion over elapsed hours, requiring at least **`MIN_MOVER_LINK_EPOCHS = 5`** distinct frames.
+   - Refits every surviving track with **inverse-variance `SNR²` weighting** (`w_i = clamp(SNR_i, 3, 200)²`). When all detections carry valid GWCS sky coordinates (`TRANSIENT_FLAG_HAS_WCS`), refits on an exact RA-wrap-aware gnomonic TAN tangent plane `(ξ, η)` centered at the circular mean `(ra0, dec0)` to measure true sky-plane speed (`tangentSpeedArcsecHr`, used as `speedArcsecPerHour`) and weighted astrometric RMS (`tangentRmsArcsec`).
+4. **Cross-detector trajectory stitching (`src/share.rs`):**
    - During community inventory synthesis, non-overlapping track segments across adjacent WFI chips are stitched in RA-wrap-aware tangent-plane coordinates when the time gap is `≤ 6 h`, speeds agree within `15%`, directions agree within `12°`, and combined RMS is `≤ 0.35″` (verified in the inventory on `F1/WFI10 → WFI01` with 19 detections and `0.109″` RMS).
-5. **Trail morphology (`transients.rs:2237, 2330`):**
+5. **Trail morphology (`src/transients.rs`, `src/cutout.rs`):**
    - Second-order image moments (axis ratio and position angle) are measured from the **best clean `9×9` stamp** of the track rather than a joint multi-epoch trail fit.
-6. **Optional known-object lookup & orbit readiness (`src/main.rs:865, 2927`, `src/transients.rs:2942`, `src/cutout.rs:1880`):**
-   - Optional enrichment queries the **JPL Small-Body Identification API** (`sb_ident`), not automatic Horizons ephemeris matching. (Roman's JPL Horizons ID is `-211`; its MPC observatory code is `289`.)
-   - `evaluate_orbit_readiness()` requires **`≥ 5` unique observation IDs**, valid ISO-8601 UTC timestamps, finite ICRS spacecraft position **and velocity** vectors, valid WCS, bounded astrometric RMS, and **either `≥ 6 h` of arc or two tracklets separated by `≥ 2 h`**.
+6. **Optional known-object lookup & orbit readiness (`src/registry.rs`, `src/main.rs`, `src/transients.rs`):**
+   - Optional enrichment (`--enrich-jpl`) queries the **NASA JPL Small-Body Identification API** (`sb_ident.api`) using JPL's hyphen-delimited sexagesimal center + half-width parameters (`fov-ra-center`, `fov-dec-center` with `M` prefix for southern declinations, `fov-ra-hwidth`, `fov-dec-hwidth`) and `mpc-code=289`. HTTP/API errors are explicitly surfaced (`jplStatus: "ERROR"` with `jplError`) rather than collapsed to no-match. (Roman's JPL Horizons ID is `-211`; its MPC observatory code is `289`.)
+   - `assess_mover_orbit_readiness()` requires **`≥ 5` unique observation IDs**, valid ISO-8601 UTC timestamps, finite ICRS spacecraft position **and velocity** vectors, valid WCS, bounded astrometric RMS, and **either `≥ 6 h` of arc or two tracklets separated by `≥ 2 h`**.
    - Exported MPC ADES tables are explicitly marked **`DRAFT`** and currently omit spacecraft position columns.
 
 ---

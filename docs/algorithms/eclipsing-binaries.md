@@ -22,8 +22,9 @@ Roman's Bulge commissioning sequence packs 5 exposures per visit early (V1–V5)
 2. **Time-reversal-symmetric wide-eclipse continuum guard (`timeseries.rs:5220–5328`):**
    - Triggers when raw amplitude is `≥ 0.65 mag`, initial weighted baseline sits `< 85%` of maximum flux, bright plateau samples (`≥ 88%` of maximum) span `≥ 2` visits (or `≥ 4` samples in the short-visit fallback), and the minimum lies strictly inside the window with `≥ 15%` flux-range recovery on *both* sides.
    - Anchors the continuum to the bright out-of-eclipse plateau. This guard is invariant under time reversal and does not trigger on monotonic outbursts.
-3. **Classification & shoulder-recovery check (`timeseries.rs:5373–5495, 5729`):**
-   - Deep dips confirmed by BLS (`> 22 R_Earth` / secondary / odd-even criteria), blended-binary criteria, or dominant `≥ 6σ` dips (`timeseries.rs:5729`, without a separate physical eclipse model fit) classify as `eclipsing_binary`. *(Note: uncached `lookup_object` shares baseline estimation, though full archive reanalysis runs the complete sector-level systematic pipeline.)*
+3. **Geometric EB modeling, classification & shoulder-recovery check (`src/planet.rs`, `src/timeseries.rs`):**
+   - On deep dips (`≥ 6%` drop, `≥ 8` valid points), `fit_geometric_eb_model()` fits a lightweight Gaia DR3-style (Mowlavi et al. 2023) geometric model combining a primary inverted Gaussian with nested-model comparison against out-of-eclipse ellipsoidal cosine modulation and a distinct secondary inverted Gaussian eclipse (`detached_primary`, `detached_double`, or `ellipsoidal_binary`, requiring red-noise-adjusted $\Delta\chi^2 \ge 25$).
+   - Deep dips confirmed by BLS (`> 22 R_Earth` / secondary / odd-even criteria), blended-binary criteria, or dominant `≥ 6σ` dips classify as `eclipsing_binary`.
    - Unless periodic BLS already succeeds with `SNR ≥ 8`, `is_partial_edge_eclipse()` tests whether both shoulders recover by at least `25%` of the larger shoulder depth and `≥ 3σ`. One-sided edge drops receive **`PARTIAL_ECLIPSE_EDGE`** (a project-specific shoulder-recovery rule inspired by Kepler, TESS, and Gaia EB catalog practices).
 
 ---

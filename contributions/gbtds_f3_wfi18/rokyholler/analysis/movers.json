@@ -44,13 +44,13 @@
       "trackId": 1,
       "matchedFrames": 11,
       "totalFrames": 34,
-      "speedPxPerHour": 417.96,
-      "speedArcsecPerHour": 45.98,
-      "vxPxPerHour": 366.06,
+      "speedPxPerHour": 417.88,
+      "speedArcsecPerHour": 45.18,
+      "vxPxPerHour": 365.97,
       "vyPxPerHour": -201.72,
       "totalDisplacementPx": 1002.7,
-      "totalDisplacementArcsec": 110.3,
-      "linearRmsPx": 0.566,
+      "totalDisplacementArcsec": 108.41,
+      "linearRmsPx": 0.517,
       "medianSnr": 13.9,
       "midX": 653.18,
       "midY": 327.26,
@@ -84,6 +84,8 @@
         ],
         "threatStatusPolicy": "Unassessed · Needs Orbit (external orbit determination required before NEO/PHA classification)"
       },
+      "tangentRmsArcsec": 0.0534,
+      "tangentSpeedArcsecHr": 45.18,
       "points": [
         {
           "frameIndex": 0,

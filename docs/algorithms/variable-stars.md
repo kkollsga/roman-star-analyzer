@@ -15,12 +15,13 @@ In our short **5.0–5.4 hour** Bulge and **21.2 hour** LMC commissioning sequen
 ## 2. Technical Detection Pipeline (`src/planet.rs`, `src/timeseries.rs`)
 
 1. **Visit-weighted continuum:** `estimate_robust_baseline_flux()` centers the light curve on DQ-clean exposures (`timeseries.rs:5042`).
-2. **Floating-mean weighted sinusoidal fit (`planet.rs:2342–2458`):**
-   - Evaluates a Lomb–Scargle-style floating-mean model $F(t) = a + b\cos(2\pi f t) + c\sin(2\pi f t)$ across `65` trial frequencies (requiring `≥ 10` valid measurements and a `0.2%` uncertainty floor).
+2. **Adaptive floating-mean weighted sinusoidal fit & alias diagnostics (`src/planet.rs`):**
+   - Evaluates a Lomb–Scargle-style floating-mean model $F(t) = a + b\cos(2\pi f t) + c\sin(2\pi f t)$ across a `65`-point coarse frequency grid followed by two-stage adaptive local frequency refinement (`41` + `17` zoomed points around the winning peak; requiring `≥ 10` valid measurements and a `0.2%` uncertainty floor).
+   - Estimates local curvature period uncertainty (`periodUncertaintyHr`) and normalized spectral window alias power $W(f) = \left|\sum w_i e^{-2\pi i f t_i}\right|^2 / \left(\sum w_i\right)^2 \in [0, 1]$ (`windowAliasPower`, Deeming 1975 / VanderPlas 2018) at the winning frequency so cadence aliases are flagged transparently.
    - Accepts a periodic fit when noise-adjusted $\Delta\chi^2 \ge 25$ over a constant baseline, relative semi-amplitude is `≥ 0.004`, at least `0.7` cycles are covered, and the fit separates cleanly from a permanent step jump.
 3. **Smoothness fallback (`timeseries.rs:5821–5832`):**
    - Stars without an accepted periodic fit can still enter `pulsating_rotating_variable` (typically at `MEDIUM`) when they exhibit smooth temporal correlation via the von Neumann ratio ($\eta < 1.1$) and reduced $\chi^2 \ge 2.5$.
-4. **Catalog associations:** Persistent positional matches to Gaia DR3 and AAVSO VSX are stored in `inventory/discovery_catalog_ids.json` (`496` combined associations across the archive, `0.035″` median separation for that matched subset; `98` Gaia and `5` VSX among current variables). Live per-run catalog queries are often skipped (`UNVERIFIED_CATALOG_SKIPPED`), so absence of a catalog name does not prove novelty.
+4. **Catalog associations:** Persistent positional matches to Gaia DR3 and AAVSO VSX are stored in `inventory/discovery_catalog_ids.json` (`496` persistent archive-wide associations, `0.035″` median separation on that matched subset; `72` Gaia DR3 and `2` AAVSO VSX among current `det-v10` variable discoveries). Live per-run catalog queries are often skipped (`UNVERIFIED_CATALOG_SKIPPED`), so absence of a catalog name does not prove novelty.
 
 ---
 
