@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "extractorVersion": "0.3.0",
   "extractionProfile": {
-    "algorithmVersion": "roman-l2-v4-mjy-rce3",
+    "algorithmVersion": "roman-l2-v5-mjy-rce3",
     "apertureRadiiPx": [
       1.5,
       2.5,
@@ -19,9 +19,9 @@
     "stampSize": 15,
     "maxStarsCap": 10000
   },
-  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "profileDigest": "ac9a3a6a79a2185a0472eb50e1c95bd3f51dad774b4db1b18c39b58ab0fff6ac",
   "catalogDigest": "63e74e0e5ac1c3bfced6dfd38c716047891eebfc66ab3fc63f6588ce65b9da00",
-  "snapshotDigest": "435d586789a504395226fe4a04f32dda59d29ca3488f20d64e1a3e680c0ddcee",
+  "snapshotDigest": "e5e8329167b936850a0c6577f1d35681cb09c0dcfb8f913764a6283804464dc1",
   "filter": "F146",
   "detector": "WFI07",
   "raV1": 267.1715208039968,
@@ -33,14 +33,952 @@
   "masterStarsCount": 10000,
   "totalDetectedRefStars": 131606,
   "stampsArchived": false,
+  "transientsArchived": true,
+  "refFrameDigest": "e82426c6154991483fe807cc4d19dbbf7e4451c65eff9ae8ef6c03d7b9df133e",
+  "masterDiaDigest": "fdceb551fc7bb9f9bad5781d3197dfd932b093287961d972d45bd7483366190c",
+  "refDiffBootstrapObsIds": [
+    "r0105402002001002005_0001_wfi07_f146_cal",
+    "r0105402002001002005_0002_wfi07_f146_cal",
+    "r0105402002001002005_0003_wfi07_f146_cal",
+    "r0105402002001002005_0004_wfi07_f146_cal",
+    "r0105402002001002005_0005_wfi07_f146_cal"
+  ],
+  "saturatedCores": [
+    {
+      "centroidX": 4073.53,
+      "centroidY": 645.28,
+      "rEqPx": 75.73,
+      "areaPx": 18019,
+      "bbox": [
+        4050,
+        226,
+        4087,
+        959
+      ],
+      "cause": "saturated",
+      "edgeTouch": true
+    },
+    {
+      "centroidX": 2919.9,
+      "centroidY": 2094.51,
+      "rEqPx": 24.27,
+      "areaPx": 1851,
+      "bbox": [
+        2892,
+        2057,
+        2948,
+        2123
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3430.02,
+      "centroidY": 2070.91,
+      "rEqPx": 20.11,
+      "areaPx": 1271,
+      "bbox": [
+        3408,
+        2048,
+        3456,
+        2096
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 920.96,
+      "centroidY": 1163.37,
+      "rEqPx": 15.04,
+      "areaPx": 711,
+      "bbox": [
+        904,
+        1147,
+        937,
+        1179
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1043.52,
+      "centroidY": 1413.06,
+      "rEqPx": 14.98,
+      "areaPx": 705,
+      "bbox": [
+        1027,
+        1393,
+        1059,
+        1430
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 4067.7,
+      "centroidY": 249.65,
+      "rEqPx": 13.54,
+      "areaPx": 576,
+      "bbox": [
+        4061,
+        204,
+        4081,
+        299
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3091.92,
+      "centroidY": 2089.49,
+      "rEqPx": 12.72,
+      "areaPx": 508,
+      "bbox": [
+        3075,
+        2076,
+        3107,
+        2102
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1346.61,
+      "centroidY": 878.96,
+      "rEqPx": 12.09,
+      "areaPx": 459,
+      "bbox": [
+        1332,
+        867,
+        1359,
+        892
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3917.33,
+      "centroidY": 4058.81,
+      "rEqPx": 12.05,
+      "areaPx": 456,
+      "bbox": [
+        3905,
+        4035,
+        3934,
+        4082
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 613.61,
+      "centroidY": 137.12,
+      "rEqPx": 11.98,
+      "areaPx": 451,
+      "bbox": [
+        601,
+        124,
+        626,
+        150
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3998.8,
+      "centroidY": 3180.68,
+      "rEqPx": 11.97,
+      "areaPx": 450,
+      "bbox": [
+        3986,
+        3166,
+        4011,
+        3196
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2162.95,
+      "centroidY": 2571.1,
+      "rEqPx": 11.87,
+      "areaPx": 443,
+      "bbox": [
+        2149,
+        2552,
+        2175,
+        2587
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3653.88,
+      "centroidY": 2347.21,
+      "rEqPx": 11.85,
+      "areaPx": 441,
+      "bbox": [
+        3641,
+        2316,
+        3664,
+        2393
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1425.87,
+      "centroidY": 202.63,
+      "rEqPx": 11.48,
+      "areaPx": 414,
+      "bbox": [
+        1415,
+        191,
+        1437,
+        215
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3420.77,
+      "centroidY": 944.5,
+      "rEqPx": 11.48,
+      "areaPx": 414,
+      "bbox": [
+        3409,
+        934,
+        3433,
+        956
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3968.99,
+      "centroidY": 4015.43,
+      "rEqPx": 11.4,
+      "areaPx": 408,
+      "bbox": [
+        3957,
+        4003,
+        3982,
+        4027
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3209.83,
+      "centroidY": 1758.62,
+      "rEqPx": 11.38,
+      "areaPx": 407,
+      "bbox": [
+        3198,
+        1747,
+        3221,
+        1770
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1904.63,
+      "centroidY": 3330.95,
+      "rEqPx": 11.23,
+      "areaPx": 396,
+      "bbox": [
+        1893,
+        3319,
+        1918,
+        3345
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 223.71,
+      "centroidY": 2147.47,
+      "rEqPx": 10.97,
+      "areaPx": 378,
+      "bbox": [
+        213,
+        2135,
+        238,
+        2159
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 365.48,
+      "centroidY": 393.41,
+      "rEqPx": 10.72,
+      "areaPx": 361,
+      "bbox": [
+        354,
+        382,
+        376,
+        405
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2126.03,
+      "centroidY": 1671.35,
+      "rEqPx": 10.46,
+      "areaPx": 344,
+      "bbox": [
+        2113,
+        1662,
+        2139,
+        1680
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 4080.71,
+      "centroidY": 989.31,
+      "rEqPx": 10.46,
+      "areaPx": 344,
+      "bbox": [
+        4074,
+        967,
+        4087,
+        1017
+      ],
+      "cause": "invalid_core",
+      "edgeTouch": true
+    },
+    {
+      "centroidX": 1837.98,
+      "centroidY": 3458.88,
+      "rEqPx": 10.36,
+      "areaPx": 337,
+      "bbox": [
+        1827,
+        3448,
+        1853,
+        3468
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 141.52,
+      "centroidY": 3250.11,
+      "rEqPx": 10.31,
+      "areaPx": 334,
+      "bbox": [
+        133,
+        3238,
+        149,
+        3263
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1031.28,
+      "centroidY": 1659.67,
+      "rEqPx": 10.31,
+      "areaPx": 334,
+      "bbox": [
+        1021,
+        1649,
+        1042,
+        1670
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2748.1,
+      "centroidY": 153.92,
+      "rEqPx": 10.3,
+      "areaPx": 333,
+      "bbox": [
+        2738,
+        143,
+        2759,
+        165
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1240.02,
+      "centroidY": 1800.88,
+      "rEqPx": 10.19,
+      "areaPx": 326,
+      "bbox": [
+        1230,
+        1787,
+        1251,
+        1813
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 428.95,
+      "centroidY": 380.52,
+      "rEqPx": 10.17,
+      "areaPx": 325,
+      "bbox": [
+        417,
+        370,
+        440,
+        391
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 944.52,
+      "centroidY": 1380.73,
+      "rEqPx": 10.16,
+      "areaPx": 324,
+      "bbox": [
+        935,
+        1370,
+        956,
+        1396
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1342.67,
+      "centroidY": 1832.61,
+      "rEqPx": 9.97,
+      "areaPx": 312,
+      "bbox": [
+        1329,
+        1823,
+        1354,
+        1842
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1196.97,
+      "centroidY": 3819.03,
+      "rEqPx": 9.92,
+      "areaPx": 309,
+      "bbox": [
+        1187,
+        3809,
+        1210,
+        3830
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 130.81,
+      "centroidY": 2551.0,
+      "rEqPx": 9.85,
+      "areaPx": 305,
+      "bbox": [
+        123,
+        2535,
+        140,
+        2562
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2145.47,
+      "centroidY": 1704.99,
+      "rEqPx": 9.85,
+      "areaPx": 305,
+      "bbox": [
+        2136,
+        1693,
+        2154,
+        1718
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1078.45,
+      "centroidY": 2441.0,
+      "rEqPx": 9.84,
+      "areaPx": 304,
+      "bbox": [
+        1069,
+        2431,
+        1089,
+        2450
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2878.16,
+      "centroidY": 1921.1,
+      "rEqPx": 9.76,
+      "areaPx": 299,
+      "bbox": [
+        2869,
+        1907,
+        2888,
+        1933
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2404.91,
+      "centroidY": 324.8,
+      "rEqPx": 9.59,
+      "areaPx": 289,
+      "bbox": [
+        2396,
+        315,
+        2415,
+        334
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 586.72,
+      "centroidY": 3814.01,
+      "rEqPx": 9.56,
+      "areaPx": 287,
+      "bbox": [
+        578,
+        3801,
+        595,
+        3826
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1094.33,
+      "centroidY": 3593.36,
+      "rEqPx": 9.51,
+      "areaPx": 284,
+      "bbox": [
+        1085,
+        3583,
+        1104,
+        3603
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1505.58,
+      "centroidY": 2922.1,
+      "rEqPx": 9.51,
+      "areaPx": 284,
+      "bbox": [
+        1497,
+        2912,
+        1515,
+        2931
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2677.61,
+      "centroidY": 2918.8,
+      "rEqPx": 9.51,
+      "areaPx": 284,
+      "bbox": [
+        2669,
+        2908,
+        2687,
+        2930
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2971.32,
+      "centroidY": 788.84,
+      "rEqPx": 9.42,
+      "areaPx": 279,
+      "bbox": [
+        2962,
+        778,
+        2981,
+        798
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 524.8,
+      "centroidY": 2397.49,
+      "rEqPx": 9.36,
+      "areaPx": 275,
+      "bbox": [
+        513,
+        2387,
+        534,
+        2407
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1718.96,
+      "centroidY": 2571.93,
+      "rEqPx": 9.36,
+      "areaPx": 275,
+      "bbox": [
+        1709,
+        2563,
+        1732,
+        2580
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3376.36,
+      "centroidY": 1386.73,
+      "rEqPx": 9.36,
+      "areaPx": 275,
+      "bbox": [
+        3368,
+        1377,
+        3385,
+        1396
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1464.75,
+      "centroidY": 227.96,
+      "rEqPx": 9.34,
+      "areaPx": 274,
+      "bbox": [
+        1457,
+        217,
+        1474,
+        238
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2246.76,
+      "centroidY": 592.58,
+      "rEqPx": 9.34,
+      "areaPx": 274,
+      "bbox": [
+        2237,
+        584,
+        2256,
+        603
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 250.84,
+      "centroidY": 3290.91,
+      "rEqPx": 9.27,
+      "areaPx": 270,
+      "bbox": [
+        241,
+        3281,
+        260,
+        3300
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 4026.22,
+      "centroidY": 4006.4,
+      "rEqPx": 9.25,
+      "areaPx": 269,
+      "bbox": [
+        4017,
+        3993,
+        4035,
+        4024
+      ],
+      "cause": "invalid_core",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2110.96,
+      "centroidY": 3721.84,
+      "rEqPx": 9.22,
+      "areaPx": 267,
+      "bbox": [
+        2103,
+        3712,
+        2120,
+        3731
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 344.87,
+      "centroidY": 2658.45,
+      "rEqPx": 9.2,
+      "areaPx": 266,
+      "bbox": [
+        337,
+        2651,
+        356,
+        2666
+      ],
+      "cause": "invalid_core",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1550.87,
+      "centroidY": 3678.59,
+      "rEqPx": 9.2,
+      "areaPx": 266,
+      "bbox": [
+        1542,
+        3669,
+        1559,
+        3689
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3520.51,
+      "centroidY": 174.69,
+      "rEqPx": 9.17,
+      "areaPx": 264,
+      "bbox": [
+        3512,
+        166,
+        3530,
+        184
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2505.96,
+      "centroidY": 879.98,
+      "rEqPx": 9.11,
+      "areaPx": 261,
+      "bbox": [
+        2498,
+        871,
+        2515,
+        889
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1229.63,
+      "centroidY": 1645.15,
+      "rEqPx": 9.1,
+      "areaPx": 260,
+      "bbox": [
+        1221,
+        1635,
+        1239,
+        1655
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1999.5,
+      "centroidY": 3139.81,
+      "rEqPx": 9.08,
+      "areaPx": 259,
+      "bbox": [
+        1991,
+        3130,
+        2010,
+        3149
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3002.28,
+      "centroidY": 3403.01,
+      "rEqPx": 9.06,
+      "areaPx": 258,
+      "bbox": [
+        2994,
+        3393,
+        3011,
+        3412
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2203.95,
+      "centroidY": 3853.07,
+      "rEqPx": 9.03,
+      "areaPx": 256,
+      "bbox": [
+        2196,
+        3843,
+        2213,
+        3862
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1019.52,
+      "centroidY": 426.99,
+      "rEqPx": 8.97,
+      "areaPx": 253,
+      "bbox": [
+        1011,
+        419,
+        1028,
+        436
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3259.28,
+      "centroidY": 1740.6,
+      "rEqPx": 8.88,
+      "areaPx": 248,
+      "bbox": [
+        3252,
+        1728,
+        3268,
+        1749
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 241.1,
+      "centroidY": 996.55,
+      "rEqPx": 8.85,
+      "areaPx": 246,
+      "bbox": [
+        232,
+        989,
+        254,
+        1005
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1529.85,
+      "centroidY": 1770.06,
+      "rEqPx": 8.85,
+      "areaPx": 246,
+      "bbox": [
+        1521,
+        1760,
+        1539,
+        1779
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1578.4,
+      "centroidY": 104.97,
+      "rEqPx": 8.85,
+      "areaPx": 246,
+      "bbox": [
+        1567,
+        97,
+        1588,
+        113
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 2424.05,
+      "centroidY": 1305.15,
+      "rEqPx": 8.85,
+      "areaPx": 246,
+      "bbox": [
+        2414,
+        1297,
+        2433,
+        1314
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 1056.92,
+      "centroidY": 2765.74,
+      "rEqPx": 8.79,
+      "areaPx": 243,
+      "bbox": [
+        1047,
+        2757,
+        1066,
+        2777
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 122.04,
+      "centroidY": 2296.88,
+      "rEqPx": 8.78,
+      "areaPx": 242,
+      "bbox": [
+        114,
+        2288,
+        131,
+        2306
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    },
+    {
+      "centroidX": 3313.51,
+      "centroidY": 446.21,
+      "rEqPx": 8.78,
+      "areaPx": 242,
+      "bbox": [
+        3305,
+        438,
+        3324,
+        457
+      ],
+      "cause": "saturated",
+      "edgeTouch": false
+    }
+  ],
   "rawBytesIngestedTotal": 7672533862,
-  "archiveBytesTotal": 22253430,
-  "compressionRatio": 344.8,
+  "archiveBytesTotal": 22657679,
+  "compressionRatio": 338.6,
   "epochs": [
     {
       "obsId": "r0105402002001002005_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002005_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T20:29:22.800",
+      "midTime": "2026-09-29T20:29:57.587Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.0,
       "filter": "F146",
       "detector": "WFI07",
@@ -67,12 +1005,29 @@
       "matchedAlignStars": 10000,
       "alignmentAccepted": true,
       "globalSkyBg": 4.147692,
-      "zeropointR25Est": 1.0
+      "zeropointR25Est": 1.0,
+      "spacecraftPosKm": [
+        150057877.3973742,
+        14172298.41840867,
+        5943283.7370109605
+      ],
+      "spacecraftVelKms": [
+        -3.586542154046926,
+        27.121399322115806,
+        11.780301150838062
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.853472222225",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.127,
+      "skyRms": 1.56322
     },
     {
       "obsId": "r0105402002001002005_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002005_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T20:30:44.864",
+      "midTime": "2026-09-29T20:31:19.651Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.0228,
       "filter": "F146",
       "detector": "WFI07",
@@ -84,6 +1039,9 @@
       "epochFile": "epochs/r0105402002001002005_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "1b4c602cc2f11561c8ef9f24ad3a46e128d53a332895d98172db0d9fb153688e",
       "artifactSha256": "4a55d0ad8c9a45e0e2c761555281d6c453fd8d2d29f86a76cd818ac7780605e2",
+      "transientFile": "transients/r0105402002001002005_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "8b7eb9c35f8f2fe8a6623fb6b9a24561d0e93153492194ca8b7cabc31311bc23",
+      "transientCount": 9,
       "affine": {
         "a0": -0.5308295785667696,
         "a1": 1.0000162056374895,
@@ -99,12 +1057,32 @@
       "matchedAlignStars": 290,
       "alignmentAccepted": true,
       "globalSkyBg": 4.149998,
-      "zeropointR25Est": 0.9969
+      "zeropointR25Est": 0.9969,
+      "spacecraftPosKm": [
+        150057446.96932036,
+        14175552.98238025,
+        5944697.371727531
+      ],
+      "spacecraftVelKms": [
+        -3.5872590814773466,
+        27.121336117134145,
+        11.780278576815153
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.85486111111",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.255,
+      "skyRms": 1.56653,
+      "transientTotalDetected": 9,
+      "transientMinRetainedSnr": 6.02,
+      "transientRefFrames": 1
     },
     {
       "obsId": "r0105402002001002005_0003_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002005_0003_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T20:32:06.927",
+      "midTime": "2026-09-29T20:32:41.714Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.04559,
       "filter": "F146",
       "detector": "WFI07",
@@ -116,6 +1094,9 @@
       "epochFile": "epochs/r0105402002001002005_0003_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "116846d248a4f8c9f1e26787bda5ae69d6edd60d98c4cda2d69043f47e270dcb",
       "artifactSha256": "9b31c973d10a6fea8e9fa6c66c2d92380ce9b7308974df782874aac9224fb428",
+      "transientFile": "transients/r0105402002001002005_0003_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "92fa7811eb3dea777eb27afa896716c905d8df1f19fa98f4cd38f824f42b9425",
+      "transientCount": 11,
       "affine": {
         "a0": 0.4722118138264704,
         "a1": 1.0000138823634839,
@@ -131,12 +1112,32 @@
       "matchedAlignStars": 322,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1426907,
-      "zeropointR25Est": 0.9951
+      "zeropointR25Est": 0.9951,
+      "spacecraftPosKm": [
+        150057231.72303534,
+        14177180.26149578,
+        5945404.188058697
+      ],
+      "spacecraftVelKms": [
+        -3.587617544517855,
+        27.121304508855886,
+        11.780267287214729
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.85555555556",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.241,
+      "skyRms": 1.55884,
+      "transientTotalDetected": 11,
+      "transientMinRetainedSnr": 6.18,
+      "transientRefFrames": 1
     },
     {
       "obsId": "r0105402002001002005_0004_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002005_0004_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T20:33:28.991",
+      "midTime": "2026-09-29T20:34:03.778Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.06839,
       "filter": "F146",
       "detector": "WFI07",
@@ -148,6 +1149,9 @@
       "epochFile": "epochs/r0105402002001002005_0004_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "31310844cdbdacbad53d43c9c68204a49f6aa4a815216c544336deae82d2877a",
       "artifactSha256": "1764f0114430241df43c9a6d2b2427dcd51708e673d1d94444d98227d07404bb",
+      "transientFile": "transients/r0105402002001002005_0004_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "26c0a377f2077f00a4a6bfc9492457de0d24f42927c84c16207603795a5851e4",
+      "transientCount": 9,
       "affine": {
         "a0": 0.515531071367104,
         "a1": 1.0000041282269347,
@@ -163,12 +1167,32 @@
       "matchedAlignStars": 285,
       "alignmentAccepted": true,
       "globalSkyBg": 4.138847,
-      "zeropointR25Est": 0.9961
+      "zeropointR25Est": 0.9961,
+      "spacecraftPosKm": [
+        150056801.16594198,
+        14180434.814036768,
+        5946817.81868864
+      ],
+      "spacecraftVelKms": [
+        -3.5883344692504346,
+        27.121241280724767,
+        11.780244702836269
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.856944444444",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.184,
+      "skyRms": 1.55903,
+      "transientTotalDetected": 9,
+      "transientMinRetainedSnr": 6.31,
+      "transientRefFrames": 1
     },
     {
       "obsId": "r0105402002001002005_0005_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002005_0005_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T20:34:51.054",
+      "midTime": "2026-09-29T20:35:25.841Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 0.09118,
       "filter": "F146",
       "detector": "WFI07",
@@ -180,6 +1204,9 @@
       "epochFile": "epochs/r0105402002001002005_0005_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "6cc9b44431c0659a322e1b92fefaed2024504f06c2a9e524ce0726aa519b0ec2",
       "artifactSha256": "5271f0832378840e9a272cee97667e8efd0d6a23c757cbe4e69bafeefc32e33e",
+      "transientFile": "transients/r0105402002001002005_0005_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "150a7cfd7b9e7b12559ee22fd52e02b47db1c0315e1437bc925b34505423ed42",
+      "transientCount": 73,
       "affine": {
         "a0": 0.013419857701518585,
         "a1": 0.9999984805550041,
@@ -195,12 +1222,32 @@
       "matchedAlignStars": 376,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1451263,
-      "zeropointR25Est": 0.9955
+      "zeropointR25Est": 0.9955,
+      "spacecraftPosKm": [
+        150056585.85513377,
+        14182062.087461766,
+        5947524.632987213
+      ],
+      "spacecraftVelKms": [
+        -3.588692930941843,
+        27.121209660871784,
+        11.78023340805808
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.85763888889",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.33,
+      "skyRms": 1.5603,
+      "transientTotalDetected": 73,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002011_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002011_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T21:16:26.485",
+      "midTime": "2026-09-29T21:17:01.272Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.78436,
       "filter": "F146",
       "detector": "WFI07",
@@ -212,6 +1259,9 @@
       "epochFile": "epochs/r0105402002001002011_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "38e5a281236e96ad9fd512ca54422a5711b7ed1661caf13c0991f8d8be41f5da",
       "artifactSha256": "7a893c4069211881f4d4c1475d1e4161d034f2cf648ab2c9e24ac6de3da3702a",
+      "transientFile": "transients/r0105402002001002011_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "7e83b92e745d97ab0d9a822a9ddd6930ce6558a992a92d278ba5f0ba2472dbf8",
+      "transientCount": 50,
       "affine": {
         "a0": 3.4512997960694025,
         "a1": 1.0000238529948096,
@@ -227,12 +1277,32 @@
       "matchedAlignStars": 244,
       "alignmentAccepted": true,
       "globalSkyBg": 4.148166,
-      "zeropointR25Est": 1.0029
+      "zeropointR25Est": 1.0029,
+      "spacecraftPosKm": [
+        150047523.379433,
+        14250405.859831484,
+        5977210.222264875
+      ],
+      "spacecraftVelKms": [
+        -3.6037479157926153,
+        27.119878143189798,
+        11.779757469024075
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.88680555556",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.213,
+      "skyRms": 1.56295,
+      "transientTotalDetected": 50,
+      "transientMinRetainedSnr": 6.04,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002011_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002011_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T21:17:48.548",
+      "midTime": "2026-09-29T21:18:23.336Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 0.80715,
       "filter": "F146",
       "detector": "WFI07",
@@ -244,6 +1314,9 @@
       "epochFile": "epochs/r0105402002001002011_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "d3d0bef187deea3700826769859d8c302a0b2a5fbd53a9c4927cc7ff73646866",
       "artifactSha256": "614905d2f99e2a001a4fdd931c05505916e74159b8118639d0a3232fc593b27c",
+      "transientFile": "transients/r0105402002001002011_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "3f41e95ba5bf12ad4c9de60fb6dee73e821b71478275f3b4d2e70f7110934446",
+      "transientCount": 48,
       "affine": {
         "a0": 3.1169675384358166,
         "a1": 1.000010177186331,
@@ -259,12 +1332,32 @@
       "matchedAlignStars": 283,
       "alignmentAccepted": true,
       "globalSkyBg": 4.135464,
-      "zeropointR25Est": 1.0035
+      "zeropointR25Est": 1.0035,
+      "spacecraftPosKm": [
+        150047307.14381856,
+        14252033.05146326,
+        5977917.007327194
+      ],
+      "spacecraftVelKms": [
+        -3.60410635813864,
+        27.119846357441762,
+        11.779746100042068
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.8875",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.322,
+      "skyRms": 1.55586,
+      "transientTotalDetected": 48,
+      "transientMinRetainedSnr": 6.09,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002011_0003_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002011_0003_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T21:19:10.612",
+      "midTime": "2026-09-29T21:19:45.399Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.82995,
       "filter": "F146",
       "detector": "WFI07",
@@ -276,6 +1369,9 @@
       "epochFile": "epochs/r0105402002001002011_0003_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "829f2821025402c6e594998a8dcbab1e091243128fa28baaab49f3e9bb9b18ce",
       "artifactSha256": "a6523e17d5a2266ce11359e40d5797363df1a96ea16e86fd8d65d022c0303ed1",
+      "transientFile": "transients/r0105402002001002011_0003_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "1a4ab932e389deb6ab1905911da35b56b8a966f2442c97d3059cfb57a5e6b151",
+      "transientCount": 61,
       "affine": {
         "a0": 4.041362910750373,
         "a1": 1.0000200977268376,
@@ -291,12 +1387,32 @@
       "matchedAlignStars": 303,
       "alignmentAccepted": true,
       "globalSkyBg": 4.147271,
-      "zeropointR25Est": 0.9973
+      "zeropointR25Est": 0.9973,
+      "spacecraftPosKm": [
+        150047090.88669765,
+        14253660.241187776,
+        5978623.791707323
+      ],
+      "spacecraftVelKms": [
+        -3.6044648000335378,
+        27.119814567835665,
+        11.779734729334354
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.888194444444",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.23,
+      "skyRms": 1.55727,
+      "transientTotalDetected": 61,
+      "transientMinRetainedSnr": 6.14,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002011_0004_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002011_0004_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T21:20:32.675",
+      "midTime": "2026-09-29T21:21:07.463Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 0.85274,
       "filter": "F146",
       "detector": "WFI07",
@@ -308,6 +1424,9 @@
       "epochFile": "epochs/r0105402002001002011_0004_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "dfb2e345aa06ca738685dbdbc9c81522d61584421accc0b61a7c92b965ab2c75",
       "artifactSha256": "08a7eb80b3ac257af28f50bf7a22978afa5aecb28f6cda174f9af355951e406b",
+      "transientFile": "transients/r0105402002001002011_0004_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "b4289fb3efb08b50bbcc28f242216f23f3ea58b1358c38cc511c500865c25f8c",
+      "transientCount": 50,
       "affine": {
         "a0": 3.928076519913357,
         "a1": 1.0000090606540573,
@@ -323,12 +1442,32 @@
       "matchedAlignStars": 422,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1382604,
-      "zeropointR25Est": 0.9951
+      "zeropointR25Est": 0.9951,
+      "spacecraftPosKm": [
+        150046658.30778518,
+        14256914.615997799,
+        5980037.358890342
+      ],
+      "spacecraftVelKms": [
+        -3.605181682471522,
+        27.119750977049698,
+        11.779711982742269
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.88958333333",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.099,
+      "skyRms": 1.5656,
+      "transientTotalDetected": 50,
+      "transientMinRetainedSnr": 6.09,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002011_0005_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002011_0005_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T21:21:54.739",
+      "midTime": "2026-09-29T21:22:29.526Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 0.87554,
       "filter": "F146",
       "detector": "WFI07",
@@ -340,6 +1479,9 @@
       "epochFile": "epochs/r0105402002001002011_0005_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "74b3113bc6091d2814b5f64217f11023196bac3cbe877739fe4c575db82d78ac",
       "artifactSha256": "95a11bb023ff13428b449ed65e2e5f8a7a381b7d55025e6fc0488b18f8dcff71",
+      "transientFile": "transients/r0105402002001002011_0005_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "2e6e863bbc4bcec40f0316eb8d56b97512be6a9b425afe51dec6772dd7e2213c",
+      "transientCount": 55,
       "affine": {
         "a0": 3.4627316449890295,
         "a1": 1.0000271731540122,
@@ -355,12 +1497,32 @@
       "matchedAlignStars": 283,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1400795,
-      "zeropointR25Est": 0.9952
+      "zeropointR25Est": 0.9952,
+      "spacecraftPosKm": [
+        150046441.98614484,
+        14258541.799999142,
+        5980744.141223278
+      ],
+      "spacecraftVelKms": [
+        -3.6055401230144617,
+        27.119719175869815,
+        11.779700606857883
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.89027777778",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.322,
+      "skyRms": 1.5667,
+      "transientTotalDetected": 55,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002017_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002017_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:03:29.078",
+      "midTime": "2026-09-29T22:04:03.866Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 1.56841,
       "filter": "F146",
       "detector": "WFI07",
@@ -372,6 +1534,9 @@
       "epochFile": "epochs/r0105402002001002017_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "e0da703ede6f184e205d119a9122591d17faa3c3108036cf88cfd70de2103761",
       "artifactSha256": "fb260361aeeb98af91cfd1bb8d0730e57c870cc7da180fbab1a53a8f199cca08",
+      "transientFile": "transients/r0105402002001002017_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "2e6d3855caa4f9f91689e1474925b1f2c8ec9f9f3b7ff66a12bbbddf2906c3c4",
+      "transientCount": 63,
       "affine": {
         "a0": 2.0067680863492754,
         "a1": 1.0000021779228125,
@@ -387,12 +1552,32 @@
       "matchedAlignStars": 273,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1481376,
-      "zeropointR25Est": 0.9938
+      "zeropointR25Est": 0.9938,
+      "spacecraftPosKm": [
+        150037337.05679092,
+        14326881.805667372,
+        6010428.383080322
+      ],
+      "spacecraftVelKms": [
+        -3.620594218765123,
+        27.118380042742924,
+        11.779221261692445
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.919444444444",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.587,
+      "skyRms": 1.55816,
+      "transientTotalDetected": 63,
+      "transientMinRetainedSnr": 6.0,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002017_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002017_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:04:51.142",
+      "midTime": "2026-09-29T22:05:25.929Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 1.59121,
       "filter": "F146",
       "detector": "WFI07",
@@ -404,6 +1589,9 @@
       "epochFile": "epochs/r0105402002001002017_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "a8420e5fce4dae7d9c91d29f1dc6bb680b03df5bc975f9ab8036212d9b2ccc77",
       "artifactSha256": "06fa021a891c342a41ba35f0bf2d0f52cea0ee7baf5154c0ec7a2df1a5c8ef44",
+      "transientFile": "transients/r0105402002001002017_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "94ef28856d676eb9fc49d4e5e9b1f9842fa1a2de14f7696993f8261d57874adc",
+      "transientCount": 47,
       "affine": {
         "a0": 1.427030935151073,
         "a1": 1.0000186824500574,
@@ -419,12 +1607,32 @@
       "matchedAlignStars": 290,
       "alignmentAccepted": true,
       "globalSkyBg": 4.138853,
-      "zeropointR25Est": 0.9955
+      "zeropointR25Est": 0.9955,
+      "spacecraftPosKm": [
+        150037119.81039903,
+        14328508.907407686,
+        6011135.135967772
+      ],
+      "spacecraftVelKms": [
+        -3.6209526399179315,
+        27.11834807568074,
+        11.779209811618951
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.92013888889",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.147,
+      "skyRms": 1.55927,
+      "transientTotalDetected": 47,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002017_0003_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002017_0003_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:06:13.205",
+      "midTime": "2026-09-29T22:06:47.992Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 1.614,
       "filter": "F146",
       "detector": "WFI07",
@@ -436,6 +1644,9 @@
       "epochFile": "epochs/r0105402002001002017_0003_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "4355a39ff707a8bf19a74d8fa404b7345295dc3b3563fd0dcab8cd7153edb193",
       "artifactSha256": "46dc8dcb05d2dbf2ea4b6203bb3b089acc0532ce5a9f8393764ab17a78d28a1a",
+      "transientFile": "transients/r0105402002001002017_0003_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "27ad12ff7dbb162a943bc681228d35bac4b3e3735de0b5518e49f970d96cbd6e",
+      "transientCount": 48,
       "affine": {
         "a0": 2.4509560951727543,
         "a1": 1.0000223707762794,
@@ -451,12 +1662,32 @@
       "matchedAlignStars": 254,
       "alignmentAccepted": true,
       "globalSkyBg": 4.143263,
-      "zeropointR25Est": 0.9966
+      "zeropointR25Est": 0.9966,
+      "spacecraftPosKm": [
+        150036902.54235017,
+        14330136.008313505,
+        6011841.888637887
+      ],
+      "spacecraftVelKms": [
+        -3.6213110606206254,
+        27.118316104761263,
+        11.779198359820638
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.92083333333",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.274,
+      "skyRms": 1.55333,
+      "transientTotalDetected": 48,
+      "transientMinRetainedSnr": 6.03,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002017_0004_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002017_0004_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:07:35.269",
+      "midTime": "2026-09-29T22:08:10.056Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 1.6368,
       "filter": "F146",
       "detector": "WFI07",
@@ -468,6 +1699,9 @@
       "epochFile": "epochs/r0105402002001002017_0004_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "77fc50390b6a09bdf684c113c5bceef47a92187e700765b4064c9a847d303b27",
       "artifactSha256": "4e22c2772db4e2434299cd73e7646591533adae5c44d95572c1acfb56d4833e5",
+      "transientFile": "transients/r0105402002001002017_0004_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "b4581fb6c3246562cca97b392a91e0ffcb978bab4a3e4dffcb036df633de41f7",
+      "transientCount": 35,
       "affine": {
         "a0": 2.45809347761075,
         "a1": 1.0000186662792345,
@@ -483,12 +1717,32 @@
       "matchedAlignStars": 241,
       "alignmentAccepted": true,
       "globalSkyBg": 4.149223,
-      "zeropointR25Est": 1.0028
+      "zeropointR25Est": 1.0028,
+      "spacecraftPosKm": [
+        150036467.942033,
+        14333390.202254113,
+        6013255.390999459
+      ],
+      "spacecraftVelKms": [
+        -3.6220279006711125,
+        27.11825215134944,
+        11.779175451048388
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.92222222222",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.372,
+      "skyRms": 1.5572,
+      "transientTotalDetected": 35,
+      "transientMinRetainedSnr": 6.03,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002017_0005_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002017_0005_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:08:57.332",
+      "midTime": "2026-09-29T22:09:32.120Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 1.65959,
       "filter": "F146",
       "detector": "WFI07",
@@ -500,6 +1754,9 @@
       "epochFile": "epochs/r0105402002001002017_0005_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "c88a6c302b4e155057328b49fdfbbded05d963a498308ae4eeb270a615462846",
       "artifactSha256": "ccc6ee3b045786626925c6cc31f9518505743f2998edfa47b2917cb13d88bebf",
+      "transientFile": "transients/r0105402002001002017_0005_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "5b82de50a73bc03dfe9cb4542dc5cd82aadc21f6c7927b2ef082e435ce5bcdd3",
+      "transientCount": 52,
       "affine": {
         "a0": 2.023984133951592,
         "a1": 1.0000028929026952,
@@ -515,12 +1772,32 @@
       "matchedAlignStars": 270,
       "alignmentAccepted": true,
       "globalSkyBg": 4.146419,
-      "zeropointR25Est": 0.998
+      "zeropointR25Est": 0.998,
+      "spacecraftPosKm": [
+        150036250.6096202,
+        14335017.296320478,
+        6013962.141138065
+      ],
+      "spacecraftVelKms": [
+        -3.622386320018754,
+        27.118220168857082,
+        11.779163994074441
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.92291666667",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.322,
+      "skyRms": 1.56365,
+      "transientTotalDetected": 52,
+      "transientMinRetainedSnr": 6.03,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002023_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002023_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:50:39.865",
+      "midTime": "2026-09-29T22:51:14.652Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 2.35474,
       "filter": "F146",
       "detector": "WFI07",
@@ -532,6 +1809,9 @@
       "epochFile": "epochs/r0105402002001002023_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "428afe2152eac11fc01ea1713df4524164eb491ce3a41f01c72d9c9f37932703",
       "artifactSha256": "3bfad4c833177a2a76a27e38e8ef8379806a2942d14a319bc18bbcf618e71d57",
+      "transientFile": "transients/r0105402002001002023_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "c327d7de72f4a1bca0d306b29d78ca1a5f0baa28b7503b95c0ada8baadc262ba",
+      "transientCount": 43,
       "affine": {
         "a0": 0.38181613960297694,
         "a1": 1.000016792188385,
@@ -547,12 +1827,32 @@
       "matchedAlignStars": 308,
       "alignmentAccepted": true,
       "globalSkyBg": 4.127802,
-      "zeropointR25Est": 1.0002
+      "zeropointR25Est": 1.0002,
+      "spacecraftPosKm": [
+        150027103.2288279,
+        14403353.515928203,
+        6043645.026887211
+      ],
+      "spacecraftVelKms": [
+        -3.637439524523852,
+        27.116873420851746,
+        11.778681243429231
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.95208333333",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.122,
+      "skyRms": 1.52591,
+      "transientTotalDetected": 43,
+      "transientMinRetainedSnr": 6.07,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002023_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002023_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:52:01.929",
+      "midTime": "2026-09-29T22:52:36.716Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 2.37754,
       "filter": "F146",
       "detector": "WFI07",
@@ -564,6 +1864,9 @@
       "epochFile": "epochs/r0105402002001002023_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "97f70645c18b860b85ebb7afc20ab356cde8d43b6e387ed534d7887d3fc47133",
       "artifactSha256": "80476857faa8f3330873ff8415403d8f874573b94cfbe815dd464727459e7212",
+      "transientFile": "transients/r0105402002001002023_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "aafec052197cc887bc84f75cc7174b7a7bd26e41d27fa4d59866168b2350fa01",
+      "transientCount": 81,
       "affine": {
         "a0": -0.07026976099619053,
         "a1": 0.9999968729614268,
@@ -579,12 +1882,32 @@
       "matchedAlignStars": 333,
       "alignmentAccepted": true,
       "globalSkyBg": 4.147998,
-      "zeropointR25Est": 0.9957
+      "zeropointR25Est": 0.9957,
+      "spacecraftPosKm": [
+        150026884.97171834,
+        14404980.527265772,
+        6044351.747371136
+      ],
+      "spacecraftVelKms": [
+        -3.6377979244298047,
+        27.116841272488358,
+        11.778669712279097
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.95277777778",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.353,
+      "skyRms": 1.55959,
+      "transientTotalDetected": 81,
+      "transientMinRetainedSnr": 6.0,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002023_0003_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002023_0003_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:53:23.992",
+      "midTime": "2026-09-29T22:53:58.779Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 2.40033,
       "filter": "F146",
       "detector": "WFI07",
@@ -596,6 +1919,9 @@
       "epochFile": "epochs/r0105402002001002023_0003_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "fd60b67158533f18d91e49c543f568d794113c5d0a55d54c023b53c9dea37da2",
       "artifactSha256": "2d75735677974060c13566fdc9f2a173eafaa1a268a33b95e04b59d498ae14e0",
+      "transientFile": "transients/r0105402002001002023_0003_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "bc372d1577a1ceed941e40fdde6a6573c87f36482ab4bcf8a05c881b452fa9d7",
+      "transientCount": 35,
       "affine": {
         "a0": 0.9301483690131842,
         "a1": 1.0000026428052573,
@@ -611,12 +1937,32 @@
       "matchedAlignStars": 430,
       "alignmentAccepted": true,
       "globalSkyBg": 4.142953,
-      "zeropointR25Est": 0.9988
+      "zeropointR25Est": 0.9988,
+      "spacecraftPosKm": [
+        150026666.69309756,
+        14406607.536725922,
+        6045058.467185506
+      ],
+      "spacecraftVelKms": [
+        -3.6381563238828196,
+        27.116809120267575,
+        11.778658179404017
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.95347222222",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.093,
+      "skyRms": 1.56445,
+      "transientTotalDetected": 35,
+      "transientMinRetainedSnr": 6.29,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002023_0004_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002023_0004_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:54:46.056",
+      "midTime": "2026-09-29T22:55:20.843Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 2.42313,
       "filter": "F146",
       "detector": "WFI07",
@@ -628,6 +1974,9 @@
       "epochFile": "epochs/r0105402002001002023_0004_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "b345bcde625eb79f552188fcfe1b455b6a6eba4b2e62ed04e61088e4d0b7b34d",
       "artifactSha256": "f196153a4c4a315a1749081dd9f23a6e1e4575dd41852bdc7f16bd7ea0082143",
+      "transientFile": "transients/r0105402002001002023_0004_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "8fefc9e3f2559ea5fc95a1332026898cac1ba62322913d47a6171dadeebd813e",
+      "transientCount": 76,
       "affine": {
         "a0": 0.9512927860344368,
         "a1": 0.9999999814213505,
@@ -643,12 +1992,32 @@
       "matchedAlignStars": 347,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1376505,
-      "zeropointR25Est": 1.0029
+      "zeropointR25Est": 1.0029,
+      "spacecraftPosKm": [
+        150026230.07135868,
+        14409861.549755044,
+        6046471.904693334
+      ],
+      "spacecraftVelKms": [
+        -3.6388731214307275,
+        27.116744804254,
+        11.778635108479236
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.95486111111",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.23,
+      "skyRms": 1.55688,
+      "transientTotalDetected": 76,
+      "transientMinRetainedSnr": 6.02,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002023_0005_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002023_0005_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T22:56:08.119",
+      "midTime": "2026-09-29T22:56:42.906Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 2.44592,
       "filter": "F146",
       "detector": "WFI07",
@@ -660,6 +2029,9 @@
       "epochFile": "epochs/r0105402002001002023_0005_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "966e46d02a776550e8d33ae3546913566f47f8efb90034b2b0fa17712d63ee13",
       "artifactSha256": "6d858709f49636e893ed3423529aaf06bdf1d073c7aa05e625bd906022793414",
+      "transientFile": "transients/r0105402002001002023_0005_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "b054c8b004f121017979c1dd439af50a8c2515ef2945f0df21738a2f44a61190",
+      "transientCount": 41,
       "affine": {
         "a0": 0.47922620199089844,
         "a1": 1.0000037993920603,
@@ -675,12 +2047,32 @@
       "matchedAlignStars": 291,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1392694,
-      "zeropointR25Est": 0.9938
+      "zeropointR25Est": 0.9938,
+      "spacecraftPosKm": [
+        150026011.7282334,
+        14411488.553375153,
+        6047178.622408955
+      ],
+      "spacecraftVelKms": [
+        -3.6392315195261933,
+        27.11671264046139,
+        11.778623570429716
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.955555555556",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.252,
+      "skyRms": 1.55776,
+      "transientTotalDetected": 41,
+      "transientMinRetainedSnr": 6.12,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002029_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002029_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T23:37:38.319",
+      "midTime": "2026-09-29T23:38:13.106Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 3.13764,
       "filter": "F146",
       "detector": "WFI07",
@@ -692,6 +2084,9 @@
       "epochFile": "epochs/r0105402002001002029_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "77b3020834acbd41a81a75e12088efea65286dba28dfef33614fce9fe24203e4",
       "artifactSha256": "0d36f1e8a53d9afc57acdf9ebb30b88435c2d69ad38352c21bc20f0263ca18b7",
+      "transientFile": "transients/r0105402002001002029_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "eb33fbf6afa85b0ffd7e2a0ea256a3df0135d26fb142e2dc0baafa71bd50ca18",
+      "transientCount": 69,
       "affine": {
         "a0": 3.0756362398084884,
         "a1": 1.0000030905875064,
@@ -707,12 +2102,32 @@
       "matchedAlignStars": 270,
       "alignmentAccepted": true,
       "globalSkyBg": 4.140255,
-      "zeropointR25Est": 1.0321
+      "zeropointR25Est": 1.0321,
+      "spacecraftPosKm": [
+        150016821.8986564,
+        14479820.964468718,
+        6076860.142022625
+      ],
+      "spacecraftVelKms": [
+        -3.6542838305823477,
+        27.11535827813541,
+        11.778137414942417
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.98472222222",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.328,
+      "skyRms": 1.53281,
+      "transientTotalDetected": 69,
+      "transientMinRetainedSnr": 6.16,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002029_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002029_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T23:39:00.382",
+      "midTime": "2026-09-29T23:39:35.169Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 3.16044,
       "filter": "F146",
       "detector": "WFI07",
@@ -724,6 +2139,9 @@
       "epochFile": "epochs/r0105402002001002029_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "50203fc285a79c81fcb0f1687054d4e28597b19fdddb31a4966051122f9a5d09",
       "artifactSha256": "96cd57d5e30434059c1da8fbda0957250b207b6b000a93e82c7ac83ce473c1fc",
+      "transientFile": "transients/r0105402002001002029_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "74080815c26965ee9d23c93b1ae947538b2bbbb3822d5f43ddb77e7230a3a3fe",
+      "transientCount": 22,
       "affine": {
         "a0": 2.4796106048399618,
         "a1": 1.0000227765358958,
@@ -739,12 +2157,32 @@
       "matchedAlignStars": 260,
       "alignmentAccepted": true,
       "globalSkyBg": 4.145132,
-      "zeropointR25Est": 0.9957
+      "zeropointR25Est": 0.9957,
+      "spacecraftPosKm": [
+        150016602.6308892,
+        14481447.88489229,
+        6077566.82987441
+      ],
+      "spacecraftVelKms": [
+        -3.6546422091959765,
+        27.11532594848576,
+        11.778125802732708
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.98541666667",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.266,
+      "skyRms": 1.54729,
+      "transientTotalDetected": 22,
+      "transientMinRetainedSnr": 6.04,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002029_0003_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002029_0003_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T23:40:22.446",
+      "midTime": "2026-09-29T23:40:57.233Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 3.18324,
       "filter": "F146",
       "detector": "WFI07",
@@ -756,6 +2194,9 @@
       "epochFile": "epochs/r0105402002001002029_0003_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "0de5ede5ffc481a5f488220f1e25d1cccdd794374aac1aa9f45dbff140b90c36",
       "artifactSha256": "200d64e500f9b5ad1f0c3fb2a4b5c107130a926b658fe937b626e47d9165c340",
+      "transientFile": "transients/r0105402002001002029_0003_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "8fe2acfbafd0585d61dc04c39f9046eb0cc44ea4914062a9b7d3a81be1621d42",
+      "transientCount": 36,
       "affine": {
         "a0": 3.380436993050024,
         "a1": 1.0000241584502085,
@@ -771,12 +2212,32 @@
       "matchedAlignStars": 254,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1431003,
-      "zeropointR25Est": 0.9965
+      "zeropointR25Est": 0.9965,
+      "spacecraftPosKm": [
+        150016383.3416193,
+        14483074.803375967,
+        6078273.51702941
+      ],
+      "spacecraftVelKms": [
+        -3.6550005873567106,
+        27.115293614979276,
+        11.778114188798682
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.98611111111",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.36,
+      "skyRms": 1.56304,
+      "transientTotalDetected": 36,
+      "transientMinRetainedSnr": 6.13,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002029_0004_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002029_0004_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T23:41:44.509",
+      "midTime": "2026-09-29T23:42:19.297Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 3.20603,
       "filter": "F146",
       "detector": "WFI07",
@@ -788,6 +2249,9 @@
       "epochFile": "epochs/r0105402002001002029_0004_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "7438f02be9d8f840f2be54997576d2d302b30c2f2173e80d2d23f0d4ed17650d",
       "artifactSha256": "d025a6be5748265cec71b4dd03dd795ecc4327661a670c340e28d9146a3570de",
+      "transientFile": "transients/r0105402002001002029_0004_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "be4c38101e8ff8c1afdaca3815ca0e828135ff2746f750c3f3ca02bfd5df9bb6",
+      "transientCount": 58,
       "affine": {
         "a0": 3.3848789146165053,
         "a1": 1.000027448680081,
@@ -803,12 +2267,32 @@
       "matchedAlignStars": 278,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1439204,
-      "zeropointR25Est": 0.9963
+      "zeropointR25Est": 0.9963,
+      "spacecraftPosKm": [
+        150015944.6985715,
+        14486328.634522714,
+        6079686.889248646
+      ],
+      "spacecraftVelKms": [
+        -3.6557173423189817,
+        27.11522893639568,
+        11.778090955757582
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.9875",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.331,
+      "skyRms": 1.56785,
+      "transientTotalDetected": 58,
+      "transientMinRetainedSnr": 6.05,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001002029_0005_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001002029_0005_wfi07_f146_cal.asdf",
       "startTime": "2026-09-29T23:43:06.573",
+      "midTime": "2026-09-29T23:43:41.360Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 3.22883,
       "filter": "F146",
       "detector": "WFI07",
@@ -820,6 +2304,9 @@
       "epochFile": "epochs/r0105402002001002029_0005_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "b6a7dfcf2413a159dec57c677c0c1d0f58d9c70c8894b367daa8906449aeb36e",
       "artifactSha256": "41a2c955ee978e7742a7f9c33f3ef84d05d9f6b5216d79d12d16a1897bc8b261",
+      "transientFile": "transients/r0105402002001002029_0005_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "3f0c9994e126ffe7652a8455ac4d968b0242c7a06c114ff653bd5e191b0dce00",
+      "transientCount": 72,
       "affine": {
         "a0": 2.977272940032952,
         "a1": 1.0000057711667754,
@@ -835,12 +2322,32 @@
       "matchedAlignStars": 351,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1439204,
-      "zeropointR25Est": 0.9931
+      "zeropointR25Est": 0.9931,
+      "spacecraftPosKm": [
+        150015725.34479368,
+        14487955.547185319,
+        6080393.574312673
+      ],
+      "spacecraftVelKms": [
+        -3.6560757191205346,
+        27.115196591318597,
+        11.778079336650544
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61312.98819444444",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.157,
+      "skyRms": 1.56158,
+      "transientTotalDetected": 72,
+      "transientMinRetainedSnr": 6.03,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003005_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003005_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:07:38.290",
+      "midTime": "2026-09-30T00:08:13.077Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 3.63764,
       "filter": "F146",
       "detector": "WFI07",
@@ -852,6 +2359,9 @@
       "epochFile": "epochs/r0105402002001003005_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "68fa273fc8c139ac197cc6ebe9c8fc4110e5779368068c344c7b449ffd1575c1",
       "artifactSha256": "b7262dd1eec2de25572f4830d957151d777af162f22e48ce93504c23b45018a1",
+      "transientFile": "transients/r0105402002001003005_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "5d95f72b8cc8242daf7c5af89f4d43ff196e2e974dbc2546f5bf4415f89b4b2d",
+      "transientCount": 38,
       "affine": {
         "a0": 0.028530575837566227,
         "a1": 0.9999975125098107,
@@ -867,12 +2377,32 @@
       "matchedAlignStars": 474,
       "alignmentAccepted": true,
       "globalSkyBg": 4.150562,
-      "zeropointR25Est": 0.9963
+      "zeropointR25Est": 0.9963,
+      "spacecraftPosKm": [
+        150010234.51174712,
+        14528627.734703995,
+        6098060.475061425
+      ],
+      "spacecraftVelKms": [
+        -3.6650349920351064,
+        27.114386710976973,
+        11.777788298639905
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.00555555556",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.129,
+      "skyRms": 1.56069,
+      "transientTotalDetected": 38,
+      "transientMinRetainedSnr": 6.23,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003005_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003005_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:09:00.353",
+      "midTime": "2026-09-30T00:09:35.141Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 3.66043,
       "filter": "F146",
       "detector": "WFI07",
@@ -884,6 +2414,9 @@
       "epochFile": "epochs/r0105402002001003005_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "ff99af99bd657b42298f3ed99cf5a228fd6809b8c2b7f07a3f1b7b40526cfddd",
       "artifactSha256": "5b4516e8bb80e7a677bd4f904775969a0be12a6418958abfbd8e7182ea35be36",
+      "transientFile": "transients/r0105402002001003005_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "6c3c30e7514c320baf5a2776482c5dbfa66de240dc32a62b07078662ccb06df9",
+      "transientCount": 49,
       "affine": {
         "a0": 0.008729791529396333,
         "a1": 1.0000004865971563,
@@ -899,12 +2432,32 @@
       "matchedAlignStars": 473,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1481123,
-      "zeropointR25Est": 0.9944
+      "zeropointR25Est": 0.9944,
+      "spacecraftPosKm": [
+        150010014.59890336,
+        14530254.596881663,
+        6098767.141987046
+      ],
+      "spacecraftVelKms": [
+        -3.6653933570649584,
+        27.114354265627668,
+        11.777776634707164
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.00625",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.124,
+      "skyRms": 1.55825,
+      "transientTotalDetected": 49,
+      "transientMinRetainedSnr": 6.09,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003011_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003011_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:28:59.498",
+      "midTime": "2026-09-30T00:29:34.286Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 3.99353,
       "filter": "F146",
       "detector": "WFI07",
@@ -916,6 +2469,9 @@
       "epochFile": "epochs/r0105402002001003011_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "7c5ac5f73c0146fcbc0509316a3607534a82231be0c6b7cbb755da6c8d0bdd85",
       "artifactSha256": "acbedbaeb047ab609818e8dd84f9d764019a0e476a14ee9bb9a77cf6144a3951",
+      "transientFile": "transients/r0105402002001003011_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "85c1d4e4ce7d884970d24953c1ac9c86d49f125fca7a1632f767f13318190b35",
+      "transientCount": 28,
       "affine": {
         "a0": 3.4730620003620634,
         "a1": 1.0000208266983408,
@@ -931,12 +2487,32 @@
       "matchedAlignStars": 269,
       "alignmentAccepted": true,
       "globalSkyBg": 4.14881,
-      "zeropointR25Est": 0.9991
+      "zeropointR25Est": 0.9991,
+      "spacecraftPosKm": [
+        150005611.8264928,
+        14562791.432529856,
+        6112900.333922238
+      ],
+      "spacecraftVelKms": [
+        -3.6725605626315434,
+        27.113704548810112,
+        11.777542994066703
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.02013888889",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.274,
+      "skyRms": 1.55663,
+      "transientTotalDetected": 28,
+      "transientMinRetainedSnr": 6.08,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003011_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003011_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:30:21.562",
+      "midTime": "2026-09-30T00:30:56.349Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 4.01632,
       "filter": "F146",
       "detector": "WFI07",
@@ -948,6 +2524,9 @@
       "epochFile": "epochs/r0105402002001003011_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "ec47210c3967d14a41b957a6148849f03fcd7146f5e3bf9cda8ed1584e25e156",
       "artifactSha256": "0c31d35524effa0b3bc4aead6d4380016603b399f9ba858e3590dfb441b3dc1b",
+      "transientFile": "transients/r0105402002001003011_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "53942755b998dfc3aead4b4b3e5804f557cbdd80c3e1804559bcd5ac60f8efcc",
+      "transientCount": 48,
       "affine": {
         "a0": 3.4625894832053534,
         "a1": 1.000027037797898,
@@ -963,12 +2542,32 @@
       "matchedAlignStars": 257,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1430306,
-      "zeropointR25Est": 0.995
+      "zeropointR25Est": 0.995,
+      "spacecraftPosKm": [
+        150005391.46212244,
+        14564418.253723772,
+        6113606.986106136
+      ],
+      "spacecraftVelKms": [
+        -3.6729189181467037,
+        27.113672022475868,
+        11.777531293933315
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.020833333336",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.348,
+      "skyRms": 1.55867,
+      "transientTotalDetected": 48,
+      "transientMinRetainedSnr": 6.05,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003017_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003017_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:50:17.351",
+      "midTime": "2026-09-30T00:50:52.138Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 4.34849,
       "filter": "F146",
       "detector": "WFI07",
@@ -980,6 +2579,9 @@
       "epochFile": "epochs/r0105402002001003017_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "cb587fbf3efe37f4f60383c833d569a99e855b5b591c823e7990ca4352f3bd8d",
       "artifactSha256": "92128a3e4cbf1c6bc27ef897a556a62486e657cfc678cbb5850856e34339f53e",
+      "transientFile": "transients/r0105402002001003017_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "c98f6dda61d98439f8cb38dafd6e8fd14aa6679bc2aa0ae9ae3bbc2fa734743a",
+      "transientCount": 74,
       "affine": {
         "a0": 1.953227191545932,
         "a1": 1.0000045914150615,
@@ -995,12 +2597,32 @@
       "matchedAlignStars": 282,
       "alignmentAccepted": true,
       "globalSkyBg": 4.144183,
-      "zeropointR25Est": 0.9977
+      "zeropointR25Est": 0.9977,
+      "spacecraftPosKm": [
+        150000979.65914556,
+        14596954.269759923,
+        6127739.883220311
+      ],
+      "spacecraftVelKms": [
+        -3.680085932903056,
+        27.113020685891176,
+        11.777296929200965
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.03472222222",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.464,
+      "skyRms": 1.55578,
+      "transientTotalDetected": 74,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003017_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003017_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T00:51:39.415",
+      "midTime": "2026-09-30T00:52:14.202Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 4.37128,
       "filter": "F146",
       "detector": "WFI07",
@@ -1012,6 +2634,9 @@
       "epochFile": "epochs/r0105402002001003017_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "bce0d67e696bef2e62f14ae0218e9326c0a252e24dd7094bb0449dc64713f2e3",
       "artifactSha256": "ad3142227c6ef323c4a0f914935e11c045ec23a7a11fd30de0c7a24dd7b46377",
+      "transientFile": "transients/r0105402002001003017_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "6b1cf2ee97b7c2def2fca0dcde70e84ea2cb67d604d5541ffcc296c2935a7e3a",
+      "transientCount": 78,
       "affine": {
         "a0": 1.9584991047723037,
         "a1": 1.0000022130493087,
@@ -1027,12 +2652,32 @@
       "matchedAlignStars": 286,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1458535,
-      "zeropointR25Est": 0.9948
+      "zeropointR25Est": 0.9948,
+      "spacecraftPosKm": [
+        150000538.0058603,
+        14600207.828122804,
+        6129153.157353918
+      ],
+      "spacecraftVelKms": [
+        -3.680802624363104,
+        27.11295546738668,
+        11.77727345479781
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.03611111111",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.357,
+      "skyRms": 1.55915,
+      "transientTotalDetected": 78,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003023_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003023_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T01:11:29.973",
+      "midTime": "2026-09-30T01:12:04.760Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 4.70199,
       "filter": "F146",
       "detector": "WFI07",
@@ -1044,6 +2689,9 @@
       "epochFile": "epochs/r0105402002001003023_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "f27b693661994b25b9187b484a9fbe64638d27b81a0224042a24d397394190ba",
       "artifactSha256": "003835dedc5d604ef2c54a5a2587909de423d676ed2b9a99585a589d61eeb5d8",
+      "transientFile": "transients/r0105402002001003023_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "695cbbffd97ba77277029cccad5585c294d79333cba9bb23c9b8926477f233fd",
+      "transientCount": 54,
       "affine": {
         "a0": 0.40450228808164634,
         "a1": 1.0000106909258075,
@@ -1059,12 +2707,32 @@
       "matchedAlignStars": 301,
       "alignmentAccepted": true,
       "globalSkyBg": 4.148456,
-      "zeropointR25Est": 1.0012
+      "zeropointR25Est": 1.0012,
+      "spacecraftPosKm": [
+        149996116.74255612,
+        14632742.98327468,
+        6143285.744605965
+      ],
+      "spacecraftVelKms": [
+        -3.687969438698782,
+        27.112302433892015,
+        11.777038331478897
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.05",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.189,
+      "skyRms": 1.56106,
+      "transientTotalDetected": 54,
+      "transientMinRetainedSnr": 6.01,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003023_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003023_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T01:12:52.036",
+      "midTime": "2026-09-30T01:13:26.824Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 4.72479,
       "filter": "F146",
       "detector": "WFI07",
@@ -1076,6 +2744,9 @@
       "epochFile": "epochs/r0105402002001003023_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "acae95881b2a1c9572dcb376c71503b0c41b6acf801064890576330f8087af29",
       "artifactSha256": "51d8325802bf095311847c75a0981c22396832f0019a76eff171fd3ac38ff21a",
+      "transientFile": "transients/r0105402002001003023_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "febfb5ec918f9ee7043cf90a48a7f7908da9f617792106cc53692b0cf6e4c342",
+      "transientCount": 63,
       "affine": {
         "a0": 0.3995312466560602,
         "a1": 1.0000082887329134,
@@ -1091,12 +2762,32 @@
       "matchedAlignStars": 309,
       "alignmentAccepted": true,
       "globalSkyBg": 4.1387687,
-      "zeropointR25Est": 0.9943
+      "zeropointR25Est": 0.9943,
+      "spacecraftPosKm": [
+        149995895.45365384,
+        14634369.720336732,
+        6143992.366507884
+      ],
+      "spacecraftVelKms": [
+        -3.6883277746324588,
+        27.11226974172453,
+        11.77702655721226
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.05069444444",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.187,
+      "skyRms": 1.56154,
+      "transientTotalDetected": 63,
+      "transientMinRetainedSnr": 6.08,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003029_0001_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003029_0001_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T01:32:44.391",
+      "midTime": "2026-09-30T01:33:19.179Z",
+      "expTimeS": 69.575,
       "hoursSinceStart": 5.056,
       "filter": "F146",
       "detector": "WFI07",
@@ -1108,6 +2799,9 @@
       "epochFile": "epochs/r0105402002001003029_0001_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "12fc62ca4fc44921ec754e34713b91b0756dcc100cf386a04dd90426c6d6a2f5",
       "artifactSha256": "60034bd08004e990187fcb6d63e518bb59693d8e23577cdf276e232e347415c9",
+      "transientFile": "transients/r0105402002001003029_0001_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "9754e6a4a756188e47a991db023704716628d9f50e6bd5ebfb28132ad329354b",
+      "transientCount": 37,
       "affine": {
         "a0": 2.776714752802564,
         "a1": 1.0000159065905077,
@@ -1123,12 +2817,32 @@
       "matchedAlignStars": 287,
       "alignmentAccepted": true,
       "globalSkyBg": 4.146366,
-      "zeropointR25Est": 0.9958
+      "zeropointR25Est": 0.9958,
+      "spacecraftPosKm": [
+        149991465.1602835,
+        14666904.051646054,
+        6158124.657048551
+      ],
+      "spacecraftVelKms": [
+        -3.695494398815314,
+        27.11161508881685,
+        11.776790710212733
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.06458333333",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.425,
+      "skyRms": 1.55707,
+      "transientTotalDetected": 37,
+      "transientMinRetainedSnr": 6.11,
+      "transientRefFrames": 5
     },
     {
       "obsId": "r0105402002001003029_0002_wfi07_f146_cal",
       "sourceUri": "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/r0105402002001003029_0002_wfi07_f146_cal.asdf",
       "startTime": "2026-09-30T01:34:06.455",
+      "midTime": "2026-09-30T01:34:41.242Z",
+      "expTimeS": 69.574,
       "hoursSinceStart": 5.07879,
       "filter": "F146",
       "detector": "WFI07",
@@ -1140,6 +2854,9 @@
       "epochFile": "epochs/r0105402002001003029_0002_wfi07_f146_cal.rce3.lz4",
       "payloadSha256": "54973a2a0a15a98fe788805d1bb6a7cb074a45e3304c21599072515d619ec4c7",
       "artifactSha256": "41809a464a420daf9225ca726914ae8d8d09e3db8e4b8e9c40f5ef65f18ddc62",
+      "transientFile": "transients/r0105402002001003029_0002_wfi07_f146_cal.rctd1.lz4",
+      "transientSha256": "4f3f8533678dce279f0e45ce5ccacf781bcc79495d1e1d5b15e8a3e3734e04d5",
+      "transientCount": 68,
       "affine": {
         "a0": 2.99948321799141,
         "a1": 1.0000071048729615,
@@ -1155,7 +2872,25 @@
       "matchedAlignStars": 308,
       "alignmentAccepted": true,
       "globalSkyBg": 4.143527,
-      "zeropointR25Est": 0.9949
+      "zeropointR25Est": 0.9949,
+      "spacecraftPosKm": [
+        149991243.41988394,
+        14668530.747464972,
+        6158831.264092112
+      ],
+      "spacecraftVelKms": [
+        -3.6958527252760875,
+        27.11158231568908,
+        11.77677889977414
+      ],
+      "ephemerisReferenceFrame": "ICRS/BCRS",
+      "ephemerisTime": "61313.06527777778",
+      "ephemerisType": "DEFINITIVE",
+      "medianFwhmPx": 2.335,
+      "skyRms": 1.55376,
+      "transientTotalDetected": 68,
+      "transientMinRetainedSnr": 6.07,
+      "transientRefFrames": 5
     }
   ]
 }
