@@ -795,6 +795,9 @@ test('build-pages.mjs matches Rust proof_packet schema, circular RA midpoint, an
   assert.equal(detail.algoMetrics.blsDepthPct, 2.4, 'Must read Rust pa.transit.depth');
   assert.equal(detail.lightCurve[0].relFluxErr, 0.0025, 'Must compute real relFluxErr from fluxErr/flux instead of 1% fallback');
   assert.equal(detail.catalogLabel, 'Gaia DR3 4057437741823293952 (Variable)', 'Must read Rust regEntry.gaiaDr3 and photVariableFlag');
+  const constantReg = { gaiaDr3: { sourceId: '4057437741823293952', photVariableFlag: 'CONSTANT' } };
+  const detailConst = compactPacketDetail(pkt, constantReg, entry);
+  assert.equal(detailConst.catalogLabel, 'Gaia DR3 4057437741823293952', 'Gaia photVariableFlag=CONSTANT must NOT be labeled (Variable)');
   assert.equal(normalizeConfidence('', 5, true), 'MEDIUM', 'Missing transient confidence must default to MEDIUM');
 
   // 4. Live server classifyForHobbyist vs static compactPacketDetail baseline-normalized relFluxErr parity!

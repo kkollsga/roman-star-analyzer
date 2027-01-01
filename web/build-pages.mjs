@@ -197,7 +197,7 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
   else if (vsx?.name) catalogLabel = `AAVSO VSX: ${vsx.name}${vsx.varType ? ` (${vsx.varType})` : ''}`;
   else if (gaia?.sourceId) {
     const varFlag = gaia.photVariableFlag || gaia.variableFlag;
-    const isVar = Boolean(varFlag && String(varFlag).toUpperCase() !== 'NOT_AVAILABLE');
+    const isVar = String(varFlag || '').toUpperCase() === 'VARIABLE';
     catalogLabel = `Gaia DR3 ${gaia.sourceId}${isVar ? ' (Variable)' : ''}`;
   }
 

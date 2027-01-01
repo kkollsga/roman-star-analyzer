@@ -39,8 +39,8 @@ This discovery group collects **stationary transient candidates** from differenc
 ## 4. Authoritative Confidence Policy (`src/confidence.rs:417–444, 605–677`)
 
 - **Stationary new-source `HIGH`:** Requires **`≥ 6` detections**, **`≥ 3` distinct detector placements** (dithers), valid WCS, position scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, and reference flux `≤ 1.5`.
-- **Stationary new-source `MEDIUM`:** Requires **`≥ 4` detections**, valid WCS, position scatter `< 0.35 px`, and peak SNR `≥ 6` (without meeting all `HIGH` cuts).
-- **Stationary new-source `LOW`:** `3` detections, OR `≥ 4` detections failing one or more `MEDIUM` cuts (for example, missing WCS, scatter `≥ 0.35 px`, or peak SNR `< 6`). Fewer than `3` detections are `INSUFFICIENT`.
+- **Stationary new-source `MEDIUM`:** Requires **`≥ 4` detections**, **`≥ 1` clean stamp**, valid WCS, position scatter `< 0.35 px`, and peak SNR `≥ 6` (without meeting all `HIGH` cuts).
+- **Stationary new-source `LOW`:** Requires **`≥ 1` clean stamp** and either `3` detections, OR `≥ 4` detections failing one or more `MEDIUM` cuts (for example, missing WCS, scatter `≥ 0.35 px`, or peak SNR `< 6`). Fewer than `3` detections or **`0` clean stamps** (`MissingMorphology`) are `INSUFFICIENT`.
 - **Catalog-star outburst `HIGH`:** Requires `≥ 16` clean epochs, no hard vetoes, `multi_channel_ok`, amplitude `≥ 0.8 mag`, no accepted periodic or flare fit, and no ambiguity flag.
 
 ---
