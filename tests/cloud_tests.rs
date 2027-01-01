@@ -248,5 +248,37 @@ fn cloud_security_validators_estimate_and_dry_run_gcp_launch() {
     assert_eq!(split[1].targets.len(), 1);
     assert_eq!(split[1].targets[0].sector_id, "gbtds_f1_wfi01");
 
+    // Multi-pointing visit sector IDs stay valid handles (<= 24 ASCII chars).
+    let m13_v2 = roman_star_analyzer::cloud::make_visit_sector_id("m13_1055_wfi01", "02");
+    assert_eq!(m13_v2, "m13_1055_v02_wfi01");
+    assert!(roman_star_analyzer::share::is_valid_handle(&m13_v2));
+    let ngc_v4 = roman_star_analyzer::cloud::make_visit_sector_id("ngc6811_1043_wfi18", "04");
+    assert_eq!(ngc_v4, "ngc6811_1043_v04_wfi18");
+    assert!(roman_star_analyzer::share::is_valid_handle(&ngc_v4));
+    let long_v =
+        roman_star_analyzer::cloud::make_visit_sector_id("very_long_program_name_wfi18", "09");
+    assert!(long_v.len() <= 24);
+    assert!(roman_star_analyzer::share::is_valid_handle(&long_v));
+
+    // Wave 1 star=103506 regression: flat 200-epoch star with 2 noisy dips + 1 cosmic ray MUST
+    // NOT trigger the sustained-outburst floor guard and invert into a fake +600% explosion!
+    let mut flat_flux = vec![6.8f32; 200];
+    flat_flux[40] = 0.85;
+    flat_flux[95] = 0.90;
+    flat_flux[120] = 62.0;
+    let clean_all = vec![true; 200];
+    let hrs: Vec<f64> = (0..200).map(|i| i as f64 * 0.035).collect();
+    let base = roman_star_analyzer::timeseries::estimate_robust_baseline_flux(
+        &flat_flux,
+        &clean_all,
+        Some(&hrs),
+        Some(6.8),
+    )
+    .unwrap();
+    assert!(
+        (base - 6.8).abs() < 0.25,
+        "Flat star baseline must stay ~6.8, got {base}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

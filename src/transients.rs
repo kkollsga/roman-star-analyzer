@@ -2053,7 +2053,20 @@ pub fn link_movers_from_archive(
         .clone()
         .unwrap_or_else(|| "F146".to_string());
 
-    let req_frames = min_frames.max(MIN_MOVER_LINK_EPOCHS);
+    let base_req_frames = min_frames.max(MIN_MOVER_LINK_EPOCHS);
+    // Cadence-scaled minimum track length: on long high-cadence sequences (> 80 epochs, e.g.
+    // 216-648 ep LMC or 728-1468 ep M13), a fixed 5-frame floor produces combinatorial 5-point
+    // chance alignments across thousands of background residuals, whereas real moving objects
+    // crossing the chip produce dense contiguous arcs. Short sequences (<= 80 ep) stay unchanged.
+    let req_frames = if accepted.len() >= 500 {
+        base_req_frames.max(9)
+    } else if accepted.len() >= 150 {
+        base_req_frames.max(7)
+    } else if accepted.len() > 80 {
+        base_req_frames.max(6)
+    } else {
+        base_req_frames
+    };
     if accepted.len() < req_frames {
         if write_outputs {
             let adir = archive.analysis_dir();
@@ -2222,6 +2235,17 @@ pub fn link_movers_from_archive(
                 }
                 if matched.len() < req_frames {
                     continue;
+                }
+                // On long high-cadence sequences (> 80 epochs), require coherent temporal duty
+                // cycle across the track's frame span so 7 sparse noise hits spread over 500 empty
+                // exposures cannot link into a false-positive mover track.
+                if n_fr > 80 && matched.len() < 12 {
+                    let first_fc = matched.iter().map(|&(fc, _)| fc).min().unwrap_or(0);
+                    let last_fc = matched.iter().map(|&(fc, _)| fc).max().unwrap_or(first_fc);
+                    let span_frames = (last_fc - first_fc + 1).max(1);
+                    if matched.len() * 4 < span_frames {
+                        continue;
+                    }
                 }
                 // Zero-rescan detector-recurrence & stationary-pair track veto (Astra P0 #1):
                 // Real moving objects never repeat the same raw detector pixel (<= 0.45 px) across

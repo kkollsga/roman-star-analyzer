@@ -612,30 +612,68 @@ pub fn build_cloud_work_plan(opts: &CloudPlanOptions) -> io::Result<CloudWorkPla
         if matched.is_empty() {
             continue;
         }
-        let urls = if opts.max_epochs > 0 && matched.len() > opts.max_epochs {
-            select_spaced_urls(&matched, opts.max_epochs)
-        } else {
-            matched
-                .into_iter()
-                .map(|k| format!("{STSCI_S3_BASE_URL}{k}"))
-                .collect()
-        };
-        for u in &urls {
-            validate_stsci_exposure_url(u)?;
+        // Automatically split multi-pointing Roman programs (e.g. NGC 6811 `r0104301..r0104306` or
+        // M13 `r0105501/r0105502`, plus future `custom` drops) by 8-char observation prefix
+        // (`r<5-prog><2-obs>`) so distinct telescope rolls/pointings stay in separate aligned
+        // archives while sharing the SAME `visit_group` for automatic cross-visit linking!
+        let split_groups: Vec<(String, Vec<String>)> =
+            if spec.program_id != "1054" && spec.program_id != "1018" {
+                let mut by_obs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for k in &matched {
+                    let fname = k.rsplit('/').next().unwrap_or(k);
+                    let obs_tag = if fname.len() >= 8 && fname.starts_with('r') {
+                        fname[6..8].to_string()
+                    } else {
+                        "00".to_string()
+                    };
+                    by_obs.entry(obs_tag).or_default().push(k.clone());
+                }
+                if by_obs.len() >= 2 {
+                    let mut out = Vec::new();
+                    for (obs_tag, keys) in by_obs {
+                        if keys.len() < crate::share::DEFAULT_MIN_EPOCHS_PER_SECTOR {
+                            continue;
+                        }
+                        let visit_sid = make_visit_sector_id(&spec.sector_id, &obs_tag);
+                        out.push((visit_sid, keys));
+                    }
+                    if out.is_empty() {
+                        vec![(spec.sector_id.clone(), matched)]
+                    } else {
+                        out
+                    }
+                } else {
+                    vec![(spec.sector_id.clone(), matched)]
+                }
+            } else {
+                vec![(spec.sector_id.clone(), matched)]
+            };
+
+        for (target_sid, keys) in split_groups {
+            let urls = if opts.max_epochs > 0 && keys.len() > opts.max_epochs {
+                select_spaced_urls(&keys, opts.max_epochs)
+            } else {
+                keys.into_iter()
+                    .map(|k| format!("{STSCI_S3_BASE_URL}{k}"))
+                    .collect()
+            };
+            for u in &urls {
+                validate_stsci_exposure_url(u)?;
+            }
+            targets.push(CloudTarget {
+                target_id: target_sid.clone(),
+                sector_id: target_sid,
+                program_id: spec.program_id.clone(),
+                region_id: spec.region_id.clone(),
+                detector: spec.detector.clone(),
+                filter: spec.filter.clone(),
+                tile_gx: spec.tile_gx,
+                tile_gy: spec.tile_gy,
+                visit_group: visit_group.clone(),
+                s3_prefix: spec.s3_prefix.clone(),
+                exposure_urls: urls,
+            });
         }
-        targets.push(CloudTarget {
-            target_id: spec.sector_id.clone(),
-            sector_id: spec.sector_id,
-            program_id: spec.program_id,
-            region_id: spec.region_id,
-            detector: spec.detector,
-            filter: spec.filter,
-            tile_gx: spec.tile_gx,
-            tile_gy: spec.tile_gy,
-            visit_group,
-            s3_prefix: spec.s3_prefix,
-            exposure_urls: urls,
-        });
     }
 
     if targets.is_empty() {
@@ -667,6 +705,39 @@ pub fn build_cloud_work_plan(opts: &CloudPlanOptions) -> io::Result<CloudWorkPla
         targets,
         estimate,
     })
+}
+
+/// Builds a handle-safe (`<= 24` ASCII chars) per-visit sector ID from `base_sector_id` and
+/// a 2-digit Roman observation tag (e.g. `m13_1055_wfi01` + `"02"` -> `m13_1055_v02_wfi01`).
+pub fn make_visit_sector_id(base_sector_id: &str, obs_tag: &str) -> String {
+    let tag: String = obs_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(3)
+        .collect();
+    let vseg = format!("v{tag}");
+    let candidate = if let Some(pos) = base_sector_id.rfind("_wfi") {
+        format!(
+            "{}_{}{}",
+            &base_sector_id[..pos],
+            vseg,
+            &base_sector_id[pos..]
+        )
+    } else {
+        format!("{base_sector_id}_{vseg}")
+    };
+    if candidate.len() <= 24 {
+        candidate
+    } else {
+        // Compact safely to <= 24 chars while keeping detector suffix intact.
+        if let Some(pos) = base_sector_id.rfind("_wfi") {
+            let det = &base_sector_id[pos..];
+            let keep = 24usize.saturating_sub(det.len() + vseg.len() + 1);
+            format!("{}_{}{}", &base_sector_id[..keep.min(pos)], vseg, det)
+        } else {
+            candidate.chars().take(24).collect()
+        }
+    }
 }
 
 /// Splits a `CloudWorkPlan` into `shards` balanced sub-plans for parallel multi-VM execution
@@ -1220,6 +1291,31 @@ pub fn run_cloud_work_plan(
                             }
                             let analysis_dir = export_dir.join("analysis");
                             if analysis_dir.is_dir() {
+                                // Gzip-compress large `proof_packets.json` (> 20 MiB) on deep
+                                // 648-1468 epoch chips (~10x smaller & faster GCS upload).
+                                let pp_path = analysis_dir.join("proof_packets.json");
+                                if let Ok(md) = fs::metadata(&pp_path) {
+                                    if md.len() > 20 * 1024 * 1024 {
+                                        if let Ok(raw) = fs::read(&pp_path) {
+                                            use flate2::write::GzEncoder;
+                                            use flate2::Compression;
+                                            use std::io::Write;
+                                            let gz_path =
+                                                analysis_dir.join("proof_packets.json.gz");
+                                            if let Ok(f) = fs::File::create(&gz_path) {
+                                                let mut enc =
+                                                    GzEncoder::new(f, Compression::fast());
+                                                if enc.write_all(&raw).is_ok()
+                                                    && enc.finish().is_ok()
+                                                {
+                                                    let _ = fs::remove_file(&pp_path);
+                                                } else {
+                                                    let _ = fs::remove_file(&gz_path);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 gcs_cp(
                                     &analysis_dir.to_string_lossy(),
                                     &format!("{thin_dst}analysis"),

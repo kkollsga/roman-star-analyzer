@@ -5541,6 +5541,53 @@ pub fn reanalyze_archive(
         {
             ambiguity_reasons[pi].push(ReasonCode::PartialEclipseEdge);
         }
+        // Uncapped faint-star outburst quality guard:
+        // 1. When PSF/DIA channels exist in the archive, an `ExplosionTransient` MUST be confirmed
+        //    by at least one channel (never `HIGH` when both are `INSUFFICIENT_SAMPLES`).
+        // 2. Real novae / supernovae / sustained outbursts show a coherent contiguous multi-epoch
+        //    bright run rather than sporadic isolated hot-pixel / diffraction-spike hits on faint
+        //    stars that also drop near zero (`rel_flux < 0.25`).
+        if disc_group == DiscoveryGroup::ExplosionTransient {
+            let channels_present = psf_evidence[pi] != ChannelEvidence::Unavailable
+                || dia_evidence[pi] != ChannelEvidence::Unavailable;
+            if channels_present
+                && !psf_confirmed[pi]
+                && !dia_confirmed[pi]
+                && !ambiguity_reasons[pi].contains(&ReasonCode::MissingMorphology)
+            {
+                ambiguity_reasons[pi].push(ReasonCode::MissingMorphology);
+            }
+            let mut clean_pts: Vec<(f64, f32)> = pkt
+                .light_curve
+                .iter()
+                .filter(|pt| pt.dq_clean && pt.hours.is_finite() && pt.rel_flux.is_finite())
+                .map(|pt| (pt.hours, pt.rel_flux))
+                .collect();
+            clean_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut max_consec_bright = 0usize;
+            let mut cur_run = 0usize;
+            let mut min_rel_seen = f32::INFINITY;
+            for &(_, rf) in &clean_pts {
+                if rf < min_rel_seen {
+                    min_rel_seen = rf;
+                }
+                if rf >= 1.35 {
+                    cur_run += 1;
+                    if cur_run > max_consec_bright {
+                        max_consec_bright = cur_run;
+                    }
+                } else {
+                    cur_run = 0;
+                }
+            }
+            let min_req_run = if clean_pts.len() >= 60 { 3 } else { 2 };
+            let erratic_faint_noise = min_rel_seen < 0.25 && max_consec_bright < 4;
+            if (max_consec_bright < min_req_run || erratic_faint_noise)
+                && !ambiguity_reasons[pi].contains(&ReasonCode::IncompleteBaseline)
+            {
+                ambiguity_reasons[pi].push(ReasonCode::IncompleteBaseline);
+            }
+        }
         let decision = evaluate_stellar_confidence(&StellarConfidenceInput {
             discovery_group: disc_group,
             classification: &pkt.classification,
@@ -6258,8 +6305,11 @@ fn estimate_robust_baseline_flux_with_visits(
 
     // 2. High-duty-cycle sustained outburst baseline protection (P1.2):
     // If a classical nova / dwarf-nova outburst occupies >= 50% of exposures, anchor `med_f` to
-    // the quiescent faint floor when the aperture-matched `ref_anchor` (or earliest clean point)
-    // lies at the faint floor (`d_lo < d_hi`).
+    // the quiescent faint floor ONLY when:
+    // - `anchor` actually sits at the faint floor (`anchor <= min_clean * 2.2`, immune to a single
+    //   cosmic-ray `max_clean` skewing `d_lo < d_hi`),
+    // - there is a genuine multi-epoch quiescent floor (`>= max(2, 5% of clean epochs)`), AND
+    // - the upper bulk of the light curve (`p85_clean`) is genuinely elevated (`>= 1.8 * floor`).
     if raw_amp_mag >= 0.8 && med_f > min_clean * 1.8 {
         let first_clean_f = if let Some(hrs) = hours.filter(|h| h.len() == n) {
             (0..n)
@@ -6275,16 +6325,22 @@ fn estimate_robust_baseline_flux_with_visits(
             .filter(|v| v.is_finite() && *v > 0.0)
             .or(first_clean_f)
             .unwrap_or(med_f);
+        let p85_idx = ((clean_fluxes.len() - 1) * 85) / 100;
+        let p85_clean = clean_fluxes[p85_idx];
         let d_lo = (anchor / min_clean).ln().abs();
-        let d_hi = (anchor / max_clean).ln().abs();
-        if d_lo < d_hi {
+        let d_hi = (anchor / p85_clean.max(min_clean)).ln().abs();
+        if anchor <= min_clean * 2.2 && d_lo < d_hi {
             let floor_vals: Vec<f32> = clean_fluxes
                 .iter()
                 .copied()
                 .filter(|&v| v <= min_clean * 2.0)
                 .collect();
-            if floor_vals.len() >= 2 {
-                med_f = symmetric_median_f32(&floor_vals);
+            let min_floor_pts = (clean_fluxes.len() / 20).max(2);
+            if floor_vals.len() >= min_floor_pts {
+                let floor_med = symmetric_median_f32(&floor_vals);
+                if p85_clean >= floor_med * 1.8 {
+                    med_f = floor_med;
+                }
             }
         }
     }
