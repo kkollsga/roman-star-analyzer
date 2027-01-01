@@ -1072,31 +1072,8 @@ pub fn run_cloud_work_plan(
                             threads_per_worker,
                             prefetch_per_worker,
                         )?;
-                        run_self_cli(
-                            &exe,
-                            &[
-                                "link-movers".to_string(),
-                                "--archive".to_string(),
-                                archive_dir.to_string_lossy().to_string(),
-                                "--write-outputs".to_string(),
-                            ],
-                            &log_file,
-                            threads_per_worker,
-                            prefetch_per_worker,
-                        )?;
-                        run_self_cli(
-                            &exe,
-                            &[
-                                "find-transients".to_string(),
-                                "--archive".to_string(),
-                                archive_dir.to_string_lossy().to_string(),
-                                "--write-outputs".to_string(),
-                            ],
-                            &log_file,
-                            threads_per_worker,
-                            prefetch_per_worker,
-                        )?;
-
+                        // Note: `reanalyze` already executes `link_movers_from_archive` and
+                        // `find_new_source_transients` with `write_outputs = true`.
                         update_state("exporting", ep_after, None, None);
                         if let Some(parent) = export_dir.parent() {
                             fs::create_dir_all(parent)?;

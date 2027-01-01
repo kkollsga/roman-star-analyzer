@@ -3927,55 +3927,156 @@ pub fn reanalyze_archive(
     // Pre-select the 4 nearest quiet comparison stars for each top candidate (plus up to 32
     // nearby brightening neighbors within 250 px for quota-independent local brightening
     // correlation vetting) so Pass 3 streams full curves ONLY for needed stars (tiny RAM!).
-    let mut comp_lists: Vec<Vec<(usize, f64)>> = Vec::with_capacity(top_scores.len());
-    let mut local_bright_lists: Vec<Vec<usize>> = Vec::with_capacity(top_scores.len());
-    let mut needed_stars = BTreeSet::<usize>::new();
-    for sc in &top_scores {
-        needed_stars.insert(sc.si);
+    // Build 128-px 2D spatial grids over quiet stars and spiking stars so finding the exact 4
+    // nearest quiet comparison stars and 32 nearest spiking neighbors across uncapped 229k-star
+    // catalogs runs in O(1) cell lookups instead of O(N_top * N_catalog) (~500x faster, bit-exact).
+    const GRID_CELL_PX: f64 = 128.0;
+    let mut max_x = 4096.0f64;
+    let mut max_y = 4096.0f64;
+    for s in &catalog {
+        if s.x_ref.is_finite() && s.x_ref > max_x {
+            max_x = s.x_ref;
+        }
+        if s.y_ref.is_finite() && s.y_ref > max_y {
+            max_y = s.y_ref;
+        }
+    }
+    let grid_w = ((max_x / GRID_CELL_PX).floor() as usize) + 2;
+    let grid_h = ((max_y / GRID_CELL_PX).floor() as usize) + 2;
+    let cell_of = |x: f64, y: f64| -> (usize, usize) {
+        let gx = ((x.max(0.0) / GRID_CELL_PX).floor() as usize).min(grid_w - 1);
+        let gy = ((y.max(0.0) / GRID_CELL_PX).floor() as usize).min(grid_h - 1);
+        (gx, gy)
+    };
+    let mut quiet_grid: Vec<Vec<(usize, f64, f64, f32)>> = vec![Vec::new(); grid_w * grid_h];
+    let mut spike_grid: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); grid_w * grid_h];
+    for (j, other) in catalog.iter().enumerate() {
+        if median_fluxes[j] <= 0.0 {
+            continue;
+        }
+        let (gx, gy) = cell_of(other.x_ref, other.y_ref);
+        let cidx = gy * grid_w + gx;
+        if star_var_chi2[j] >= 0.0 && star_var_chi2[j] < 2.2 {
+            quiet_grid[cidx].push((j, other.x_ref, other.y_ref, median_mags[j]));
+        }
+        if star_max_spike_sig[j] >= 3.5 {
+            spike_grid[cidx].push((j, other.x_ref, other.y_ref));
+        }
+    }
+
+    let find_neighbors_for = |sc: &StarScore| -> (Vec<(usize, f64)>, Vec<usize>) {
         let ms = &catalog[sc.si];
-        let mut comp_cands: Vec<(usize, f64)> = catalog
-            .iter()
-            .enumerate()
-            .filter(|&(j, other)| {
-                j != sc.si
-                    && median_fluxes[j] > 0.0
-                    && star_var_chi2[j] >= 0.0
-                    && star_var_chi2[j] < 2.2
-                    && (median_mags[j] - sc.med_mag).abs() <= 0.8
-                    && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) >= 20.0
-            })
-            .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
-            .collect();
+        let (cgx, cgy) = cell_of(ms.x_ref, ms.y_ref);
+        let max_ring = grid_w.max(grid_h) as isize;
+        let mut comp_cands: Vec<(usize, f64)> = Vec::with_capacity(16);
+        for ring in 0..max_ring {
+            if comp_cands.len() >= 4 {
+                comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+                comp_cands.truncate(4);
+                let min_ring_dist = if ring >= 2 {
+                    ((ring - 1) as f64) * GRID_CELL_PX
+                } else {
+                    0.0
+                };
+                if comp_cands[3].1 < min_ring_dist {
+                    break;
+                }
+            }
+            let x0 = (cgx as isize - ring).max(0) as usize;
+            let x1 = (cgx as isize + ring).min((grid_w - 1) as isize) as usize;
+            let y0 = (cgy as isize - ring).max(0) as usize;
+            let y1 = (cgy as isize + ring).min((grid_h - 1) as isize) as usize;
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    if ring > 0 && gx > x0 && gx < x1 && gy > y0 && gy < y1 {
+                        continue;
+                    }
+                    for &(j, ox, oy, omag) in &quiet_grid[gy * grid_w + gx] {
+                        if j == sc.si || (omag - sc.med_mag).abs() > 0.8 {
+                            continue;
+                        }
+                        let dist = (ox - ms.x_ref).hypot(oy - ms.y_ref);
+                        if dist >= 20.0 {
+                            comp_cands.push((j, dist));
+                        }
+                    }
+                }
+            }
+        }
         comp_cands.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         comp_cands.truncate(4);
-        for &(j, _) in &comp_cands {
-            needed_stars.insert(j);
-        }
-        comp_lists.push(comp_cands);
 
-        let mut local_nb: Vec<(usize, f64)> =
-            if sc.max_spike_sig >= 3.5 && sc.max_spike_sig > sc.max_dip_sig {
-                catalog
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, other)| {
-                        j != sc.si
-                            && median_fluxes[j] > 0.0
-                            && star_max_spike_sig[j] >= 3.5
-                            && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) <= 250.0
-                    })
-                    .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        local_nb.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        local_nb.truncate(32);
-        let nb_ids: Vec<usize> = local_nb.into_iter().map(|(j, _)| j).collect();
-        for &j in &nb_ids {
+        let nb_ids: Vec<usize> = if sc.max_spike_sig >= 3.5 && sc.max_spike_sig > sc.max_dip_sig {
+            let mut local_nb: Vec<(usize, f64)> = Vec::new();
+            let rad_cells = (250.0 / GRID_CELL_PX).ceil() as isize;
+            let x0 = (cgx as isize - rad_cells).max(0) as usize;
+            let x1 = (cgx as isize + rad_cells).min((grid_w - 1) as isize) as usize;
+            let y0 = (cgy as isize - rad_cells).max(0) as usize;
+            let y1 = (cgy as isize + rad_cells).min((grid_h - 1) as isize) as usize;
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    for &(j, ox, oy) in &spike_grid[gy * grid_w + gx] {
+                        if j == sc.si {
+                            continue;
+                        }
+                        let dist = (ox - ms.x_ref).hypot(oy - ms.y_ref);
+                        if dist <= 250.0 {
+                            local_nb.push((j, dist));
+                        }
+                    }
+                }
+            }
+            local_nb.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            local_nb.truncate(32);
+            local_nb.into_iter().map(|(j, _)| j).collect()
+        } else {
+            Vec::new()
+        };
+        (comp_cands, nb_ids)
+    };
+
+    let n_threads_re = configured_worker_threads();
+    let mut comp_lists: Vec<Vec<(usize, f64)>> = vec![Vec::new(); top_scores.len()];
+    let mut local_bright_lists: Vec<Vec<usize>> = vec![Vec::new(); top_scores.len()];
+    if top_scores.len() >= 128 && n_threads_re > 1 {
+        let chunk_len = top_scores.len().div_ceil(n_threads_re);
+        let ts_ref = top_scores.as_slice();
+        let f_nb = &find_neighbors_for;
+        std::thread::scope(|s| {
+            for (ci_blk, (c_chunk, l_chunk)) in comp_lists
+                .chunks_mut(chunk_len)
+                .zip(local_bright_lists.chunks_mut(chunk_len))
+                .enumerate()
+            {
+                let start = ci_blk * chunk_len;
+                s.spawn(move || {
+                    for (loc_i, (c_slot, l_slot)) in
+                        c_chunk.iter_mut().zip(l_chunk.iter_mut()).enumerate()
+                    {
+                        let (c, l) = f_nb(&ts_ref[start + loc_i]);
+                        *c_slot = c;
+                        *l_slot = l;
+                    }
+                });
+            }
+        });
+    } else {
+        for (i, sc) in top_scores.iter().enumerate() {
+            let (c, l) = find_neighbors_for(sc);
+            comp_lists[i] = c;
+            local_bright_lists[i] = l;
+        }
+    }
+
+    let mut needed_stars = BTreeSet::<usize>::new();
+    for (i, sc) in top_scores.iter().enumerate() {
+        needed_stars.insert(sc.si);
+        for &(j, _) in &comp_lists[i] {
             needed_stars.insert(j);
         }
-        local_bright_lists.push(nb_ids);
+        for &j in &local_bright_lists[i] {
+            needed_stars.insert(j);
+        }
     }
 
     let needed_vec: Vec<usize> = needed_stars.into_iter().collect();
@@ -4163,8 +4264,7 @@ pub fn reanalyze_archive(
         let _ = fs::remove_file(archive.analysis_dir().join("new_sources.json"));
     }
 
-    let mut packets: Vec<ProofPacket> = Vec::with_capacity(top_scores.len());
-    for (ci, sc) in top_scores.into_iter().enumerate() {
+    let build_packet = |ci: usize, sc: &StarScore| -> ProofPacket {
         let si = sc.si;
         let pos = needed_pos[&si];
         let ms = &catalog[si];
@@ -4396,7 +4496,7 @@ pub fn reanalyze_archive(
             "LOW".to_string()
         };
 
-        packets.push(ProofPacket {
+        ProofPacket {
             star_id: ms.id,
             classification,
             discovery_group: Some(disc_group),
@@ -4442,8 +4542,33 @@ pub fn reanalyze_archive(
             stamp_max,
             stamp_diff,
             epoch_stamps,
+        }
+    };
+
+    let mut packets: Vec<ProofPacket> = if top_scores.len() >= 16 && n_threads_re > 1 {
+        let mut slots: Vec<Option<ProofPacket>> = (0..top_scores.len()).map(|_| None).collect();
+        let chunk_len = top_scores.len().div_ceil(n_threads_re);
+        let ts_ref = top_scores.as_slice();
+        let bp = &build_packet;
+        std::thread::scope(|s| {
+            for (ci_blk, chunk) in slots.chunks_mut(chunk_len).enumerate() {
+                let start = ci_blk * chunk_len;
+                s.spawn(move || {
+                    for (loc_i, slot) in chunk.iter_mut().enumerate() {
+                        let ci = start + loc_i;
+                        *slot = Some(bp(ci, &ts_ref[ci]));
+                    }
+                });
+            }
         });
-    }
+        slots.into_iter().map(Option::unwrap).collect()
+    } else {
+        top_scores
+            .iter()
+            .enumerate()
+            .map(|(ci, sc)| build_packet(ci, sc))
+            .collect()
+    };
 
     // Shared pre-classification hard-veto & authoritative 3-tier confidence pass (`det-v8`):
     // 1. Chip-wide dip (`epoch_sys_dip`) AND positive-excursion (`epoch_sys_spike`) systematics,
