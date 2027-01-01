@@ -7741,3 +7741,511 @@ fn estimate_epoch_sky_rms(obs: &[RawStarEpoch]) -> Option<f32> {
     let med = vals[vals.len() / 2];
     Some((med * 100_000.0).round() / 100_000.0)
 }
+
+/// Configuration for the end-to-end real-cadence archive injection-recovery benchmark
+/// (`benchmark-archive`, strictly read-only on archived `RCE3` epochs).
+#[derive(Debug, Clone)]
+pub struct ArchiveBenchmarkConfig {
+    pub aperture: ApertureChoice,
+    pub trials: usize,
+    pub seed: u64,
+    pub sys_floor_frac: f32,
+}
+
+impl Default for ArchiveBenchmarkConfig {
+    fn default() -> Self {
+        Self {
+            aperture: ApertureChoice::R25,
+            trials: 12,
+            seed: 2026,
+            sys_floor_frac: 0.006,
+        }
+    }
+}
+
+/// Per-class injection-recovery or empirical null-control result on real archived Roman cadence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveBenchmarkClassResult {
+    pub class_name: String,
+    pub is_null_control: bool,
+    pub trials: usize,
+    pub recovered_total: usize,
+    pub recovered_high: usize,
+    pub recovered_medium: usize,
+    pub recovered_low: usize,
+    pub recovery_pct: f64,
+    pub high_or_medium_pct: f64,
+}
+
+/// Output summary of `benchmark-archive` running real-cadence injection-recovery and null/inverted
+/// empirical false-alarm controls directly on an archived `RomanArchive` (`RCE3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveBenchmarkReport {
+    pub archive_dir: String,
+    pub aperture_used: String,
+    pub epochs_used: usize,
+    pub time_span_hours: f64,
+    pub quiet_pool_size: usize,
+    pub trials_per_class: usize,
+    pub seed: u64,
+    pub empirical_noise_bins_count: usize,
+    pub classes: Vec<ArchiveBenchmarkClassResult>,
+}
+
+/// Runs an end-to-end, strictly read-only real-cadence injection-recovery benchmark directly on
+/// an existing `RomanArchive`'s actual `RCE3` timestamps, DQ masks, empirical noise bins, and
+/// quiet-star light curves. Evaluates 4 positive astrophysical signal classes (2.5% transit,
+/// uniform-disk FSPL microlensing, 15% FRED flare, 35% eclipsing binary) plus 2 empirical null
+/// controls (untouched quiet Roman stars and sign-inverted quiet residuals).
+pub fn benchmark_archive_recovery(
+    archive: &RomanArchive,
+    cfg: &ArchiveBenchmarkConfig,
+) -> io::Result<ArchiveBenchmarkReport> {
+    use crate::confidence::{
+        evaluate_stellar_confidence, Confidence, Disposition, ReasonCode, StellarConfidenceInput,
+    };
+
+    let manifest = archive.load_manifest()?;
+    let catalog = archive.load_catalog()?;
+    let accepted: Vec<&ArchiveEpochEntry> = manifest
+        .epochs
+        .iter()
+        .filter(|e| e.alignment_accepted)
+        .collect();
+    let n_epochs = accepted.len();
+    if n_epochs < 6 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Archive {} has only {n_epochs} accepted epochs (at least 6 required for benchmark-archive)",
+                archive.root().display()
+            ),
+        ));
+    }
+
+    let mut epoch_records: Vec<Vec<RawStarEpoch>> = Vec::with_capacity(n_epochs);
+    for ep in &accepted {
+        epoch_records.push(archive.load_epoch_records(&ep.epoch_file)?);
+    }
+    let master_idx = accepted
+        .iter()
+        .position(|e| e.obs_id == manifest.master_obs_id)
+        .unwrap_or(0);
+    let master_recs = &epoch_records[master_idx];
+    let mut zp_scales = Vec::with_capacity(n_epochs);
+    for (ei, recs) in epoch_records.iter().enumerate() {
+        if ei == master_idx {
+            zp_scales.push(1.0f32);
+        } else {
+            zp_scales.push(compute_differential_zeropoint(
+                &catalog,
+                Some(master_recs),
+                recs,
+                cfg.aperture,
+            ));
+        }
+    }
+    let hours: Vec<f64> = accepted.iter().map(|e| e.hours_since_start).collect();
+    let span_hr = hours.last().copied().unwrap_or(0.0) - hours.first().copied().unwrap_or(0.0);
+    if span_hr <= 1e-4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Archive time span must be positive for benchmark-archive",
+        ));
+    }
+    let (visit_groups, n_visit_groups) = assign_visit_groups(&hours);
+    let sr_per_px = if manifest.pixel_area_sr > 0.0 {
+        manifest.pixel_area_sr
+    } else {
+        (manifest.pixel_scale_arcsec / 206_264.806_247).powi(2)
+    };
+    let empirical_noise_bins = compute_empirical_noise_bins_from_epoch_records(
+        &catalog,
+        &epoch_records,
+        &zp_scales,
+        &hours,
+        master_idx,
+        cfg.aperture,
+        sr_per_px,
+        cfg.sys_floor_frac,
+    );
+
+    // Select genuine quiet real Roman stars from this archive (clean >= 75%, SNR >= 25, chi2 < 2.2)
+    let min_clean = (n_epochs * 3 / 4).max(6);
+    struct QuietHost {
+        flux: Vec<f32>,
+        err: Vec<f32>,
+        clean: Vec<bool>,
+        dx: Vec<f32>,
+        dy: Vec<f32>,
+        med_f: f32,
+        eff_sys_floor: f32,
+        ref_anchor: Option<f32>,
+    }
+    let mut quiet_pool: Vec<QuietHost> = Vec::new();
+    for (si, st) in catalog.iter().enumerate() {
+        if st.ref_snr < 25.0 || st.is_extended {
+            continue;
+        }
+        let mut flux = Vec::with_capacity(n_epochs);
+        let mut err = Vec::with_capacity(n_epochs);
+        let mut clean = Vec::with_capacity(n_epochs);
+        let mut dx = Vec::with_capacity(n_epochs);
+        let mut dy = Vec::with_capacity(n_epochs);
+        let mut clean_cnt = 0usize;
+        for ei in 0..n_epochs {
+            let r = epoch_records[ei].get(si).copied().unwrap_or_default();
+            let zp = zp_scales[ei];
+            let f = r.flux(cfg.aperture) * zp;
+            let fe = r.flux_err(cfg.aperture) * zp;
+            let ok = r.dq_clean(cfg.aperture) && f.is_finite() && f > 0.0;
+            if ok {
+                clean_cnt += 1;
+            }
+            flux.push(f);
+            err.push(fe);
+            clean.push(ok);
+            dx.push(r.dx_px);
+            dy.push(r.dy_px);
+        }
+        if clean_cnt < min_clean {
+            continue;
+        }
+        let ap_ref = st.ref_flux(cfg.aperture);
+        let ref_anchor = if ap_ref.is_finite() && ap_ref > 0.0 {
+            Some(ap_ref * zp_scales[master_idx])
+        } else if clean[master_idx] {
+            Some(flux[master_idx])
+        } else {
+            None
+        };
+        let Some(med_f) = estimate_robust_baseline_flux_with_visits(
+            &flux,
+            &clean,
+            Some(&hours),
+            Some((&visit_groups, n_visit_groups)),
+            ref_anchor,
+        ) else {
+            continue;
+        };
+        if !med_f.is_finite() || med_f <= 0.0 {
+            continue;
+        }
+        let med_mag = flux_to_ab_mag(med_f, sr_per_px);
+        let eff_sys_floor =
+            lookup_empirical_sys_floor(&empirical_noise_bins, med_mag, cfg.sys_floor_frac);
+        let sys_err = med_f * eff_sys_floor;
+        let mut chi2 = 0.0f64;
+        for ei in 0..n_epochs {
+            if !clean[ei] {
+                continue;
+            }
+            let sig = (err[ei] * err[ei] + sys_err * sys_err).sqrt().max(1e-6);
+            let dev = ((flux[ei] - med_f) / sig) as f64;
+            chi2 += dev * dev;
+        }
+        let chi2_red = (chi2 / (clean_cnt - 1).max(1) as f64) as f32;
+        if chi2_red < 2.2 {
+            quiet_pool.push(QuietHost {
+                flux,
+                err,
+                clean,
+                dx,
+                dy,
+                med_f,
+                eff_sys_floor,
+                ref_anchor,
+            });
+        }
+    }
+    if quiet_pool.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Archive contains zero qualifying quiet reference stars for benchmark-archive",
+        ));
+    }
+
+    let trials = cfg.trials.max(1);
+    let mut rng_state = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let eval_trial = |host: &QuietHost,
+                      inj_flux: &[f32],
+                      target_group: Option<DiscoveryGroup>|
+     -> (bool, Option<Confidence>) {
+        let med_f = estimate_robust_baseline_flux_with_visits(
+            inj_flux,
+            &host.clean,
+            Some(&hours),
+            Some((&visit_groups, n_visit_groups)),
+            host.ref_anchor,
+        )
+        .unwrap_or(host.med_f)
+        .max(1e-6);
+        let sys_err = med_f * host.eff_sys_floor;
+        let mut rel = Vec::with_capacity(n_epochs);
+        let mut rerr = Vec::with_capacity(n_epochs);
+        let mut lc_pts = Vec::with_capacity(n_epochs);
+        for ei in 0..n_epochs {
+            let f = inj_flux[ei];
+            let tot_err = (host.err[ei] * host.err[ei] + sys_err * sys_err)
+                .sqrt()
+                .max(1e-6);
+            let rf = f / med_f;
+            let re = tot_err / med_f;
+            rel.push(rf);
+            rerr.push(re);
+            lc_pts.push(LightCurvePoint {
+                epoch_idx: ei,
+                hours: hours[ei],
+                flux: f,
+                flux_err: host.err[ei],
+                rel_flux: rf,
+                ab_mag: flux_to_ab_mag(f.max(1e-3), sr_per_px),
+                dx_px: host.dx[ei],
+                dy_px: host.dy[ei],
+                dq_clean: host.clean[ei],
+            });
+        }
+        let pa = analyze_light_curve(&hours, &rel, &rerr, &host.clean, 1.0, 0.5);
+        let Some(st) = compute_star_curve_stats_with_hours(
+            inj_flux,
+            &host.err,
+            &host.dx,
+            &host.dy,
+            &host.clean,
+            Some(&hours),
+            host.ref_anchor,
+            host.eff_sys_floor,
+            sr_per_px,
+        ) else {
+            return (false, None);
+        };
+        let cls = classify_proof_signal(&pa, st.max_dip_sig, st.max_spike_sig, st.eta, st.chi2_red);
+        let (mut grp, _) = classify_7group_signal(
+            &pa,
+            cls,
+            "PASS",
+            st.amp_mag,
+            st.max_dip_sig,
+            st.max_spike_sig,
+            st.eta,
+            st.chi2_red,
+        );
+        let mut amb = Vec::new();
+        if grp != DiscoveryGroup::PlanetOrLens {
+            if let Some(ref tr) = pa.transit {
+                if tr.valid_in_transit == 2
+                    && tr.bls_snr >= 6.0
+                    && tr.regime != "eclipsing_binary"
+                    && st.max_dip_sig >= 3.5
+                    && st.max_dip_sig >= st.max_spike_sig * 0.75
+                {
+                    grp = DiscoveryGroup::PlanetOrLens;
+                    amb.push(ReasonCode::CadenceLimited2Pt);
+                }
+            }
+        }
+        if grp == DiscoveryGroup::EclipsingBinary && is_partial_edge_eclipse(&lc_pts, &pa) {
+            amb.push(ReasonCode::PartialEclipseEdge);
+        }
+        let clean_epochs = host.clean.iter().filter(|&&c| c).count();
+        let dec = evaluate_stellar_confidence(&StellarConfidenceInput {
+            discovery_group: grp,
+            classification: cls,
+            vetting_status: "PASS",
+            clean_epochs,
+            amp_mag: st.amp_mag,
+            max_dip_sigma: st.max_dip_sig,
+            max_spike_sigma: st.max_spike_sig,
+            planet_analysis: &pa,
+            psf_confirmed: true,
+            dia_confirmed: true,
+            psf_available: true,
+            hard_vetoes: Vec::new(),
+            ambiguity_reasons: amb,
+        });
+        let conf = match dec.disposition {
+            Disposition::Eligible(c) => Some(c),
+            _ => None,
+        };
+        match target_group {
+            Some(want) => {
+                // For positive astrophysical injections, count recovery when the pipeline routes
+                // into the expected group (or non-quiet eligible signal).
+                let hit = conf.is_some() && grp == want && cls != "quiet_star";
+                (hit, if hit { conf } else { None })
+            }
+            None => {
+                // For null/inverted controls, count any non-quiet HIGH or MEDIUM promotion as a false alarm!
+                let fp = cls != "quiet_star"
+                    && matches!(conf, Some(Confidence::High | Confidence::Medium));
+                (fp, if fp { conf } else { None })
+            }
+        }
+    };
+
+    let t_start = hours[0];
+    let classes_spec: [(&str, bool, Option<DiscoveryGroup>); 6] = [
+        ("transit_2p5pct", false, Some(DiscoveryGroup::PlanetOrLens)),
+        (
+            "fspl_microlensing",
+            false,
+            Some(DiscoveryGroup::PlanetOrLens),
+        ),
+        (
+            "fred_flare_15pct",
+            false,
+            Some(DiscoveryGroup::StellarFlare),
+        ),
+        (
+            "eclipsing_binary_35pct",
+            false,
+            Some(DiscoveryGroup::EclipsingBinary),
+        ),
+        ("null_quiet_roman", true, None),
+        ("inverted_quiet_roman", true, None),
+    ];
+
+    let mut classes = Vec::with_capacity(classes_spec.len());
+    for (cname, is_null, want_grp) in classes_spec {
+        let mut rec_tot = 0usize;
+        let mut rec_hi = 0usize;
+        let mut rec_med = 0usize;
+        let mut rec_lo = 0usize;
+
+        for ti in 0..trials {
+            let host_idx = ((next_u64() as usize).wrapping_add(ti)) % quiet_pool.len();
+            let host = &quiet_pool[host_idx];
+            let u_rand = (next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+            let clean_indices: Vec<usize> = (0..n_epochs).filter(|&ei| host.clean[ei]).collect();
+            let mut inj = host.flux.clone();
+
+            match cname {
+                "transit_2p5pct" => {
+                    // Inject a 2.5% transit box over 4 consecutive interior clean epochs
+                    let nc = clean_indices.len();
+                    let box_n = 4usize.min(nc.saturating_sub(4)).max(3).min(nc);
+                    let lo_i = (nc / 5).max(1);
+                    let hi_i = nc.saturating_sub(box_n + lo_i).max(lo_i);
+                    let start_c =
+                        lo_i + ((u_rand * (hi_i - lo_i + 1) as f64) as usize).min(hi_i - lo_i);
+                    for &ei in &clean_indices[start_c..(start_c + box_n).min(nc)] {
+                        inj[ei] *= 0.975;
+                    }
+                }
+                "fspl_microlensing" => {
+                    let t0 = t_start + (0.28 + 0.44 * u_rand) * span_hr;
+                    let te = (0.14 * span_hr).clamp(0.35, 3.0);
+                    let u0 = 0.40f64;
+                    let rho = 0.30f64;
+                    for ei in 0..n_epochs {
+                        if !host.clean[ei] {
+                            continue;
+                        }
+                        let u = u0.hypot((hours[ei] - t0) / te);
+                        let amp = crate::planet::fspl_uniform_disk_exact(u, rho) as f32;
+                        inj[ei] *= amp;
+                    }
+                }
+                "fred_flare_15pct" => {
+                    let nc = clean_indices.len();
+                    let lo_i = (nc / 4).max(2);
+                    let hi_i = (nc * 3 / 4).max(lo_i);
+                    let peak_c =
+                        lo_i + ((u_rand * (hi_i - lo_i + 1) as f64) as usize).min(hi_i - lo_i);
+                    let tp = hours[clean_indices[peak_c.min(nc - 1)]];
+                    let tau_r = (0.015 * span_hr).clamp(0.03, 0.15);
+                    let tau_d = (0.10 * span_hr).clamp(0.25, 1.5);
+                    for ei in 0..n_epochs {
+                        if !host.clean[ei] {
+                            continue;
+                        }
+                        let dt = hours[ei] - tp;
+                        let prof = if dt < 0.0 {
+                            (dt / tau_r).exp()
+                        } else {
+                            (-dt / tau_d).exp()
+                        };
+                        inj[ei] *= (1.0 + 0.15 * prof) as f32;
+                    }
+                }
+                "eclipsing_binary_35pct" => {
+                    let t_mid = t_start + (0.32 + 0.36 * u_rand) * span_hr;
+                    let sig_hr = (0.075 * span_hr).clamp(0.20, 1.2);
+                    let inv2s2 = 0.5 / (sig_hr * sig_hr);
+                    for ei in 0..n_epochs {
+                        if !host.clean[ei] {
+                            continue;
+                        }
+                        let g = (-(hours[ei] - t_mid).powi(2) * inv2s2).exp();
+                        inj[ei] *= (1.0 - 0.35 * g) as f32;
+                    }
+                }
+                "null_quiet_roman" => {
+                    // Unmodified real quiet Roman light curve!
+                }
+                "inverted_quiet_roman" => {
+                    for ei in 0..n_epochs {
+                        if !host.clean[ei] {
+                            continue;
+                        }
+                        let r = host.flux[ei] / host.med_f;
+                        let r_inv = (2.0 - r).clamp(0.1, 10.0);
+                        inj[ei] = host.med_f * r_inv;
+                    }
+                }
+                _ => {}
+            }
+
+            let (hit, conf) = eval_trial(host, &inj, want_grp);
+            if hit {
+                rec_tot += 1;
+                match conf {
+                    Some(Confidence::High) => rec_hi += 1,
+                    Some(Confidence::Medium) => rec_med += 1,
+                    Some(Confidence::Low) => rec_lo += 1,
+                    None => {}
+                }
+            }
+        }
+
+        let pct = |c: usize| ((c as f64 / trials as f64) * 10_000.0).round() / 100.0;
+        classes.push(ArchiveBenchmarkClassResult {
+            class_name: cname.to_string(),
+            is_null_control: is_null,
+            trials,
+            recovered_total: rec_tot,
+            recovered_high: rec_hi,
+            recovered_medium: rec_med,
+            recovered_low: rec_lo,
+            recovery_pct: pct(rec_tot),
+            high_or_medium_pct: pct(rec_hi + rec_med),
+        });
+    }
+
+    Ok(ArchiveBenchmarkReport {
+        archive_dir: archive
+            .root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("roman_archive")
+            .to_string(),
+        aperture_used: cfg.aperture.as_str().to_string(),
+        epochs_used: n_epochs,
+        time_span_hours: (span_hr * 1000.0).round() / 1000.0,
+        quiet_pool_size: quiet_pool.len(),
+        trials_per_class: trials,
+        seed: cfg.seed,
+        empirical_noise_bins_count: empirical_noise_bins.len(),
+        classes,
+    })
+}

@@ -2347,3 +2347,384 @@ fn det_v10_astra_gate2_regressions_uncached_veto_sustained_outburst_quota_and_fl
 
     let _ = fs::remove_dir_all(&dir_q);
 }
+
+#[test]
+fn phase3_benchmark_archive_and_weighted_tangent_mover_refit() {
+    use roman_star_analyzer::archive::{
+        ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile,
+        RawStarEpoch, RomanArchive, ARCHIVE_SCHEMA_VERSION,
+    };
+    use roman_star_analyzer::timeseries::{
+        benchmark_archive_recovery, Affine2D, ArchiveBenchmarkConfig,
+    };
+    use roman_star_analyzer::transients::{
+        link_movers_from_archive, Rctd1Detection, Rctd1Epoch, TRANSIENT_FLAG_BLANK_SKY,
+        TRANSIENT_FLAG_HAS_WCS,
+    };
+
+    let make_tmp = |tag: &str| {
+        let p = std::env::temp_dir().join(format!(
+            "roman_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let clean_ap_flags = RawStarEpoch::FLAG_IN_BOUNDS
+        | RawStarEpoch::FLAG_CLEAN_R15
+        | RawStarEpoch::FLAG_CLEAN_R25
+        | RawStarEpoch::FLAG_CLEAN_R35;
+
+    // 1. Real-cadence `benchmark_archive_recovery` (read-only, zero digest mutation)
+    let dir_b = make_tmp("phase3_benchmark_archive");
+    let arc_b = RomanArchive::open_or_create(&dir_b).unwrap();
+    let n_stars = 25usize;
+    let n_ep = 24usize;
+    let base_flux = 1000.0f32;
+    let cat_b: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 300.0 + (id % 5) as f64 * 500.0,
+            y_ref: 300.0 + (id / 5) as f64 * 500.0,
+            ra_deg: Some(266.0 + (id % 5) as f64 * 0.015),
+            dec_deg: Some(-29.0 + (id / 5) as f64 * 0.015),
+            ref_flux_r15: base_flux,
+            ref_flux_r25: base_flux,
+            ref_flux_r35: base_flux,
+            ref_snr: 150.0,
+            fwhm_px: 1.9,
+            sharpness: 0.45,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_db = arc_b.save_catalog(&cat_b).unwrap();
+    let prof_b = ExtractionProfile::default();
+    let mut man_b = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        profile_digest: prof_b.digest(),
+        extraction_profile: prof_b,
+        catalog_digest: cat_db,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(266.0),
+        dec_v1: Some(-29.0),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..n_ep {
+        let mut recs = Vec::with_capacity(n_stars);
+        for si in 0..n_stars {
+            // Mild realistic ~0.4% uncorrelated noise across quiet stars
+            let h = (si
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(ei.wrapping_mul(2_246_822_519)))
+                ^ (si.wrapping_mul(374_761_393).rotate_left((ei % 17) as u32));
+            let phase = ((h % 9) as f32) - 4.0;
+            let f = base_flux * (1.0 + phase * 0.001);
+            // Include 1 DQ-masked epoch (ei == 3) to verify DQ masks are respected!
+            let dq_bad = ei == 3 && si % 3 == 0;
+            recs.push(RawStarEpoch {
+                flux_r15: f,
+                err_r15: 3.0,
+                flux_r25: f,
+                err_r25: 3.0,
+                flux_r35: f,
+                err_r35: 3.0,
+                flux_psf: f,
+                err_psf: 3.0,
+                flux_dia: f,
+                err_dia: 3.0,
+                sky_bg: 10.0,
+                sky_rms: 1.0,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: u32::from(dq_bad),
+                dq_r25: u32::from(dq_bad),
+                dq_r35: u32::from(dq_bad),
+                flags: if dq_bad {
+                    RawStarEpoch::FLAG_IN_BOUNDS
+                } else {
+                    clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA
+                },
+            });
+        }
+        let obs_id = format!("ep_{ei:03}");
+        let (ef, psha, asha) = arc_b.save_epoch_records(&obs_id, &recs).unwrap();
+        let total_min = ei * 15;
+        let start_iso = format!("2026-10-05T{:02}:{:02}:00Z", total_min / 60, total_min % 60);
+        man_b.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/{obs_id}.asdf"),
+            start_time: start_iso.clone(),
+            mid_time: Some(start_iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: ei as f64 * 0.25,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(1.0),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 300),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc_b.save_manifest(&mut man_b).unwrap();
+    let snap_before = man_b.snapshot_digest.clone();
+
+    let brep = benchmark_archive_recovery(
+        &arc_b,
+        &ArchiveBenchmarkConfig {
+            aperture: ApertureChoice::R25,
+            trials: 8,
+            seed: 2026,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(brep.classes.len(), 6);
+    assert_eq!(brep.quiet_pool_size, 25);
+    assert_eq!(
+        fs::read_dir(dir_b.join("analysis")).unwrap().count(),
+        0,
+        "benchmark-archive must be strictly read-only and write zero files into analysis/"
+    );
+    assert_eq!(arc_b.load_manifest().unwrap().snapshot_digest, snap_before);
+    for cls in &brep.classes {
+        if cls.is_null_control {
+            assert_eq!(
+                cls.recovered_total, 0,
+                "Null control '{}' must have 0 false alarms, got {:?}",
+                cls.class_name, cls
+            );
+        } else {
+            assert!(
+                cls.recovery_pct >= 75.0,
+                "Positive class '{}' must recover >= 75%, got {:?}",
+                cls.class_name,
+                cls
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir_b);
+
+    // 2. Inverse-variance SNR^2-weighted gnomonic TAN tangent-plane mover refit across RA 359.99->0.01
+    //    seam at Dec = -60 deg (cos(dec) = 0.5) with one noisy low-SNR outlier!
+    let dir_m = make_tmp("phase3_tangent_mover");
+    let arc_m = RomanArchive::open_or_create(&dir_m).unwrap();
+    let cat_m = vec![ArchiveStar {
+        id: 0,
+        x_ref: 100.0,
+        y_ref: 100.0,
+        ra_deg: Some(0.0),
+        dec_deg: Some(-60.0),
+        ref_flux_r15: 1000.0,
+        ref_flux_r25: 1000.0,
+        ref_flux_r35: 1000.0,
+        ref_snr: 100.0,
+        fwhm_px: 1.9,
+        sharpness: 0.45,
+        roundness: 0.01,
+        psf_chi2: 1.0,
+        is_extended: false,
+    }];
+    let cat_dm = arc_m.save_catalog(&cat_m).unwrap();
+    let prof_m = ExtractionProfile::default();
+    let mut man_m = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        profile_digest: prof_m.digest(),
+        extraction_profile: prof_m,
+        catalog_digest: cat_dm.clone(),
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(0.0),
+        dec_v1: Some(-60.0),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "mov_000".into(),
+        master_stars_count: 1,
+        total_detected_ref_stars: 1,
+        stamps_archived: false,
+        transients_archived: true,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    let mut pref = [0u8; 16];
+    pref.copy_from_slice(&cat_dm.as_bytes()[..16]);
+    let mut stamp = vec![0.0f32; 81];
+    for r in 0..9 {
+        for c in 0..9 {
+            let d2 = ((r as f64 - 4.0).powi(2) + (c as f64 - 4.0).powi(2)) / (2.0 * 0.9 * 0.9);
+            stamp[r * 9 + c] = (180.0 * (-d2).exp()) as f32;
+        }
+    }
+    // True eastward sky-plane rate = 44.0 "/hr at Dec = -60 deg -> dRA/dt = 88.0 "/hr = 0.024444 deg/hr.
+    // 6 clean high-SNR (SNR=60) points + 1 low-SNR (SNR=4) point perturbed by +0.6 px in y!
+    let true_sky_speed = 44.0f64;
+    let dec_deg = -60.0f64;
+    let cos_dec = dec_deg.to_radians().cos(); // 0.5
+    let base_sec = roman_star_analyzer::cutout::parse_iso_seconds("2026-10-05T00:00:00Z").unwrap();
+    for ei in 0..7usize {
+        let hr = ei as f64 * 0.5;
+        let obs_id = format!("mov_{ei:03}");
+        let recs = vec![RawStarEpoch::default()];
+        let (ef, psha, asha) = arc_m.save_epoch_records(&obs_id, &recs).unwrap();
+        let mid_sec = base_sec + hr * 3600.0;
+        let mid_iso = roman_star_analyzer::cutout::format_iso_utc_from_seconds(mid_sec);
+        let mjd_mid = mid_sec / 86400.0 + 40587.0;
+        let noisy = ei == 3;
+        let dy_pert_px = if noisy { 0.65 } else { 0.0 };
+        let x_pos = 500.0 + (true_sky_speed / 0.11) * hr;
+        let y_pos = 700.0 + dy_pert_px;
+        let dra_deg = ((true_sky_speed * (hr - 1.5)) / 3600.0) / cos_dec;
+        let ra_deg = (360.0 + dra_deg).rem_euclid(360.0); // crosses 359.96 -> 0.04!
+        let d_dec = dec_deg + (dy_pert_px * 0.11) / 3600.0;
+        let rctd = Rctd1Epoch {
+            mjd_mid,
+            sky_sigma: 1.0,
+            p_t: 1.0,
+            catalog_digest_prefix: pref,
+            detections: vec![Rctd1Detection {
+                x_ref: x_pos as f32,
+                y_ref: y_pos as f32,
+                ra_deg,
+                dec_deg: d_dec,
+                flux: if noisy { 40.0 } else { 600.0 },
+                snr: if noisy { 4.0 } else { 60.0 },
+                ref_flux: 0.0,
+                peak_conc: 0.3,
+                roundness: 0.0,
+                neg_dipole_ratio: 0.02,
+                nearest_star_sep_px: 30.0,
+                flags: TRANSIENT_FLAG_BLANK_SKY | TRANSIENT_FLAG_HAS_WCS,
+                stamp_9x9: stamp.clone(),
+            }],
+        };
+        let (tf, tsha) = arc_m.save_epoch_transients(&obs_id, &rctd).unwrap();
+        man_m.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/{obs_id}.asdf"),
+            start_time: mid_iso.clone(),
+            mid_time: Some(mid_iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: hr,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(1.0),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 400),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: Some(tf),
+            transient_sha256: Some(tsha),
+            transient_count: Some(1),
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: 1,
+            alignment_accepted: true,
+            global_sky_bg: 1.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: Some(1),
+            transient_min_retained_snr: Some(4.0),
+            transient_ref_frames: Some(5),
+        });
+    }
+    arc_m.save_manifest(&mut man_m).unwrap();
+    let (mrep, _) = link_movers_from_archive(&arc_m, 5, 2.0, 500.0, false).unwrap();
+    assert_eq!(mrep.tracks.len(), 1);
+    let tr = &mrep.tracks[0];
+    let t_spd = tr
+        .tangent_speed_arcsec_hr
+        .expect("WCS mover must populate tangent_speed_arcsec_hr");
+    let t_rms = tr
+        .tangent_rms_arcsec
+        .expect("WCS mover must populate tangent_rms_arcsec");
+    assert!(
+        (t_spd - true_sky_speed).abs() < 0.2,
+        "Tangent-plane speed across RA 359.96->0.04 at Dec=-60 must equal ~44.0 \"/hr, got {t_spd}"
+    );
+    assert!(
+        (tr.speed_arcsec_per_hour - t_spd).abs() < 0.05,
+        "WCS track speed_arcsec_per_hour must use tangent-plane velocity"
+    );
+    // SNR^2 weighting gives weight 3600 to each of the 6 clean points vs 16 to the 1 noisy point,
+    // so weighted tangent RMS is tiny (< 0.015") vs unweighted (~0.027")!
+    assert!(
+        t_rms < 0.015,
+        "Inverse-variance SNR^2 weighting must suppress single low-SNR outlier, got tangent RMS={t_rms}\""
+    );
+    let _ = fs::remove_dir_all(&dir_m);
+}

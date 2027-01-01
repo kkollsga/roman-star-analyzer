@@ -680,3 +680,76 @@ fn persistent_catalog_cache_roundtrip_radius_epoch_and_lazy_merge() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
+    use roman_star_analyzer::registry::{
+        build_jpl_sbident_query_params, parse_jpl_sbident_response,
+    };
+
+    // 1. Southern Galactic Bulge coordinates: hyphen-delimited sexagesimal + M-prefix negative Dec
+    let params =
+        build_jpl_sbident_query_params(266.4000, -29.0000, "2026-09-29T12:30:00Z", 2.0).unwrap();
+    let map: std::collections::HashMap<_, _> = params.into_iter().collect();
+    assert_eq!(map.get("mpc-code").map(String::as_str), Some("289"));
+    assert_eq!(
+        map.get("obs-time").map(String::as_str),
+        Some("2026-09-29 12:30:00")
+    );
+    assert_eq!(
+        map.get("fov-ra-center").map(String::as_str),
+        Some("17-45-36.00")
+    );
+    assert_eq!(
+        map.get("fov-dec-center").map(String::as_str),
+        Some("M29-00-00.0")
+    );
+    let ra_hw: f64 = map["fov-ra-hwidth"].parse().unwrap();
+    let dec_hw: f64 = map["fov-dec-hwidth"].parse().unwrap();
+    assert!(ra_hw > dec_hw, "RA half-width must account for 1/cos(dec)");
+
+    // 2. Positive declination (no M prefix) and RA wrap seam near 360 deg
+    let params_pos =
+        build_jpl_sbident_query_params(359.99999, 12.5, "2026-10-01T00:00:00Z", 2.0).unwrap();
+    let map_pos: std::collections::HashMap<_, _> = params_pos.into_iter().collect();
+    assert_eq!(
+        map_pos.get("fov-ra-center").map(String::as_str),
+        Some("00-00-00.00")
+    );
+    assert_eq!(
+        map_pos.get("fov-dec-center").map(String::as_str),
+        Some("12-30-00.0")
+    );
+
+    // 3. Invalid inputs fail closed
+    assert!(build_jpl_sbident_query_params(10.0, 95.0, "2026-10-01T00:00:00Z", 2.0).is_err());
+    assert!(build_jpl_sbident_query_params(10.0, 10.0, "", 2.0).is_err());
+
+    // 4. Error payload MUST return Err (never collapse to Ok(None)!)
+    let err_json = br#"{"code":"400","message":"invalid observer code 289"}"#;
+    let err = parse_jpl_sbident_response(err_json, 266.4, -29.0, 2.0)
+        .expect_err("JPL API error payload must return Err");
+    assert!(err.to_string().contains("400"));
+
+    // 5. Missing both data and count fields MUST return Err
+    assert!(parse_jpl_sbident_response(b"{}", 266.4, -29.0, 2.0).is_err());
+
+    // 6. Explicit zero-match response returns Ok(None)
+    let empty_json = br#"{"n_first_pass":0,"data_first_pass":[]}"#;
+    assert!(parse_jpl_sbident_response(empty_json, 266.4, -29.0, 2.0)
+        .unwrap()
+        .is_none());
+
+    // 7. Valid asteroid match parses cleanly
+    let hit_json = br#"{
+        "fields_first": ["Object name", "Astrometric RA (hh:mm:ss)", "Astrometric Dec (dd'mm\"ss)", "dRA*cos(Dec)", "dDec", "Vmag"],
+        "data_first_pass": [["(433) Eros", "17:45:36.2", "-29:00:05.0", "18.0", "24.0", "17.4"]]
+    }"#;
+    let m = parse_jpl_sbident_response(hit_json, 266.4, -29.0, 2.0)
+        .unwrap()
+        .expect("Should parse matching asteroid");
+    assert_eq!(m.name, "(433) Eros");
+    assert_eq!(m.v_mag, Some(17.4));
+    assert_eq!(m.rate_arcsec_hr, Some(30.0));
+    assert!(m.sep_arcsec < 10.0);
+}

@@ -1561,6 +1561,22 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     blsDepthPct: Math.round(Number(transit?.depth || 0) * 1000) / 10,
     lensAMax: Math.round(Number(micro?.aMax || 1) * 100) / 100,
     lensDeltaChi2: Math.round(Number(micro?.deltaChi2 || 0)),
+    periodicPeriodHr: Number.isFinite(pkt.planetAnalysis?.periodic?.periodHr)
+      ? Math.round(Number(pkt.planetAnalysis.periodic.periodHr) * 1000) / 1000
+      : null,
+    periodicPeriodUncertaintyHr: Number.isFinite(pkt.planetAnalysis?.periodic?.periodUncertaintyHr)
+      ? Math.round(Number(pkt.planetAnalysis.periodic.periodUncertaintyHr) * 10000) / 10000
+      : null,
+    periodicWindowAliasPower: Number.isFinite(pkt.planetAnalysis?.periodic?.windowAliasPower)
+      ? Math.round(Number(pkt.planetAnalysis.periodic.windowAliasPower) * 10000) / 10000
+      : null,
+    ebPrimaryDepthPct: Number.isFinite(pkt.planetAnalysis?.eclipsingBinary?.primaryDepth)
+      ? Math.round(Number(pkt.planetAnalysis.eclipsingBinary.primaryDepth) * 1000) / 10
+      : null,
+    ebMorphology: pkt.planetAnalysis?.eclipsingBinary?.morphology || null,
+    ebDeltaChi2: Number.isFinite(pkt.planetAnalysis?.eclipsingBinary?.deltaChi2)
+      ? Math.round(Number(pkt.planetAnalysis.eclipsingBinary.deltaChi2) * 10) / 10
+      : null,
     comparisonStarsCount: Array.isArray(pkt.comparisonStars) ? pkt.comparisonStars.length : 4,
     vettingStatus: String(pkt.vettingStatus || 'PASS'),
     psfEvidence: pkt.psfEvidence || null,

@@ -249,9 +249,33 @@ pub struct FlareFit {
 #[serde(rename_all = "camelCase")]
 pub struct PeriodicFit {
     pub period_hr: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_uncertainty_hr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_alias_power: Option<f64>,
     pub amplitude_rel: f64,
     pub delta_chi2: f64,
     pub cycles_covered: f64,
+    pub model_rel_flux: Vec<f32>,
+}
+
+/// Lightweight Gaia DR3-style (Mowlavi et al. 2023) geometric eclipsing-binary model:
+/// primary inverted Gaussian + optional secondary inverted Gaussian + optional ellipsoidal cosine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EclipsingBinaryFit {
+    pub t_primary_hr: f64,
+    pub primary_sigma_hr: f64,
+    pub primary_depth: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_secondary_hr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_depth: Option<f64>,
+    pub ellipsoidal_amp: f64,
+    pub baseline_flux: f64,
+    pub delta_chi2: f64,
+    pub chi2_red: f64,
+    pub morphology: String,
     pub model_rel_flux: Vec<f32>,
 }
 
@@ -280,6 +304,8 @@ pub struct PlanetAnalysis {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<PeriodicFit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eclipsing_binary: Option<EclipsingBinaryFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambiguity: Option<FitAmbiguity>,
     pub valid_epochs_used: usize,
     pub summary_note: String,
@@ -304,6 +330,7 @@ pub fn analyze_light_curve(
             microlensing: None,
             flare: None,
             periodic: None,
+            eclipsing_binary: None,
             ambiguity: None,
             valid_epochs_used: 0,
             summary_note: "Too few epochs for planetary model fitting.".to_string(),
@@ -328,6 +355,7 @@ pub fn analyze_light_curve(
             microlensing: None,
             flare: None,
             periodic: None,
+            eclipsing_binary: None,
             ambiguity: None,
             valid_epochs_used,
             summary_note: "Too few clean valid epochs for planetary model fitting.".to_string(),
@@ -352,6 +380,7 @@ pub fn analyze_light_curve(
         None
     };
     let periodic = fit_periodic_wave(hours, rel_flux, rel_err, &valid_mask);
+    let eclipsing_binary = fit_geometric_eb_model(hours, rel_flux, rel_err, &valid_mask);
     let ambiguity = ml_amb.or(fl_amb);
 
     let summary_note = match (&transit, &microlensing, &flare, &periodic) {
@@ -404,6 +433,7 @@ pub fn analyze_light_curve(
         microlensing,
         flare,
         periodic,
+        eclipsing_binary,
         ambiguity,
         valid_epochs_used,
         summary_note,
@@ -2392,12 +2422,7 @@ pub fn fit_periodic_wave(
 
     let n_freq = 64usize;
     let t_ref = vt[0];
-    let mut best_c2 = f64::INFINITY;
-    let mut best_freq = f_min;
-    let mut best_coef = [f_const, 0.0, 0.0];
-
-    for fi in 0..=n_freq {
-        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+    let eval_sinusoid = |freq: f64| -> Option<(f64, [f64; 3])> {
         let omega = std::f64::consts::TAU * freq;
         let mut a = [[0.0f64; 3]; 3];
         let mut b = [0.0f64; 3];
@@ -2416,14 +2441,58 @@ pub fn fit_periodic_wave(
         for (r, row) in a.iter_mut().enumerate() {
             row[r] += 1e-10;
         }
-        if let Some(coef) = solve_3x3(a, b) {
-            let mut c2 = 0.0;
-            for i in 0..m {
-                let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
-                let pred = coef[0] + coef[1] * c + coef[2] * s;
-                let r = (vf[i] - pred) / vsig[i];
-                c2 += r * r;
+        let coef = solve_3x3(a, b)?;
+        let mut c2 = 0.0;
+        for i in 0..m {
+            let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
+            let pred = coef[0] + coef[1] * c + coef[2] * s;
+            let r = (vf[i] - pred) / vsig[i];
+            c2 += r * r;
+        }
+        Some((c2, coef))
+    };
+
+    let mut best_c2 = f64::INFINITY;
+    let mut best_freq = f_min;
+    let mut best_coef = [f_const, 0.0, 0.0];
+
+    // Stage 1: Coarse 65-point frequency scan across [f_min, f_max]
+    for fi in 0..=n_freq {
+        let freq = f_min + (fi as f64 / n_freq as f64) * (f_max - f_min);
+        if let Some((c2, coef)) = eval_sinusoid(freq) {
+            if c2 < best_c2 {
+                best_c2 = c2;
+                best_freq = freq;
+                best_coef = coef;
             }
+        }
+    }
+    if !best_c2.is_finite() || best_coef[0] <= 1e-4 {
+        return None;
+    }
+
+    // Stage 2: Adaptive two-level local frequency refinement around the coarse peak
+    let df_coarse = (f_max - f_min) / n_freq as f64;
+    let lo1 = (best_freq - df_coarse).max(f_min);
+    let hi1 = (best_freq + df_coarse).min(f_max);
+    let n_fine1 = 40usize;
+    for fi in 0..=n_fine1 {
+        let freq = lo1 + (fi as f64 / n_fine1 as f64) * (hi1 - lo1);
+        if let Some((c2, coef)) = eval_sinusoid(freq) {
+            if c2 < best_c2 {
+                best_c2 = c2;
+                best_freq = freq;
+                best_coef = coef;
+            }
+        }
+    }
+    let df_fine1 = (hi1 - lo1) / n_fine1 as f64;
+    let lo2 = (best_freq - df_fine1).max(f_min);
+    let hi2 = (best_freq + df_fine1).min(f_max);
+    let n_fine2 = 16usize;
+    for fi in 0..=n_fine2 {
+        let freq = lo2 + (fi as f64 / n_fine2 as f64) * (hi2 - lo2);
+        if let Some((c2, coef)) = eval_sinusoid(freq) {
             if c2 < best_c2 {
                 best_c2 = c2;
                 best_freq = freq;
@@ -2458,6 +2527,43 @@ pub fn fit_periodic_wave(
         return None;
     }
 
+    // Local curvature period uncertainty: sigma_f = sqrt(2 * s2 / (d2 chi2 / df2)), sigma_P = sigma_f / f^2.
+    let h_curv = ((hi2 - lo2) / n_fine2 as f64).max(best_freq * 1e-3);
+    let f_lo_c = (best_freq - h_curv).max(f_min * 0.5);
+    let f_hi_c = best_freq + h_curv;
+    let period_uncertainty_hr = match (eval_sinusoid(f_lo_c), eval_sinusoid(f_hi_c)) {
+        (Some((c_lo, _)), Some((c_hi, _))) => {
+            let step_eff = 0.5 * (f_hi_c - f_lo_c);
+            let d2 = (c_lo + c_hi - 2.0 * best_c2) / (step_eff * step_eff).max(1e-18);
+            if d2.is_finite() && d2 > 1e-9 {
+                let dof = (m as f64 - 4.0).max(1.0);
+                let s2 = (best_c2 / dof).max(1.0);
+                let sigma_f = (2.0 * s2 / d2).sqrt();
+                let sigma_p = (sigma_f / (best_freq * best_freq)).clamp(1e-5, period_hr);
+                Some((sigma_p * 10_000.0).round() / 10_000.0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // Normalized spectral window function power W(f) in [0, 1] at winning frequency (Deeming 1975 /
+    // VanderPlas 2018): W(f) -> 1 warns that the fitted period aligns with cadence sampling aliases.
+    let mut win_c = 0.0f64;
+    let mut win_s = 0.0f64;
+    for i in 0..m {
+        let (s, c) = (omega * (vt[i] - t_ref)).sin_cos();
+        win_c += vw[i] * c;
+        win_s += vw[i] * s;
+    }
+    let window_alias_power = if sum_w > 0.0 {
+        let wp = ((win_c * win_c + win_s * win_s) / (sum_w * sum_w)).clamp(0.0, 1.0);
+        Some((wp * 10_000.0).round() / 10_000.0)
+    } else {
+        None
+    };
+
     let model_rel_flux: Vec<f32> = hours
         .iter()
         .map(|&h| {
@@ -2469,9 +2575,374 @@ pub fn fit_periodic_wave(
 
     Some(PeriodicFit {
         period_hr: (period_hr * 1000.0).round() / 1000.0,
+        period_uncertainty_hr,
+        window_alias_power,
         amplitude_rel: (amp_rel * 10000.0).round() / 10000.0,
         delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
         cycles_covered: (cycles_covered * 100.0).round() / 100.0,
+        model_rel_flux,
+    })
+}
+
+/// Lightweight Gaia DR3-style geometric eclipsing-binary fitter (Mowlavi et al. 2023):
+/// fits a primary inverted Gaussian eclipse + optional secondary inverted Gaussian + optional
+/// out-of-eclipse ellipsoidal cosine modulation on dip-dominated light curves (`>= 6%` drop).
+pub fn fit_geometric_eb_model(
+    hours: &[f64],
+    rel_flux: &[f32],
+    rel_err: &[f32],
+    valid: &[bool],
+) -> Option<EclipsingBinaryFit> {
+    let n = hours.len();
+    if n < 8 || rel_flux.len() != n || rel_err.len() != n || valid.len() != n {
+        return None;
+    }
+    let mut vt = Vec::with_capacity(n);
+    let mut vf = Vec::with_capacity(n);
+    let mut vsig = Vec::with_capacity(n);
+    let mut vw = Vec::with_capacity(n);
+    for i in 0..n {
+        if valid[i]
+            && hours[i].is_finite()
+            && rel_flux[i].is_finite()
+            && rel_flux[i] > 0.0
+            && rel_err[i].is_finite()
+            && rel_err[i] > 0.0
+        {
+            let sig = (rel_err[i] as f64).max(0.002);
+            vt.push(hours[i]);
+            vf.push(rel_flux[i] as f64);
+            vsig.push(sig);
+            vw.push(1.0 / (sig * sig));
+        }
+    }
+    let m = vt.len();
+    if m < 8 {
+        return None;
+    }
+    let span = vt[m - 1] - vt[0];
+    if span <= 1e-4 {
+        return None;
+    }
+    let (min_idx, min_f) =
+        vf.iter()
+            .enumerate()
+            .fold((0usize, f64::INFINITY), |(bi, bf), (i, &f)| {
+                if f < bf {
+                    (i, f)
+                } else {
+                    (bi, bf)
+                }
+            });
+    let max_f = vf.iter().copied().fold(0.0f64, f64::max);
+    // Only invoke geometric EB fitting on genuinely deep dips (>= 6% below upper continuum)
+    if max_f <= 0.0 || (max_f - min_f) / max_f < 0.06 {
+        return None;
+    }
+
+    let sum_w: f64 = vw.iter().sum();
+    let f_const = vw.iter().zip(vf.iter()).map(|(&w, &f)| w * f).sum::<f64>() / sum_w;
+    let chi2_flat: f64 = (0..m)
+        .map(|i| {
+            let r = (vf[i] - f_const) / vsig[i];
+            r * r
+        })
+        .sum();
+
+    let mut dts: Vec<f64> = vt.windows(2).map(|w| (w[1] - w[0]).max(1e-5)).collect();
+    dts.sort_by(|a, b| a.total_cmp(b));
+    let med_cad = dts[dts.len() / 2];
+
+    // Step 1: Primary inverted Gaussian F(t) = B - d1 * exp(-0.5 * ((t - t1) / s1)^2)
+    let t_seed = vt[min_idx];
+    let mut t1_cands = vec![t_seed];
+    for step in [-2, -1, 1, 2] {
+        let tc = t_seed + step as f64 * (med_cad * 0.6).max(span * 0.02);
+        if tc >= vt[0] && tc <= vt[m - 1] {
+            t1_cands.push(tc);
+        }
+    }
+    let s_min = (med_cad * 0.5).max(0.04);
+    let s_max = (span * 0.45).max(s_min * 2.0);
+    let n_sig = 14usize;
+    let mut best_c2 = f64::INFINITY;
+    let mut best_t1 = t_seed;
+    let mut best_s1 = s_min;
+    let mut best_b = max_f;
+    let mut best_d1 = 0.0f64;
+
+    for &t1 in &t1_cands {
+        for si in 0..=n_sig {
+            let frac = si as f64 / n_sig as f64;
+            let s1 = s_min * (s_max / s_min).powf(frac);
+            let inv2s2 = 0.5 / (s1 * s1);
+            let mut s_w = 0.0;
+            let mut s_wg = 0.0;
+            let mut s_wgg = 0.0;
+            let mut s_wf = 0.0;
+            let mut s_wgf = 0.0;
+            for i in 0..m {
+                let dt = vt[i] - t1;
+                let g = (-dt * dt * inv2s2).exp();
+                let w = vw[i];
+                s_w += w;
+                s_wg += w * g;
+                s_wgg += w * g * g;
+                s_wf += w * vf[i];
+                s_wgf += w * g * vf[i];
+            }
+            let det = s_w * s_wgg - s_wg * s_wg;
+            if det.abs() <= 1e-12 {
+                continue;
+            }
+            let b_fit = (s_wgg * s_wf - s_wg * s_wgf) / det;
+            let neg_d1 = (-s_wg * s_wf + s_w * s_wgf) / det;
+            let d1_fit = -neg_d1;
+            if !b_fit.is_finite() || b_fit <= 0.1 || d1_fit < 0.05 * b_fit || d1_fit > 0.98 * b_fit
+            {
+                continue;
+            }
+            let mut c2 = 0.0;
+            for i in 0..m {
+                let dt = vt[i] - t1;
+                let g = (-dt * dt * inv2s2).exp();
+                let r = (vf[i] - (b_fit - d1_fit * g)) / vsig[i];
+                c2 += r * r;
+            }
+            if c2 < best_c2 {
+                best_c2 = c2;
+                best_t1 = t1;
+                best_s1 = s1;
+                best_b = b_fit;
+                best_d1 = d1_fit;
+            }
+        }
+    }
+    if !best_c2.is_finite() || best_d1 <= 0.0 {
+        return None;
+    }
+
+    // Step 2: Compare competing second-order EB components (Mowlavi+ 2023 nested-model order):
+    //   - Model E: Primary Gaussian + out-of-eclipse ellipsoidal cosine (`c_ell * cos(...)`)
+    //   - Model S: Primary Gaussian + distinct secondary inverted Gaussian (`>= 2.5 * s1` away)
+    // Evaluating ellipsoidal cosine BEFORE committing a secondary Gaussian ensures a smooth
+    // ellipsoidal cosine trough is never misfit as a detached secondary eclipse!
+    let inv2s1 = 0.5 / (best_s1 * best_s1);
+    let mut ell_only_c2 = best_c2;
+    let mut ell_only_amp = 0.0f64;
+    let mut ell_only_period = span * 2.0;
+    for &pe in &[span * 0.6, span, span * 1.5, span * 2.0] {
+        if pe <= med_cad * 4.0 {
+            continue;
+        }
+        let omega = std::f64::consts::TAU / pe;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..m {
+            let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+            let pred0 = best_b - best_d1 * g1;
+            let basis = (omega * (vt[i] - best_t1)).cos();
+            num += vw[i] * basis * (vf[i] - pred0);
+            den += vw[i] * basis * basis;
+        }
+        if den > 1e-12 {
+            let c_e = num / den;
+            if c_e.abs() / best_b >= 0.01 && c_e.abs() / best_b <= 0.25 {
+                let mut c2_e = 0.0;
+                for i in 0..m {
+                    let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                    let pred = best_b - best_d1 * g1 + c_e * (omega * (vt[i] - best_t1)).cos();
+                    let r = (vf[i] - pred) / vsig[i];
+                    c2_e += r * r;
+                }
+                if c2_e + 9.0 < ell_only_c2 {
+                    ell_only_c2 = c2_e;
+                    ell_only_amp = c_e;
+                    ell_only_period = pe;
+                }
+            }
+        }
+    }
+
+    // Check for a distinct secondary inverted Gaussian eclipse (>= 2.5 * s1 away)
+    let mut best_sec_idx = None;
+    let mut worst_sec_res = -0.03 * best_b;
+    for i in 0..m {
+        if (vt[i] - best_t1).abs() < (2.5 * best_s1).max(med_cad * 2.0) {
+            continue;
+        }
+        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+        let res = vf[i] - (best_b - best_d1 * g1);
+        if res < worst_sec_res {
+            worst_sec_res = res;
+            best_sec_idx = Some(i);
+        }
+    }
+    let mut t2_opt: Option<f64> = None;
+    let mut s2_val = best_s1;
+    let mut d2_opt: Option<f64> = None;
+    if let Some(si2) = best_sec_idx {
+        let t2 = vt[si2];
+        // Secondary Gaussian must beat BOTH the primary-only AND ellipsoidal-only models by >= 9.0!
+        let mut best_c2_sec = best_c2.min(ell_only_c2);
+        let mut best_sec_params: Option<(f64, f64, f64, f64)> = None;
+        for &mult in &[0.6, 1.0, 1.4] {
+            let s2 = (best_s1 * mult).clamp(s_min, s_max);
+            let inv2s2 = 0.5 / (s2 * s2);
+            let mut a = [[0.0f64; 3]; 3];
+            let mut rhs = [0.0f64; 3];
+            for i in 0..m {
+                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
+                let basis = [1.0, -g1, -g2];
+                let w = vw[i];
+                for r in 0..3 {
+                    rhs[r] += w * basis[r] * vf[i];
+                    for col in 0..3 {
+                        a[r][col] += w * basis[r] * basis[col];
+                    }
+                }
+            }
+            for (r, row) in a.iter_mut().enumerate() {
+                row[r] += 1e-10;
+            }
+            if let Some(coef) = solve_3x3(a, rhs) {
+                let (bf, d1f, d2f) = (coef[0], coef[1], coef[2]);
+                if bf > 0.1
+                    && d1f >= 0.05 * bf
+                    && d2f >= 0.02 * bf
+                    && d1f <= 0.98 * bf
+                    && d2f <= d1f * 1.15
+                {
+                    let mut c2 = 0.0;
+                    for i in 0..m {
+                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                        let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
+                        let r = (vf[i] - (bf - d1f * g1 - d2f * g2)) / vsig[i];
+                        c2 += r * r;
+                    }
+                    if c2 + 9.0 < best_c2_sec {
+                        best_c2_sec = c2;
+                        best_sec_params = Some((bf, d1f, d2f, s2));
+                    }
+                }
+            }
+        }
+        if let Some((bf, d1f, d2f, s2)) = best_sec_params {
+            best_c2 = best_c2_sec;
+            best_b = bf;
+            best_d1 = d1f;
+            t2_opt = Some(t2);
+            s2_val = s2;
+            d2_opt = Some(d2f);
+        }
+    }
+
+    // Step 3: Commit ellipsoidal cosine term (either winning alone when no secondary eclipse beat
+    // it, or as an additional improvement on top of a confirmed double-eclipse model).
+    let mut ell_amp = 0.0f64;
+    let mut ell_period = span * 2.0;
+    let inv2s2 = 0.5 / (s2_val * s2_val);
+    if t2_opt.is_none() && ell_only_amp.abs() > 0.0 {
+        best_c2 = ell_only_c2;
+        ell_amp = ell_only_amp;
+        ell_period = ell_only_period;
+    } else if let Some(t2) = t2_opt {
+        for &pe in &[
+            span * 0.6,
+            span,
+            span * 1.5,
+            span * 2.0,
+            (t2 - best_t1).abs() * 2.0,
+        ] {
+            if pe <= med_cad * 4.0 {
+                continue;
+            }
+            let omega = std::f64::consts::TAU / pe;
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for i in 0..m {
+                let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
+                let pred0 = best_b - best_d1 * g1 - d2_opt.unwrap_or(0.0) * g2;
+                let basis = (omega * (vt[i] - best_t1)).cos();
+                num += vw[i] * basis * (vf[i] - pred0);
+                den += vw[i] * basis * basis;
+            }
+            if den > 1e-12 {
+                let c_e = num / den;
+                if c_e.abs() / best_b >= 0.01 && c_e.abs() / best_b <= 0.25 {
+                    let mut c2_e = 0.0;
+                    for i in 0..m {
+                        let g1 = (-(vt[i] - best_t1).powi(2) * inv2s1).exp();
+                        let g2 = (-(vt[i] - t2).powi(2) * inv2s2).exp();
+                        let pred = best_b - best_d1 * g1 - d2_opt.unwrap_or(0.0) * g2
+                            + c_e * (omega * (vt[i] - best_t1)).cos();
+                        let r = (vf[i] - pred) / vsig[i];
+                        c2_e += r * r;
+                    }
+                    if c2_e + 9.0 < best_c2 {
+                        best_c2 = c2_e;
+                        ell_amp = c_e;
+                        ell_period = pe;
+                    }
+                }
+            }
+        }
+    }
+
+    let omega_ell = std::f64::consts::TAU / ell_period;
+    let eval_model = |t: f64| -> f64 {
+        let g1 = (-(t - best_t1).powi(2) * inv2s1).exp();
+        let g2 = t2_opt
+            .map(|t2| (-(t - t2).powi(2) * inv2s2).exp())
+            .unwrap_or(0.0);
+        let ell = if ell_amp.abs() > 0.0 {
+            ell_amp * (omega_ell * (t - best_t1)).cos()
+        } else {
+            0.0
+        };
+        best_b - best_d1 * g1 - d2_opt.unwrap_or(0.0) * g2 + ell
+    };
+    let resids: Vec<f64> = (0..m)
+        .map(|i| (vf[i] - eval_model(vt[i])) / vsig[i])
+        .collect();
+    let beta = pont_red_noise_beta(&resids, (m / 6).max(3));
+    let delta_chi2 = (chi2_flat - best_c2) / (beta * beta);
+    let primary_depth = best_d1 / best_b;
+    if delta_chi2 < 25.0 || primary_depth < 0.05 {
+        return None;
+    }
+    let n_params = 3.0
+        + if t2_opt.is_some() { 2.0 } else { 0.0 }
+        + if ell_amp.abs() > 0.0 { 1.0 } else { 0.0 };
+    let dof = (m as f64 - n_params).max(1.0);
+    let chi2_red = best_c2 / dof;
+    let morphology = if t2_opt.is_some() {
+        "detached_double"
+    } else if ell_amp.abs() / best_b >= 0.015 {
+        "ellipsoidal_binary"
+    } else {
+        "detached_primary"
+    }
+    .to_string();
+
+    let model_rel_flux: Vec<f32> = hours
+        .iter()
+        .map(|&h| (eval_model(h) as f32 * 10_000.0).round() / 10_000.0)
+        .collect();
+
+    Some(EclipsingBinaryFit {
+        t_primary_hr: (best_t1 * 1000.0).round() / 1000.0,
+        primary_sigma_hr: (best_s1 * 1000.0).round() / 1000.0,
+        primary_depth: (primary_depth * 10_000.0).round() / 10_000.0,
+        t_secondary_hr: t2_opt.map(|t| (t * 1000.0).round() / 1000.0),
+        secondary_depth: d2_opt.map(|d| ((d / best_b) * 10_000.0).round() / 10_000.0),
+        ellipsoidal_amp: ((ell_amp.abs() / best_b) * 10_000.0).round() / 10_000.0,
+        baseline_flux: (best_b * 10_000.0).round() / 10_000.0,
+        delta_chi2: (delta_chi2 * 10.0).round() / 10.0,
+        chi2_red: (chi2_red * 100.0).round() / 100.0,
+        morphology,
         model_rel_flux,
     })
 }

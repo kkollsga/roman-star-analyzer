@@ -1818,6 +1818,13 @@ pub struct MovingObjectTrack {
     pub morphology: Option<StampMorphology>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbit_readiness: Option<OrbitReadinessAssessment>,
+    /// Inverse-variance (`SNR^2`) weighted gnomonic TAN tangent-plane RMS residual (arcsec)
+    /// when all track points carry valid GWCS sky coordinates (`det-v10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_rms_arcsec: Option<f64>,
+    /// Inverse-variance (`SNR^2`) weighted gnomonic TAN tangent-plane angular speed ("/hr).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_speed_arcsec_hr: Option<f64>,
     pub points: Vec<MovingTrackPoint>,
 }
 
@@ -2539,6 +2546,8 @@ pub fn find_moving_objects(
             confidence_policy_version: Some(conf_dec.policy_version),
             morphology: None,
             orbit_readiness: None,
+            tangent_rms_arcsec: None,
+            tangent_speed_arcsec_hr: None,
             points: pts,
         });
     }

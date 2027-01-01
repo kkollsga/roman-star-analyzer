@@ -2306,11 +2306,146 @@ pub fn link_movers_from_archive(
         snrs.sort_by(|a, b| a.total_cmp(b));
         let med_snr = snrs[snrs.len() / 2];
         let mid_pt = &pts[pts.len() / 2];
-        let spd = fvx.hypot(fvy);
+
+        // Inverse-variance (`SNR^2`) weighted refit (`det-v10`):
+        // - Always refine `(vx, vy)` in pixel space with `w_i = snr_i.clamp(3.0, 200.0)^2`.
+        // - When all detections carry valid GWCS coordinates (`all_wcs`), project onto the exact
+        //   gnomonic TAN tangent plane `(xi, eta)` centered at the circular mean `(ra0, dec0)`
+        //   (exact across RA 0/360 seam & up to |dec| = 89.99 deg) and refit with `w_i = snr_i^2`
+        //   to measure true sky-plane velocity and tangent-plane astrometric RMS!
+        let mut w_sum = 0.0f64;
+        let mut tw_sum = 0.0f64;
+        let mut xw_sum = 0.0f64;
+        let mut yw_sum = 0.0f64;
+        for &(fc, jc) in &matched {
+            let d = &epochs_data[fc].detections[jc];
+            let w = (d.snr as f64).clamp(3.0, 200.0).powi(2);
+            w_sum += w;
+            tw_sum += w * hrs[fc];
+            xw_sum += w * d.x_ref as f64;
+            yw_sum += w * d.y_ref as f64;
+        }
+        let (fvx_w, fvy_w, rms_px_w) = if w_sum > 0.0 {
+            let mt_w = tw_sum / w_sum;
+            let mx_w = xw_sum / w_sum;
+            let my_w = yw_sum / w_sum;
+            let mut stt_w = 0.0;
+            let mut stx_w = 0.0;
+            let mut sty_w = 0.0;
+            for &(fc, jc) in &matched {
+                let d = &epochs_data[fc].detections[jc];
+                let w = (d.snr as f64).clamp(3.0, 200.0).powi(2);
+                let dt = hrs[fc] - mt_w;
+                stt_w += w * dt * dt;
+                stx_w += w * dt * (d.x_ref as f64 - mx_w);
+                sty_w += w * dt * (d.y_ref as f64 - my_w);
+            }
+            if stt_w > 1e-8 {
+                let vx_w = stx_w / stt_w;
+                let vy_w = sty_w / stt_w;
+                let mut wsq = 0.0;
+                for &(fc, jc) in &matched {
+                    let d = &epochs_data[fc].detections[jc];
+                    let w = (d.snr as f64).clamp(3.0, 200.0).powi(2);
+                    let dt = hrs[fc] - mt_w;
+                    let ex = d.x_ref as f64 - (mx_w + vx_w * dt);
+                    let ey = d.y_ref as f64 - (my_w + vy_w * dt);
+                    wsq += w * (ex * ex + ey * ey);
+                }
+                (vx_w, vy_w, (wsq / w_sum).sqrt())
+            } else {
+                (fvx, fvy, rms)
+            }
+        } else {
+            (fvx, fvy, rms)
+        };
+
+        let (tangent_speed_opt, tangent_rms_opt, sky_disp_arcsec) = if all_wcs {
+            let mut sum_u = [0.0f64; 3];
+            for &(fc, jc) in &matched {
+                let d = &epochs_data[fc].detections[jc];
+                let u = sky_to_unit_vec(d.ra_deg, d.dec_deg);
+                sum_u[0] += u[0];
+                sum_u[1] += u[1];
+                sum_u[2] += u[2];
+            }
+            if let Some(u0) = normalize3(sum_u) {
+                let ra0 = u0[1].atan2(u0[0]);
+                let dec0 = u0[2].clamp(-1.0, 1.0).asin();
+                let e_east = [-ra0.sin(), ra0.cos(), 0.0];
+                let e_north = [-dec0.sin() * ra0.cos(), -dec0.sin() * ra0.sin(), dec0.cos()];
+                let mut tw = 0.0;
+                let mut xiw = 0.0;
+                let mut etaw = 0.0;
+                let mut ws = 0.0;
+                let mut proj: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(matched.len());
+                for &(fc, jc) in &matched {
+                    let d = &epochs_data[fc].detections[jc];
+                    let u = sky_to_unit_vec(d.ra_deg, d.dec_deg);
+                    let denom = dot3(u, u0);
+                    if denom > 0.1 {
+                        let xi = (dot3(u, e_east) / denom).to_degrees() * 3600.0;
+                        let eta = (dot3(u, e_north) / denom).to_degrees() * 3600.0;
+                        let w = (d.snr as f64).clamp(3.0, 200.0).powi(2);
+                        ws += w;
+                        tw += w * hrs[fc];
+                        xiw += w * xi;
+                        etaw += w * eta;
+                        proj.push((hrs[fc], xi, eta, w));
+                    }
+                }
+                if proj.len() == matched.len() && ws > 0.0 {
+                    let mt_t = tw / ws;
+                    let mxi = xiw / ws;
+                    let meta = etaw / ws;
+                    let mut stt = 0.0;
+                    let mut stxi = 0.0;
+                    let mut steta = 0.0;
+                    for &(t, xi, eta, w) in &proj {
+                        let dt = t - mt_t;
+                        stt += w * dt * dt;
+                        stxi += w * dt * (xi - mxi);
+                        steta += w * dt * (eta - meta);
+                    }
+                    if stt > 1e-8 {
+                        let vxi = stxi / stt;
+                        let veta = steta / stt;
+                        let mut wsq = 0.0;
+                        for &(t, xi, eta, w) in &proj {
+                            let dt = t - mt_t;
+                            let ex = xi - (mxi + vxi * dt);
+                            let ey = eta - (meta + veta * dt);
+                            wsq += w * (ex * ex + ey * ey);
+                        }
+                        let t_spd = vxi.hypot(veta);
+                        let t_rms = (wsq / ws).sqrt();
+                        let s_disp = crate::registry::angular_sep_arcsec(
+                            pts[0].ra_deg,
+                            pts[0].dec_deg,
+                            pts.last().unwrap().ra_deg,
+                            pts.last().unwrap().dec_deg,
+                        );
+                        (Some(t_spd), Some(t_rms), s_disp)
+                    } else {
+                        (None, None, disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC)
+                    }
+                } else {
+                    (None, None, disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC)
+                }
+            } else {
+                (None, None, disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC)
+            }
+        } else {
+            (None, None, disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC)
+        };
+
+        let spd = fvx_w.hypot(fvy_w);
+        let speed_arcsec_hr = tangent_speed_opt.unwrap_or(spd * ROMAN_NATIVE_PIXSCALE_ARCSEC);
+        let rms_eval = rms_px_w.min(rms);
         let conf_dec = crate::confidence::evaluate_mover_confidence(
             pts.len(),
             all_wcs,
-            rms,
+            rms_eval,
             disp_px,
             med_snr,
             clean_stamps,
@@ -2333,13 +2468,12 @@ pub fn link_movers_from_archive(
             matched_frames: pts.len(),
             total_frames: n_fr,
             speed_px_per_hour: (spd * 100.0).round() / 100.0,
-            speed_arcsec_per_hour: (spd * ROMAN_NATIVE_PIXSCALE_ARCSEC * 100.0).round() / 100.0,
-            vx_px_per_hour: (fvx * 100.0).round() / 100.0,
-            vy_px_per_hour: (fvy * 100.0).round() / 100.0,
+            speed_arcsec_per_hour: (speed_arcsec_hr * 100.0).round() / 100.0,
+            vx_px_per_hour: (fvx_w * 100.0).round() / 100.0,
+            vy_px_per_hour: (fvy_w * 100.0).round() / 100.0,
             total_displacement_px: (disp_px * 100.0).round() / 100.0,
-            total_displacement_arcsec: (disp_px * ROMAN_NATIVE_PIXSCALE_ARCSEC * 100.0).round()
-                / 100.0,
-            linear_rms_px: (rms * 1000.0).round() / 1000.0,
+            total_displacement_arcsec: (sky_disp_arcsec * 100.0).round() / 100.0,
+            linear_rms_px: (rms_eval * 1000.0).round() / 1000.0,
             median_snr: (med_snr * 10.0).round() / 10.0,
             mid_x: (mx * 100.0).round() / 100.0,
             mid_y: (my * 100.0).round() / 100.0,
@@ -2352,6 +2486,8 @@ pub fn link_movers_from_archive(
             confidence_policy_version: Some(conf_dec.policy_version),
             morphology,
             orbit_readiness: None,
+            tangent_rms_arcsec: tangent_rms_opt.map(|v| (v * 10_000.0).round() / 10_000.0),
+            tangent_speed_arcsec_hr: tangent_speed_opt.map(|v| (v * 100.0).round() / 100.0),
             points: pts,
         };
         track.orbit_readiness = Some(assess_mover_orbit_readiness(&track, &epochs_by_obs));

@@ -840,6 +840,30 @@ enum Commands {
         seed: u64,
     },
 
+    /// Run an end-to-end, read-only real-cadence injection-recovery & empirical null-control
+    /// benchmark directly on an archived Roman RCE3 sector (zero rescan)
+    BenchmarkArchive {
+        /// Path to an existing Roman archive directory (or thin shard hydrated automatically)
+        #[arg(long)]
+        archive: PathBuf,
+
+        /// Photometry aperture (r15, r25, r35, psf, dia)
+        #[arg(long, default_value = "r25")]
+        aperture: String,
+
+        /// Number of real-cadence injection trials per class (default: 12)
+        #[arg(long, default_value_t = 12)]
+        trials: usize,
+
+        /// Deterministic PRNG seed
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+
+        /// Optional output JSON file path
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+
     /// Link constant-velocity Solar System movers offline directly from archived `transients/*.rctd1.lz4`
     LinkMovers {
         /// Archive directory containing `manifest.json` and `transients/*.rctd1.lz4`
@@ -2900,6 +2924,59 @@ fn main() {
             );
         }
 
+        Commands::BenchmarkArchive {
+            archive,
+            aperture,
+            trials,
+            seed,
+            out_json,
+        } => {
+            let ap = roman_star_analyzer::archive::ApertureChoice::from_name(&aperture)
+                .unwrap_or_else(|| {
+                    eprintln!("Invalid --aperture '{aperture}' (expected r15, r25, r35, psf, dia)");
+                    std::process::exit(2);
+                });
+            let hydrated_path = if roman_star_analyzer::blob::is_thin_shard(&archive) {
+                match roman_star_analyzer::blob::hydrate_shard_to_cache(
+                    &archive,
+                    std::path::Path::new("out/blob_cache"),
+                    true,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Failed to hydrate thin shard {}: {e}", archive.display());
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                archive.clone()
+            };
+            let arc = roman_star_analyzer::archive::RomanArchive::open_existing(&hydrated_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to open archive {}: {e}", hydrated_path.display());
+                    std::process::exit(1);
+                });
+            let bcfg = roman_star_analyzer::timeseries::ArchiveBenchmarkConfig {
+                aperture: ap,
+                trials: trials.max(1),
+                seed,
+                ..Default::default()
+            };
+            let report = roman_star_analyzer::timeseries::benchmark_archive_recovery(&arc, &bcfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("benchmark-archive failed: {e}");
+                    std::process::exit(1);
+                });
+            let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+            if let Some(out_p) = out_json {
+                if let Err(e) = std::fs::write(&out_p, &json) {
+                    eprintln!("Failed to write {}: {e}", out_p.display());
+                    std::process::exit(1);
+                }
+            }
+            println!("{json}");
+        }
+
         Commands::LinkMovers {
             archive,
             min_frames,
@@ -2929,18 +3006,31 @@ fn main() {
                 for tr in &report.tracks {
                     if let Some(mid_pt) = tr.points.get(tr.points.len() / 2) {
                         if mid_pt.ra_deg.abs() > 1e-6 || mid_pt.dec_deg.abs() > 1e-6 {
-                            let hit = roman_star_analyzer::registry::query_jpl_sbident_l2(
+                            match roman_star_analyzer::registry::query_jpl_sbident_l2(
                                 mid_pt.ra_deg,
                                 mid_pt.dec_deg,
                                 &mid_pt.start_time,
                                 2.0,
-                            )
-                            .ok()
-                            .flatten();
-                            matches.push(serde_json::json!({
-                                "trackId": tr.track_id,
-                                "jplMatch": hit,
-                            }));
+                            ) {
+                                Ok(Some(hit)) => matches.push(serde_json::json!({
+                                    "trackId": tr.track_id,
+                                    "jplStatus": "MATCHED",
+                                    "jplMatch": hit,
+                                    "jplError": serde_json::Value::Null,
+                                })),
+                                Ok(None) => matches.push(serde_json::json!({
+                                    "trackId": tr.track_id,
+                                    "jplStatus": "NO_MATCH",
+                                    "jplMatch": serde_json::Value::Null,
+                                    "jplError": serde_json::Value::Null,
+                                })),
+                                Err(err) => matches.push(serde_json::json!({
+                                    "trackId": tr.track_id,
+                                    "jplStatus": "ERROR",
+                                    "jplMatch": serde_json::Value::Null,
+                                    "jplError": err.to_string(),
+                                })),
+                            }
                         }
                     }
                 }

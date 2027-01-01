@@ -265,6 +265,22 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
       lensAMax: Number.isFinite(lens.aMax) ? Math.round(lens.aMax * 100) / 100 : null,
       lensDeltaChi2: Number.isFinite(lens.deltaChi2) ? Math.round(lens.deltaChi2 * 10) / 10 : null,
       flareDeltaChi2: Number.isFinite(flare.deltaChi2) ? Math.round(flare.deltaChi2 * 10) / 10 : null,
+      periodicPeriodHr: Number.isFinite(pa.periodic?.periodHr)
+        ? Math.round(pa.periodic.periodHr * 1000) / 1000
+        : null,
+      periodicPeriodUncertaintyHr: Number.isFinite(pa.periodic?.periodUncertaintyHr)
+        ? Math.round(pa.periodic.periodUncertaintyHr * 10000) / 10000
+        : null,
+      periodicWindowAliasPower: Number.isFinite(pa.periodic?.windowAliasPower)
+        ? Math.round(pa.periodic.windowAliasPower * 10000) / 10000
+        : null,
+      ebPrimaryDepthPct: Number.isFinite(pa.eclipsingBinary?.primaryDepth)
+        ? Math.round(pa.eclipsingBinary.primaryDepth * 1000) / 10
+        : null,
+      ebMorphology: pa.eclipsingBinary?.morphology || null,
+      ebDeltaChi2: Number.isFinite(pa.eclipsingBinary?.deltaChi2)
+        ? Math.round(pa.eclipsingBinary.deltaChi2 * 10) / 10
+        : null,
     },
     lightCurve,
     comparisonCurves,

@@ -2628,57 +2628,118 @@ pub fn query_tns_cache(
     Ok(best)
 }
 
-/// Queries NASA JPL Small-Body Identification (`sb_ident.api`) from Roman L2 (`mpc-code=289`)
-/// to test whether a detected moving track matches a known asteroid, Trojan, or TNO.
-pub fn query_jpl_sbident_l2(
+/// Formats RA in degrees into NASA JPL `sb_ident.api` hyphen-delimited sexagesimal hours
+/// (`HH-MM-SS.SS`), carrying 60.00 rollover cleanly.
+fn format_jpl_ra_sexagesimal(ra_deg: f64) -> String {
+    let ra_h = ra_deg.rem_euclid(360.0) / 15.0;
+    let total_cs = (ra_h * 3600.0 * 100.0).round() as u64 % (24 * 3600 * 100);
+    let h = total_cs / (3600 * 100);
+    let rem = total_cs % (3600 * 100);
+    let m = rem / (60 * 100);
+    let cs = rem % (60 * 100);
+    format!("{h:02}-{m:02}-{:02}.{:02}", cs / 100, cs % 100)
+}
+
+/// Formats Dec in degrees into NASA JPL `sb_ident.api` hyphen-delimited sexagesimal degrees,
+/// using `M` prefix for southern (negative) declinations per JPL SSD `sb_ident.api` specification.
+fn format_jpl_dec_sexagesimal(dec_deg: f64) -> String {
+    let clamped = dec_deg.clamp(-90.0, 90.0);
+    let neg = clamped < 0.0;
+    let total_ds = (clamped.abs() * 3600.0 * 10.0).round() as u64;
+    let max_ds = 90 * 3600 * 10;
+    let total_ds = total_ds.min(max_ds);
+    let d = total_ds / (3600 * 10);
+    let rem = total_ds % (3600 * 10);
+    let m = rem / (60 * 10);
+    let ds = rem % (60 * 10);
+    let prefix = if neg && total_ds > 0 { "M" } else { "" };
+    format!("{prefix}{d:02}-{m:02}-{:02}.{}", ds / 10, ds % 10)
+}
+
+/// Builds validated query parameters for NASA JPL Small-Body Identification (`sb_ident.api`)
+/// using the center + half-width FOV convention (`fov-ra-center`, `fov-dec-center`,
+/// `fov-ra-hwidth`, `fov-dec-hwidth`), which avoids `0h/24h` RA seam wrap issues and follows
+/// JPL's hyphen-delimited sexagesimal + `M`-prefix negative declination format.
+pub fn build_jpl_sbident_query_params(
     ra_deg: f64,
     dec_deg: f64,
     obs_time_utc: &str,
     fov_arcmin: f64,
-) -> io::Result<Option<JplMoverMatch>> {
-    let half_deg = (fov_arcmin.clamp(0.5, 30.0) / 120.0).max(0.01);
-    let ra_min = (ra_deg - half_deg).rem_euclid(360.0);
-    let ra_max = (ra_deg + half_deg).rem_euclid(360.0);
-    let dec_min = (dec_deg - half_deg).clamp(-90.0, 90.0);
-    let dec_max = (dec_deg + half_deg).clamp(-90.0, 90.0);
+) -> io::Result<Vec<(String, String)>> {
+    if !ra_deg.is_finite() || !dec_deg.is_finite() || !(-90.0..=90.0).contains(&dec_deg) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid coordinates for JPL sb_ident query: ra={ra_deg}, dec={dec_deg}"),
+        ));
+    }
     let obs_clean = obs_time_utc
+        .trim()
         .replace('T', " ")
         .trim_end_matches('Z')
         .to_string();
+    if obs_clean.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Empty observation timestamp for JPL sb_ident query",
+        ));
+    }
+    let dec_hwidth_deg = (fov_arcmin.clamp(0.5, 30.0) / 120.0).max(0.01);
+    let cos_dec = dec_deg.to_radians().cos().abs().max(0.1);
+    let ra_hwidth_deg = (dec_hwidth_deg / cos_dec).min(5.0);
+    Ok(vec![
+        ("mpc-code".to_string(), "289".to_string()),
+        ("obs-time".to_string(), obs_clean),
+        (
+            "fov-ra-center".to_string(),
+            format_jpl_ra_sexagesimal(ra_deg),
+        ),
+        (
+            "fov-dec-center".to_string(),
+            format_jpl_dec_sexagesimal(dec_deg),
+        ),
+        ("fov-ra-hwidth".to_string(), format!("{ra_hwidth_deg:.5}")),
+        ("fov-dec-hwidth".to_string(), format!("{dec_hwidth_deg:.5}")),
+        ("mag-required".to_string(), "false".to_string()),
+    ])
+}
 
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "20",
-            "-G",
-            "--data-urlencode",
-            "mpc-code=289",
-            "--data-urlencode",
-            &format!("obs-time={obs_clean}"),
-            "--data-urlencode",
-            &format!("fov-ra-lim={ra_min:.5},{ra_max:.5}"),
-            "--data-urlencode",
-            &format!("fov-dec-lim={dec_min:.5},{dec_max:.5}"),
-            "--data-urlencode",
-            "mag-required=false",
-            "https://ssd-api.jpl.nasa.gov/sb_ident.api",
-        ])
-        .output()?;
-    if !out.status.success() {
+/// Parses a NASA JPL `sb_ident.api` JSON response, surfacing API error payloads (`message`/`code`)
+/// as explicit `Err` instead of collapsing failed requests to `Ok(None)`.
+pub fn parse_jpl_sbident_response(
+    body: &[u8],
+    ra_deg: f64,
+    dec_deg: f64,
+    fov_arcmin: f64,
+) -> io::Result<Option<JplMoverMatch>> {
+    let val: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+        let code = val
+            .get("code")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "API_ERROR".to_string());
         return Err(io::Error::other(format!(
-            "JPL sb_ident.api exited with status {}",
-            out.status
+            "JPL sb_ident.api error ({code}): {msg}"
         )));
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let Some(rows) = val
         .get("data_first_pass")
         .or_else(|| val.get("data"))
         .and_then(|v| v.as_array())
     else {
-        return Ok(None);
+        // Explicit zero-match responses carry `n_first_pass == 0` or `n_second_pass == 0`.
+        let has_count = val.get("n_first_pass").is_some() || val.get("n_second_pass").is_some();
+        if has_count {
+            return Ok(None);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JPL sb_ident.api response missing data and count fields",
+        ));
     };
     let fields: Vec<&str> = val
         .get("fields_first")
@@ -2743,6 +2804,45 @@ pub fn query_jpl_sbident_l2(
         }
     }
     Ok(best)
+}
+
+/// Queries NASA JPL Small-Body Identification (`sb_ident.api`) from Roman L2 (`mpc-code=289`)
+/// to test whether a detected moving track matches a known asteroid, Trojan, or TNO.
+pub fn query_jpl_sbident_l2(
+    ra_deg: f64,
+    dec_deg: f64,
+    obs_time_utc: &str,
+    fov_arcmin: f64,
+) -> io::Result<Option<JplMoverMatch>> {
+    let params = build_jpl_sbident_query_params(ra_deg, dec_deg, obs_time_utc, fov_arcmin)?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sSL", "--max-time", "20", "-G", "-w", "\n%{http_code}"]);
+    for (k, v) in &params {
+        cmd.arg("--data-urlencode").arg(format!("{k}={v}"));
+    }
+    cmd.arg("https://ssd-api.jpl.nasa.gov/sb_ident.api");
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "JPL sb_ident.api curl exited with status {}",
+            out.status
+        )));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (body_str, code_str) = raw.rsplit_once('\n').unwrap_or((raw.as_ref(), "0"));
+    let http_code: u16 = code_str.trim().parse().unwrap_or(0);
+    if http_code >= 400 {
+        // Parse structured JPL error message when available so caller sees the exact reason.
+        if let Err(api_err) =
+            parse_jpl_sbident_response(body_str.as_bytes(), ra_deg, dec_deg, fov_arcmin)
+        {
+            return Err(io::Error::other(format!("HTTP {http_code}: {api_err}")));
+        }
+        return Err(io::Error::other(format!(
+            "JPL sb_ident.api returned HTTP {http_code}"
+        )));
+    }
+    parse_jpl_sbident_response(body_str.as_bytes(), ra_deg, dec_deg, fov_arcmin)
 }
 
 /// Maps catalog cross-match outcomes into the canonical orthogonal `NoveltyStatus`.

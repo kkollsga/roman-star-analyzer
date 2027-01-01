@@ -710,6 +710,8 @@ fn moving_seed_pairs_work_on_lmc_2min_cadence_and_ades_uses_code_289() {
             confidence_policy_version: Some(1),
             morphology: None,
             orbit_readiness: None,
+            tangent_rms_arcsec: None,
+            tangent_speed_arcsec_hr: None,
             points: (0..5)
                 .map(|i| MovingTrackPoint {
                     frame_index: i,
@@ -1215,4 +1217,102 @@ fn blind_microlensing_rejects_broad_trends_edge_plateaus_and_recovers_subcadence
             "Sawtooth m={m_s} P={p_s} ph={ph_s} span={span_s} must NOT pass as a flare!"
         );
     }
+}
+
+#[test]
+fn phase3_adaptive_periodic_refinement_window_alias_and_geometric_eb_fitter() {
+    use roman_star_analyzer::planet::{fit_geometric_eb_model, fit_periodic_wave};
+
+    // 1. Adaptive frequency refinement on an off-grid period (P = 2.137 h over 10 h uneven cadence)
+    let m = 40usize;
+    let hrs: Vec<f64> = (0..m)
+        .map(|i| i as f64 * (10.0 / (m - 1) as f64) + ((i % 3) as f64 - 1.0) * 0.025)
+        .collect();
+    let true_p = 2.137f64;
+    let rel: Vec<f32> = hrs
+        .iter()
+        .map(|&t| (1.0 + 0.06 * (std::f64::consts::TAU * t / true_p + 0.4).sin()) as f32)
+        .collect();
+    let err = vec![0.005f32; m];
+    let val = vec![true; m];
+
+    let pf = fit_periodic_wave(&hrs, &rel, &err, &val).expect("Should fit off-grid sinusoid");
+    assert!(
+        (pf.period_hr - true_p).abs() < 0.02,
+        "Adaptive refinement must recover off-grid P={true_p}h accurately, got {}h",
+        pf.period_hr
+    );
+    let unc = pf
+        .period_uncertainty_hr
+        .expect("Must populate period_uncertainty_hr");
+    assert!(
+        unc > 0.0 && unc < 0.25,
+        "Unexpected period uncertainty: {unc}"
+    );
+    let wap = pf
+        .window_alias_power
+        .expect("Must populate window_alias_power");
+    assert!(
+        (0.0..=1.0).contains(&wap) && wap < 0.25,
+        "Well-sampled uneven cadence must have low spectral window alias power, got {wap}"
+    );
+
+    // 2. Geometric EB fitter (Gaia DR3 Mowlavi+ 2023 style):
+    //    (a) Detached double-eclipse EB (primary 40% at t=2.2h, secondary 18% at t=6.8h)
+    let hrs_eb: Vec<f64> = (0..50).map(|i| i as f64 * 0.2).collect();
+    let err_eb = vec![0.005f32; 50];
+    let val_eb = vec![true; 50];
+    let rel_double: Vec<f32> = hrs_eb
+        .iter()
+        .map(|&t| {
+            let g1 = (-0.5 * ((t - 2.2) / 0.35).powi(2)).exp();
+            let g2 = (-0.5 * ((t - 6.8) / 0.35).powi(2)).exp();
+            (1.0 - 0.40 * g1 - 0.18 * g2) as f32
+        })
+        .collect();
+    let eb_dbl = fit_geometric_eb_model(&hrs_eb, &rel_double, &err_eb, &val_eb)
+        .expect("Should fit detached double-eclipse EB");
+    assert_eq!(eb_dbl.morphology, "detached_double");
+    assert!((eb_dbl.primary_depth - 0.40).abs() < 0.04);
+    assert!((eb_dbl.t_primary_hr - 2.2).abs() < 0.25);
+    assert!((eb_dbl.t_secondary_hr.unwrap() - 6.8).abs() < 0.35);
+    assert!((eb_dbl.secondary_depth.unwrap() - 0.18).abs() < 0.04);
+    assert!(eb_dbl.delta_chi2 >= 25.0);
+    assert_eq!(eb_dbl.model_rel_flux.len(), 50);
+
+    //    (b) Detached single primary eclipse (35% at t=4.0h, no secondary)
+    let rel_single: Vec<f32> = hrs_eb
+        .iter()
+        .map(|&t| (1.0 - 0.35 * (-0.5 * ((t - 4.0) / 0.40).powi(2)).exp()) as f32)
+        .collect();
+    let eb_sng = fit_geometric_eb_model(&hrs_eb, &rel_single, &err_eb, &val_eb)
+        .expect("Should fit single primary eclipse");
+    assert_eq!(eb_sng.morphology, "detached_primary");
+    assert!(eb_sng.t_secondary_hr.is_none());
+    assert!((eb_sng.primary_depth - 0.35).abs() < 0.04);
+
+    //    (c) Ellipsoidal binary (30% primary eclipse + 4% out-of-eclipse cosine modulation)
+    let rel_ell: Vec<f32> = hrs_eb
+        .iter()
+        .map(|&t| {
+            let g1 = (-0.5 * ((t - 5.0) / 0.35).powi(2)).exp();
+            let ell = 0.04 * (std::f64::consts::TAU * (t - 5.0) / 9.8).cos();
+            (1.0 - 0.30 * g1 + ell) as f32
+        })
+        .collect();
+    let eb_ell = fit_geometric_eb_model(&hrs_eb, &rel_ell, &err_eb, &val_eb)
+        .expect("Should fit ellipsoidal binary");
+    assert!(
+        eb_ell.ellipsoidal_amp >= 0.015,
+        "Expected ellipsoidal_amp >= 0.015, got {}",
+        eb_ell.ellipsoidal_amp
+    );
+    assert_eq!(eb_ell.morphology, "ellipsoidal_binary");
+
+    //    (d) Shallow 1% planetary transit MUST return None (EB fitter only triggers on >= 6% dips)
+    let rel_planet: Vec<f32> = hrs_eb
+        .iter()
+        .map(|&t| if (4.4..=5.2).contains(&t) { 0.99 } else { 1.0 })
+        .collect();
+    assert!(fit_geometric_eb_model(&hrs_eb, &rel_planet, &err_eb, &val_eb).is_none());
 }
