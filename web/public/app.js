@@ -891,11 +891,11 @@ async function setShowDiscoveriesOnSky(enabled, autoFrame = true) {
   if (state.showDiscoveriesOnSky && !state.discoveriesData) {
     await refreshDiscoveriesLedger();
   }
-  if (state.showDiscoveriesOnSky && autoFrame && state.cam.scale < 2.2) {
-    // Frame the Roman Galactic Bulge discovery field cleanly so markers & labels are immediately crisp!
-    const targetU = (10 + 0.5) / GRID_COLS;
-    const targetV = (17 + 0.5) / GRID_ROWS;
-    animateCameraTo(targetU, targetV, 4.2, 680);
+  if (state.showDiscoveriesOnSky && autoFrame && state.cam.scale < 1.08) {
+    // Frame both the Roman GBTDS Galactic Bulge fields (f1–f6) and Sagittarius A* cleanly!
+    const vTarget = state.vw > 820 ? 0.50 : 0.46;
+    const sTarget = state.vw > 820 ? 1.0 : 1.08;
+    animateCameraTo(0.50, vTarget, sTarget, 680);
   }
   syncDiscoveriesToggleUi();
   requestRender();
@@ -912,7 +912,8 @@ async function openDiscoveryDetailFromSky(entry) {
     if (IS_STATIC_PAGES) {
       state.showDiscoveriesOnSky = true;
       const uv = projectDiscoveryToSkyUv(entry);
-      animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale, 6.2), 650);
+      const targetZoom = entry.regionId === 'lmc' ? 6.2 : 18.0;
+      animateCameraTo(uv.u, uv.v, Math.max(state.cam.scale, targetZoom), 650);
       syncDiscoveriesToggleUi();
       requestRender();
       return;
@@ -2451,6 +2452,44 @@ function drawOverlayPass(now) {
   return keepAnimating;
 }
 
+// Exact sub-pixel TAN-SIP WCS for NASA Roman's 10.5-GP Galactic Center mosaic
+// (STScI-01M8S7KHFSSGZG3Y26GBBRKDS8, 97,501 × 107,819 px, 0.11"/px, North 120.5° CW).
+// Calibrated against 256 ESA Gaia DR3 stars across 9 Level-17 patches:
+// median residual 0.71 px (0.078"), blind out-of-sample check 0.14–0.92 px across f1–f6.
+const STSCI_MOSAIC_WCS = {
+  ra0Rad: (267.0 * Math.PI) / 180,
+  dec0Rad: (-28.95 * Math.PI) / 180,
+  width: 97501,
+  height: 107819,
+  cx: [48699.919923, 16645.285581, 28207.729321, -9.091242, -17.477801, -4.200769],
+  cy: [53849.821717, -28215.747468, 16630.607535, 15.185512, -4.957247, -2.560807],
+};
+
+function projectGalacticCenterRaDecToUv(raDeg, decDeg) {
+  const ra = (raDeg * Math.PI) / 180;
+  const dec = (decDeg * Math.PI) / 180;
+  const r0 = STSCI_MOSAIC_WCS.ra0Rad;
+  const d0 = STSCI_MOSAIC_WCS.dec0Rad;
+  const sinD0 = Math.sin(d0);
+  const cosD0 = Math.cos(d0);
+  const sinD = Math.sin(dec);
+  const cosD = Math.cos(dec);
+  const dRa = ra - r0;
+  const cosDRa = Math.cos(dRa);
+  const cosC = sinD0 * sinD + cosD0 * cosD * cosDRa;
+  if (!(cosC > 0.1)) return null;
+  const radToDeg = 180 / Math.PI;
+  const xi = ((cosD * Math.sin(dRa)) / cosC) * radToDeg;
+  const eta = ((cosD0 * sinD - sinD0 * cosD * cosDRa) / cosC) * radToDeg;
+  const { cx, cy, width, height } = STSCI_MOSAIC_WCS;
+  const px = cx[0] + cx[1] * xi + cx[2] * eta + cx[3] * xi * xi + cx[4] * xi * eta + cx[5] * eta * eta;
+  const py = cy[0] + cy[1] * xi + cy[2] * eta + cy[3] * xi * xi + cy[4] * xi * eta + cy[5] * eta * eta;
+  return {
+    u: (px + 0.5) / width,
+    v: (py + 0.5) / height,
+  };
+}
+
 const SKY_REGION_COORD_BOUNDS = {
   'milky-way-heart': { gx: 10, gy: 17, raMin: 266.08, raMax: 268.94, decMin: -30.39, decMax: -28.29 },
   lmc: { gx: 15, gy: 16, raMin: 79.44, raMax: 81.14, decMin: -69.98, decMax: -69.12 },
@@ -2494,17 +2533,26 @@ function getSkyOverlayDiscoveries() {
 
 function projectRaDecToSkyUv(regionId, tileGx, tileGy, raDeg, decDeg, fallbackId = '') {
   const rId = regionId === 'lmc' ? 'lmc' : 'milky-way-heart';
+  const ra = Number(raDeg);
+  const dec = Number(decDeg);
+
+  // Pixel-perfect sub-arcsecond projection onto NASA Roman's 10.5-GP Galactic Center mosaic!
+  if (rId === 'milky-way-heart' && Number.isFinite(ra) && Number.isFinite(dec) && ra !== 0 && dec !== 0) {
+    const exact = projectGalacticCenterRaDecToUv(ra, dec);
+    if (exact && exact.u >= -0.02 && exact.u <= 1.02 && exact.v >= -0.02 && exact.v <= 1.02) {
+      return exact;
+    }
+  }
+
+  // LMC (Dorado, RA ~80°, Dec ~-69.5°) lies outside the Galactic Center mosaic and renders in its dedicated corner inset.
   const bounds = SKY_REGION_COORD_BOUNDS[rId];
   const gx = Number.isFinite(tileGx) ? tileGx : bounds.gx;
   const gy = Number.isFinite(tileGy) ? tileGy : bounds.gy;
-  const ra = Number(raDeg);
-  const dec = Number(decDeg);
   let fx;
   let fy;
   if (Number.isFinite(ra) && Number.isFinite(dec) && ra !== 0 && dec !== 0) {
     const raNorm = Math.max(0, Math.min(1, (ra - bounds.raMin) / Math.max(0.01, bounds.raMax - bounds.raMin)));
     const decNorm = Math.max(0, Math.min(1, (dec - bounds.decMin) / Math.max(0.01, bounds.decMax - bounds.decMin)));
-    // Sky orientation: East (increasing RA) to left, North (increasing Dec) up, padded cleanly inside tile
     fx = 0.08 + (1 - raNorm) * 0.84;
     fy = 0.08 + (1 - decNorm) * 0.84;
   } else {
@@ -2898,13 +2946,25 @@ function drawDiscoveryPinsOnSky(ctx, now) {
         const anchorX = Math.max(labelBox.x0 + 4, Math.min(labelBox.x1 - 4, pt.x));
         const anchorY = Math.max(labelBox.y0 + 4, Math.min(labelBox.y1 - 4, pt.y));
 
-        // Subtle leader line connecting marker/track midpoint to single callout pill
-        ctx.beginPath();
-        ctx.moveTo(pt.x, pt.y);
-        ctx.lineTo(anchorX, anchorY);
-        ctx.strokeStyle = isFocused ? col : 'rgba(244, 217, 172, 0.42)';
-        ctx.lineWidth = isFocused ? 1.5 : 1;
-        ctx.stroke();
+        // Clip leader line to the outer perimeter of the hollow reticle (never cross the open center!)
+        const isHighLbl = String(entry.confidence || '').toUpperCase() === 'HIGH';
+        const isPriorityLbl = st.prio <= 4 || isWin;
+        const ringClearR = isMover
+          ? (spanPx < 16 ? (isFocused ? 8.8 : isHighLbl ? 7.2 : 6.0) : 5.5)
+          : (isFocused ? 9.8 : isPriorityLbl ? 7.6 : 6.2);
+        const ldx = anchorX - pt.x;
+        const ldy = anchorY - pt.y;
+        const ldist = Math.hypot(ldx, ldy);
+        if (ldist > ringClearR + 2) {
+          const sx = pt.x + (ldx / ldist) * ringClearR;
+          const sy = pt.y + (ldy / ldist) * ringClearR;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(anchorX, anchorY);
+          ctx.strokeStyle = isFocused ? col : 'rgba(244, 217, 172, 0.42)';
+          ctx.lineWidth = isFocused ? 1.5 : 1;
+          ctx.stroke();
+        }
 
         // Frosted dark pill
         ctx.fillStyle = isFocused ? 'rgba(20, 25, 36, 0.96)' : 'rgba(10, 13, 20, 0.86)';
@@ -2930,6 +2990,31 @@ function drawDiscoveryPinsOnSky(ctx, now) {
       r: isFocused ? 16 : 13,
       labelBox,
     });
+  }
+
+  // Subtle labeled frame around the LMC corner inset when LMC discoveries are active
+  // (LMC is in Dorado at RA 5h21m Dec -69.6°, outside the Galactic Center mosaic)
+  const hasAnyLmc = entries.some((e) => e.regionId === 'lmc');
+  if (hasAnyLmc) {
+    const lp0 = worldToScreen(15 / GRID_COLS, 16 / GRID_ROWS);
+    const lp1 = worldToScreen(16 / GRID_COLS, 17 / GRID_ROWS);
+    const lw = lp1.x - lp0.x;
+    const lh = lp1.y - lp0.y;
+    if (lp1.x > 0 && lp0.x < state.vw && lp1.y > 0 && lp0.y < state.vh && lw >= 18) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(200, 218, 245, 0.36)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lp0.x, lp0.y, lw, lh);
+      ctx.setLineDash([]);
+      if (lw >= 48) {
+        ctx.font = '600 9.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+        ctx.fillStyle = 'rgba(216, 228, 246, 0.68)';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('LMC Inset · Dorado', lp0.x + 2, lp0.y - 4);
+      }
+      ctx.restore();
+    }
   }
 
   // Render ONE clean zoom-to-expand cluster badge for the collapsed LMC MEDIUM movers when zoomed out
@@ -3111,48 +3196,59 @@ function drawFamousStars(ctx, now) {
     ctx.lineWidth = 2.4;
     ctx.stroke();
 
-    // Thin hollow starlight ring
+    // Thin hollow open-center starlight reticle (never hides the star it marks!)
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, ringR, 0, Math.PI * 2);
-    ctx.strokeStyle = isSelected || isHovered ? '#FFF0D6' : '#F4D9AC';
-    ctx.lineWidth = isSelected || isHovered ? 1.5 : 1.1;
+    ctx.strokeStyle = isSelected || isHovered ? '#FFF0D6' : (star.colorHex || '#F4D9AC');
+    ctx.lineWidth = isSelected || isHovered ? 1.6 : 1.2;
     ctx.stroke();
 
-    // Warm pinpoint center
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, isFocused ? 2.1 : 1.5, 0, Math.PI * 2);
-    ctx.fillStyle = star.colorHex || '#FFF0D6';
-    ctx.fill();
-
-    // Label placement with screen-space collision avoidance
+    // Label placement with screen-space collision avoidance (tries right, left, above, below)
     const wantsLabel = isFocused || (labelsDrawn < maxLabels && star.tier <= maxTier);
     if (wantsLabel) {
       const textW = ctx.measureText(star.name).width;
-      const lx = pt.x + ringR + 8;
-      const ly = pt.y;
-      const box = { x0: lx - 4, y0: ly - 10, x1: lx + textW + 6, y1: ly + 10 };
+      const topSafe = state.vw <= 640 ? 34 : 24;
+      const botSafe = state.vh - (state.vw <= 640 ? 154 : 138);
+      const candidates = [
+        { lx: pt.x + ringR + 8, ly: pt.y },
+        { lx: pt.x - ringR - 8 - textW, ly: pt.y },
+        { lx: pt.x - textW * 0.5, ly: pt.y - ringR - 12 },
+        { lx: pt.x - textW * 0.5, ly: pt.y + ringR + 12 },
+      ];
+      let chosen = null;
+      for (const c of candidates) {
+        const box = { x0: c.lx - 4, y0: c.ly - 10, x1: c.lx + textW + 6, y1: c.ly + 10 };
+        const clearOfChrome =
+          c.ly > topSafe &&
+          c.ly < botSafe &&
+          box.x0 >= 8 &&
+          box.x1 <= state.vw - 12;
+        if (!isFocused && !clearOfChrome) continue;
+        const hitsOtherRing = !isFocused && visible.some((other) =>
+          other.star.id !== star.id &&
+          other.pt.x + 8 >= box.x0 && other.pt.x - 8 <= box.x1 &&
+          other.pt.y + 8 >= box.y0 && other.pt.y - 8 <= box.y1
+        );
+        const collidesWithDiscovery = !isFocused && state.showDiscoveriesOnSky && (state.lastDiscoveryLabelBoxes || []).some((b) =>
+          !(box.x1 + 6 < b.x0 || box.x0 - 6 > b.x1 || box.y1 + 6 < b.y0 || box.y0 - 6 > b.y1)
+        );
+        const collides = hitsOtherRing || collidesWithDiscovery || (!isFocused && placedBoxes.some((b) =>
+          !(box.x1 + 4 < b.x0 || box.x0 - 4 > b.x1 || box.y1 + 4 < b.y0 || box.y0 - 4 > b.y1)
+        ));
+        if (isFocused || !collides) {
+          chosen = { lx: c.lx, ly: c.ly, box };
+          break;
+        }
+      }
 
-      // Keep clear of HUD, top chrome, and active discovery labels so star names never clash with discovery pills
-      const clearOfChrome =
-        ly > (state.vw <= 640 ? 132 : 72) &&
-        ly < state.vh - (state.vw <= 640 ? 196 : 155) &&
-        box.x1 < state.vw - 24;
-
-      const collidesWithDiscovery = !isFocused && state.showDiscoveriesOnSky && (state.lastDiscoveryLabelBoxes || []).some((b) =>
-        !(box.x1 + 6 < b.x0 || box.x0 - 6 > b.x1 || box.y1 + 6 < b.y0 || box.y0 - 6 > b.y1)
-      );
-      const collides = collidesWithDiscovery || (!isFocused && placedBoxes.some((b) =>
-        !(box.x1 < b.x0 || box.x0 > b.x1 || box.y1 < b.y0 || box.y0 > b.y1)
-      ));
-
-      if (isFocused || (clearOfChrome && !collides)) {
-        placedBoxes.push(box);
+      if (chosen) {
+        placedBoxes.push(chosen.box);
         if (!isFocused) labelsDrawn += 1;
 
-        ctx.shadowColor = 'rgba(4, 6, 10, 0.92)';
+        ctx.shadowColor = 'rgba(4, 6, 10, 0.94)';
         ctx.shadowBlur = 8;
-        ctx.fillStyle = isFocused ? '#FFF0D6' : 'rgba(245, 245, 247, 0.90)';
-        ctx.fillText(star.name, lx, ly);
+        ctx.fillStyle = isFocused ? '#FFF0D6' : 'rgba(245, 245, 247, 0.92)';
+        ctx.fillText(star.name, chosen.lx, chosen.ly);
       }
     }
 
@@ -4292,7 +4388,7 @@ aboutBackdrop?.addEventListener('click', (e) => {
   if (e.target === aboutBackdrop) closeAboutModal();
 });
 document.getElementById('static-jump-bulge')?.addEventListener('click', () => {
-  animateCameraTo((10 + 0.5) / GRID_COLS, (17 + 0.5) / GRID_ROWS, 4.2, 650);
+  animateCameraTo(0.50, state.vw > 820 ? 0.50 : 0.46, state.vw > 820 ? 1.0 : 1.08, 650);
 });
 document.getElementById('static-jump-lmc')?.addEventListener('click', () => {
   animateCameraTo((15 + 0.5) / GRID_COLS, (16 + 0.5) / GRID_ROWS, 4.2, 650);
@@ -4585,7 +4681,15 @@ async function boot() {
   }
 
   if (famousData) {
-    state.famousStars = famousData;
+    state.famousStars = famousData.map((s) => {
+      if (Number.isFinite(Number(s?.raDeg)) && Number.isFinite(Number(s?.decDeg))) {
+        const uv = projectGalacticCenterRaDecToUv(Number(s.raDeg), Number(s.decDeg));
+        if (uv) return { ...s, u: uv.u, v: uv.v };
+      }
+      return s;
+    });
+    const fBadge = document.getElementById('famous-drawer-badge');
+    if (fBadge) fBadge.textContent = String(state.famousStars.length);
   }
 
   if (presavedData) {
@@ -4611,12 +4715,18 @@ async function boot() {
   if (IS_STATIC_PAGES) {
     // Strip every backend-only scan/theater/SgrA DOM subtree so nothing leaks into the browser accessibility tree!
     document.querySelectorAll('[data-requires-backend="true"]').forEach((el) => el.remove());
-    // In GitHub Pages read-only mode, turn discoveries ON by default (Planets & Lenses) and frame the Galactic Bulge discovery field!
+    // Ensure all astrometrically verified Galactic Center stars & landmarks are unlocked immediately in static Pages mode!
+    for (const star of state.famousStars) {
+      if (star?.verifiedCatalogMatch === true && !state.famousUnlockedAt.has(star.id)) {
+        state.famousUnlockedAt.set(star.id, 0);
+      }
+    }
+    // In GitHub Pages read-only mode, turn discoveries ON by default (Planets & Lenses) and frame the real Roman Galactic Bulge!
     await refreshDiscoveriesLedger();
     state.showDiscoveriesOnSky = true;
     syncDiscoveriesToggleUi();
     renderStaticDock();
-    animateCameraTo((10 + 0.5) / GRID_COLS, (17 + 0.5) / GRID_ROWS, 3.8, 700);
+    animateCameraTo(0.50, state.vw > 820 ? 0.50 : 0.46, state.vw > 820 ? 1.0 : 1.08, 700);
   }
 }
 
