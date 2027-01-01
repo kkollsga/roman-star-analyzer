@@ -5,16 +5,16 @@
   "tileGx": 10,
   "tileGy": 17,
   "contributor": "rokyholler",
-  "exportedDateUtc": "2026-12-30",
-  "profileVersion": "roman-l2-v4-mjy-rce3",
-  "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
+  "exportedDateUtc": "2027-01-01",
+  "profileVersion": "roman-l2-v5-mjy-rce3",
+  "profileDigest": "ac9a3a6a79a2185a0472eb50e1c95bd3f51dad774b4db1b18c39b58ab0fff6ac",
   "catalogDigest": "359e40a3ec5d621d051baee5debf281106a468b29300e4eb3f5617098cdfba24",
-  "snapshotDigest": "8db3c87dc6b8c1e7ae8e8f1e83589cc9fe82240251e1584a2fcb47e6a999a9dc",
+  "snapshotDigest": "7d39ea2fe1c026466d9f6b77d191d7757c9f508ec22db2bbd34d250cd5883f33",
   "filter": "F146",
   "detector": "WFI03",
   "epochsCount": 35,
   "masterStarsCount": 10000,
   "timeSpanHours": 5.0788,
   "claimsPlanetCandidate": false,
-  "totalBytes": 23110393
+  "totalBytes": 23309060
 }
