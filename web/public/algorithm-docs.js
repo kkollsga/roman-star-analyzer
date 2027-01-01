@@ -33,7 +33,7 @@ export const ALGORITHM_DOCS = {
       { code: 'Real & synthetic benchmarks', desc: 'Synthetic benchmark-recovery (30 trials, 120 pt/20 h): 83.33% transit, 100% FSPL, 0/30 FPs. Single-star real-cadence benchmark-archive (30 trials; real PSF/DIA/aperture/centroid vetting & subtype checks, excluding chip/neighbor correlation): Bulge gbtds_f1_wfi01 (5.37 h) = 0% 2.5% transit, 73.3% FSPL, 86.7% flare, 96.7% EB, 0% quiet null; LMC lmc_1018_wfi01 (21.21 h) = 40.0% 2.5% transit, 96.7% FSPL, 90.0% flare, 96.7% EB, 0% quiet null.' },
     ],
     confidence:
-      'HIGH Transit (confidence.rs): ≥ 16 clean epochs, multi_channel_ok, ≥ 3 in-transit pts, BLS SNR ≥ 8, odd/even 0.80–1.25 (when measurable), secondary SNR < 4, no ambiguity (period optional). HIGH Microlensing: Δχ² ≥ 50, outside χ²_red ≤ 3, leave-two-out SNR ≥ 4.5, flare/drift/harmonic Δχ² margins ≥ 10. All 6 current det-v10 entries sit in MEDIUM (4 transit, 2 ambiguity-routed brightening).',
+      'HIGH Transit (confidence.rs): ≥ 16 clean epochs, multi_channel_ok, ≥ 3 in-transit pts, BLS SNR ≥ 8, odd/even 0.80–1.25 (when measurable), secondary SNR < 4, no ambiguity (period optional). HIGH Microlensing: Δχ² ≥ 50, outside χ²_red ≤ 3, leave-two-out SNR ≥ 4.5, flare/drift/harmonic Δχ² margins ≥ 10. All 11 current uncapped det-v10 entries sit in MEDIUM (9 LMC transit, 2 ambiguity-routed Bulge brightening).',
     references: [
       {
         citation: 'Kovács, G., Zucker, S., & Mazeh, T. (2002), A box-fitting algorithm in the search for periodic transits, A&A, 391, 369.',
@@ -225,6 +225,7 @@ export const ALGORITHM_DOCS = {
       { code: 'APERTURE_BLEND', desc: 'Emitted veto: compares r15, r25, and r35 depths on DQ-clean epochs to flag blended neighbor eclipses.' },
       { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): rejects synchronized detector drops and resets confidence.' },
       { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: checks up to 4 quiet nearby stars for correlated dips.' },
+      { code: 'SINGLE_EPOCH_OUTLIER', desc: 'Emitted veto: requires ≥ 2 genuinely dipped clean epochs (and leave-one-out multi-epoch support) so single-frame glitches in DATA + DUMO cannot promote as binaries.' },
     ],
     confidence:
       'HIGH (confidence.rs): ≥ 16 clean epochs, no hard vetoes, multi_channel_ok, at least one of {periodic BLS SNR ≥ 8, amplitude ≥ 0.12 mag, BLENDED_BINARY}, and no ambiguity cap. Non-periodic edge drops cap at MEDIUM (PARTIAL_ECLIPSE_EDGE).',
@@ -304,7 +305,7 @@ export const ALGORITHM_DOCS = {
     summary:
       'An unclassified variability candidate requiring human review: a vetted shortlisted star whose variation does not earn a transit, microlensing, flare, eclipsing-binary, or periodic/smooth-variable label.',
     steps: [
-      'Screen catalog stars with ≥ ~75% usable epochs and run template fitting on a bounded per-sector shortlist (so inventory counts reflect a ranked shortlist, not an exhaustive census).',
+      'Screen all catalog stars with ≥ ~75% usable epochs and, in uncapped default mode (top_candidates = 0), run full template competition on every statistically qualifying star and retain all vetted eligible discoveries without an arbitrary per-sector packet cap.',
       'Route vetted candidates that do not match a named class into unexplained_signal as the final fallback (some ambiguous lens/flare ties route into named groups at MEDIUM).',
       'Provide tapered 15×15 Roman F146 cutouts (where retained) and comparison-star curves for manual visual QC.',
     ],
@@ -313,9 +314,10 @@ export const ALGORITHM_DOCS = {
       { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: clears quiet comparison-star correlation checks on dips.' },
       { code: 'APERTURE_BLEND', desc: 'Emitted veto: clears multi-aperture depth consistency checks on dips.' },
       { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): clears PSF contradiction checks.' },
+      { code: 'SINGLE_EPOCH_OUTLIER', desc: 'Emitted veto: requires ≥ 2 deviating clean epochs or a multi-epoch template fit so single-frame cosmic-ray spikes are rejected.' },
     ],
     confidence:
-      'HIGH is explicitly disabled (confidence.rs:501). MEDIUM requires ≥ 16 clean epochs, multi_channel_ok, and a maximum excursion ≥ 6σ (a single ≥ 6σ outlier can satisfy this). Otherwise LOW remains possible even with ≥ 16 epochs.',
+      'HIGH is explicitly disabled (confidence.rs:501). MEDIUM requires ≥ 16 clean epochs, multi_channel_ok, multi-epoch support (clears SINGLE_EPOCH_OUTLIER), and a maximum excursion ≥ 6σ. Otherwise LOW remains possible even with ≥ 16 epochs.',
     references: [
       {
         citation: 'Coughlin, J. L., et al. (2016), Planetary Candidates Observed by Kepler. VII., ApJS, 224, 12.',

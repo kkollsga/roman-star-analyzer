@@ -1174,7 +1174,7 @@ function safeReadJson(filePath) {
 
 const REGION_SURVEY_MANIFEST = {
   'milky-way-heart': { sectors: 6 * 18, targetEpochsPerSector: 35 }, // Program 1054: 6 Bulge fields × 18 detectors × 35 Group-02 exposures
-  'lmc': { sectors: 18, targetEpochsPerSector: 35 },                 // Program 1018: 18 detectors × 35 community target (up to 579/648 research depth)
+  'lmc': { sectors: 18, targetEpochsPerSector: 579 },                // Program 1018: 18 detectors × 579 curated Nov 29–30 exposures (uncapped research target)
 };
 const CANONICAL_SURVEY_SECTORS = Object.values(REGION_SURVEY_MANIFEST).reduce((a, r) => a + r.sectors, 0);
 const CANONICAL_AVAILABLE_EPOCHS_TOTAL = Object.values(REGION_SURVEY_MANIFEST).reduce(
@@ -3620,8 +3620,12 @@ function getCommunityInventoryStatus() {
   const remainingPasses7ep =
     startedRemainingPasses + openSectors * defaultOpenPasses;
   const incompleteSectors = sectors
-    .filter((s) => Number(s.epochsCount || 0) < 35)
-    .map((s) => ({ sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: 35 }));
+    .map((s) => {
+      const regId = s.regionId || (String(s.sectorId || '').startsWith('lmc') ? 'lmc' : 'milky-way-heart');
+      const targetEp = Number(s.availableEpochs || REGION_SURVEY_MANIFEST[regId]?.targetEpochsPerSector || 35);
+      return { sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: targetEp };
+    })
+    .filter((x) => x.epochsCount < x.targetEpochs);
   const bulgeEpochs = sectors
     .filter((s) => String(s.sectorId || '').startsWith('gbtds_'))
     .reduce((a, s) => a + Number(s.epochsCount || 0), 0);

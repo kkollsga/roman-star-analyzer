@@ -191,14 +191,18 @@ pub struct IngestConfig {
     pub reanalyze: ReanalyzeConfig,
 }
 
+/// Uncapped discovery-output sentinel (`0` = fit every statistically qualifying star and retain
+/// every vetted eligible HIGH/MEDIUM/LOW discovery with zero arbitrary shortlist or packet cap).
+pub const UNCAPPED_TOP_CANDIDATES: usize = 0;
+
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
-            max_stars: crate::archive::CANONICAL_MAX_STARS,
+            max_stars: crate::archive::UNCAPPED_MAX_STARS,
             canonical_catalog: None,
             store_stamps: false,
             keep_raw: false,
-            use_dumo: false,
+            use_dumo: true,
             forced_new_sources: false,
             run_analysis: true,
             reanalyze: ReanalyzeConfig::default(),
@@ -230,7 +234,7 @@ impl Default for ReanalyzeConfig {
     fn default() -> Self {
         Self {
             aperture: ApertureChoice::R25,
-            top_candidates: 12,
+            top_candidates: UNCAPPED_TOP_CANDIDATES,
             min_chi2_red: 4.0,
             sys_floor_frac: 0.006,
             export_csv: false,
@@ -3763,11 +3767,10 @@ pub fn reanalyze_archive(
         sb.total_cmp(&sa).then(a.si.cmp(&b.si))
     });
     let variable_candidates_found = star_scores.len();
-    // Preserve compact record of EVERY statistically qualifying candidate (up to 10,000) so deep
-    // uncapped chips never silently discard genuine faint candidates behind `top_candidates = 12`!
+    // Preserve compact record of EVERY statistically qualifying candidate (uncapped!) so deep
+    // uncapped chips never silently discard genuine faint candidates behind any arbitrary limit!
     let all_qualifying_candidates: Vec<QualifyingCandidateEntry> = star_scores
         .iter()
-        .take(10_000)
         .map(|s| QualifyingCandidateEntry {
             star_id: catalog[s.si].id,
             ra_deg: catalog[s.si].ra_deg,
@@ -3785,12 +3788,16 @@ pub fn reanalyze_archive(
         })
         .collect();
 
-    // P0.2 + Blind Microlensing Upgrade: Fit-before-truncate shortlist!
-    // Build a generous shortlist (`max(cfg.top_candidates, 72)`) with dedicated shallow-transit
-    // AND isolated-brightening (`S_bright - S_dip`) queues so symmetric periodic variables and
-    // bright slow trends NEVER starve faint isolated Rubin & Szapudi-scale FSPL microlensing
-    // events before full model competition!
-    let shortlist_limit = cfg.top_candidates.max(72);
+    // Uncapped science mode (`top_candidates == 0`): fit EVERY statistically qualifying star in
+    // `star_scores` with zero arbitrary 72-star shortlist truncation! When an explicit positive cap
+    // `top_candidates > 0` is requested, keep the generous fit-before-truncate shortlist (`max(k, 72)`)
+    // with dedicated shallow-transit and isolated-brightening queues.
+    let uncapped_output = cfg.top_candidates == UNCAPPED_TOP_CANDIDATES;
+    let shortlist_limit = if uncapped_output {
+        star_scores.len()
+    } else {
+        cfg.top_candidates.max(72)
+    };
     let mut picked = HashSet::<usize>::new();
     let mut top_scores: Vec<StarScore> = Vec::with_capacity(shortlist_limit + 1);
 
@@ -3804,73 +3811,81 @@ pub fn reanalyze_archive(
         }
     }
 
-    let shallow_quota = (shortlist_limit / 4).max(16).min(shortlist_limit);
-    let mut shallow_idx: Vec<usize> = (0..star_scores.len())
-        .filter(|&i| {
-            let s = &star_scores[i];
-            s.bls_screen_snr >= 5.5
-                && s.bls_screen_depth > 0.0
-                && s.bls_screen_depth <= 0.042
-                && s.amp_mag <= 0.08
-                && s.max_dip_sig >= s.max_spike_sig * 0.65
-        })
-        .collect();
-    shallow_idx.sort_by(|&a, &b| {
-        star_scores[b]
-            .bls_screen_snr
-            .total_cmp(&star_scores[a].bls_screen_snr)
-            .then(star_scores[a].amp_mag.total_cmp(&star_scores[b].amp_mag))
-            .then(star_scores[a].si.cmp(&star_scores[b].si))
-    });
-    for i in shallow_idx.into_iter().take(shallow_quota) {
-        if picked.insert(star_scores[i].si) {
-            top_scores.push(star_scores[i].clone());
+    if uncapped_output {
+        for sc in star_scores {
+            if picked.insert(sc.si) {
+                top_scores.push(sc);
+            }
         }
-    }
+    } else {
+        let shallow_quota = (shortlist_limit / 4).max(16).min(shortlist_limit);
+        let mut shallow_idx: Vec<usize> = (0..star_scores.len())
+            .filter(|&i| {
+                let s = &star_scores[i];
+                s.bls_screen_snr >= 5.5
+                    && s.bls_screen_depth > 0.0
+                    && s.bls_screen_depth <= 0.042
+                    && s.amp_mag <= 0.08
+                    && s.max_dip_sig >= s.max_spike_sig * 0.65
+            })
+            .collect();
+        shallow_idx.sort_by(|&a, &b| {
+            star_scores[b]
+                .bls_screen_snr
+                .total_cmp(&star_scores[a].bls_screen_snr)
+                .then(star_scores[a].amp_mag.total_cmp(&star_scores[b].amp_mag))
+                .then(star_scores[a].si.cmp(&star_scores[b].si))
+        });
+        for i in shallow_idx.into_iter().take(shallow_quota) {
+            if picked.insert(star_scores[i].si) {
+                top_scores.push(star_scores[i].clone());
+            }
+        }
 
-    // Dedicated isolated-brightening queue (`S_isolated = S_bright - S_dip`):
-    // Strongly prioritizes positive finite-duration brightenings over symmetric periodic variables
-    // that dip as strongly as they peak!
-    let micro_quota = (shortlist_limit / 2)
-        .max(32)
-        .min(shortlist_limit.saturating_sub(top_scores.len()));
-    let mut micro_idx: Vec<usize> = (0..star_scores.len())
-        .filter(|&i| {
-            let s = &star_scores[i];
-            !picked.contains(&s.si)
-                && (s.bright_screen_snr >= 5.5
-                    || (s.max_spike_sig >= 4.0
-                        && s.max_spike_sig > s.max_dip_sig * 1.15
-                        && s.eta < 1.85))
-        })
-        .collect();
-    micro_idx.sort_by(|&a, &b| {
-        let sa = &star_scores[a];
-        let sb = &star_scores[b];
-        let iso_a = sa.bright_screen_snr > sa.bls_screen_snr * 1.25
-            && sa.max_spike_sig > sa.max_dip_sig * 1.15;
-        let iso_b = sb.bright_screen_snr > sb.bls_screen_snr * 1.25
-            && sb.max_spike_sig > sb.max_dip_sig * 1.15;
-        let score_a = sa.bright_screen_snr - sa.bls_screen_snr;
-        let score_b = sb.bright_screen_snr - sb.bls_screen_snr;
-        iso_b
-            .cmp(&iso_a)
-            .then_with(|| score_b.total_cmp(&score_a))
-            .then_with(|| sb.bright_screen_snr.total_cmp(&sa.bright_screen_snr))
-            .then(sa.si.cmp(&sb.si))
-    });
-    for i in micro_idx.into_iter().take(micro_quota) {
-        if picked.insert(star_scores[i].si) {
-            top_scores.push(star_scores[i].clone());
+        // Dedicated isolated-brightening queue (`S_isolated = S_bright - S_dip`):
+        // Strongly prioritizes positive finite-duration brightenings over symmetric periodic variables
+        // that dip as strongly as they peak!
+        let micro_quota = (shortlist_limit / 2)
+            .max(32)
+            .min(shortlist_limit.saturating_sub(top_scores.len()));
+        let mut micro_idx: Vec<usize> = (0..star_scores.len())
+            .filter(|&i| {
+                let s = &star_scores[i];
+                !picked.contains(&s.si)
+                    && (s.bright_screen_snr >= 5.5
+                        || (s.max_spike_sig >= 4.0
+                            && s.max_spike_sig > s.max_dip_sig * 1.15
+                            && s.eta < 1.85))
+            })
+            .collect();
+        micro_idx.sort_by(|&a, &b| {
+            let sa = &star_scores[a];
+            let sb = &star_scores[b];
+            let iso_a = sa.bright_screen_snr > sa.bls_screen_snr * 1.25
+                && sa.max_spike_sig > sa.max_dip_sig * 1.15;
+            let iso_b = sb.bright_screen_snr > sb.bls_screen_snr * 1.25
+                && sb.max_spike_sig > sb.max_dip_sig * 1.15;
+            let score_a = sa.bright_screen_snr - sa.bls_screen_snr;
+            let score_b = sb.bright_screen_snr - sb.bls_screen_snr;
+            iso_b
+                .cmp(&iso_a)
+                .then_with(|| score_b.total_cmp(&score_a))
+                .then_with(|| sb.bright_screen_snr.total_cmp(&sa.bright_screen_snr))
+                .then(sa.si.cmp(&sb.si))
+        });
+        for i in micro_idx.into_iter().take(micro_quota) {
+            if picked.insert(star_scores[i].si) {
+                top_scores.push(star_scores[i].clone());
+            }
         }
-    }
 
-    for sc in star_scores {
-        if top_scores.len() >= shortlist_limit {
-            break;
-        }
-        if picked.insert(sc.si) {
-            top_scores.push(sc);
+        for sc in star_scores {
+            if top_scores.len() >= shortlist_limit {
+                break;
+            }
+            if picked.insert(sc.si) {
+                top_scores.push(sc);
+            }
         }
     }
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
@@ -5275,6 +5290,77 @@ pub fn reanalyze_archive(
         let disc_group = pkt
             .discovery_group
             .unwrap_or(DiscoveryGroup::UnexplainedSignal);
+        // Multi-epoch cosmic-ray / single-frame dropout gate (critical for ramp-jump-free
+        // `DATA + DUMO` extraction where unmasked cosmic rays produce isolated 1-epoch spikes):
+        // require >= 2 genuinely deviating DQ-clean epochs for non-template EBs, catalog-star
+        // outbursts, and unexplained signals so single-exposure artifacts are vetoed cleanly.
+        if (pkt.vetting_status == "PASS" || pkt.vetting_status == "BLENDED_BINARY")
+            && hard_vetoes[pi].is_empty()
+        {
+            let eff_floor = lookup_empirical_sys_floor(
+                &empirical_noise_bins,
+                pkt.median_ab_mag,
+                cfg.sys_floor_frac,
+            );
+            let mut dip_support = 0usize;
+            let mut bright_support = 0usize;
+            let mut abs_zs: Vec<f64> = Vec::with_capacity(pkt.light_curve.len());
+            for pt in &pkt.light_curve {
+                if !pt.dq_clean
+                    || !pt.flux.is_finite()
+                    || pt.flux <= 0.0
+                    || !pt.rel_flux.is_finite()
+                {
+                    continue;
+                }
+                let med_f = (pt.flux / pt.rel_flux.max(1e-6)).max(1e-6);
+                let tot_err = (pt.flux_err * pt.flux_err + (med_f * eff_floor).powi(2))
+                    .sqrt()
+                    .max(1e-6);
+                let z = ((pt.flux - med_f) / tot_err) as f64;
+                abs_zs.push(z.abs());
+                if z <= -2.5 && pt.rel_flux <= 0.985 {
+                    dip_support += 1;
+                } else if z >= 2.5 && pt.rel_flux >= 1.015 {
+                    bright_support += 1;
+                }
+            }
+            abs_zs.sort_by(|a, b| b.total_cmp(a));
+            let second_max_z = abs_zs.get(1).copied().unwrap_or(0.0);
+            let l1o_chi2_red = if abs_zs.len() >= 4 {
+                let sum_sq: f64 = abs_zs.iter().skip(1).map(|&z| z * z).sum();
+                sum_sq / (abs_zs.len() - 2) as f64
+            } else {
+                f64::INFINITY
+            };
+            // Leave-one-out single-epoch check: if removing the single most extreme epoch leaves
+            // a completely flat quiet star (`l1o_chi2_red < 1.8` and `second_max_z < 3.0`), the
+            // entire signal came from one isolated exposure (e.g. an unmasked cosmic ray in DUMO).
+            let pure_single_epoch = abs_zs.len() >= 6 && l1o_chi2_red < 1.8 && second_max_z < 3.0;
+            let has_multi_transit = pkt
+                .planet_analysis
+                .transit
+                .as_ref()
+                .is_some_and(|t| t.valid_in_transit >= 2);
+            let has_multi_model = has_multi_transit
+                || pkt.planet_analysis.microlensing.is_some()
+                || pkt.planet_analysis.flare.is_some()
+                || pkt.planet_analysis.periodic.is_some()
+                || pkt.planet_analysis.eclipsing_binary.is_some();
+            let single_epoch_artifact = pure_single_epoch
+                || match disc_group {
+                    DiscoveryGroup::ExplosionTransient => bright_support < 2,
+                    DiscoveryGroup::EclipsingBinary => dip_support < 2,
+                    DiscoveryGroup::UnexplainedSignal => {
+                        !has_multi_model && dip_support < 2 && bright_support < 2
+                    }
+                    _ => false,
+                };
+            if single_epoch_artifact {
+                pkt.vetting_status = "SINGLE_EPOCH_OUTLIER".to_string();
+                hard_vetoes[pi].push(ReasonCode::SingleEpochOutlier);
+            }
+        }
         // Kepler/TESS/Gaia EB catalog standard (Kirk+ 2016, Prša+ 2022, Mowlavi+ 2023):
         // One-sided partial ingresses/egresses at the boundary of a short observation window
         // (missing recovery on one side) are capped at `MEDIUM` (`PARTIAL_ECLIPSE_EDGE`) rather
@@ -5307,14 +5393,16 @@ pub fn reanalyze_archive(
         pkt.confidence_policy_version = Some(decision.policy_version);
     }
 
-    // Post-fit prioritization & truncation to `cfg.top_candidates`:
-    // Confirmed HIGH and MEDIUM planets/lenses, explosions, and flares ALWAYS rank ahead of
-    // generic variables and hard-vetoed artifacts (eliminating shortlist starvation!), and
-    // `force_include_star_id` is ALWAYS preserved.
+    // Post-fit prioritization & retention:
+    // - When `cfg.top_candidates == 0` (UNCAPPED default), retain EVERY vetted eligible discovery
+    //   (`HIGH`, `MEDIUM`, or `LOW` with `classification != "quiet_star"`, plus `force_include_star_id`
+    //   if requested) with zero arbitrary packet cap, while excluding rejected `VETOED`/`INSUFFICIENT`
+    //   noise packets so `proof_packets.json` stays lean.
+    // - When `cfg.top_candidates > 0`, rank by tier + significance and truncate to `keep_n`.
     let keep_n = cfg
         .top_candidates
         .max(usize::from(cfg.force_include_star_id.is_some()));
-    if packets.len() > 1 || packets.len() > keep_n {
+    if uncapped_output || packets.len() > 1 || packets.len() > keep_n {
         let packet_tier = |p: &ProofPacket| -> u8 {
             if cfg.force_include_star_id == Some(p.star_id) {
                 return 0;
@@ -5381,14 +5469,27 @@ pub fn reanalyze_archive(
                 },
             }
         };
-        let mut order: Vec<usize> = (0..packets.len()).collect();
+        let mut order: Vec<usize> = if uncapped_output {
+            (0..packets.len())
+                .filter(|&i| {
+                    let p = &packets[i];
+                    cfg.force_include_star_id == Some(p.star_id)
+                        || (matches!(p.confidence.as_deref(), Some("HIGH" | "MEDIUM" | "LOW"))
+                            && p.classification != "quiet_star")
+                })
+                .collect()
+        } else {
+            (0..packets.len()).collect()
+        };
         order.sort_by(|&a, &b| {
             packet_tier(&packets[a])
                 .cmp(&packet_tier(&packets[b]))
                 .then_with(|| packet_sig(&packets[b]).total_cmp(&packet_sig(&packets[a])))
                 .then(a.cmp(&b))
         });
-        order.truncate(keep_n);
+        if !uncapped_output {
+            order.truncate(keep_n);
+        }
         let kept_set: HashSet<usize> = order.iter().copied().collect();
         let mut ranked_packets = Vec::with_capacity(order.len());
         let mut old = std::mem::take(&mut packets)
@@ -8304,6 +8405,60 @@ pub fn benchmark_archive_recovery(
         }
         if grp == DiscoveryGroup::EclipsingBinary && is_partial_edge_eclipse(&lc_pts, &pa) {
             amb.push(ReasonCode::PartialEclipseEdge);
+        }
+        if (vetting_status == "PASS" || vetting_status == "BLENDED_BINARY")
+            && hard_vetoes.is_empty()
+        {
+            let mut dip_support = 0usize;
+            let mut bright_support = 0usize;
+            let mut abs_zs: Vec<f64> = Vec::with_capacity(lc_pts.len());
+            for pt in &lc_pts {
+                if !pt.dq_clean
+                    || !pt.flux.is_finite()
+                    || pt.flux <= 0.0
+                    || !pt.rel_flux.is_finite()
+                {
+                    continue;
+                }
+                let tot_err = (pt.flux_err * pt.flux_err + (med_f * host.eff_sys_floor).powi(2))
+                    .sqrt()
+                    .max(1e-6);
+                let z = ((pt.flux - med_f) / tot_err) as f64;
+                abs_zs.push(z.abs());
+                if z <= -2.5 && pt.rel_flux <= 0.985 {
+                    dip_support += 1;
+                } else if z >= 2.5 && pt.rel_flux >= 1.015 {
+                    bright_support += 1;
+                }
+            }
+            abs_zs.sort_by(|a, b| b.total_cmp(a));
+            let second_max_z = abs_zs.get(1).copied().unwrap_or(0.0);
+            let l1o_chi2_red = if abs_zs.len() >= 4 {
+                let sum_sq: f64 = abs_zs.iter().skip(1).map(|&z| z * z).sum();
+                sum_sq / (abs_zs.len() - 2) as f64
+            } else {
+                f64::INFINITY
+            };
+            let pure_single_epoch = abs_zs.len() >= 6 && l1o_chi2_red < 1.8 && second_max_z < 3.0;
+            let has_multi_transit = pa.transit.as_ref().is_some_and(|t| t.valid_in_transit >= 2);
+            let has_multi_model = has_multi_transit
+                || pa.microlensing.is_some()
+                || pa.flare.is_some()
+                || pa.periodic.is_some()
+                || pa.eclipsing_binary.is_some();
+            let single_epoch_artifact = pure_single_epoch
+                || match grp {
+                    DiscoveryGroup::ExplosionTransient => bright_support < 2,
+                    DiscoveryGroup::EclipsingBinary => dip_support < 2,
+                    DiscoveryGroup::UnexplainedSignal => {
+                        !has_multi_model && dip_support < 2 && bright_support < 2
+                    }
+                    _ => false,
+                };
+            if single_epoch_artifact {
+                vetting_status = "SINGLE_EPOCH_OUTLIER";
+                hard_vetoes.push(ReasonCode::SingleEpochOutlier);
+            }
         }
         let clean_epochs = host.clean.iter().filter(|&&c| c).count();
         let dec = evaluate_stellar_confidence(&StellarConfidenceInput {

@@ -4700,8 +4700,6 @@ pub fn link_visits_cross_match(
         });
     }
     multi_visit_sources.sort_by(|a, b| b.peak_snr.total_cmp(&a.peak_snr));
-    multi_visit_sources.truncate(500);
-    new_sources.truncate(500);
 
     let visit_summaries: Vec<VisitSummary> = visits
         .iter()

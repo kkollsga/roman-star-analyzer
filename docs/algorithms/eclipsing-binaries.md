@@ -34,6 +34,7 @@ Roman's Bulge commissioning sequence packs 5 exposures per visit early (V1–V5)
 - **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`, `timeseries.rs:4333–4355`):** Evaluated *before* `BLENDED_BINARY` promotion so an aperture-only `r15` dip contradicted by flat PSF (`< 35%` of primary depth) and flat DIA cannot bypass vetting.
 - **`APERTURE_BLEND` (`timeseries.rs:4360`):** Flags dips where `r15 < 45%` of primary depth or `r35 > 2.2× r15` with `r15 < 50%` of primary on DQ-clean epochs.
 - **`EPOCH_SYSTEMATIC` & `COMPARISON_CORRELATED`:** Reject synchronized detector drops and neighbor-correlated dips.
+- **`SINGLE_EPOCH_OUTLIER`:** Rejects single-exposure dropouts (`< 2` genuinely dipped DQ-clean epochs, or leave-one-out reduced $\chi^2 < 1.8$ with second-largest $|z| < 3.0$) so unmasked cosmic rays or single-frame glitches in `DATA + DUMO` extraction cannot promote as eclipsing binaries.
 - **Postage stamps:** Retained `15×15` cutouts (`candidate_stamps.json`, radially tapered from `3.6` to `5.0 px` and rounded to 2 decimals) aid visual inspection when present; individual frames or entries may be absent in older shards.
 
 ---

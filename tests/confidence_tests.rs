@@ -437,7 +437,17 @@ fn det_v8_preserves_medium_followups_excludes_vetoed_and_fails_closed_on_corrupt
     )
     .unwrap();
 
-    let (_sum, pkts) = reanalyze_archive(&arc, &ReanalyzeConfig::default()).unwrap();
+    // Bounded diagnostic mode (`top_candidates: 12`) preserves VETOED rows in `proof_packets.json`
+    // so we can assert both their VETOED labels and that `build_community_inventory` excludes them;
+    // uncapped default mode (`top_candidates: 0`) omits VETOED rows directly.
+    let (_sum, pkts) = reanalyze_archive(
+        &arc,
+        &ReanalyzeConfig {
+            top_candidates: 12,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let p0 = pkts
         .iter()
         .find(|p| p.star_id == 0)
@@ -2593,6 +2603,193 @@ fn phase3_benchmark_archive_and_weighted_tangent_mover_refit() {
     );
 
     let _ = fs::remove_dir_all(&dir_b);
+
+    // 1c. Uncapped science defaults (`top_candidates == 0`, `max_stars == 0`, `use_dumo == true`,
+    //     `LMC_1018_AVAILABLE_EPOCHS == 579`): build an archive with 85 genuine eclipsing binaries
+    //     (exceeding both the legacy 12-packet and 72-shortlist caps!) plus 10 PSF-contradicted
+    //     vetoed stars and 15 quiet stars; confirm `ReanalyzeConfig::default()` fits & retains ALL
+    //     85 genuine discoveries while excluding the 10 vetoed artifacts!
+    let def_ing = roman_star_analyzer::timeseries::IngestConfig::default();
+    assert_eq!(
+        def_ing.max_stars,
+        roman_star_analyzer::archive::UNCAPPED_MAX_STARS
+    );
+    assert!(def_ing.use_dumo);
+    assert_eq!(
+        ReanalyzeConfig::default().top_candidates,
+        roman_star_analyzer::timeseries::UNCAPPED_TOP_CANDIDATES
+    );
+    assert_eq!(
+        roman_star_analyzer::batch::LMC_1018_AVAILABLE_EPOCHS,
+        roman_star_analyzer::batch::LMC_1018_NOV29_CURATED_EPOCHS
+    );
+
+    let dir_u =
+        std::env::temp_dir().join(format!("roman_uncapped_zero_limits_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_u);
+    let arc_u = RomanArchive::open_or_create(&dir_u).unwrap();
+    let n_u_eb = 85usize;
+    let n_u_veto = 10usize;
+    let n_u_cr_spike = 3usize;
+    let n_u_cr_drop = 3usize;
+    let n_u_quiet = 600usize;
+    let n_u_stars = n_u_eb + n_u_veto + n_u_cr_spike + n_u_cr_drop + n_u_quiet;
+    let cat_u: Vec<ArchiveStar> = (0..n_u_stars)
+        .map(|i| ArchiveStar {
+            id: i,
+            x_ref: 80.0 + (i % 15) as f64 * 120.0,
+            y_ref: 80.0 + (i / 15) as f64 * 120.0,
+            ra_deg: Some(80.0 + (i % 15) as f64 * 0.004),
+            dec_deg: Some(-69.3 + (i / 15) as f64 * 0.004),
+            ref_flux_r15: 2000.0,
+            ref_flux_r25: 2000.0,
+            ref_flux_r35: 2000.0,
+            ref_snr: 150.0,
+            fwhm_px: 2.0,
+            sharpness: 0.7,
+            roundness: 0.05,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_u_sha = arc_u.save_catalog(&cat_u).unwrap();
+    let prof_u = ExtractionProfile::for_options_v5(0, true);
+    let mut man_u = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        profile_digest: prof_u.digest(),
+        extraction_profile: prof_u,
+        catalog_digest: cat_u_sha,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI04".into()),
+        ra_v1: Some(80.3),
+        dec_v1: Some(-69.3),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "u_ep_000".into(),
+        master_stars_count: n_u_stars,
+        total_detected_ref_stars: n_u_stars,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    let n_u_ep = 24usize;
+    for ei in 0..n_u_ep {
+        let mut recs = Vec::with_capacity(n_u_stars);
+        for si in 0..n_u_stars {
+            // Spread each EB's eclipse across different interior epochs so chip-wide systematic veto never trips
+            let dip_center = 4 + (si % 16);
+            let is_dip = ei == dip_center || ei == dip_center + 1 || ei == dip_center + 2;
+            let (f_ap, f_psf) = if si < n_u_eb {
+                let mult = if is_dip { 0.65f32 } else { 1.0f32 };
+                (2000.0 * mult, 2000.0 * mult)
+            } else if si < n_u_eb + n_u_veto {
+                // PSF-contradicted artifact: deep r25 dip, flat PSF!
+                let mult = if is_dip { 0.70f32 } else { 1.0f32 };
+                (2000.0 * mult, 2000.0)
+            } else if si < n_u_eb + n_u_veto + n_u_cr_spike {
+                // Single-epoch 10x cosmic-ray spike (must be vetoed as SINGLE_EPOCH_OUTLIER, NOT ExplosionTransient HIGH!)
+                let mult = if ei == 10 + (si % 3) { 10.0f32 } else { 1.0f32 };
+                (2000.0 * mult, 2000.0 * mult)
+            } else if si < n_u_eb + n_u_veto + n_u_cr_spike + n_u_cr_drop {
+                // Single-epoch 60% dropout (must be vetoed as SINGLE_EPOCH_OUTLIER, NOT EclipsingBinary HIGH!)
+                let mult = if ei == 14 + (si % 3) { 0.40f32 } else { 1.0f32 };
+                (2000.0 * mult, 2000.0 * mult)
+            } else {
+                (2000.0, 2000.0)
+            };
+            recs.push(RawStarEpoch {
+                flux_r15: f_ap,
+                err_r15: 6.0,
+                flux_r25: f_ap,
+                err_r25: 6.0,
+                flux_r35: f_ap,
+                err_r35: 6.0,
+                flux_psf: f_psf,
+                err_psf: 6.0,
+                flux_dia: f_psf,
+                err_dia: 6.0,
+                sky_bg: 10.0,
+                sky_rms: 1.0,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA,
+            });
+        }
+        let obs_id = format!("u_ep_{ei:03}");
+        let (ef, psha, asha) = arc_u.save_epoch_records(&obs_id, &recs).unwrap();
+        let total_min = ei * 20;
+        let iso = format!("2026-11-30T{:02}:{:02}:00Z", total_min / 60, total_min % 60);
+        man_u.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/{obs_id}.asdf"),
+            start_time: iso.clone(),
+            mid_time: Some(iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: ei as f64 / 3.0,
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            conversion_megajanskys: Some(1.0),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 900),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_u_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc_u.save_manifest(&mut man_u).unwrap();
+    let (_sum_u, pkts_u) = reanalyze_archive(&arc_u, &ReanalyzeConfig::default()).unwrap();
+    assert_eq!(
+        pkts_u.len(),
+        n_u_eb,
+        "Uncapped default mode must fit & retain ALL {n_u_eb} genuine EBs (>72 shortlist & >12 packet caps) and exclude all {n_u_veto} vetoed stars, got {}",
+        pkts_u.len()
+    );
+    assert!(
+        pkts_u
+            .iter()
+            .all(|p| p.star_id < n_u_eb && p.confidence.as_deref() == Some("HIGH")),
+        "Every retained uncapped packet must be a genuine HIGH EB, zero vetoed leaks"
+    );
+    let _ = fs::remove_dir_all(&dir_u);
 
     // 2. Inverse-variance SNR^2-weighted gnomonic TAN tangent-plane mover refit across RA 359.99->0.01
     //    seam at Dec = -60 deg (cos(dec) = 0.5) with one noisy low-SNR outlier!

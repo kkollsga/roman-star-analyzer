@@ -41,7 +41,7 @@ This discovery group collects **stationary transient candidates** from differenc
 - **Stationary new-source `HIGH`:** Requires **`≥ 6` detections**, **`≥ 3` distinct detector placements** (dithers), valid WCS, position scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, and reference flux `≤ 1.5`.
 - **Stationary new-source `MEDIUM`:** Requires **`≥ 4` detections**, **`≥ 1` clean stamp**, valid WCS, position scatter `< 0.35 px`, and peak SNR `≥ 6` (without meeting all `HIGH` cuts).
 - **Stationary new-source `LOW`:** Requires **`≥ 1` clean stamp** and either `3` detections, OR `≥ 4` detections failing one or more `MEDIUM` cuts (for example, missing WCS, scatter `≥ 0.35 px`, or peak SNR `< 6`). **`0` clean stamps** returns `INSUFFICIENT` with `MISSING_MORPHOLOGY` (evaluated first), and fewer than `3` detections with clean stamps returns `INSUFFICIENT` with `INSUFFICIENT_CLEAN_EPOCHS`.
-- **Catalog-star outburst `HIGH`:** Requires `≥ 16` clean epochs, no hard vetoes, `multi_channel_ok`, amplitude `≥ 0.8 mag`, no accepted periodic or flare fit, and no ambiguity flag.
+- **Catalog-star outburst `HIGH`:** Requires `≥ 16` clean epochs, `≥ 2` genuinely brightened clean epochs (single-epoch spikes are hard-vetoed as `SINGLE_EPOCH_OUTLIER`), no hard vetoes, `multi_channel_ok`, amplitude `≥ 0.8 mag`, no accepted periodic or flare fit, and no ambiguity flag.
 
 ---
 

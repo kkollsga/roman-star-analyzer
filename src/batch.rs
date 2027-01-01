@@ -10,7 +10,7 @@
 //! - `export_contributor_batch`: sanitizes and exports completed sectors into
 //!   `contributions/<sector>/<handle>/` and runs offline zero-trust batch policy verification.
 
-use crate::archive::{ApertureChoice, RomanArchive, CANONICAL_MAX_STARS};
+use crate::archive::{ApertureChoice, RomanArchive, UNCAPPED_MAX_STARS};
 use crate::share::{
     export_contribution_shard_with_options, is_valid_handle, verify_contribution_batch,
     BatchPolicy, CommunityInventory, ContributionBatchReport, DEFAULT_MIN_EPOCHS_PER_SECTOR,
@@ -31,7 +31,7 @@ use std::process::Command;
 ///   exposures (`r0101802001001`, roll 166.2°), processed as separate visit archives and linked
 ///   by sky coordinates (never blindly merged across the 12.76° roll change!).
 pub const GBTDS_F1_AVAILABLE_EPOCHS: usize = 35;
-pub const LMC_1018_AVAILABLE_EPOCHS: usize = 35;
+pub const LMC_1018_AVAILABLE_EPOCHS: usize = LMC_1018_NOV29_CURATED_EPOCHS;
 pub const LMC_1018_NOV17_PREFIX: &str = "roman/public/1018/L2/r0101801003001";
 pub const LMC_1018_NOV29_PREFIX: &str = "roman/public/1018/L2/r0101802001001";
 pub const LMC_1018_NOV17_EPOCHS: usize = 216;
@@ -1636,10 +1636,10 @@ pub fn run_contributor_batch_with_options(
             },
             arc_dir.display()
         );
-        // Inherit existing shard's `max_stars_cap` when infilling a seed archive;
-        // default fresh GitHub-PR contributor batches to GitHub-safe `CANONICAL_MAX_STARS` (10k)
-        // so 7–35 epoch PR shards stay well under the 5 MiB/file and 32 MiB/shard PR limits
-        // (while `ingest-l2` and `ingest-field` default to uncapped `0` for deep research runs!).
+        // Inherit existing shard's `max_stars_cap` and `use_dumo` when infilling a seed archive;
+        // default fresh shards to uncapped `UNCAPPED_MAX_STARS` (0) with `use_dumo = true`
+        // (`DATA + DUMO`, ramp-jump-free flux matching Rubin & Szapudi 2026 / arXiv:2612.27341)
+        // so new scans have zero arbitrary bright-star cutoff!
         let existing_profile = RomanArchive::open_existing(&arc_dir)
             .and_then(|a| a.load_manifest())
             .map(|m| m.extraction_profile)
@@ -1647,8 +1647,11 @@ pub fn run_contributor_batch_with_options(
         let effective_max_stars = existing_profile
             .as_ref()
             .map(|p| p.max_stars_cap)
-            .unwrap_or(CANONICAL_MAX_STARS);
-        let effective_dumo = existing_profile.as_ref().is_some_and(|p| p.use_dumo);
+            .unwrap_or(UNCAPPED_MAX_STARS);
+        let effective_dumo = existing_profile
+            .as_ref()
+            .map(|p| p.use_dumo)
+            .unwrap_or(true);
         let cfg = IngestConfig {
             canonical_catalog: None,
             max_stars: effective_max_stars,

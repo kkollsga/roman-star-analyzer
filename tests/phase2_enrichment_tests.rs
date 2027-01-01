@@ -179,6 +179,7 @@ fn phase2_v5_ingest_strict_v4_replay_tamper_rejection_and_v2_v3_bit_identity() {
     let arc_dir = root.join("v5_arc");
     let cfg = IngestConfig {
         max_stars: CANONICAL_MAX_STARS,
+        use_dumo: false,
         run_analysis: true,
         ..Default::default()
     };

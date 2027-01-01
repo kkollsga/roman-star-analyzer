@@ -863,11 +863,16 @@ function main() {
 
   // 5. Build unified config.json & discoveries.json matching /api/config and /api/discoveries
   const totalSurveySectors = 126;
-  const totalAvailableEpochs = totalSurveySectors * 35;
-  const completeSectors = sectors.filter((s) => Number(s.epochsCount || 0) >= 35).length;
+  const targetForSector = (sectorId) => (String(sectorId || '').startsWith('lmc_') ? 579 : 35);
+  const totalAvailableEpochs = 108 * 35 + 18 * 579; // 14,202 curated STScI commissioning epochs
+  const completeSectors = sectors.filter((s) => Number(s.epochsCount || 0) >= targetForSector(s.sectorId)).length;
   const incompleteSectors = sectors
-    .filter((s) => Number(s.epochsCount || 0) < 35)
-    .map((s) => ({ sectorId: s.sectorId, epochsCount: Number(s.epochsCount || 0), targetEpochs: 35 }));
+    .filter((s) => Number(s.epochsCount || 0) < targetForSector(s.sectorId))
+    .map((s) => ({
+      sectorId: s.sectorId,
+      epochsCount: Number(s.epochsCount || 0),
+      targetEpochs: targetForSector(s.sectorId),
+    }));
   const bulgeSectors = sectors.filter((s) => String(s.sectorId).startsWith('gbtds_'));
   const lmcSectors = sectors.filter((s) => String(s.sectorId).startsWith('lmc_'));
 

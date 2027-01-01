@@ -131,6 +131,7 @@ pub enum ReasonCode {
     StampArtifact,
     NegativeRefDefect,
     MissingMorphology,
+    SingleEpochOutlier,
 
     // Ambiguity / follow-up caps (MEDIUM)
     CadenceLimited2Pt,
@@ -171,6 +172,7 @@ impl ReasonCode {
             ReasonCode::StampArtifact => "STAMP_ARTIFACT",
             ReasonCode::NegativeRefDefect => "NEGATIVE_REF_DEFECT",
             ReasonCode::MissingMorphology => "MISSING_MORPHOLOGY",
+            ReasonCode::SingleEpochOutlier => "SINGLE_EPOCH_OUTLIER",
             ReasonCode::CadenceLimited2Pt => "CADENCE_LIMITED_2PT",
             ReasonCode::OddEvenAmbiguous => "ODD_EVEN_AMBIGUOUS",
             ReasonCode::LensVsHarmonic => "LENS_VS_HARMONIC",
@@ -252,6 +254,7 @@ pub fn hard_veto_from_status(vetting_status: &str) -> Option<ReasonCode> {
         "COMPARISON_CORRELATED" => Some(ReasonCode::ComparisonCorrelated),
         "SOLAR_SYSTEM_CROSSING" => Some(ReasonCode::SolarSystemCrossing),
         "CHECK_CENTROID" | "BLEND_WARNING" => Some(ReasonCode::CentroidShift),
+        "SINGLE_EPOCH_OUTLIER" => Some(ReasonCode::SingleEpochOutlier),
         _ => Some(ReasonCode::UnresolvedModel),
     }
 }

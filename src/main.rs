@@ -289,8 +289,8 @@ enum Commands {
         #[arg(long, default_value = "r25")]
         aperture: String,
 
-        /// Maximum number of top variable/transit/lens Proof Packets to save
-        #[arg(long, default_value_t = 12)]
+        /// Maximum number of top variable/transit/lens Proof Packets to save (0 = uncapped, retain all eligible discoveries)
+        #[arg(long, default_value_t = roman_star_analyzer::timeseries::UNCAPPED_TOP_CANDIDATES)]
         top_candidates: usize,
 
         /// Archive `15x15` float16 postage-stamp cubes for every star (~1.7-4.2 MB/epoch)
@@ -301,8 +301,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         keep_raw: bool,
 
-        /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry
+        /// Disable NASA's `roman.dumo` ramp-jump compensation plane (default: enabled for ramp-jump-free flux)
         #[arg(long, default_value_t = false)]
+        no_dumo: bool,
+
+        /// Compatibility flag (no-op; `roman.dumo` is enabled by default unless `--no-dumo` is passed)
+        #[arg(long, default_value_t = false, hide = true)]
         dumo: bool,
 
         /// Spool aligned frames to bounded RAII scratch tiles to attach local advisory forced
@@ -334,8 +338,12 @@ enum Commands {
         #[arg(long, default_value = "r25")]
         aperture: String,
 
-        /// Add NASA's `roman.dumo` ramp-jump compensation plane to `roman.data` before photometry
+        /// Disable NASA's `roman.dumo` ramp-jump compensation plane (default: enabled)
         #[arg(long, default_value_t = false)]
+        no_dumo: bool,
+
+        /// Compatibility flag (no-op; `roman.dumo` is enabled by default unless `--no-dumo` is passed)
+        #[arg(long, default_value_t = false, hide = true)]
         dumo: bool,
 
         /// List of multi-detector Roman L2 `.asdf` S3 URLs or local paths (auto-grouped by `_wfiNN_`)
@@ -398,8 +406,8 @@ enum Commands {
         #[arg(long, default_value = "r25")]
         aperture: String,
 
-        /// Maximum number of top variable/transit/lens Proof Packets to save
-        #[arg(long, default_value_t = 12)]
+        /// Maximum number of top variable/transit/lens Proof Packets to save (0 = uncapped, retain all eligible discoveries)
+        #[arg(long, default_value_t = roman_star_analyzer::timeseries::UNCAPPED_TOP_CANDIDATES)]
         top_candidates: usize,
 
         /// Minimum reduced chi-squared variability threshold
@@ -1865,7 +1873,8 @@ fn main() {
             top_candidates,
             stamps,
             keep_raw,
-            dumo,
+            no_dumo,
+            dumo: _,
             forced_new_sources,
             no_analyze,
             sources,
@@ -1879,7 +1888,7 @@ fn main() {
                 canonical_catalog: catalog,
                 store_stamps: stamps,
                 keep_raw,
-                use_dumo: dumo,
+                use_dumo: !no_dumo,
                 forced_new_sources,
                 run_analysis: !no_analyze,
                 reanalyze: ReanalyzeConfig {
@@ -1910,7 +1919,8 @@ fn main() {
             dir,
             max_stars,
             aperture,
-            dumo,
+            no_dumo,
+            dumo: _,
             sources,
         } => {
             let ap = ApertureChoice::from_name(&aperture).unwrap_or_else(|| {
@@ -1933,7 +1943,7 @@ fn main() {
                 let arc_dir = dir.join(det);
                 let cfg = IngestConfig {
                     max_stars,
-                    use_dumo: dumo,
+                    use_dumo: !no_dumo,
                     run_analysis: true,
                     reanalyze: ReanalyzeConfig {
                         aperture: ap,

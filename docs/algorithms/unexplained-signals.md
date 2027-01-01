@@ -14,7 +14,7 @@ Keeping ambiguous signals in a conservative bucket avoids forcing uncertain ligh
 
 ## 2. Technical Routing Behavior (`src/timeseries.rs:5833`, `src/confidence.rs:501`)
 
-1. **Shortlist & screening scope:** Reanalysis screens stars (`≥ ~75%` usable epochs) and fits a bounded shortlist per sector (`timeseries.rs:3136, 3443`). Not every star in the 10,000-star catalog receives full template competition.
+1. **Screening scope:** Reanalysis screens all catalog stars with `≥ ~75%` usable epochs and, in uncapped default mode (`top_candidates = 0`), runs full template competition on **every** statistically qualifying star and retains every vetted eligible discovery (an explicit `--top-candidates N` cap remains optional for bounded runs).
 2. **Fallback assignment (`timeseries.rs:5833–5838`):** If a vetted shortlisted candidate does not earn a transit, microlensing, FRED flare, eclipsing-binary, or periodic/smooth-variable assignment, it falls through to `unexplained_signal`. *(Note: some ambiguous lens and flare candidates are intentionally redirected into `planet_or_lens` or `stellar_flare` at `MEDIUM` via `timeseries.rs:4570–4601`, so `unexplained_signal` is the final fallback rather than the sole destination for all model-competition ties.)*
 3. **No dedicated exotic templates yet:** The current code does not fit explicit physical young-stellar-object (YSO) dipper, cataclysmic-variable, or heartbeat-star models.
 
@@ -31,7 +31,7 @@ Keeping ambiguous signals in a conservative bucket avoids forcing uncertain ligh
 ## 4. Authoritative Confidence Policy (`src/confidence.rs:501–527`)
 
 - **`HIGH`:** Explicitly **disabled** for `unexplained_signal`.
-- **`MEDIUM`:** Requires `≥ 16` clean epochs, no hard veto, `multi_channel_ok`, and a maximum excursion **`≥ 6σ`** (note: a single extreme `≥ 6σ` point can satisfy this threshold without requiring multiple independent outlier epochs).
+- **`MEDIUM`:** Requires `≥ 16` clean epochs, no hard veto (including `SINGLE_EPOCH_OUTLIER`, which requires `≥ 2` deviating clean epochs or a multi-epoch model fit), `multi_channel_ok`, and a maximum excursion **`≥ 6σ`**.
 - **`LOW`:** `6–15` clean epochs (`SPARSE_COVERAGE`), or `≥ 16` clean epochs whose excursion is `< 6σ` or fails `multi_channel_ok`.
 
 ---

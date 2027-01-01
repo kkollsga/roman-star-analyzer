@@ -33,10 +33,11 @@ pub const OFFICIAL_STSCI_PREFIX: &str = "https://stpubdata.s3.amazonaws.com/roma
 pub const DEFAULT_COMMUNITY_INVENTORY_URL: &str =
     "https://raw.githubusercontent.com/kkollsga/roman-star-analyzer/main/inventory/community_inventory.json";
 
-/// Maximum total byte size of a single contributed sector shard (32 MiB — fits full 35-epoch Bulge & LMC shards).
-pub const MAX_CONTRIBUTION_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum byte size of any individual file in a contributed shard (5 MiB).
-pub const MAX_CONTRIBUTION_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Maximum total byte size of a single contributed sector shard (128 MiB — accommodates uncapped
+/// multi-hundred-discovery thin shards and full-depth LMC/Bulge contributions).
+pub const MAX_CONTRIBUTION_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum byte size of any individual file in a contributed shard (25 MiB).
+pub const MAX_CONTRIBUTION_FILE_BYTES: u64 = 25 * 1024 * 1024;
 /// Default minimum number of distinct sectors required per batched contribution PR.
 pub const DEFAULT_MIN_BATCH_SECTORS: usize = 5;
 /// Default minimum fraction of currently open/unscanned sectors (whichever is smaller than `min_sectors`).

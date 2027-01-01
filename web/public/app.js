@@ -1009,7 +1009,7 @@ function renderStaticDock() {
   const inv = state.config.communityInventory || {};
   const s = state.discoveriesData?.summary || state.config.discoverySummary || {};
   const totalEp = Number(inv.totalEpochs ?? 0);
-  const availEp = Number(inv.totalAvailableEpochs ?? 4410);
+  const availEp = Number(inv.totalAvailableEpochs ?? 14202);
   const covPct = availEp > 0 ? ((totalEp / availEp) * 100).toFixed(1) : '0.0';
   const highN = Number(s.highConfidenceDiscoveries ?? 0);
   const medN = Number(s.mediumConfidenceCount ?? 0);
@@ -1035,7 +1035,7 @@ async function openAboutModal() {
   }
   const inv = state.config.communityInventory || {};
   const totalEp = Number(inv.totalEpochs ?? 0);
-  const availEp = Number(inv.totalAvailableEpochs ?? 4410);
+  const availEp = Number(inv.totalAvailableEpochs ?? 14202);
   const remEp = Math.max(0, availEp - totalEp);
   const benchPct = availEp > 0 ? Math.round((totalEp / availEp) * 1000) / 10 : 0;
   const bulgeTotal = 108 * 35; // 3,780 public Bulge Group-02 F146 exposures
@@ -4361,7 +4361,7 @@ function formatInventorySubLabel(inv, statusSuffix = '') {
   const totalSurvey = Number(inv?.totalSurveySectors || 126);
   const complete = Number(inv?.completeSectors || 0);
   const ep = Number(inv?.totalEpochs || 0);
-  const availEp = Number(inv?.totalAvailableEpochs || 4410);
+  const availEp = Number(inv?.totalAvailableEpochs || 14202);
   const pct = availEp > 0 ? ((ep / availEp) * 100).toFixed(1) : '0.0';
   const base = `${started}/${totalSurvey} sectors started (${complete} complete) · ${ep}/${availEp.toLocaleString()} epochs (${pct}%)`;
   return statusSuffix ? `${base} · ${statusSuffix}` : base;
