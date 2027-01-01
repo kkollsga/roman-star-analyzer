@@ -5,16 +5,16 @@
   "tileGx": 15,
   "tileGy": 16,
   "contributor": "thaumoscientific",
-  "exportedDateUtc": "2026-12-30",
+  "exportedDateUtc": "2027-01-01",
   "profileVersion": "roman-l2-v4-mjy-rce3",
   "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
-  "catalogDigest": "50711a3a5f917abc38b4b7e85e5f8d0a123211d7741ccd1696f5e123f14b06d4",
-  "snapshotDigest": "cca3643df2d11165c0252acf08d496ebf9bf9c3dacb6f2e237827db0887fe31b",
+  "catalogDigest": "8b531638f48bc1afe9cf6935f22b6c063e65908dcf601b34e76941e7e881d4e2",
+  "snapshotDigest": "90edab837e09708c125f4a4d9d4eb6ab3312bc59dc519dbed3e4e4d373de8f01",
   "filter": "F146",
   "detector": "WFI12",
-  "epochsCount": 7,
+  "epochsCount": 56,
   "masterStarsCount": 10000,
-  "timeSpanHours": 1.719,
-  "claimsPlanetCandidate": false,
-  "totalBytes": 4837698
+  "timeSpanHours": 21.2057,
+  "claimsPlanetCandidate": true,
+  "totalBytes": 51903082
 }
