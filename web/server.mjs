@@ -1466,11 +1466,18 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
         .map((pt, i) => {
           const flux = Number(pt.flux || 0);
           const fluxErr = Number(pt.fluxErr || 0);
-          const relErr = flux > 0 && fluxErr > 0 ? Math.min(0.25, fluxErr / flux) : 0.015;
+          const relFlux = Number(pt.relFlux);
+          const relErr = Number.isFinite(pt.relFluxErr)
+            ? Number(pt.relFluxErr)
+            : Number.isFinite(pt.relErr)
+              ? Number(pt.relErr)
+              : (Math.abs(flux) > 1e-9 && fluxErr > 0 && Number.isFinite(relFlux))
+                ? Math.min(0.25, Math.abs(fluxErr / flux) * Math.abs(relFlux))
+                : 0.01;
           return {
             epochIdx: Number.isFinite(pt.epochIdx) ? Number(pt.epochIdx) : i,
             hours: Number(pt.hours),
-            relFlux: Number(pt.relFlux),
+            relFlux,
             relFluxErr: Math.round(relErr * 10000) / 10000,
             abMag: Number.isFinite(pt.abMag) ? Math.round(Number(pt.abMag) * 1000) / 1000 : null,
             dxPx: Number.isFinite(pt.dxPx) ? Math.round(Number(pt.dxPx) * 1000) / 1000 : 0,
@@ -2159,7 +2166,11 @@ const server = http.createServer((req, res) => {
 
     let detail = null;
     const isMover = entry.discoveryGroup === 'solar_system_mover' || entry.tier === 'solar_system_mover';
-    const isTransient = entry.discoveryGroup === 'explosion_transient' || entry.tier === 'explosion_transient';
+    const isNewSourceTransient =
+      (entry.discoveryGroup === 'explosion_transient' || entry.tier === 'explosion_transient') &&
+      (entry.classification === 'new_source_transient' ||
+        entry.evidenceBadge === 'NEW_SOURCE_TRANSIENT' ||
+        entry.isInventoryTransient === true);
 
     const loadStitchedMoverPoints = (moverEntry, allRegions) => {
       const sectorsToCheck = [];
@@ -2308,7 +2319,7 @@ const server = http.createServer((req, res) => {
     for (const dir of candidateDirs) {
       if (isMover) {
         break;
-      } else if (isTransient) {
+      } else if (isNewSourceTransient) {
         const ns = safeReadJson(path.join(dir, 'analysis', 'new_sources.json'));
         const tr = Array.isArray(ns?.transients)
           ? ns.transients.find((x) => Number(x.transientId) === Number(entry.starId))

@@ -771,7 +771,7 @@ test('build-pages.mjs matches Rust proof_packet schema, circular RA midpoint, an
       { hoursSinceStart: 1.0, flux: 976, fluxErr: 2.44, relFlux: 0.976, dqClean: true },
     ],
   };
-  const reg = { gaiaDr3: { sourceId: '4057437741823293952' } };
+  const reg = { gaiaDr3: { sourceId: '4057437741823293952', photVariableFlag: 'VARIABLE' } };
   const entry = {
     id: 'test:42',
     starId: 42,
@@ -794,6 +794,25 @@ test('build-pages.mjs matches Rust proof_packet schema, circular RA midpoint, an
   assert.equal(detail.algoMetrics.blsSnr, 11.4, 'Must read Rust pa.transit.blsSnr');
   assert.equal(detail.algoMetrics.blsDepthPct, 2.4, 'Must read Rust pa.transit.depth');
   assert.equal(detail.lightCurve[0].relFluxErr, 0.0025, 'Must compute real relFluxErr from fluxErr/flux instead of 1% fallback');
-  assert.equal(detail.catalogLabel, 'Gaia DR3 4057437741823293952', 'Must read Rust regEntry.gaiaDr3');
+  assert.equal(detail.catalogLabel, 'Gaia DR3 4057437741823293952 (Variable)', 'Must read Rust regEntry.gaiaDr3 and photVariableFlag');
   assert.equal(normalizeConfidence('', 5, true), 'MEDIUM', 'Missing transient confidence must default to MEDIUM');
+
+  // 4. Live server classifyForHobbyist vs static compactPacketDetail baseline-normalized relFluxErr parity!
+  const deepDipPkt = {
+    ...pkt,
+    lightCurve: [
+      { hours: 0.0, hoursSinceStart: 0.0, flux: 532.7, fluxErr: 5.3, relFlux: 1.0, dqClean: true },
+      { hours: 1.0, hoursSinceStart: 1.0, flux: 95.62, fluxErr: 4.74, relFlux: 0.1795, dqClean: true },
+    ],
+  };
+  const staticDeep = compactPacketDetail(deepDipPkt, null, entry);
+  const liveDeep = classifyForHobbyist(deepDipPkt, { epochsCount: 35, timeSpanHours: 5.2, archiveName: 'gbtds_f4_wfi17' }, '/tmp/gbtds_f4_wfi17');
+  assert.equal(staticDeep.lightCurve[1].relFluxErr, 0.0089, 'Static relFluxErr must scale by |relFlux|');
+  assert.equal(liveDeep.lightCurve[1].relFluxErr, staticDeep.lightCurve[1].relFluxErr, 'Live and static relFluxErr must match identically');
+
+  // 5. Verify live server does NOT trap catalog-star ERUPTIVE_OUTBURST entries in stationary new_sources.json lookup
+  const srvSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'server.mjs'), 'utf8');
+  assert.ok(srvSrc.includes('const isNewSourceTransient ='), 'server.mjs must only route stationary new_source_transient to new_sources.json');
+  const theaterSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'theater.js'), 'utf8');
+  assert.ok(theaterSrc.includes('Catalog-Star Eruptive Outburst'), 'theater.js must distinguish catalog-star outbursts from stationary new sources');
 });

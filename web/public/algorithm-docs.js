@@ -87,16 +87,16 @@ export const ALGORITHM_DOCS = {
       'Reject detector-pixel artifacts recurring within 0.45 px across ≥ 3 epochs, and mask optional v5 master-frame saturated cores (area ≥ 240 px) via circular halo expansion.',
       'Single-detector linking fits linear motion in registered reference-pixel coordinates over elapsed hours (minimum 5 linked frames). Trail axis ratio and PA come from the best clean 9×9 stamp.',
       'Cross-detector stitching (share.rs) merges non-overlapping tracks across adjacent WFI chips in RA-wrap-aware tangent-plane coordinates (gap ≤ 6 h, speed within 15%, angle within 12°, RMS ≤ 0.35″; e.g., F1/WFI10→WFI01: 19 pts, 0.109″ RMS).',
-      'Optional JPL Small-Body Identification lookup (not automatic Horizons). Orbit readiness requires ≥ 5 unique obs IDs, valid UTC, finite ICRS observer vectors, WCS, and ≥ 6 h arc or 2 tracklets ≥ 2 h apart. ADES output is marked DRAFT (omitting spacecraft vectors).',
+      'Optional JPL Small-Body Identification lookup (not automatic Horizons). Orbit readiness requires ≥ 5 unique obs IDs, valid UTC, finite ICRS observer position & velocity vectors, WCS, bounded RMS, and ≥ 6 h arc or 2 tracklets ≥ 2 h apart. ADES output is marked DRAFT (omitting spacecraft vectors).',
     ],
     vetoes: [
       { code: 'Dipole filter', desc: 'Extraction check: rejects residuals with neg_dipole_ratio ≥ 0.45 over bright reference pixels.' },
       { code: 'Detector recurrence', desc: 'Extraction check: filters static hot pixels/residuals repeating within 0.45 px across ≥ 3 epochs.' },
       { code: 'Saturated cores', desc: 'Extraction check: circular halo mask around optional master-frame saturated components (no spike geometry).' },
-      { code: 'Neutral orbit policy', desc: 'Presentation rule: rate buckets (< 8, 8–55, 55–110, > 110″/hr) stay labeled "Unassessed · Needs Orbit" until orbital elements exist.' },
+      { code: 'Neutral orbit policy', desc: 'Presentation rule: rate buckets (< 8, 8–55, 55–110, > 110″/hr). Rust tags elevated/fast tracks "Unassessed · Follow-up" / "Watch · Needs Orbit"; the web viewer normalizes all unmatched tracks to "Unassessed · Needs Orbit".' },
     ],
     confidence:
-      'HIGH (confidence.rs): ≥ 7 linked detections, WCS, RMS ≤ 1.0 px, displacement ≥ 12 px, disp/RMS ≥ 25, median SNR ≥ 8, and 0 or ≥ 2 clean stamps. MEDIUM covers 5–6 detections or ≥ 7 failing one HIGH cut. Note: RCTD1 coverage across the 126 sectors is partial.',
+      'HIGH (confidence.rs): ≥ 7 linked detections, WCS, RMS ≤ 1.0 px, displacement ≥ 12 px, disp/RMS ≥ 25, median SNR ≥ 8, and 0 or ≥ 2 clean stamps. MEDIUM: ≥ 5 detections, WCS, RMS ≤ 1.25 px, disp ≥ 6 px, disp/RMS ≥ 12, median SNR ≥ 6. LOW: ≥ 5 detections failing a MEDIUM cut (e.g. missing WCS). RCTD1 coverage is partial.',
     references: [
       {
         citation: 'Holler, B. J., Milam, S. N., Bauer, J. M., et al. (2018), Solar system science with the Wide-Field Infrared Survey Telescope, JATIS, 4(3), 034003.',
@@ -143,7 +143,7 @@ export const ALGORITHM_DOCS = {
       { code: 'Optional TNS cache', desc: 'Enrichment: checks an optional local TNS CSV within 2.5″ (does not auto-query Gaia/VSX per stationary detection).' },
     ],
     confidence:
-      'Stationary HIGH (confidence.rs): ≥ 6 detections, ≥ 3 detector placements, WCS, scatter ≤ 0.20 px, peak SNR ≥ 10, ≥ 2 clean stamps, reference flux ≤ 1.5. 4–5 detections → MEDIUM; 3 → LOW. Catalog outburst HIGH: ≥ 16 clean epochs, multi_channel_ok, amplitude ≥ 0.8 mag, no periodic/flare fit.',
+      'Stationary HIGH (confidence.rs): ≥ 6 detections, ≥ 3 detector placements, WCS, scatter ≤ 0.20 px, peak SNR ≥ 10, ≥ 2 clean stamps, reference flux ≤ 1.5. MEDIUM: ≥ 4 detections, WCS, scatter < 0.35 px, peak SNR ≥ 6. LOW: 3 detections or ≥ 4 failing a MEDIUM cut. Catalog outburst HIGH: ≥ 16 clean epochs, multi_channel_ok, amplitude ≥ 0.8 mag, no periodic/flare fit.',
     references: [
       {
         citation: 'Hounsell, R., et al. (2018), Simulations of the WFIRST Supernova Survey and Forecasts of Cosmological Constraints, ApJ, 867, 23.',

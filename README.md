@@ -8,16 +8,16 @@
 
 `roman-star-analyzer` is a fast, scientifically vetted Rust + WebGL2 toolkit built for **citizen scientists, astronomy hobbyists, and researchers** who want to get in on the action with NASA's Roman Space Telescope public archive (`s3://stpubdata/roman/public/`).
 
-- **Zero-clutter Interactive Milky Way Explorer (Node.js only — zero build needed!):** Launch directly from a fresh clone with **118 community-scanned Roman sectors (`1,180,000` tracked stars — `96.3%` of the Galactic Bulge + `77.8%` of the LMC)** bundled in `contributions/`, fly across 100 famous Milky Way stars in 60 FPS WebGL2, and switch to **Planet Discovery Mode** to inspect real Roman light curves, difference images, and Ensemble QC controls.
-- **7-Group Multi-Channel Discovery Engine (No Simulated Planets):** Streams real 207–330 MB Roman L2 `.asdf` exposures directly from STScI S3, compresses them `120×–450×` into calibrated `RCE3` + `RCTD1` transient shards (`roman-l2-v4-mjy-rce3`, `MJy/sr`, `r15/r25/r35` apertures + 2D PSF + 4-basis Alard-Lupton/Bramich DIA), immediately deletes raw files via RAII guards, and cross-matches signals live against **ESA Gaia DR3** (with proper-motion propagation), **AAVSO VSX**, **2MASS IR**, **TNS**, **NASA JPL Horizons**, and the **NASA Exoplanet Archive**.
-- **Safe Opt-In Progress Sharing & Auto-Updating Inventory:** Plan, run (resumable), and share verified 5+ sector batches via Pull Request — verified automatically against NASA's real STScI S3 files by zero-trust GitHub Actions CI — while your local Explorer stays in sync automatically via HTTP `ETag`.
+- **Zero-clutter Interactive Milky Way Explorer (Node.js only — zero build needed!):** Launch directly from a fresh clone with **126 community-scanned Roman sectors (`1,260,000` tracked stars — `100%` of the 108-sector Galactic Bulge + 18-sector LMC commissioning benchmark)** bundled in `contributions/`, fly across astrometrically matched Galactic Center landmarks in 60 FPS WebGL2, and switch to **Planet Discovery Mode** to inspect Roman light curves, difference images, and Ensemble QC controls.
+- **7-Group Multi-Channel Discovery Engine:** Streams real 207–330 MB Roman L2 `.asdf` commissioning exposures directly from STScI S3, compresses them into calibrated `RCE3` (`roman-l2-v4-mjy-rce3` / `roman-l2-v5`) + `RCTD1` transient shards (`MJy/sr`, `r15/r25/r35` apertures + 2D empirical PSF + 4-basis catalog-star DIA + scalar-scaled `RCTD1` transient extraction), deletes temporary raw downloads via RAII guards, and supports optional external catalog enrichment against **ESA Gaia DR3**, **AAVSO VSX**, **2MASS IR**, a local **TNS** cache, optional **NASA JPL Small-Body Identification**, and the **NASA Exoplanet Archive**.
+- **Safe Opt-In Progress Sharing & Auto-Updating Inventory:** Plan, run (resumable), and share verified 5+ sector batches via Pull Request — verified automatically against NASA's STScI S3 files by zero-trust GitHub Actions CI — while your local Explorer stays in sync automatically via HTTP `ETag`.
 
 ---
 
 ## Live Discovery Overview & Video Showcase
 
 > **Live Survey Coverage** *(tracked in [`inventory/community_inventory.json`](inventory/community_inventory.json) · updated automatically after every verified PR)*:
-> **118 sectors** (`104/108` Galactic Bulge = **96.3%** · `14/18` LMC = **77.8%**) · **1,180,000 stars analyzed** (`610,000` deep `≥ 16`-epoch stars) · **3 contributors** (`kkollsga`, `rokyholler`, `thaumoscientific`)
+> **126 sectors** (`108/108` Galactic Bulge = **100%** · `18/18` LMC = **100%**) · **1,260,000 stars analyzed** (`4,410 / 4,410` target commissioning epochs) · **4 contributors** (`justinjhendrick`, `kkollsga`, `rokyholler`, `thaumoscientific`)
 
 Click any preview card below to watch the Full-HD MP4 video (hosted on [GitHub Releases `showcase-media-v1`](https://github.com/kkollsga/roman-star-analyzer/releases/tag/showcase-media-v1) so `git clone` stays fast):
 
@@ -80,7 +80,7 @@ Read the full **[Algorithms & Methodology Guide](docs/algorithms/README.md)** (i
 | Discovery Group | Evidence Types | Methodology & References |
 |---|---|---|
 | **1. Exoplanets & Microlensing** | BLS transits, Paczyński / uniform-disk FSPL microlensing | [Planets & Lenses Guide](docs/algorithms/planets-and-lenses.md) |
-| **2. Solar System Movers** | `RCTD1` linear track linking, cross-chip stitching & JPL Horizons (`-211`) | [Asteroids & Movers Guide](docs/algorithms/asteroids-and-movers.md) |
+| **2. Solar System Movers** | `RCTD1` linear track linking, cross-chip stitching & optional JPL SB Identification | [Asteroids & Movers Guide](docs/algorithms/asteroids-and-movers.md) |
 | **3. Explosions & New Sources** | Blank-sky & extended-host stationary transients, forced photometry & TNS | [Supernovae & Transients Guide](docs/algorithms/supernovae-and-transients.md) |
 | **4. Stellar Flares** | Fast-rise exponential-decay (FRED) with unbounded systematic veto | [Stellar Flares Guide](docs/algorithms/stellar-flares.md) |
 | **5. Eclipsing Binaries** | Clock-time Voronoi visit baseline & partial-edge morphology (`det-v9`) | [Eclipsing Binaries Guide](docs/algorithms/eclipsing-binaries.md) |
@@ -176,7 +176,7 @@ Because all raw Roman `.asdf` exposures live on NASA/STScI's public, immutable S
 2. **Privacy by Default:** `export-shard` (and `batch export`) strips all local file paths, hostnames, usernames, and raw `.asdf` files, stages into a sibling temp directory, validates the staged shard via `RomanArchive::validate()`, and refuses to overwrite populated/overlapping directories unless `--force` is explicitly passed.
 3. **Minimum Batch Policy & Fail-Fast CI:** PRs must include at least **`5` distinct sectors** (or **`≥ 10%`** of remaining open sectors near the end of a survey, whichever is smaller) and **`≥ 6` aligned exposures** per sector, and must NOT include `verification.json` or touch `inventory/community_inventory.json`. `verify-batch` validates all policy, digest, allowlist, size (`≤ 25 MiB` total / `≤ 5 MiB` per file), and offline reanalysis checks **before** touching STScI S3.
 4. **Deterministic NASA S3 Replay & Trusted Receipt Minting:** GitHub Actions builds our pinned `main`-branch Rust binary, checks `profile_digest` (`roman-l2-v4-mjy-rce3`), and replays real exposures directly from STScI S3 (**100% bit-exact full-epoch replay** whenever any planet candidate or confirmed exoplanet is claimed). After merge, trusted post-merge CI (`.github/workflows/mint-inventory.yml`) mints snapshot-bound `verification.json` receipts and updates [`inventory/community_inventory.json`](inventory/community_inventory.json).
-5. **Zero-Redownload Algorithm Upgrades:** Whenever detection/vetting algorithms advance (`DETECTION_ALGORITHM_VERSION = "det-v4-ofir128-veto"`), trusted CI automatically runs `reanalyze-inventory` completely offline across all verified `RCE3` shards (~22 ms/sector, **0 bytes downloaded from NASA**).
+5. **Zero-Redownload Algorithm Upgrades:** Whenever detection/vetting algorithms advance (`DETECTION_ALGORITHM_VERSION = "det-v9-visit-baseline-eb-morphology"`), trusted CI automatically runs `reanalyze-inventory` completely offline across all verified `RCE3` shards (**0 bytes downloaded from NASA**).
 6. **Automatic Storage Cleanup:** Every downloaded `~207 MB` raw `.asdf` frame is protected by RAII `Drop` guards and immediately deleted once its epoch is extracted into `RCE3`. Any interrupted runs can be swept recursively with `cleanup --roots out/ --roots contributions/`.
 
 ---

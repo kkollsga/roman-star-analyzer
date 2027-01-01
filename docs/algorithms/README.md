@@ -6,7 +6,11 @@ We structure every guide in two layers:
 - **Observer overview:** short, plain sentences explaining what the astronomical signal looks like (inspired by ASD-STE100 Simplified Technical English).
 - **Technical specification:** exact thresholds, conditional fallbacks, emitted reason codes, source modules, and literature references for professional quality control (QC).
 
-> **Important Scope Note:** NASA's Roman Space Telescope launched on **August 30, 2026**. The current 126-sector benchmark uses public STScI commissioning time-series exposures spanning **5.01–5.37 hours** per Galactic Bulge sector (`108` sectors, 35 exposures each) and **21.21 hours** in the Large Magellanic Cloud (`18` sectors, 35 of 579 exposures). STScI documents that these early commissioning sequences preceded the first telescope focus adjustment and include a 0.1 Hz attitude oscillation and dither anomalies. Accordingly, the current inventory is a **ranked commissioning-data candidate catalog**, not a statistically calibrated discovery survey.
+> **Important Scope Note:** NASA's Roman Space Telescope launched on **August 30, 2026**. The current 126-sector benchmark uses two public STScI commissioning time-series sequences:
+> - **September Galactic Bulge sequence** (`108` sectors, 35 exposures each, **5.01–5.37 hours**): STScI documents that this sequence preceded the first telescope focus adjustment and includes a 0.1 Hz attitude oscillation and dither anomalies.
+> - **November 29–30 LMC sequence (`CAR-166.1`)** (`18` sectors, 35 of 579 exposures each, **21.21 hours**): acquired post-WFI dryout with a separately documented dither design.
+>
+> Accordingly, the current inventory is a **ranked commissioning-data candidate catalog**, not a statistically calibrated discovery survey.
 
 ---
 
@@ -36,7 +40,7 @@ The pipeline separates **immutable archive extraction** from **offline reclassif
    - Aperture sums inherit image surface-brightness units (`MJy/sr`); conversion to Jy multiplies by pixel solid angle.
 4. **Two distinct Difference-Image Analysis (DIA) pipelines (`src/timeseries.rs:940`):**
    - **Catalog-star DIA (`timeseries.rs:6708`):** Uses a **4-basis convolution kernel** ($K = c_0 B_0 + c_1 B_x + c_2 B_y + c_3 B_{\mathrm{diag}}$) fit on `≥ 10` eligible stars (`SNR ≥ 40`, falling back to scalar scaling) against the master reference with Lanczos-3 resampling. `flux_dia` stores reconstructed total flux $F_{\mathrm{ref}} + \Delta F / p_t$ when the DIA availability flag is set.
-   - **`RCTD1` transient extraction (`transients.rs:1419`):** Uses **scalar photometric scaling** ($D_i = I_i - p_t R_i$) against a 1-frame bootstrap (then 5-frame median) reference, requiring $D_i \ge 6 s_i$ where $s_i = \max(\sigma_I, \sigma_R, 10^{-4}, 2\,\mathrm{MAD}_{R,i}, 0.10 |R_i|)$, a valid `5×5` neighborhood, `≥ 2` supporting neighbors `> 8%` of peak, concentration `≤ 0.62`, and conditional dipole rejection. Storage is capped at **`2,000` detections and `256` `9×9` stamps per epoch**. Note: `RCTD1` coverage across the 126-sector inventory is partial (sectors upgraded via later PRs carry 34 transient epochs; older stellar-only shards carry 0).
+   - **`RCTD1` transient extraction (`transients.rs:1419`):** Uses **scalar photometric scaling** ($D_i = I_i - p_t R_i$) against a 1-frame bootstrap (then 5-frame median) reference, requiring $D_i \ge 6 s_i$ where $s_i = \max(\sigma_I, \sigma_R, 10^{-4}, 2\,\mathrm{MAD}_{R,i}, 0.10 |R_i|)$, a valid `5×5` neighborhood, `≥ 2` supporting neighbors `> 8%` of peak, concentration `≤ 0.62`, and conditional dipole rejection. Storage is capped at **`2,000` detections and `256` `9×9` stamps per epoch**. Note: `RCTD1` coverage across the 126-sector inventory is partial (prior to PR #16/#17 minting: `80` sectors at `34` transient epochs, `1` sector at `6` transient epochs, and `45` older stellar-only shards at `0`).
 5. **Postage stamps (`candidate_stamps.json`):** Ingest retains `15×15` cutouts for up to `CANDIDATE_STAMP_BUFFER = 36` top candidates (extended by `backfill-stamps`). Retained stamps apply a radial taper from `3.6` to `5.0 px`, zero pixels beyond `5.0 px`, and round values to two decimal places (`timeseries.rs:392`). Some entries or epochs can lack stamps.
 6. **Profiles & digests:** Existing committed shards preserve `roman-l2-v4-mjy-rce3`; newly ingested shards default to `roman-l2-v5` (which adds optional spacecraft ICRS ephemeris vectors when present in ASDF headers, master-frame saturated-core geometry at manifest level, and `ROMAN-SNAPSHOT-V4` manifest-level SHA-256 commitments).
 
@@ -55,10 +59,10 @@ The pipeline separates **immutable archive extraction** from **offline reclassif
 
 | Tier | Stellar Channels (`RCE3`) | Moving Objects (`RCTD1`) | Stationary Transients (`RCTD1`) |
 |---|---|---|---|
-| **Excluded** | Hard vetoes (`VETOED`) or `< 6` clean epochs (`INSUFFICIENT`) | `< 5` linked frames or failed quality gates | `< 3` detections or failed stamp/scatter gates |
-| **`LOW`** | `6–15` clean epochs (`SPARSE_COVERAGE`), or `≥ 16` epochs failing `MEDIUM` thresholds (e.g. unexplained `< 6σ`) | — | `3` clean detections |
-| **`MEDIUM`** | `≥ 16` clean epochs passing vetoes, with ambiguity cap (e.g. `PARTIAL_ECLIPSE_EDGE`, `LENS_VS_HARMONIC`, `CADENCE_LIMITED_2PT`, `INCOMPLETE_PERIOD`, or `unexplained_signal ≥ 6σ`) | `5–6` frames, or `≥ 7` frames failing one `HIGH` quality cut | `4–5` detections, or `≥ 6` detections failing one `HIGH` cut |
-| **`HIGH`** | `≥ 16` clean epochs passing class-specific criteria in `confidence.rs` (disabled for `unexplained_signal`) | `≥ 7` frames, WCS, RMS `≤ 1 px`, displacement `≥ 12 px`, disp/RMS `≥ 25`, median SNR `≥ 8`, and `0` or `≥ 2` clean stamps | `≥ 6` detections, `≥ 3` detector placements, WCS, scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, reference flux `≤ 1.5` |
+| **Excluded** | Hard vetoes (`VETOED`) or `< 6` clean epochs (`INSUFFICIENT`) | `< 5` linked frames (`INSUFFICIENT`) | `< 3` detections (`INSUFFICIENT`) |
+| **`LOW`** | `6–15` clean epochs (`SPARSE_COVERAGE`), or `≥ 16` epochs failing `MEDIUM` thresholds (e.g. unexplained `< 6σ`) | `≥ 5` frames failing one or more `MEDIUM` quality cuts (e.g., missing WCS, RMS `> 1.25 px`, displacement `< 6 px`, disp/RMS `< 12`, or median SNR `< 6`) | `3` detections, OR `≥ 4` detections failing one or more `MEDIUM` cuts (e.g., missing WCS, scatter `≥ 0.35 px`, or peak SNR `< 6`) |
+| **`MEDIUM`** | `≥ 16` clean epochs passing vetoes, with ambiguity cap (e.g. `PARTIAL_ECLIPSE_EDGE`, `LENS_VS_HARMONIC`, `CADENCE_LIMITED_2PT`, `INCOMPLETE_PERIOD`, or `unexplained_signal ≥ 6σ`) | `≥ 5` frames, WCS, RMS `≤ 1.25 px`, displacement `≥ 6 px`, disp/RMS `≥ 12`, median SNR `≥ 6` (not meeting `HIGH`) | `≥ 4` detections, WCS, scatter `< 0.35 px`, peak SNR `≥ 6` (not meeting `HIGH`) |
+| **`HIGH`** | `≥ 16` clean epochs passing class-specific criteria in `confidence.rs` (disabled for `unexplained_signal`) | `≥ 7` frames, WCS, RMS `≤ 1.0 px`, displacement `≥ 12 px`, disp/RMS `≥ 25`, median SNR `≥ 8`, and `0` or `≥ 2` clean stamps | `≥ 6` detections, `≥ 3` detector placements, WCS, scatter `≤ 0.20 px`, peak SNR `≥ 10`, `≥ 2` clean stamps, reference flux `≤ 1.5` |
 
 ---
 

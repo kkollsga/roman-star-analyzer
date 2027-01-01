@@ -954,9 +954,23 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
         </div>
       `;
     } else if (tier === 'explosion_transient' || grp === 'explosion_transient') {
-      popoutBadge.textContent = `✦ NEW-SOURCE TRANSIENT${confTag}`;
-      popoutHonestTag.textContent = conf === 'HIGH' ? 'High-confidence transient candidate' : 'Unconfirmed transient — Follow-up required';
-      popoutStatusBox.innerHTML = `
+      const isCatalogOutburst =
+        item.evidenceBadge === 'ERUPTIVE_OUTBURST' ||
+        (item.classification && item.classification !== 'new_source_transient' && item.evidenceBadge !== 'NEW_SOURCE_TRANSIENT');
+      popoutBadge.textContent = isCatalogOutburst
+        ? `✦ ERUPTIVE STELLAR OUTBURST${confTag}`
+        : `✦ NEW-SOURCE TRANSIENT${confTag}`;
+      popoutHonestTag.textContent = isCatalogOutburst
+        ? (conf === 'HIGH' ? 'High-confidence catalog-star outburst' : 'Unconfirmed stellar outburst — Follow-up required')
+        : (conf === 'HIGH' ? 'High-confidence transient candidate' : 'Unconfirmed transient — Follow-up required');
+      popoutStatusBox.innerHTML = isCatalogOutburst
+        ? `
+        <div class="popout-honest-box">
+          <strong>Catalog-Star Eruptive Outburst</strong>
+          <p>${escapeHtml(item.summary || `Measured large sustained brightening across ${item.epochCount || 0} Roman F146 exposures.`)} Follow-up spectroscopy/imaging is needed to classify the underlying outburst mechanism.${escapeHtml(reasonNote)}</p>
+        </div>
+      `
+        : `
         <div class="popout-honest-box">
           <strong>Stationary New-Source Transient</strong>
           <p>${escapeHtml(item.summary || `Detected across ${item.epochCount || 0} Roman F146 difference-imaging epochs.`)} Follow-up spectroscopy/imaging is needed to confirm nature (supernova, nova, or outburst).${escapeHtml(reasonNote)}</p>

@@ -160,7 +160,7 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
     if (Number.isFinite(pt.relFluxErr)) relFluxErr = Number(pt.relFluxErr);
     else if (Number.isFinite(pt.relErr)) relFluxErr = Number(pt.relErr);
     else if (Number.isFinite(pt.fluxErr) && Number.isFinite(pt.flux) && Math.abs(pt.flux) > 1e-9) {
-      relFluxErr = Math.abs(Number(pt.fluxErr) / Number(pt.flux)) * Math.abs(relFlux);
+      relFluxErr = Math.min(0.25, Math.abs(Number(pt.fluxErr) / Number(pt.flux)) * Math.abs(relFlux));
     } else {
       relFluxErr = 0.01;
     }
@@ -195,7 +195,11 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
   const exoName = nasa?.planetName || nasa?.name || null;
   if (exoName) catalogLabel = `NASA Exoplanet Archive: ${exoName}`;
   else if (vsx?.name) catalogLabel = `AAVSO VSX: ${vsx.name}${vsx.varType ? ` (${vsx.varType})` : ''}`;
-  else if (gaia?.sourceId) catalogLabel = `Gaia DR3 ${gaia.sourceId}${gaia.variableFlag ? ' (Variable)' : ''}`;
+  else if (gaia?.sourceId) {
+    const varFlag = gaia.photVariableFlag || gaia.variableFlag;
+    const isVar = Boolean(varFlag && String(varFlag).toUpperCase() !== 'NOT_AVAILABLE');
+    catalogLabel = `Gaia DR3 ${gaia.sourceId}${isVar ? ' (Variable)' : ''}`;
+  }
 
   const cleanPts = lightCurve.filter((p) => p.clean);
   const usePts = cleanPts.length >= 2 ? cleanPts : lightCurve;

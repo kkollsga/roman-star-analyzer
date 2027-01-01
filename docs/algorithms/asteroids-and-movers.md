@@ -29,7 +29,7 @@ With only a few hours of commissioning observations, we can measure an asteroid'
    - Second-order image moments (axis ratio and position angle) are measured from the **best clean `9×9` stamp** of the track rather than a joint multi-epoch trail fit.
 6. **Optional known-object lookup & orbit readiness (`src/main.rs:865, 2927`, `src/transients.rs:2942`, `src/cutout.rs:1880`):**
    - Optional enrichment queries the **JPL Small-Body Identification API** (`sb_ident`), not automatic Horizons ephemeris matching. (Roman's JPL Horizons ID is `-211`; its MPC observatory code is `289`.)
-   - `evaluate_orbit_readiness()` requires **`≥ 5` unique observation IDs**, valid ISO-8601 UTC timestamps, finite ICRS spacecraft positions, valid WCS, finite RMS, and **either `≥ 6 h` of arc or two tracklets separated by `≥ 2 h`**.
+   - `evaluate_orbit_readiness()` requires **`≥ 5` unique observation IDs**, valid ISO-8601 UTC timestamps, finite ICRS spacecraft position **and velocity** vectors, valid WCS, bounded astrometric RMS, and **either `≥ 6 h` of arc or two tracklets separated by `≥ 2 h`**.
    - Exported MPC ADES tables are explicitly marked **`DRAFT`** and currently omit spacecraft position columns.
 
 ---
@@ -37,7 +37,7 @@ With only a few hours of commissioning observations, we can measure an asteroid'
 ## 3. Quality-Control Filters & Coverage Notes
 
 - **Conditional dipole filter (`transients.rs:1516`):** Computes `neg_dipole_ratio` from the most negative pixel in the `5×5` neighborhood and rejects residuals with `neg_dipole_ratio ≥ 0.45` over bright reference pixels.
-- **Rate-regime labeling (`transients.rs:1785`):** Apparent angular speed buckets (`< 8″/hr` Slow/Outer-Belt, `8–55″/hr` Main-Belt-Like, `55–110″/hr` Elevated, `> 110″/hr` Fast Rate · Possible NEO) are preliminary rate descriptions only; without orbital elements, the threat label stays neutral (`Unassessed · Needs Orbit`).
+- **Rate-regime labeling (`transients.rs:1785`):** Apparent angular speed buckets (`< 8″/hr` Slow/Outer-Belt, `8–55″/hr` Main-Belt-Like, `55–110″/hr` Elevated, `> 110″/hr` Fast Rate · Possible NEO) are preliminary rate descriptions only. In Rust, `classify_mover_regime_and_threat` emits `Unassessed · Follow-up` (`55–110″/hr`) and `Watch · Needs Orbit` (`> 110″/hr`), while the web viewer normalizes all un-matched tracks without orbital elements to **`Unassessed · Needs Orbit`**.
 - **Partial `RCTD1` sky coverage:** Older stellar-only shards without `transients/*.rctd1.lz4` contribute 0 mover epochs until upgraded with `RCTD1` extraction.
 
 ---
@@ -45,7 +45,8 @@ With only a few hours of commissioning observations, we can measure an asteroid'
 ## 4. Authoritative Confidence Policy (`src/confidence.rs:542–600`)
 
 - **`HIGH`:** Requires **`≥ 7` linked detections**, valid WCS, linear fit RMS `≤ 1.0 px`, total displacement `≥ 12 px`, `displacement / RMS ≥ 25`, median SNR `≥ 8`, and either `0` stored stamps or `≥ 2` clean stamps.
-- **`MEDIUM`:** Passes minimum `≥ 5`-frame linkage but falls short of one or more `HIGH` quality cuts (such as `5–6` detections, shorter displacement, or lower SNR).
+- **`MEDIUM`:** Requires **`≥ 5` linked detections**, valid WCS, linear fit RMS `≤ 1.25 px`, total displacement `≥ 6 px`, `displacement / RMS ≥ 12`, and median SNR `≥ 6` (without meeting all `HIGH` cuts).
+- **`LOW`:** `≥ 5` linked detections failing one or more `MEDIUM` quality cuts (for example, missing WCS, RMS `> 1.25 px`, displacement `< 6 px`, `displacement / RMS < 12`, or median SNR `< 6`). Fewer than `5` detections are `INSUFFICIENT`.
 
 ---
 
