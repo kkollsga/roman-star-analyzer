@@ -3584,6 +3584,8 @@ pub fn reanalyze_archive(
             let mut n_good = 0usize;
             let mut max_dip_sig = 0.0f32;
             let mut max_spike_sig = 0.0f32;
+            let mut max_abs_dev = 0.0f64;
+            let mut second_abs_dev = 0.0f64;
             let mut min_f = f32::INFINITY;
             let mut max_f = f32::NEG_INFINITY;
             let mut min_ep = 0usize;
@@ -3619,6 +3621,13 @@ pub fn reanalyze_archive(
                     if rel_r >= 1.02 {
                         star_spike2_eps.push(ei);
                     }
+                }
+                let ad = (dev as f64).abs();
+                if ad >= max_abs_dev {
+                    second_abs_dev = max_abs_dev;
+                    max_abs_dev = ad;
+                } else if ad > second_abs_dev {
+                    second_abs_dev = ad;
                 }
                 chi2 += (dev as f64) * (dev as f64);
                 n_good += 1;
@@ -3691,8 +3700,13 @@ pub fn reanalyze_archive(
                     bright_screen_snr = ev.bright_snr;
                     bright_screen_amp = ev.bright_amp;
                 }
-                // Run periodic BLS fold screen for promising dip or moderate-variability stars
-                if (bls_screen_snr >= 4.0 || max_dip_sig >= 2.5 || chi2_red >= 1.8)
+                // Run periodic BLS fold screen for promising dip or moderate-variability stars.
+                // Scale the single-point `max_dip_sig` trigger gently on long sequences (>= 100 ep)
+                // so 98%+ of pure Gaussian quiet stars don't waste CPU in periodic folding, while
+                // keeping the integrated matched-filter (`bls_screen_snr >= 4.0`) and `chi2_red`
+                // triggers 100% intact for shallow transits!
+                let dip_trigger = if n_good >= 100 { 3.3 } else { 2.5 };
+                if (bls_screen_snr >= 4.0 || max_dip_sig >= dip_trigger || chi2_red >= 1.8)
                     && catalog[si].ref_snr >= 15.0
                 {
                     if let Some((snr, depth)) =
@@ -3713,8 +3727,19 @@ pub fn reanalyze_archive(
             let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=15.0).contains(&amp_mag);
             let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 15.0;
             let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.012;
+            // Pre-fit single-epoch outlier skip: if removing the single largest |dev| leaves a
+            // flat quiet star (`l1o_chi2_red < 1.8 && second_abs_dev < 3.0`) and neither the
+            // integrated dip/bright screen fired, it is guaranteed to be vetoed as
+            // `SINGLE_EPOCH_OUTLIER` post-fit — skip running 5 expensive nonlinear curve fits!
+            let l1o_chi2_red = if n_good >= 6 {
+                ((chi2 - max_abs_dev * max_abs_dev).max(0.0)) / (n_good - 2) as f64
+            } else {
+                f64::INFINITY
+            };
+            let pure_single_epoch_pre = n_good >= 6 && l1o_chi2_red < 1.8 && second_abs_dev < 3.0;
             if forced
-                || ((passes_var || passes_bls || passes_bright) && catalog[si].ref_snr >= 10.0)
+                || ((passes_bls || passes_bright || (passes_var && !pure_single_epoch_pre))
+                    && catalog[si].ref_snr >= 10.0)
             {
                 star_scores.push(StarScore {
                     si,

@@ -752,25 +752,34 @@ pub fn split_work_plan_for_fleet(plan: &CloudWorkPlan, shards: usize) -> Vec<Clo
             .or_default()
             .push(t.clone());
     }
-    let mut groups: Vec<(usize, String, Vec<CloudTarget>)> = by_group
+    // Weight each visit_group by analysis-adjusted compute cost (`ep * (1 + ln(ep/64)+)`) so
+    // heavy 648-1468 ep targets spread evenly across VMs rather than creating tail stragglers.
+    let mut groups: Vec<(u64, String, Vec<CloudTarget>)> = by_group
         .into_iter()
         .map(|(vg, ts)| {
-            let exps: usize = ts.iter().map(|t| t.exposure_urls.len()).sum();
-            (exps, vg, ts)
+            let weight: u64 = ts
+                .iter()
+                .map(|t| {
+                    let ep = t.exposure_urls.len() as f64;
+                    let mult = 1.0 + (ep / 64.0).ln().max(0.0);
+                    (ep * mult * 100.0).round() as u64
+                })
+                .sum();
+            (weight, vg, ts)
         })
         .collect();
     groups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let n = shards.max(1).min(groups.len().max(1));
-    let mut bins: Vec<(usize, Vec<CloudTarget>)> = (0..n).map(|_| (0, Vec::new())).collect();
-    for (exps, _vg, mut ts) in groups {
+    let mut bins: Vec<(u64, Vec<CloudTarget>)> = (0..n).map(|_| (0, Vec::new())).collect();
+    for (weight, _vg, mut ts) in groups {
         let best_idx = bins
             .iter()
             .enumerate()
             .min_by_key(|&(i, (load, _))| (*load, i))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        bins[best_idx].0 += exps;
+        bins[best_idx].0 += weight;
         bins[best_idx].1.append(&mut ts);
     }
 
