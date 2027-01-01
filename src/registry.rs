@@ -2991,7 +2991,16 @@ pub fn query_jpl_sbident_l2(
         observer_vel_kms,
     )?;
     let mut cmd = Command::new("curl");
-    cmd.args(["-sSL", "--max-time", "20", "-G", "-w", "\n%{http_code}"]);
+    cmd.args([
+        "-sSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "90",
+        "-G",
+        "-w",
+        "\n%{http_code}",
+    ]);
     for (k, v) in &params {
         cmd.arg("--data-urlencode").arg(format!("{k}={v}"));
     }
