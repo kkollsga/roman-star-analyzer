@@ -4,37 +4,37 @@
   "profileVersion": "roman-l2-v4-mjy-rce3",
   "profileDigest": "07ee327c0b3fbfe0af0a85c46c2439b8d16909638e533c97779dc385e4859142",
   "detectionVersion": "det-v10-empirical-noise-vetting",
-  "updatedAt": "2027-01-01T18:34:39Z",
+  "updatedAt": "2027-01-01T19:12:20Z",
   "totalSectors": 126,
   "totalEpochs": 4410,
   "totalStarsTracked": 1260000,
   "totalPlanetCandidates": 0,
   "totalKnownSystems": 1,
-  "totalMediumConfidence": 3407,
-  "totalLowConfidence": 377,
+  "totalMediumConfidence": 3423,
+  "totalLowConfidence": 379,
   "groupCounts": {
     "eclipsing_binary": 1554,
-    "pulsating_rotating_variable": 394,
+    "pulsating_rotating_variable": 395,
     "solar_system_mover": 5,
     "stellar_flare": 2
   },
   "groupCountsHigh": {
     "eclipsing_binary": 1554,
-    "pulsating_rotating_variable": 394,
+    "pulsating_rotating_variable": 395,
     "solar_system_mover": 5,
     "stellar_flare": 2
   },
   "groupCountsMedium": {
-    "eclipsing_binary": 1339,
+    "eclipsing_binary": 1340,
     "explosion_transient": 1,
     "planet_or_lens": 11,
-    "pulsating_rotating_variable": 1733,
+    "pulsating_rotating_variable": 1744,
     "solar_system_mover": 29,
     "stellar_flare": 8,
-    "unexplained_signal": 286
+    "unexplained_signal": 290
   },
   "groupCountsLow": {
-    "unexplained_signal": 377
+    "unexplained_signal": 379
   },
   "contributors": [
     "justinjhendrick",
@@ -67,7 +67,7 @@
       ],
       "shardPath": "contributions/gbtds_f1_wfi01/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 30,
+      "p2UnexplainedSignals": 31,
       "p3RuledOutSignals": 16
     },
     {
@@ -202,7 +202,7 @@
       ],
       "shardPath": "contributions/gbtds_f1_wfi06/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 18,
+      "p2UnexplainedSignals": 19,
       "p3RuledOutSignals": 16
     },
     {
@@ -283,7 +283,7 @@
       ],
       "shardPath": "contributions/gbtds_f1_wfi09/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 26,
+      "p2UnexplainedSignals": 27,
       "p3RuledOutSignals": 13
     },
     {
@@ -553,7 +553,7 @@
       ],
       "shardPath": "contributions/gbtds_f2_wfi01/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 21,
+      "p2UnexplainedSignals": 22,
       "p3RuledOutSignals": 11
     },
     {
@@ -661,7 +661,7 @@
       ],
       "shardPath": "contributions/gbtds_f2_wfi05/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 15,
+      "p2UnexplainedSignals": 16,
       "p3RuledOutSignals": 20
     },
     {
@@ -769,7 +769,7 @@
       ],
       "shardPath": "contributions/gbtds_f2_wfi09/kkollsga",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 10,
+      "p2UnexplainedSignals": 11,
       "p3RuledOutSignals": 19
     },
     {
@@ -796,7 +796,7 @@
       ],
       "shardPath": "contributions/gbtds_f2_wfi10/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 20,
+      "p2UnexplainedSignals": 21,
       "p3RuledOutSignals": 7
     },
     {
@@ -1201,7 +1201,7 @@
       ],
       "shardPath": "contributions/gbtds_f3_wfi07/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 10,
+      "p2UnexplainedSignals": 11,
       "p3RuledOutSignals": 13
     },
     {
@@ -1526,7 +1526,7 @@
       ],
       "shardPath": "contributions/gbtds_f4_wfi01/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 19,
+      "p2UnexplainedSignals": 20,
       "p3RuledOutSignals": 17
     },
     {
@@ -1553,7 +1553,7 @@
       ],
       "shardPath": "contributions/gbtds_f4_wfi02/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 21,
+      "p2UnexplainedSignals": 22,
       "p3RuledOutSignals": 23
     },
     {
@@ -1634,7 +1634,7 @@
       ],
       "shardPath": "contributions/gbtds_f4_wfi05/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 20,
+      "p2UnexplainedSignals": 21,
       "p3RuledOutSignals": 18
     },
     {
@@ -1742,7 +1742,7 @@
       ],
       "shardPath": "contributions/gbtds_f4_wfi09/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 18,
+      "p2UnexplainedSignals": 19,
       "p3RuledOutSignals": 23
     },
     {
@@ -1877,7 +1877,7 @@
       ],
       "shardPath": "contributions/gbtds_f4_wfi14/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 11,
+      "p2UnexplainedSignals": 12,
       "p3RuledOutSignals": 21
     },
     {
@@ -2066,7 +2066,7 @@
       ],
       "shardPath": "contributions/gbtds_f5_wfi03/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 19,
+      "p2UnexplainedSignals": 20,
       "p3RuledOutSignals": 26
     },
     {
@@ -2174,7 +2174,7 @@
       ],
       "shardPath": "contributions/gbtds_f5_wfi07/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 28,
+      "p2UnexplainedSignals": 29,
       "p3RuledOutSignals": 19
     },
     {
@@ -2283,7 +2283,7 @@
       "shardPath": "contributions/gbtds_f5_wfi11/rokyholler",
       "p1ActiveCandidates": 0,
       "p2UnexplainedSignals": 12,
-      "p3RuledOutSignals": 32
+      "p3RuledOutSignals": 33
     },
     {
       "sectorId": "gbtds_f5_wfi12",
@@ -2390,7 +2390,7 @@
       ],
       "shardPath": "contributions/gbtds_f5_wfi15/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 31,
+      "p2UnexplainedSignals": 32,
       "p3RuledOutSignals": 13
     },
     {
@@ -2471,7 +2471,7 @@
       ],
       "shardPath": "contributions/gbtds_f5_wfi18/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 28,
+      "p2UnexplainedSignals": 29,
       "p3RuledOutSignals": 17
     },
     {
@@ -2930,7 +2930,7 @@
       ],
       "shardPath": "contributions/gbtds_f6_wfi17/rokyholler",
       "p1ActiveCandidates": 0,
-      "p2UnexplainedSignals": 9,
+      "p2UnexplainedSignals": 10,
       "p3RuledOutSignals": 7
     },
     {
@@ -46672,6 +46672,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f1_wfi01:5258",
+      "sectorId": "gbtds_f1_wfi01",
+      "regionId": "milky-way-heart",
+      "starId": 5258,
+      "name": "Star #5258",
+      "candidateId": "Star #5258",
+      "classification": "brightening_or_lens",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_BRIGHTENING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "UNRESOLVED_MODEL"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.5439041,
+      "decDeg": -28.6686093,
+      "medianAbMag": 18.49,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f1_wfi01:5263",
       "sectorId": "gbtds_f1_wfi01",
       "regionId": "milky-way-heart",
@@ -51271,6 +51295,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f1_wfi06:1420",
+      "sectorId": "gbtds_f1_wfi06",
+      "regionId": "milky-way-heart",
+      "starId": 1420,
+      "name": "Star #1420",
+      "candidateId": "Star #1420",
+      "classification": "variable_star",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_BRIGHTENING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "LOW",
+      "confidenceReasons": [
+        "MODERATE_SIGNAL_SNR"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.8346277,
+      "decDeg": -28.534445,
+      "medianAbMag": 18.3,
+      "epochCount": 33,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f1_wfi06:1676",
       "sectorId": "gbtds_f1_wfi06",
       "regionId": "milky-way-heart",
@@ -54785,6 +54833,30 @@
       "raDeg": 268.8329352,
       "decDeg": -28.6408151,
       "medianAbMag": 18.78,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f1_wfi09:8705",
+      "sectorId": "gbtds_f1_wfi09",
+      "regionId": "milky-way-heart",
+      "starId": 8705,
+      "name": "Star #8705",
+      "candidateId": "Star #8705",
+      "classification": "brightening_or_lens",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_BRIGHTENING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "UNRESOLVED_MODEL"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.8850414,
+      "decDeg": -28.6325541,
+      "medianAbMag": 19.07,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -63553,6 +63625,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f2_wfi01:5787",
+      "sectorId": "gbtds_f2_wfi01",
+      "regionId": "milky-way-heart",
+      "starId": 5787,
+      "name": "Star #5787",
+      "candidateId": "Star #5787",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.1810496,
+      "decDeg": -29.0837995,
+      "medianAbMag": 18.97,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f2_wfi01:6272",
       "sectorId": "gbtds_f2_wfi01",
       "regionId": "milky-way-heart",
@@ -67126,6 +67222,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f2_wfi05:4457",
+      "sectorId": "gbtds_f2_wfi05",
+      "regionId": "milky-way-heart",
+      "starId": 4457,
+      "name": "Star #4457",
+      "candidateId": "Star #4457",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.4785983,
+      "decDeg": -28.9704401,
+      "medianAbMag": 18.42,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f2_wfi05:4779",
       "sectorId": "gbtds_f2_wfi05",
       "regionId": "milky-way-heart",
@@ -70390,6 +70510,30 @@
       "contributor": "kkollsga"
     },
     {
+      "id": "milky-way-heart:gbtds_f2_wfi09:2120",
+      "sectorId": "gbtds_f2_wfi09",
+      "regionId": "milky-way-heart",
+      "starId": 2120,
+      "name": "Star #2120",
+      "candidateId": "Star #2120",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_ERROR",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.5625363,
+      "decDeg": -29.0560851,
+      "medianAbMag": 18.38,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "kkollsga"
+    },
+    {
       "id": "milky-way-heart:gbtds_f2_wfi09:2370",
       "sectorId": "gbtds_f2_wfi09",
       "regionId": "milky-way-heart",
@@ -71027,6 +71171,30 @@
       "raDeg": 268.1484556,
       "decDeg": -29.0604692,
       "medianAbMag": 18.57,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f2_wfi10:1800",
+      "sectorId": "gbtds_f2_wfi10",
+      "regionId": "milky-way-heart",
+      "starId": 1800,
+      "name": "Star #1800",
+      "candidateId": "Star #1800",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.1926796,
+      "decDeg": -28.9646956,
+      "medianAbMag": 18.56,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -84403,6 +84571,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f3_wfi07:1959",
+      "sectorId": "gbtds_f3_wfi07",
+      "regionId": "milky-way-heart",
+      "starId": 1959,
+      "name": "Star #1959",
+      "candidateId": "Star #1959",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.1813246,
+      "decDeg": -29.6172458,
+      "medianAbMag": 18.18,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f3_wfi07:2130",
       "sectorId": "gbtds_f3_wfi07",
       "regionId": "milky-way-heart",
@@ -94213,6 +94405,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f4_wfi01:7899",
+      "sectorId": "gbtds_f4_wfi01",
+      "regionId": "milky-way-heart",
+      "starId": 7899,
+      "name": "Star #7899",
+      "candidateId": "Star #7899",
+      "classification": "brightening_or_lens",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.7306258,
+      "decDeg": -29.7468405,
+      "medianAbMag": 18.89,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f4_wfi01:8175",
       "sectorId": "gbtds_f4_wfi01",
       "regionId": "milky-way-heart",
@@ -95292,6 +95508,30 @@
       "decDeg": -29.5896629,
       "medianAbMag": 18.79,
       "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f4_wfi02:8011",
+      "sectorId": "gbtds_f4_wfi02",
+      "regionId": "milky-way-heart",
+      "starId": 8011,
+      "name": "Star #8011",
+      "candidateId": "Star #8011",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.8019187,
+      "decDeg": -29.642675,
+      "medianAbMag": 18.86,
+      "epochCount": 33,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
     },
@@ -97466,6 +97706,30 @@
       "raDeg": 267.9756662,
       "decDeg": -29.7510082,
       "medianAbMag": 18.41,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f4_wfi05:3534",
+      "sectorId": "gbtds_f4_wfi05",
+      "regionId": "milky-way-heart",
+      "starId": 3534,
+      "name": "Star #3534",
+      "candidateId": "Star #3534",
+      "classification": "brightening_or_lens",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.0841015,
+      "decDeg": -29.7182509,
+      "medianAbMag": 18.46,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -100949,6 +101213,30 @@
       "raDeg": 268.1267541,
       "decDeg": -29.7884326,
       "medianAbMag": 18.32,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f4_wfi09:1686",
+      "sectorId": "gbtds_f4_wfi09",
+      "regionId": "milky-way-heart",
+      "starId": 1686,
+      "name": "Star #1686",
+      "candidateId": "Star #1686",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 268.1390354,
+      "decDeg": -29.6843532,
+      "medianAbMag": 18.56,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -106627,6 +106915,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f4_wfi14:3697",
+      "sectorId": "gbtds_f4_wfi14",
+      "regionId": "milky-way-heart",
+      "starId": 3697,
+      "name": "Star #3697",
+      "candidateId": "Star #3697",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.5510167,
+      "decDeg": -29.4799159,
+      "medianAbMag": 18.51,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f4_wfi14:3909",
       "sectorId": "gbtds_f4_wfi14",
       "regionId": "milky-way-heart",
@@ -112036,6 +112348,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f5_wfi03:1995",
+      "sectorId": "gbtds_f5_wfi03",
+      "regionId": "milky-way-heart",
+      "starId": 1995,
+      "name": "Star #1995",
+      "candidateId": "Star #1995",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "INCOMPLETE_PERIOD"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.7359853,
+      "decDeg": -29.8320611,
+      "medianAbMag": 18.54,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f5_wfi03:212",
       "sectorId": "gbtds_f5_wfi03",
       "regionId": "milky-way-heart",
@@ -115925,6 +116261,30 @@
       "raDeg": 267.6886943,
       "decDeg": -30.3504271,
       "medianAbMag": 18.31,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f5_wfi07:1363",
+      "sectorId": "gbtds_f5_wfi07",
+      "regionId": "milky-way-heart",
+      "starId": 1363,
+      "name": "Star #1363",
+      "candidateId": "Star #1363",
+      "classification": "brightening_or_lens",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_BRIGHTENING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "UNRESOLVED_MODEL"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.7569559,
+      "decDeg": -30.2669698,
+      "medianAbMag": 18.12,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -119985,6 +120345,30 @@
       "decDeg": -30.0984126,
       "medianAbMag": 19.32,
       "epochCount": 33,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f5_wfi11:1515",
+      "sectorId": "gbtds_f5_wfi11",
+      "regionId": "milky-way-heart",
+      "starId": 1515,
+      "name": "Star #1515",
+      "candidateId": "Star #1515",
+      "classification": "eclipsing_binary",
+      "tier": "eclipsing_binary",
+      "discoveryGroup": "eclipsing_binary",
+      "evidenceBadge": "DEEP_ECLIPSE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "SINGLE_ECLIPSE_ONLY"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.4344682,
+      "decDeg": -29.9185168,
+      "medianAbMag": 18.14,
+      "epochCount": 28,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
     },
@@ -124366,6 +124750,30 @@
       "contributor": "rokyholler"
     },
     {
+      "id": "milky-way-heart:gbtds_f5_wfi15:3758",
+      "sectorId": "gbtds_f5_wfi15",
+      "regionId": "milky-way-heart",
+      "starId": 3758,
+      "name": "Star #3758",
+      "candidateId": "Star #3758",
+      "classification": "brightening_or_lens",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_BRIGHTENING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "MEDIUM",
+      "confidenceReasons": [
+        "UNRESOLVED_MODEL"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.3427204,
+      "decDeg": -29.7866294,
+      "medianAbMag": 18.45,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
       "id": "milky-way-heart:gbtds_f5_wfi15:4426",
       "sectorId": "gbtds_f5_wfi15",
       "regionId": "milky-way-heart",
@@ -126836,6 +127244,30 @@
       "raDeg": 267.1823492,
       "decDeg": -29.7852695,
       "medianAbMag": 19.07,
+      "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f5_wfi18:4081",
+      "sectorId": "gbtds_f5_wfi18",
+      "regionId": "milky-way-heart",
+      "starId": 4081,
+      "name": "Star #4081",
+      "candidateId": "Star #4081",
+      "classification": "variable_star",
+      "tier": "unexplained_signal",
+      "discoveryGroup": "unexplained_signal",
+      "evidenceBadge": "UNCLASSIFIED_DIMMING",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "LOW",
+      "confidenceReasons": [
+        "MODERATE_SIGNAL_SNR"
+      ],
+      "confidencePolicyVersion": 1,
+      "raDeg": 267.3109562,
+      "decDeg": -29.7205789,
+      "medianAbMag": 18.48,
       "epochCount": 35,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
@@ -133785,6 +134217,27 @@
       "decDeg": -28.976773,
       "medianAbMag": 18.5,
       "epochCount": 35,
+      "trustTier": "ci_replay_verified",
+      "contributor": "rokyholler"
+    },
+    {
+      "id": "milky-way-heart:gbtds_f6_wfi17:3020",
+      "sectorId": "gbtds_f6_wfi17",
+      "regionId": "milky-way-heart",
+      "starId": 3020,
+      "name": "Star #3020",
+      "candidateId": "Star #3020",
+      "classification": "pulsating_variable",
+      "tier": "variable_star",
+      "discoveryGroup": "pulsating_rotating_variable",
+      "evidenceBadge": "PERIODIC_WAVE",
+      "noveltyStatus": "UNVERIFIED_CATALOG_SKIPPED",
+      "confidence": "HIGH",
+      "confidencePolicyVersion": 1,
+      "raDeg": 266.2311907,
+      "decDeg": -28.8699881,
+      "medianAbMag": 18.87,
+      "epochCount": 30,
       "trustTier": "ci_replay_verified",
       "contributor": "rokyholler"
     },
