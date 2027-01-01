@@ -1,0 +1,14 @@
+# version=2022
+# observatory
+! mpcCode 289
+! name Nancy Grace Roman Space Telescope
+# submitter
+! name roman-star-analyzer
+# remarks
+! line DRAFT ADES export (filter=F146) - verify archival submitter status & attach JPL Horizons -211 L2 pos1/pos2/pos3 before MPC submission
+trkSub|mode|stn|obsTime|ra|dec|rmsRA|rmsDec|astCat
+RSA0001|CCD|289|2026-11-30T00:00:42.025Z|79.919999|-69.818942|0.020|0.020|Gaia3
+RSA0001|CCD|289|2026-11-30T08:44:49.123Z|79.948315|-69.857169|0.020|0.020|Gaia3
+RSA0001|CCD|289|2026-11-30T09:22:21.047Z|79.950553|-69.859916|0.020|0.020|Gaia3
+RSA0001|CCD|289|2026-11-30T12:29:04.854Z|79.960838|-69.873595|0.020|0.020|Gaia3
+RSA0001|CCD|289|2026-11-30T13:44:10.885Z|79.964983|-69.879090|0.020|0.020|Gaia3
