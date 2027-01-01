@@ -143,7 +143,7 @@ export const ALGORITHM_DOCS = {
       { code: 'Optional TNS cache', desc: 'Enrichment: checks an optional local TNS CSV within 2.5″ (does not auto-query Gaia/VSX per stationary detection).' },
     ],
     confidence:
-      'Stationary HIGH (confidence.rs): ≥ 6 detections, ≥ 3 detector placements, WCS, scatter ≤ 0.20 px, peak SNR ≥ 10, ≥ 2 clean stamps, reference flux ≤ 1.5. MEDIUM: ≥ 4 detections, ≥ 1 clean stamp, WCS, scatter < 0.35 px, peak SNR ≥ 6. LOW: ≥ 1 clean stamp with 3 detections or ≥ 4 failing a MEDIUM cut (< 3 detections or 0 clean stamps = INSUFFICIENT / MissingMorphology). Catalog outburst HIGH: ≥ 16 clean epochs, multi_channel_ok, amplitude ≥ 0.8 mag, no periodic/flare fit.',
+      'Stationary HIGH (confidence.rs): ≥ 6 detections, ≥ 3 detector placements, WCS, scatter ≤ 0.20 px, peak SNR ≥ 10, ≥ 2 clean stamps, reference flux ≤ 1.5. MEDIUM: ≥ 4 detections, ≥ 1 clean stamp, WCS, scatter < 0.35 px, peak SNR ≥ 6. LOW: ≥ 1 clean stamp with 3 detections or ≥ 4 failing a MEDIUM cut (0 clean stamps = INSUFFICIENT / MISSING_MORPHOLOGY; < 3 detections with clean stamps = INSUFFICIENT / INSUFFICIENT_CLEAN_EPOCHS). Catalog outburst HIGH: ≥ 16 clean epochs, multi_channel_ok, amplitude ≥ 0.8 mag, no periodic/flare fit.',
     references: [
       {
         citation: 'Hounsell, R., et al. (2018), Simulations of the WFIRST Supernova Survey and Forecasts of Cosmological Constraints, ApJ, 867, 23.',
