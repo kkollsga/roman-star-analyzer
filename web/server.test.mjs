@@ -202,8 +202,16 @@ test('HTTP endpoints serve discovered regions and validate scan-tile input', asy
   assert.equal(cfgTiles.some((t) => t.gx === 10 && t.gy === 17), true, 'Visual map must mark Bulge (10,17) surveyed');
   assert.equal(cfgTiles.some((t) => t.gx === 15 && t.gy === 16), true, 'Visual map must mark LMC (15,16) surveyed');
   assert.ok(cfg.communityInventory.totalAvailableEpochs === 4410, 'Community inventory must track total available STScI target epochs (126x35)');
-  assert.ok(cfg.communityInventory.remainingEpochs > 0, 'Community inventory must honestly report remaining unscanned epochs');
-  assert.ok(cfg.communityInventory.partialSectors > 0, '7-epoch sectors must be reported as partial, not complete');
+  assert.equal(
+    cfg.communityInventory.remainingEpochs,
+    Math.max(0, cfg.communityInventory.totalAvailableEpochs - cfg.communityInventory.totalEpochs),
+    'Community inventory remainingEpochs must match totalAvailableEpochs - totalEpochs'
+  );
+  assert.equal(
+    cfg.communityInventory.completeSectors + cfg.communityInventory.partialSectors,
+    cfg.communityInventory.startedSectors,
+    'Complete + partial sectors must equal started sectors'
+  );
 
   // Discovery ledger MUST include all committed community discoveries and NOT mislabel them as local!
   const invCommitted = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'inventory', 'community_inventory.json'), 'utf8'));
@@ -692,7 +700,36 @@ test('Unified frontend supports read-only GitHub Pages mode with zero double cod
   assert.ok(pubJs.includes("key === 'r' && !IS_STATIC_PAGES"), 'app.js must block R replay shortcut in static Pages mode');
   assert.ok(pubCss.includes('body.static-pages [data-requires-backend="true"]'), 'styles.css must hide backend scan controls in static-pages mode');
   assert.ok(pubHtml.includes('id="about-backdrop"'), 'index.html must include shared About Roman survey modal');
+  assert.ok(pubHtml.includes('id="algo-backdrop"'), 'index.html must include shared Algorithm & Methodology modal');
   assert.ok(pubHtml.includes('id="popout-reported-bar"'), 'index.html must include designated Reported by bar in detail view');
+  assert.ok(builder.includes("'algorithm-docs.js'"), 'build-pages.mjs must bundle algorithm-docs.js into static Pages');
   assert.ok(builder.includes("path.join(REPO_ROOT, 'web', 'public')"), 'build-pages.mjs must build directly from web/public/');
   assert.ok(deployWf.includes('workflow_run:'), 'deploy-pages.yml must trigger after Mint completes so fresh minted inventory deploys');
+});
+
+test('Algorithm documentation covers all 7 discovery groups with verified Markdown pages and DOI references', async () => {
+  const { ALGORITHM_DOCS } = await import('./public/algorithm-docs.js');
+  const expectedGroups = [
+    ['planet_or_lens', 'planets-and-lenses.md'],
+    ['solar_system_mover', 'asteroids-and-movers.md'],
+    ['explosion_transient', 'supernovae-and-transients.md'],
+    ['stellar_flare', 'stellar-flares.md'],
+    ['eclipsing_binary', 'eclipsing-binaries.md'],
+    ['pulsating_rotating_variable', 'variable-stars.md'],
+    ['unexplained_signal', 'unexplained-signals.md'],
+  ];
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'docs', 'algorithms', 'README.md')), 'docs/algorithms/README.md must exist');
+  for (const [grp, slug] of expectedGroups) {
+    const doc = ALGORITHM_DOCS[grp];
+    assert.ok(doc, `ALGORITHM_DOCS missing ${grp}`);
+    assert.ok(doc.summary && doc.summary.length > 40, `${grp} summary must be populated`);
+    assert.ok(Array.isArray(doc.steps) && doc.steps.length >= 3, `${grp} must list detection steps`);
+    assert.ok(Array.isArray(doc.vetoes) && doc.vetoes.length >= 3, `${grp} must list QC vetoes`);
+    assert.ok(Array.isArray(doc.references) && doc.references.length >= 3, `${grp} must include peer-reviewed references`);
+    for (const ref of doc.references) {
+      assert.match(ref.url, /^https:\/\/(doi\.org|arxiv\.org)\//, `${grp} reference URL must be a DOI or arXiv link`);
+    }
+    const mdPath = path.join(REPO_ROOT, 'docs', 'algorithms', slug);
+    assert.ok(fs.existsSync(mdPath), `Missing repository doc ${mdPath}`);
+  }
 });

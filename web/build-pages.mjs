@@ -506,6 +506,7 @@ function main() {
   const assetHash = crypto
     .createHash('sha1')
     .update(fs.readFileSync(path.join(pubDir, 'app.js')))
+    .update(fs.readFileSync(path.join(pubDir, 'algorithm-docs.js')))
     .update(fs.readFileSync(path.join(pubDir, 'styles.css')))
     .update(fs.readFileSync(path.join(pubDir, 'theater.js')))
     .digest('hex')
@@ -520,7 +521,7 @@ function main() {
     );
   fs.writeFileSync(path.join(outDir, 'index.html'), html);
 
-  for (const fname of ['styles.css', 'app.js', 'theater.js', 'sgra.js']) {
+  for (const fname of ['styles.css', 'app.js', 'algorithm-docs.js', 'theater.js', 'sgra.js']) {
     fs.copyFileSync(path.join(pubDir, fname), path.join(outDir, fname));
   }
   fs.copyFileSync(

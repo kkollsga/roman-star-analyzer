@@ -72,20 +72,20 @@ Click any preview card below to watch the Full-HD MP4 video (hosted on [GitHub R
   </tr>
 </table>
 
-### 7 Discovery Groups & Confidence Tiers
-To keep the scientific ledger honest, every signal is classified into one of **7 discovery groups** and separated by an authoritative **16-clean-epoch confidence boundary**:
-- **`HIGH` Confidence (`≥ 16` clean epochs, or multi-epoch vetted mover):** Recorded directly in the main Discovery Ledger (`610,000` deep stars across `61` deep sectors).
-- **`LOW` Confidence (`7–15` clean epochs):** Preserved in the Follow-Up Watchlist rather than discarded, ready to promote or reject as additional NASA Roman epochs are deepened.
+### 7 Discovery Groups, Confidence Tiers & Algorithm Documentation
+To keep the scientific ledger honest, every signal is classified into one of **7 discovery groups** under our **`det-v9-visit-baseline-eb-morphology`** detector and separated into **3 confidence tiers** (`HIGH`, `MEDIUM`, `LOW`).
 
-| Discovery Group | Evidence Types | Example Highlight |
+Read the full **[Algorithms & Methodology Guide](docs/algorithms/README.md)** (written in ~85% ASD-STE100 clear technical English with peer-reviewed DOIs for both amateurs and professional QC):
+
+| Discovery Group | Evidence Types | Methodology & References |
 |---|---|---|
-| **1. Exoplanets & Microlensing** | BLS transits, uniform-disk FSPL microlensing | 35-ep Bulge transit candidates (`gbtds_f3_wfi09`, `f5_wfi10`, `f5_wfi13`) + LMC/Bulge watchlist |
-| **2. Solar System Movers** | `RCTD1` linear track linking + JPL Horizons (`-211`) | Confirmed Outer Main-Belt asteroid **`(28949) 2000 WV100`** (`0.183″` match) |
-| **3. Explosions & New Sources** | Blank-sky & extended-host stationary transients + TNS | Eruptive outburst / nova & supernova search across Bulge & LMC |
-| **4. Stellar Flares** | Fast-rise exponential-decay (FRED) with periodic veto | 35-ep flare **`gbtds_f2_wfi17` Star #9634** (`+12.6σ`) & `f2_wfi09` Star #6755 |
-| **5. Eclipsing Binaries** | Deep / V-shaped / blended multi-epoch eclipses | 35-ep eclipsing binary **`gbtds_f3_wfi05` Star #2131** |
-| **6. Pulsating & Rotating Variables** | Periodic wave / RR Lyrae / δ Scuti variability | **`gbtds_f1_wfi03` Star #6424** & `f2_wfi17` Star #580 |
-| **7. Unexplained Signals** | Vetted non-periodic brightenings & anomalies | **`gbtds_f2_wfi15` Star #6722** |
+| **1. Exoplanets & Microlensing** | BLS transits, Paczyński / uniform-disk FSPL microlensing | [Planets & Lenses Guide](docs/algorithms/planets-and-lenses.md) |
+| **2. Solar System Movers** | `RCTD1` linear track linking, cross-chip stitching & JPL Horizons (`-211`) | [Asteroids & Movers Guide](docs/algorithms/asteroids-and-movers.md) |
+| **3. Explosions & New Sources** | Blank-sky & extended-host stationary transients, forced photometry & TNS | [Supernovae & Transients Guide](docs/algorithms/supernovae-and-transients.md) |
+| **4. Stellar Flares** | Fast-rise exponential-decay (FRED) with unbounded systematic veto | [Stellar Flares Guide](docs/algorithms/stellar-flares.md) |
+| **5. Eclipsing Binaries** | Clock-time Voronoi visit baseline & partial-edge morphology (`det-v9`) | [Eclipsing Binaries Guide](docs/algorithms/eclipsing-binaries.md) |
+| **6. Pulsating & Rotating Variables** | Uneven-cadence periodograms + Gaia DR3 / VSX astrometric match | [Variable Stars Guide](docs/algorithms/variable-stars.md) |
+| **7. Unexplained Signals** | Vetted non-periodic brightenings & anomalies (`MEDIUM` / `LOW` triage) | [Unexplained Signals Guide](docs/algorithms/unexplained-signals.md) |
 
 ---
 

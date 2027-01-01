@@ -9,6 +9,7 @@
 
 import { createStarlightTheater } from './theater.js';
 import { createSgrAViewer } from './sgra.js';
+import { ALGORITHM_DOCS, ALGORITHM_OVERVIEW_DOC_URL } from './algorithm-docs.js';
 
 const IS_STATIC_PAGES = Boolean(window.__ROMAN_STATIC_PAGES__);
 if (IS_STATIC_PAGES) {
@@ -132,6 +133,20 @@ const aboutDoneBtn = document.getElementById('about-done-btn');
 const aboutCoverageGrid = document.getElementById('about-coverage-grid');
 const aboutRemainingText = document.getElementById('about-remaining-text');
 const aboutContributorsList = document.getElementById('about-contributors-list');
+const algoBackdrop = document.getElementById('algo-backdrop');
+const algoCloseBtn = document.getElementById('algo-close-btn');
+const algoDoneBtn = document.getElementById('algo-done-btn');
+const algoKicker = document.getElementById('algo-kicker');
+const algoTypeTabs = document.getElementById('algo-type-tabs');
+const algoTitle = document.getElementById('algo-title');
+const algoSummary = document.getElementById('algo-summary');
+const algoSteps = document.getElementById('algo-doc-steps');
+const algoVetoes = document.getElementById('algo-vetoes');
+const algoConfidence = document.getElementById('algo-confidence');
+const algoModules = document.getElementById('algo-modules');
+const algoRefs = document.getElementById('algo-refs');
+const algoDocLink = document.getElementById('algo-doc-link');
+const algoHubLink = document.getElementById('algo-hub-link');
 const staticDockHeadline = document.getElementById('static-dock-headline');
 const staticDockSubline = document.getElementById('static-dock-subline');
 const staticFilterRow = document.getElementById('static-filter-row');
@@ -849,12 +864,28 @@ function populateTypeSwitcherContainer(container) {
 
   container.innerHTML = '';
   for (const td of SKY_DISCOVERY_TYPES) {
+    const isActive = state.skyDiscoveryType === td.id;
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = `static-filter-chip${state.skyDiscoveryType === td.id ? ' active' : ''}`;
+    b.className = `static-filter-chip${isActive ? ' active' : ''}`;
     b.textContent = `${td.icon} ${td.label} (${grpCount(td.id)})`;
     b.addEventListener('click', () => selectSkyDiscoveryType(td.id));
     container.appendChild(b);
+
+    // Subtle methodology & publication info button right beside the active discovery type when pins are visible
+    if (isActive && state.showDiscoveriesOnSky && ALGORITHM_DOCS[td.id]) {
+      const infoBtn = document.createElement('button');
+      infoBtn.type = 'button';
+      infoBtn.className = 'algo-info-btn';
+      infoBtn.title = `How we detect ${td.label} — algorithm & peer-reviewed references`;
+      infoBtn.setAttribute('aria-label', `Algorithm and references for ${td.label}`);
+      infoBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 10.5v5.5M12 7.5h.01"/></svg>';
+      infoBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openAlgorithmModal(td.id);
+      });
+      container.appendChild(infoBtn);
+    }
   }
 
   const confWrap = document.createElement('div');
@@ -898,6 +929,7 @@ async function setShowDiscoveriesOnSky(enabled, autoFrame = true) {
     animateCameraTo(0.50, vTarget, sTarget, 680);
   }
   syncDiscoveriesToggleUi();
+  renderStaticDock();
   requestRender();
 }
 
@@ -1113,6 +1145,77 @@ async function openAboutModal() {
 
 function closeAboutModal() {
   if (aboutBackdrop) aboutBackdrop.hidden = true;
+}
+
+function renderAlgorithmModal(typeId) {
+  const key = ALGORITHM_DOCS[typeId] ? typeId : 'planet_or_lens';
+  const doc = ALGORITHM_DOCS[key];
+  if (!doc) return;
+
+  if (algoTypeTabs) {
+    algoTypeTabs.innerHTML = '';
+    for (const td of SKY_DISCOVERY_TYPES) {
+      const tb = document.createElement('button');
+      tb.type = 'button';
+      tb.role = 'tab';
+      const active = td.id === key;
+      tb.className = `static-filter-chip${active ? ' active' : ''}`;
+      tb.setAttribute('aria-selected', String(active));
+      tb.textContent = `${td.icon} ${td.label}`;
+      tb.addEventListener('click', () => renderAlgorithmModal(td.id));
+      algoTypeTabs.appendChild(tb);
+    }
+  }
+
+  if (algoKicker) algoKicker.textContent = `${doc.icon} ${doc.kicker}`;
+  if (algoTitle) algoTitle.textContent = doc.title;
+  if (algoSummary) algoSummary.textContent = doc.summary;
+  if (algoSteps) {
+    algoSteps.innerHTML = doc.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join('');
+  }
+  if (algoVetoes) {
+    algoVetoes.innerHTML = doc.vetoes
+      .map((v) => `<li><span class="algo-veto-code">${escapeHtml(v.code)}</span> ${escapeHtml(v.desc)}</li>`)
+      .join('');
+  }
+  if (algoConfidence) algoConfidence.textContent = doc.confidence;
+  if (algoModules) {
+    const mods = Array.isArray(doc.sourceModules) ? doc.sourceModules : [];
+    algoModules.innerHTML = mods.length
+      ? `<span class="algo-mod-lbl">Code modules:</span> ${mods
+          .map(
+            (m) =>
+              `<a class="algo-mod-chip" href="https://github.com/kkollsga/roman-star-analyzer/blob/main/${encodeURI(m)}" target="_blank" rel="noopener noreferrer">${escapeHtml(m)} ↗</a>`
+          )
+          .join('')}`
+      : '';
+  }
+  if (algoRefs) {
+    algoRefs.innerHTML = doc.references
+      .map(
+        (r) =>
+          `<li>${escapeHtml(r.citation)} <a class="algo-ref-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.label)} ↗</a></li>`
+      )
+      .join('');
+  }
+  if (algoDocLink) algoDocLink.href = doc.docUrl || ALGORITHM_OVERVIEW_DOC_URL;
+  if (algoHubLink) algoHubLink.href = ALGORITHM_OVERVIEW_DOC_URL;
+}
+
+function openAlgorithmModal(typeId = null) {
+  if (!algoBackdrop) return;
+  closeInspectors();
+  closeSkyMenu();
+  if (aboutBackdrop && !aboutBackdrop.hidden) closeAboutModal();
+  const targetType = typeId && ALGORITHM_DOCS[typeId]
+    ? typeId
+    : (ALGORITHM_DOCS[state.skyDiscoveryType] ? state.skyDiscoveryType : 'planet_or_lens');
+  renderAlgorithmModal(targetType);
+  algoBackdrop.hidden = false;
+}
+
+function closeAlgorithmModal() {
+  if (algoBackdrop) algoBackdrop.hidden = true;
 }
 
 function formatIsoShort(iso) {
@@ -4387,6 +4490,11 @@ aboutDoneBtn?.addEventListener('click', closeAboutModal);
 aboutBackdrop?.addEventListener('click', (e) => {
   if (e.target === aboutBackdrop) closeAboutModal();
 });
+algoCloseBtn?.addEventListener('click', closeAlgorithmModal);
+algoDoneBtn?.addEventListener('click', closeAlgorithmModal);
+algoBackdrop?.addEventListener('click', (e) => {
+  if (e.target === algoBackdrop) closeAlgorithmModal();
+});
 document.getElementById('static-jump-bulge')?.addEventListener('click', () => {
   animateCameraTo(0.50, state.vw > 820 ? 0.50 : 0.46, state.vw > 820 ? 1.0 : 1.08, 650);
 });
@@ -4581,7 +4689,8 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     animateCameraTo(0.5, 0.55, 1.0, 500);
   } else if (e.key === 'Escape') {
-    if (aboutBackdrop && !aboutBackdrop.hidden) closeAboutModal();
+    if (algoBackdrop && !algoBackdrop.hidden) closeAlgorithmModal();
+    else if (aboutBackdrop && !aboutBackdrop.hidden) closeAboutModal();
     else if (theater.isDetailOpen?.()) theater.closeDetail();
     else if (theater.isOpen()) theater.close();
     else if (state.discoveriesOpen) closeDiscoveriesLedger();
