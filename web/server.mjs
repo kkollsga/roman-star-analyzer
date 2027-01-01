@@ -1563,6 +1563,8 @@ export function classifyForHobbyist(pkt, regEntry, archiveDir) {
     lensDeltaChi2: Math.round(Number(micro?.deltaChi2 || 0)),
     comparisonStarsCount: Array.isArray(pkt.comparisonStars) ? pkt.comparisonStars.length : 4,
     vettingStatus: String(pkt.vettingStatus || 'PASS'),
+    psfEvidence: pkt.psfEvidence || null,
+    diaEvidence: pkt.diaEvidence || null,
     gaiaMatched: Boolean(gaiaId),
     vsxMatched: Boolean(vsxName),
   };

@@ -1177,6 +1177,150 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
         "ZP=2.0 candidate with normalized flux 200 >= 160 MUST be recovered and validated"
     );
     assert!(rep_zp20.cross_visit_new_sources[0].sensitivity_validated);
+    assert_eq!(rep_zp20.inter_visit_zp_ratio, Some(2.0));
+    assert_eq!(rep_zp20.inter_visit_zp_err, Some(0.0));
+    assert_eq!(rep_zp20.band_zeropoints.len(), 1);
+    assert!(rep_zp20.band_zeropoints[0].calibrated);
+    assert_eq!(rep_zp20.band_zeropoints[0].calibration_stars, 25);
+    assert_eq!(rep_zp20.band_zeropoints[0].zp_ratio_err, Some(0.0));
+
+    // 2a-ii. Phase 2 (`det-v10`): 24 matched high-SNR stars (< 25 minimum gate) MUST fail closed!
+    let cat_24_a: Vec<ArchiveStar> = base[..24]
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 1000.0, 50.0))
+        .collect();
+    let mut cat_24_b: Vec<ArchiveStar> = base[..24]
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 500.0, 50.0))
+        .collect();
+    cat_24_b.push(make_star(995, 50.0, 50.0, 100.0, 20.0));
+    let d_24a = root.join("zp_24_a");
+    let d_24b = root.join("zp_24_b");
+    write_cat_visit(
+        &d_24a,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-01T00:00:00Z",
+        &cat_24_a,
+    );
+    write_cat_visit(
+        &d_24b,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_24_b,
+    );
+    let rep_24 = link_visits_cross_match(&[d_24a, d_24b], None).unwrap();
+    assert_eq!(rep_24.inter_visit_zp_ratio, None);
+    assert_eq!(rep_24.inter_visit_zp_err, None);
+    assert_eq!(rep_24.band_zeropoints.len(), 1);
+    assert!(!rep_24.band_zeropoints[0].calibrated);
+    assert_eq!(rep_24.band_zeropoints[0].calibration_stars, 0);
+    assert_eq!(rep_24.band_zeropoints[0].zp_ratio_err, None);
+    assert!(!rep_24.multi_visit_sources[0].same_filter_validated);
+
+    // 2a-iii. Phase 2 (`det-v10`): MAD-clipped outlier rejection (27 steady near ZP=1.25 + 3 gross
+    //         outliers at ZP=5.0 -> clips to 27 stars, reports positive zpRatioErr; AND 23 steady +
+    //         3 outliers -> <25 surviving after clipping -> uncalibrated!) + zero-match pair emission!
+    let mut base30 = Vec::new();
+    for iy in 0..5 {
+        for ix in 0..6 {
+            base30.push((
+                base30.len(),
+                (ix as f64 - 2.5) * 350.0,
+                (iy as f64 - 2.0) * 350.0,
+            ));
+        }
+    }
+    let cat_30_a: Vec<ArchiveStar> = base30
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 1000.0, 60.0))
+        .collect();
+    let cat_30_b: Vec<ArchiveStar> = base30
+        .iter()
+        .map(|&(i, u, v)| {
+            let f_b = if i < 3 {
+                200.0 // ZP = 5.0 gross outlier
+            } else {
+                // Slight +-1.5% realistic scatter around ZP = 1.25 (flux_b ~ 800)
+                800.0 * (1.0 + (((i % 5) as f32) - 2.0) * 0.0075)
+            };
+            make_star(i, u, v, f_b, 60.0)
+        })
+        .collect();
+    let d_30a = root.join("zp_30_a");
+    let d_30b = root.join("zp_30_b");
+    write_cat_visit(
+        &d_30a,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-01T00:00:00Z",
+        &cat_30_a,
+    );
+    write_cat_visit(
+        &d_30b,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_30_b,
+    );
+    let rep_30 = link_visits_cross_match(&[d_30a, d_30b], None).unwrap();
+    assert_eq!(rep_30.band_zeropoints.len(), 1);
+    assert!(rep_30.band_zeropoints[0].calibrated);
+    assert_eq!(rep_30.band_zeropoints[0].calibration_stars, 27);
+    assert!((rep_30.inter_visit_zp_ratio.unwrap() - 1.25).abs() < 0.01);
+    assert!(rep_30.inter_visit_zp_err.unwrap() > 0.0);
+
+    // 26 stars with 3 gross outliers -> only 23 survive MAD clipping (< 25) -> fail closed!
+    let d_26a = root.join("zp_26_a");
+    let d_26b = root.join("zp_26_b");
+    write_cat_visit(
+        &d_26a,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-01T00:00:00Z",
+        &cat_30_a[..26],
+    );
+    write_cat_visit(
+        &d_26b,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_30_b[..26],
+    );
+    let rep_26 = link_visits_cross_match(&[d_26a, d_26b], None).unwrap();
+    assert!(!rep_26.band_zeropoints[0].calibrated);
+    assert_eq!(rep_26.band_zeropoints[0].calibration_stars, 0);
+    assert_eq!(rep_26.inter_visit_zp_ratio, None);
+
+    // Zero-match same-filter visit pair MUST still emit BandZeropointPair with matched_stars=0!
+    let cat_far: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| {
+            let mut s = make_star(i, u, v, 1000.0, 50.0);
+            s.ra_deg = s.ra_deg.map(|r| r + 5.0);
+            s
+        })
+        .collect();
+    let d_far = root.join("zp_far");
+    write_cat_visit(
+        &d_far,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_far,
+    );
+    let rep_zero = link_visits_cross_match(&[d_zpa.clone(), d_far], None).unwrap();
+    assert_eq!(
+        rep_zero.band_zeropoints.len(),
+        1,
+        "Same-filter zero-match pair must still be explicitly reported in bandZeropoints"
+    );
+    assert_eq!(rep_zero.band_zeropoints[0].matched_stars, 0);
+    assert_eq!(rep_zero.band_zeropoints[0].calibration_stars, 0);
+    assert!(!rep_zero.band_zeropoints[0].calibrated);
+    assert_eq!(rep_zero.band_zeropoints[0].zp_ratio, None);
+    assert_eq!(rep_zero.band_zeropoints[0].zp_ratio_err, None);
 
     // 2b. Missing zeropoint calibration (all matched steady stars below SNR 40 calibration gate)
     //     MUST NOT default to ZP=1.0 to fabricate sensitivityValidated / sameFilterValidated!

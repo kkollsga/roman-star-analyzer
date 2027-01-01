@@ -256,6 +256,8 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
       vonNeumannEta: Number.isFinite(pkt.vonNeumannEta) ? Math.round(pkt.vonNeumannEta * 1000) / 1000 : null,
       centroidShiftPx: Number.isFinite(centroidShift) ? Math.round(centroidShift * 1000) / 1000 : null,
       vettingStatus: pkt.vettingStatus || 'PASS',
+      psfEvidence: pkt.psfEvidence || null,
+      diaEvidence: pkt.diaEvidence || null,
       blsSnr: Number.isFinite(bls.blsSnr) ? Math.round(bls.blsSnr * 10) / 10 : null,
       blsDepthPct: Number.isFinite(bls.depth)
         ? Math.round(bls.depth * 1000) / 10

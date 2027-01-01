@@ -23,13 +23,13 @@ export const ALGORITHM_DOCS = {
       'Compute a Voronoi clock-time visit-weighted baseline (estimate_robust_baseline_flux) on DQ-clean exposures so uneven visit spacing does not bias the continuum.',
       'Transit channel: weighted two-level BLS computes box significance S (adjusted by an empirical red-noise factor). Periodic BLS requires ≥ 6 h span (128 phase bins, ≥ 3 in-box points, ≥ 2 cycles), so all 108 Bulge sectors (5.0–5.4 h) run single-event BLS. Non-EB 2-point dips can stay MEDIUM (CADENCE_LIMITED_2PT).',
       'Microlensing channel: fit Paczyński PSPL and numerical uniform-disk FSPL (241×97 quadrature table, PSPL for u/ρ ≥ 6), competing against flare, drift, and harmonic models. BINARY_CAUSTIC flags localized residual runs as a heuristic precursor.',
-      'Check channel consistency via multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed (availability-conditional, not a mandatory 3-way AND).',
+      'Emit explicit per-channel evidence (psfEvidence/diaEvidence: CONFIRMED, CONTRADICTED, UNAVAILABLE, INSUFFICIENT_SAMPLES) with multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed, plus empirical 1-mag quiet-star uncertainty calibration when ≥ 15 quiet stars occupy a bin.',
     ],
     vetoes: [
       { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): flags epochs where ≥ 3.5% of ≥ 50 reference stars dip (or ≥ 12% drop ≥ 2%).' },
-      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto: compares dip targets against up to 4 quiet neighbor stars (χ²_red < 2.2, |Δm| ≤ 0.8, sep ≥ 20 px).' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto (det-v10): compares dip AND brightening targets on DQ-clean epochs against up to 4 quiet neighbor stars (χ²_red < 2.2, |Δm| ≤ 0.8, sep ≥ 20 px) plus local brightening pairs within 250 px (r ≥ 0.65).' },
       { code: 'APERTURE_BLEND', desc: 'Emitted veto: flags dips where r15 depth < 45% of primary, or r35 > 2.2× r15 with r15 < 50% of primary.' },
-      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects ≥ 0.8% dips where PSF depth < 35% of primary depth.' },
+      { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects ≥ 0.8% dips where PSF depth < 35% of primary (and ≥ 1.5% brightenings where PSF amplitude < 30% of primary).' },
       { code: 'Synthetic benchmark', desc: 'Component test (benchmark-recovery --trials 30 --seed 2026 on 120-pt / 20 h synthetic curves): 83.33% transit recovery, 100% FSPL, 0/30 FPs on flares/steps/AR(1) (~9.5% 95% upper bound; not full survey completeness).' },
     ],
     confidence:
@@ -133,7 +133,7 @@ export const ALGORITHM_DOCS = {
     steps: [
       'Cluster stationary RCTD1 (≥ 6σ) residuals within 0.75 px reference-coordinate radius (circular RA averaging), requiring ≥ 3 distinct epochs and positional scatter < 0.35 px. Inventory isNewSource copies the blank-sky flag.',
       'Optional forced photometry (--forced-new-sources, default false): measures local advisory r25 aperture flux at registered centroids across historical frames (3σ upper limit = 3 × flux_err), verifying historical ASDF SHA-256 hashes when expected digests exist.',
-      'Cross-visit linking (Phase 3C): computes interVisitZpRatio as the median flux ratio of matched non-extended catalog stars within 0.25″ (reference SNR ≥ 40; any non-empty match set currently accepted, null if zero match). Earlier-visit sensitivity uses the 10th-percentile extrapolated 8σ stellar flux limit.',
+      'Cross-visit linking (Phase 3C / det-v10): computes a 3σ MAD-clipped interVisitZpRatio and zpRatioErr across matched non-extended catalog stars within 0.25″ (SNR ≥ 40), requiring ≥ 25 surviving calibration stars (otherwise calibrated=false, zpRatio=null, sensitivityValidated=false; all same-filter pairs including 0-match pairs are emitted). Earlier-visit sensitivity uses the 10th-percentile extrapolated 8σ stellar flux limit.',
       'Catalog-star sustained outbursts: estimate_robust_baseline_flux applies a floor guard when amplitude ≥ 0.8 mag, median > 1.8× min, reference anchor is closer logarithmically to min than max, and ≥ 2 floor points sit ≤ 2× min.',
     ],
     vetoes: [
@@ -176,13 +176,13 @@ export const ALGORITHM_DOCS = {
       'Anchor the quiet continuum with the Voronoi clock-time visit-weighted baseline on DQ-clean exposures.',
       'Fit positive excursions (≥ 3% peak and fitted amplitude) with a two-sided exponential FRED profile constraining rise time τ_r ≤ 0.45 τ_d (standalone fit runs when no accepted microlensing fit exists).',
       'Require ≥ 2 event points, noise-adjusted Δχ² ≥ 25, leave-one-out SNR ≥ 4, and preference over step, quadratic drift, sinusoidal, two-harmonic, and sawtooth models.',
-      'Check channel consistency via multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed. Incomplete-baseline brightenings can route into MEDIUM without a retained FRED fit.',
+      'Check explicit per-channel evidence (psfEvidence/diaEvidence: CONFIRMED, CONTRADICTED, UNAVAILABLE, INSUFFICIENT_SAMPLES) with multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed, plus empirical per-magnitude-bin quiet-star uncertainty calibration when ≥ 15 quiet stars occupy a bin.',
     ],
     vetoes: [
       { code: 'EPOCH_SYSTEMATIC', desc: 'Emitted veto (reason CHIP_SYSTEMATIC): flags epochs with ≥ 5% upward detector outliers (≥ 2× dips) or ≥ 15% brightening ≥ 2%; vetoes targets when amplitude ≤ 0.15 mag or excursion ≤ 2.5× chip systematic.' },
+      { code: 'COMPARISON_CORRELATED', desc: 'Emitted veto (det-v10): rejects positive brightenings correlated with DQ-clean quiet comparison stars (≥ 50% amplitude & ≥ 1.2%, or ≥ 2 co-bright hits) or local co-brightening packets within 250 px (r ≥ 0.65, ≥ 2 shared peak epochs).' },
       { code: 'PSF_MISMATCH', desc: 'Emitted veto (reason PSF_CONTRADICTED): rejects brightening events whose PSF amplitude is < 30% of primary amplitude when enough PSF samples exist.' },
       { code: 'Mover crossing', desc: 'Veto check: rejects brightening-dominated events if a linked RCTD1 mover crosses within 3.5 px at peak epoch.' },
-      { code: 'Current limitation', desc: 'Known det-v9 gap: positive flares do not yet run a general comparison-star correlation veto (planned in det-v10).' },
     ],
     confidence:
       'HIGH (confidence.rs): ≥ 16 clean epochs, no hard veto, multi_channel_ok, accepted FRED fit, Δχ² ≥ 50, leave-one-out SNR ≥ 4, and no ambiguity flag. MEDIUM holds incomplete-baseline or lower-SNR candidates; LOW marks 6–15 clean epochs.',

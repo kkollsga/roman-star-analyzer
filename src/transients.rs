@@ -3741,6 +3741,10 @@ pub struct VisitSummary {
     pub sensitivity_flux_8sig: f32,
 }
 
+/// Minimum number of matched, MAD-clipped high-SNR (`>= 40`) non-extended steady catalog stars
+/// required to declare an inter-visit same-filter differential zeropoint calibrated.
+pub const MIN_CROSS_VISIT_CALIBRATION_STARS: usize = 25;
+
 /// Same-filter differential zeropoint ratio between two linked visits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3750,9 +3754,13 @@ pub struct BandZeropointPair {
     pub visit_b: String,
     pub matched_stars: usize,
     #[serde(default)]
+    pub calibration_stars: usize,
+    #[serde(default)]
     pub calibrated: bool,
     #[serde(default)]
     pub zp_ratio: Option<f64>,
+    #[serde(default)]
+    pub zp_ratio_err: Option<f64>,
 }
 
 /// One visit/band observation in a deduplicated N-visit multi-band light curve.
@@ -3798,6 +3806,8 @@ pub struct CrossVisitLinkReport {
     pub matched_star_pairs: usize,
     #[serde(default)]
     pub inter_visit_zp_ratio: Option<f64>,
+    #[serde(default)]
+    pub inter_visit_zp_err: Option<f64>,
     pub cross_visit_new_sources: Vec<CrossVisitNewSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visits: Vec<VisitSummary>,
@@ -4194,8 +4204,58 @@ pub fn link_visits_cross_match(
 
     let mut primary_matched_pairs = 0usize;
     let mut primary_inter_zp: Option<f64> = None;
+    let mut primary_inter_zp_err: Option<f64> = None;
     let mut band_zeropoints: Vec<BandZeropointPair> = Vec::new();
     let mut new_sources: Vec<CrossVisitNewSource> = Vec::new();
+
+    let sym_median_f64 = |sorted: &[f64]| -> f64 {
+        let n = sorted.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+        }
+    };
+
+    let compute_mad_clipped_zp = |ratios: &[f64]| -> Option<(f64, f64, usize)> {
+        let mut vals: Vec<f64> = ratios
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if vals.len() < MIN_CROSS_VISIT_CALIBRATION_STARS {
+            return None;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let med0 = sym_median_f64(&vals);
+        let mut devs0: Vec<f64> = vals.iter().map(|v| (v - med0).abs()).collect();
+        devs0.sort_by(|a, b| a.total_cmp(b));
+        let mad0 = sym_median_f64(&devs0);
+        let sigma0 = 1.4826 * mad0;
+        let clip_tol = if sigma0 > 1e-12 {
+            3.0 * sigma0
+        } else {
+            // Exact/noiseless fixture: reject discordant outliers while keeping identical ratios.
+            1e-9
+        };
+        let mut clipped: Vec<f64> = vals
+            .into_iter()
+            .filter(|v| (v - med0).abs() <= clip_tol)
+            .collect();
+        if clipped.len() < MIN_CROSS_VISIT_CALIBRATION_STARS {
+            return None;
+        }
+        clipped.sort_by(|a, b| a.total_cmp(b));
+        let med1 = sym_median_f64(&clipped);
+        let mut devs1: Vec<f64> = clipped.iter().map(|v| (v - med1).abs()).collect();
+        devs1.sort_by(|a, b| a.total_cmp(b));
+        let mad1 = sym_median_f64(&devs1);
+        let zp_err = 1.4826 * mad1 / (clipped.len() as f64).sqrt();
+        Some((med1, zp_err, clipped.len()))
+    };
 
     for vi in 0..visits.len() {
         for vj in (vi + 1)..visits.len() {
@@ -4243,18 +4303,16 @@ pub fn link_visits_cross_match(
                 }
             }
 
-            zp_ratios.sort_by(|a, b| a.total_cmp(b));
-            let zp_raw = if zp_ratios.is_empty() {
-                None
-            } else {
-                Some(zp_ratios[zp_ratios.len() / 2])
-            };
+            let zp_cal = compute_mad_clipped_zp(&zp_ratios);
+            let zp_raw = zp_cal.map(|(z, _, _)| z);
             let zp_reported = zp_raw.map(|z| (z * 10000.0).round() / 10000.0);
+            let zp_err_reported = zp_cal.map(|(_, e, _)| (e * 1_000_000.0).round() / 1_000_000.0);
+            let cal_stars = zp_cal.map(|(_, _, n)| n).unwrap_or(0);
 
             // Pass 2: Evaluate unmatched sources using Visit A's exact unrounded photometric flux
-            // scale (`sb.ref_flux_r25 * z_exact`). If no high-SNR matched steady stars calibrated
-            // the inter-visit zeropoint (`zp_raw.is_none()`), NEVER default to ZP=1.0 to fabricate
-            // `sensitivity_validated = true`!
+            // scale (`sb.ref_flux_r25 * z_exact`). If fewer than `MIN_CROSS_VISIT_CALIBRATION_STARS`
+            // (25) MAD-clipped steady high-SNR stars calibrated the inter-visit zeropoint
+            // (`zp_raw.is_none()`), NEVER default to ZP=1.0 to fabricate `sensitivity_validated`!
             for (bi, ra, dec, near_ext) in unmatched_candidates {
                 let sb = &vb.catalog[bi];
                 let sens_ok = if same_filter && va.sensitivity_flux_8sig > 0.0 {
@@ -4292,15 +4350,20 @@ pub fn link_visits_cross_match(
             if vi == 0 && vj == 1 {
                 primary_matched_pairs = matched_pairs;
                 primary_inter_zp = zp_reported;
+                primary_inter_zp_err = zp_err_reported;
             }
-            if same_filter && matched_pairs > 0 {
+            // Always record every same-filter visit pair (even when `matched_pairs == 0`) so
+            // uncalibrated pairs are explicitly visible instead of silently omitted.
+            if same_filter {
                 band_zeropoints.push(BandZeropointPair {
                     filter: va.filter.clone(),
                     visit_a: va.label.clone(),
                     visit_b: vb.label.clone(),
                     matched_stars: matched_pairs,
+                    calibration_stars: cal_stars,
                     calibrated: zp_reported.is_some(),
                     zp_ratio: zp_reported,
+                    zp_ratio_err: zp_err_reported,
                 });
             }
         }
@@ -4470,6 +4533,7 @@ pub fn link_visits_cross_match(
         visit_archives: visits.iter().map(|v| v.path_str.clone()).collect(),
         matched_star_pairs: primary_matched_pairs,
         inter_visit_zp_ratio: primary_inter_zp,
+        inter_visit_zp_err: primary_inter_zp_err,
         cross_visit_new_sources: new_sources,
         visits: visit_summaries,
         band_zeropoints,

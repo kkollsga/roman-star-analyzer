@@ -39,10 +39,10 @@ Because our current Roman commissioning sequences span only **5.0–5.4 hours** 
 ## 3. Emitted Vetting Codes & Quality Controls (`src/timeseries.rs`, `src/confidence.rs`)
 
 - **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`):** Flags epochs where `≥ 3.5%` of `≥ 50` clean detector reference stars show qualifying dips (or `≥ 12%` drop `≥ 2%`).
-- **`COMPARISON_CORRELATED`:** Checks up to 4 quiet neighbor stars (reduced $\chi^2 < 2.2$, $|\Delta m| \le 0.8$, separation `≥ 20 px`) for correlated dip behavior on dip events (`timeseries.rs:3533, 4369`).
-- **`APERTURE_BLEND`:** Rejects dips where `r15` depth `< 45%` of primary depth, or `r35` depth `> 2.2×` `r15` with `r15 < 50%` of primary (`timeseries.rs:4360`).
-- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`):** Rejects dips `≥ 0.8%` whose measured PSF depth is `< 35%` of primary depth (`timeseries.rs:4336`).
-- **Multi-channel check (`confidence.rs:275`):** Uses `!psf_available || psf_confirmed || dia_confirmed` (availability-conditional, not a mandatory 3-way AND).
+- **`COMPARISON_CORRELATED`:** Checks up to 4 quiet neighbor stars (reduced $\chi^2 < 2.2$, $|\Delta m| \le 0.8$, separation `≥ 20 px`) on DQ-clean epochs for correlated dips **and** correlated brightenings (`det-v10`), plus local pairwise brightening packets within `250 px` (`r ≥ 0.65`, `≥ 2` shared peak epochs).
+- **`APERTURE_BLEND`:** Rejects dips where `r15` depth `< 45%` of primary depth, or `r35` depth `> 2.2×` `r15` with `r15 < 50%` of primary.
+- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`):** Rejects dips `≥ 0.8%` whose measured PSF depth is `< 35%` of primary depth (and brightenings `≥ 1.5%` whose PSF amplitude is `< 30%` of primary).
+- **Explicit channel evidence & empirical error floor (`det-v10`):** Proof packets emit explicit `psfEvidence` / `diaEvidence` (`CONFIRMED`, `CONTRADICTED`, `UNAVAILABLE`, `INSUFFICIENT_SAMPLES`) alongside `multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed`. Sectors with `≥ 15` quiet stars per 1-mag bin also apply an empirical quiet-star excess-scatter floor before significance scoring.
 - **Component-level synthetic benchmark (`benchmark-recovery --trials 30 --seed 2026`):** On synthetic 120-epoch / 20-hour white-noise curves (`0.35%` transit, `0.15%` noise) plus specific FSPL, flare, step, and AR(1) red-noise tests (`planet.rs:3432`), the current release binary reproduces **`83.33%`** shallow-transit recovery, **`100%`** FSPL recovery, and **`0/0/0`** false positives in 30 negative trials per nuisance class (note: 0/30 still corresponds to a ~9.5% one-sided 95% upper bound on that synthetic population and is not an end-to-end survey completeness measurement).
 
 ---

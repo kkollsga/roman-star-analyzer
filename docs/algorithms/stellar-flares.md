@@ -27,11 +27,11 @@ Because short upward spikes can also come from detector glitches or cosmic rays,
 
 ## 3. Emitted Vetting Codes & Current Limitations (`src/timeseries.rs`, `src/confidence.rs`)
 
-- **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`, `timeseries.rs:3391, 4112`):** Flags epochs where `≥ 5%` of detector reference stars spike upward (with `≥ 2×` as many spikes as dips) or `≥ 15%` brighten `≥ 2%` with `< 5%` dips. The veto applies to a target when enough event epochs overlap flagged frames **and** either the event amplitude is `≤ 0.15 mag` or the peak excursion is `≤ 2.5×` the chip systematic amplitude.
-- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`, `timeseries.rs:4504`):** When sufficient PSF samples exist, brightening events whose PSF amplitude falls below `30%` of the primary aperture amplitude are vetoed.
-- **Moving-object crossing veto (`timeseries.rs:3852`):** Brightening-dominated events are rejected when a linked `RCTD1` moving object crosses within `3.5 px` at the peak epoch.
-- **Known limitation (comparison-star positive correlation):** The current `det-v9` brightening branch does **not** yet include a general positive-excursion comparison-star correlation veto (that check currently runs on dip events; planned for `det-v10`).
-- **Multi-channel check (`confidence.rs:275`):** Uses `!psf_available || psf_confirmed || dia_confirmed`.
+- **`EPOCH_SYSTEMATIC` (reason `CHIP_SYSTEMATIC`):** Flags epochs where `≥ 5%` of detector reference stars spike upward (with `≥ 2×` as many spikes as dips) or `≥ 15%` brighten `≥ 2%` with `< 5%` dips. The veto applies to a target when enough event epochs overlap flagged frames **and** either the event amplitude is `≤ 0.15 mag` or the peak excursion is `≤ 2.5×` the chip systematic amplitude.
+- **`COMPARISON_CORRELATED` (`det-v10`):** Symmetric DQ-clean positive comparison-star veto covering two regimes: (1) quiet comparison stars (`comparison_stars`) brightening concurrently (`c_amp ≥ 50%` of target amplitude and `≥ 1.2%`, or `≥ 2` co-brightening epochs with `≥ 55%` of target rise on DQ-clean epochs), and (2) local pairwise brightening packets within `250 px` sharing `≥ 2` clean peak epochs (`≥ 50%` overlap) with Pearson `r ≥ 0.65` (`≥ 6` shared clean epochs). DQ-invalid epochs are strictly skipped.
+- **`PSF_MISMATCH` (reason `PSF_CONTRADICTED`):** When sufficient PSF samples exist, brightening events whose PSF amplitude falls below `30%` of the primary aperture amplitude are vetoed.
+- **Moving-object crossing veto:** Brightening-dominated events are rejected when a linked `RCTD1` moving object crosses within `3.5 px` at the peak epoch.
+- **Explicit per-channel evidence & multi-channel check (`confidence.rs`):** Packets record explicit `psfEvidence` / `diaEvidence` (`CONFIRMED`, `CONTRADICTED`, `UNAVAILABLE`, `INSUFFICIENT_SAMPLES`), and confidence promotion uses `multi_channel_ok = !psf_available || psf_confirmed || dia_confirmed`.
 
 ---
 

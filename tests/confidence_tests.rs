@@ -1309,3 +1309,529 @@ fn det_v9_visit_weighted_baseline_and_partial_eclipse_morphology() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn det_v10_positive_comparison_veto_channel_evidence_and_empirical_noise() {
+    use roman_star_analyzer::archive::{
+        ApertureChoice, ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile,
+        RawStarEpoch, RomanArchive, ARCHIVE_SCHEMA_VERSION,
+    };
+    use roman_star_analyzer::confidence::ChannelEvidence;
+    use roman_star_analyzer::timeseries::{reanalyze_archive, Affine2D, ReanalyzeConfig};
+
+    let make_tmp = |tag: &str| {
+        let p = std::env::temp_dir().join(format!(
+            "roman_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let clean_ap_flags = RawStarEpoch::FLAG_IN_BOUNDS
+        | RawStarEpoch::FLAG_CLEAN_R15
+        | RawStarEpoch::FLAG_CLEAN_R25
+        | RawStarEpoch::FLAG_CLEAN_R35;
+
+    // Part 1: Positive-flare comparison-star correlation veto (both quiet comparison star AND
+    // bright nearby local neighbor within 250 px, plus DQ-invalid immunity) AND all 4 explicit
+    // `ChannelEvidence` states (`Confirmed`, `Contradicted`, `Unavailable`, `InsufficientSamples`).
+    let dir1 = make_tmp("det_v10_flare_veto_and_evidence");
+    let arc1 = RomanArchive::open_or_create(&dir1).unwrap();
+    let n_ep = 24usize;
+    let base_flux = 1000.0f32;
+    let base_err = 5.0f32;
+
+    // 12 stars spaced well apart on the chip except pairs (2,3) and (4,5) which are 40 px apart.
+    let coords: [(f64, f64); 12] = [
+        (300.0, 300.0),   // 0: quiet ref
+        (600.0, 600.0),   // 1: genuine isolated FRED flare (PSF + DIA confirmed)
+        (1200.0, 1200.0), // 2: local co-brightening artifact (+20%)
+        (1240.0, 1200.0), // 3: nearby neighbor (+18% on same epochs -> vetoes 2 & 3!)
+        (2000.0, 1200.0), // 4: genuine FRED flare with DQ-invalid corrupt neighbor #5
+        (2040.0, 1200.0), // 5: neighbor with DQ-invalid huge spikes on flare epochs
+        (2600.0, 1200.0), // 6: aperture flare with FLAT PSF (Contradicted) & no DIA (Unavailable)
+        (3200.0, 1200.0), // 7: aperture flare with only 1 clean PSF epoch in-event (InsufficientSamples) & no DIA
+        (640.0, 600.0),   // 8: quiet comparison star near #1
+        (600.0, 640.0),   // 9: quiet comparison star near #1
+        (2000.0, 1240.0), // 10: quiet comparison star near #4
+        (3240.0, 1200.0), // 11: quiet comparison star near #7
+    ];
+    let catalog: Vec<ArchiveStar> = coords
+        .iter()
+        .enumerate()
+        .map(|(id, &(x, y))| ArchiveStar {
+            id,
+            x_ref: x,
+            y_ref: y,
+            ra_deg: Some(266.0 + x * 0.11 / 3600.0),
+            dec_deg: Some(-29.0 + y * 0.11 / 3600.0),
+            ref_flux_r15: base_flux,
+            ref_flux_r25: base_flux,
+            ref_flux_r35: base_flux,
+            ref_snr: 180.0,
+            fwhm_px: 1.9,
+            sharpness: 0.45,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_d = arc1.save_catalog(&catalog).unwrap();
+    let prof = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        profile_digest: prof.digest(),
+        extraction_profile: prof,
+        catalog_digest: cat_d,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(266.0),
+        dec_v1: Some(-29.0),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: catalog.len(),
+        total_detected_ref_stars: catalog.len(),
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    // FRED flare profile peaking at ei=10 and decaying through ei=11,12,13
+    let flare_mult = |ei: usize| -> f32 {
+        match ei {
+            10 => 1.24,
+            11 => 1.15,
+            12 => 1.08,
+            13 => 1.04,
+            _ => 1.0,
+        }
+    };
+
+    for ei in 0..n_ep {
+        let mut recs = Vec::with_capacity(catalog.len());
+        let fm = flare_mult(ei);
+        for si in 0..catalog.len() {
+            let mut r = RawStarEpoch {
+                flux_r15: base_flux,
+                err_r15: base_err,
+                flux_r25: base_flux,
+                err_r25: base_err,
+                flux_r35: base_flux,
+                err_r35: base_err,
+                flux_psf: base_flux,
+                err_psf: base_err,
+                flux_dia: base_flux,
+                err_dia: base_err,
+                sky_bg: 10.0,
+                sky_rms: 1.0,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA,
+            };
+            match si {
+                1 => {
+                    // Genuine FRED flare confirmed in r15/r25/r35/PSF/DIA
+                    r.flux_r15 = base_flux * fm;
+                    r.flux_r25 = base_flux * fm;
+                    r.flux_r35 = base_flux * fm;
+                    r.flux_psf = base_flux * fm;
+                    r.flux_dia = base_flux * fm;
+                }
+                2 => {
+                    // Local co-brightening artifact (+24%)
+                    r.flux_r15 = base_flux * fm;
+                    r.flux_r25 = base_flux * fm;
+                    r.flux_r35 = base_flux * fm;
+                    r.flux_psf = base_flux * fm;
+                    r.flux_dia = base_flux * fm;
+                }
+                3 => {
+                    // Nearby neighbor jumps on the exact same epochs (+20%)
+                    let nm = 1.0 + (fm - 1.0) * 0.85;
+                    r.flux_r15 = base_flux * nm;
+                    r.flux_r25 = base_flux * nm;
+                    r.flux_r35 = base_flux * nm;
+                    r.flux_psf = base_flux * nm;
+                    r.flux_dia = base_flux * nm;
+                }
+                4 => {
+                    // Genuine FRED flare whose neighbor #5 has DQ-invalid spikes only
+                    r.flux_r15 = base_flux * fm;
+                    r.flux_r25 = base_flux * fm;
+                    r.flux_r35 = base_flux * fm;
+                    r.flux_psf = base_flux * fm;
+                    r.flux_dia = base_flux * fm;
+                }
+                5 => {
+                    if (10..=13).contains(&ei) {
+                        r.flux_r15 = base_flux * 1.40;
+                        r.flux_r25 = base_flux * 1.40;
+                        r.flux_r35 = base_flux * 1.40;
+                        r.flux_psf = base_flux * 1.40;
+                        r.dq_r15 = 1;
+                        r.dq_r25 = 1;
+                        r.dq_r35 = 1;
+                        r.flags = RawStarEpoch::FLAG_IN_BOUNDS;
+                    }
+                }
+                6 => {
+                    // Flat PSF contradicts aperture flare; DIA unavailable (flag unset)
+                    r.flux_r15 = base_flux * fm;
+                    r.flux_r25 = base_flux * fm;
+                    r.flux_r35 = base_flux * fm;
+                    r.flux_psf = base_flux;
+                    r.flux_dia = 0.0;
+                    r.flags = clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA;
+                }
+                7 => {
+                    // PSF only valid on 1 in-event epoch (ei == 10) -> InsufficientSamples; DIA unavailable
+                    r.flux_r15 = base_flux * fm;
+                    r.flux_r25 = base_flux * fm;
+                    r.flux_r35 = base_flux * fm;
+                    r.flux_psf = if ei == 10 || !(10..=13).contains(&ei) {
+                        base_flux * fm
+                    } else {
+                        0.0
+                    };
+                    r.flux_dia = 0.0;
+                    r.flags = if ei == 10 || !(10..=13).contains(&ei) {
+                        clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA
+                    } else {
+                        clean_ap_flags
+                    };
+                }
+                _ => {}
+            }
+            recs.push(r);
+        }
+        let obs_id = format!("ep_{ei:03}");
+        let (ef, psha, asha) = arc1.save_epoch_records(&obs_id, &recs).unwrap();
+        let hr = ei as f64 * 0.25;
+        let total_min = ei * 15;
+        let start_iso = format!("2026-10-05T{:02}:{:02}:00Z", total_min / 60, total_min % 60);
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/{obs_id}.asdf"),
+            start_time: start_iso.clone(),
+            mid_time: Some(start_iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: hr,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(1.0),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 1),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: catalog.len(),
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc1.save_manifest(&mut manifest).unwrap();
+
+    let (_sum1, pkts1) = reanalyze_archive(
+        &arc1,
+        &ReanalyzeConfig {
+            top_candidates: 12,
+            aperture: ApertureChoice::R25,
+            write_outputs: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let p1 = pkts1.iter().find(|p| p.star_id == 1).expect("Star #1");
+    assert_eq!(p1.vetting_status, "PASS");
+    assert_eq!(p1.confidence.as_deref(), Some("HIGH"));
+    assert_eq!(p1.discovery_group, Some(DiscoveryGroup::StellarFlare));
+    assert_eq!(p1.psf_evidence, Some(ChannelEvidence::Confirmed));
+    assert_eq!(p1.dia_evidence, Some(ChannelEvidence::Confirmed));
+
+    let p2 = pkts1.iter().find(|p| p.star_id == 2).expect("Star #2");
+    assert_eq!(
+        p2.vetting_status, "COMPARISON_CORRELATED",
+        "Local co-brightening artifact must be vetoed as COMPARISON_CORRELATED"
+    );
+    assert_eq!(p2.confidence.as_deref(), Some("VETOED"));
+    assert!(p2
+        .confidence_reasons
+        .iter()
+        .any(|r| r == "COMPARISON_CORRELATED"));
+
+    let p4 = pkts1.iter().find(|p| p.star_id == 4).expect("Star #4");
+    assert_eq!(
+        p4.vetting_status, "PASS",
+        "DQ-invalid spikes on neighbor #5 must NOT falsely veto genuine flare #4"
+    );
+    assert_eq!(p4.confidence.as_deref(), Some("HIGH"));
+
+    let p6 = pkts1.iter().find(|p| p.star_id == 6).expect("Star #6");
+    assert_eq!(p6.vetting_status, "PSF_MISMATCH");
+    assert_eq!(p6.confidence.as_deref(), Some("VETOED"));
+    assert_eq!(p6.psf_evidence, Some(ChannelEvidence::Contradicted));
+    assert_eq!(p6.dia_evidence, Some(ChannelEvidence::Unavailable));
+
+    let p7 = pkts1.iter().find(|p| p.star_id == 7).expect("Star #7");
+    assert_eq!(p7.vetting_status, "PASS");
+    assert_eq!(p7.psf_evidence, Some(ChannelEvidence::InsufficientSamples));
+    assert_eq!(p7.dia_evidence, Some(ChannelEvidence::Unavailable));
+
+    let _ = fs::remove_dir_all(&dir1);
+
+    // Part 2: Empirical quiet-star photometric uncertainty calibration + lookup_object parity!
+    // 25 stars in the same 1-mag bin: 23 quiet stars with underestimated formal errors (0.2%)
+    // but true 3.0% deterministic epoch scatter, 1 star (#23) with a 4.5% noisy bump (suppressed
+    // by empirical floor), and 1 genuine 35% eclipsing binary (#24, cleanly preserved as HIGH).
+    let dir2 = make_tmp("det_v10_empirical_noise");
+    let arc2 = RomanArchive::open_or_create(&dir2).unwrap();
+    let n_stars2 = 25usize;
+    let cat2: Vec<ArchiveStar> = (0..n_stars2)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 200.0 + (id % 5) as f64 * 600.0,
+            y_ref: 200.0 + (id / 5) as f64 * 600.0,
+            ra_deg: Some(266.2 + (id % 5) as f64 * 0.02),
+            dec_deg: Some(-29.1 + (id / 5) as f64 * 0.02),
+            ref_flux_r15: base_flux,
+            ref_flux_r25: base_flux,
+            ref_flux_r35: base_flux,
+            ref_snr: 180.0,
+            fwhm_px: 1.9,
+            sharpness: 0.45,
+            roundness: 0.01,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_d2 = arc2.save_catalog(&cat2).unwrap();
+    let prof2 = ExtractionProfile::default();
+    let mut man2 = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "test".into(),
+        profile_digest: prof2.digest(),
+        extraction_profile: prof2,
+        catalog_digest: cat_d2,
+        snapshot_digest: String::new(),
+        filter: Some("F146".into()),
+        detector: Some("WFI01".into()),
+        ra_v1: Some(266.2),
+        dec_v1: Some(-29.1),
+        pixel_area_sr: 2.84e-13,
+        pixel_scale_arcsec: 0.11,
+        stamp_size: 15,
+        master_obs_id: "ep_000".into(),
+        master_stars_count: n_stars2,
+        total_detected_ref_stars: n_stars2,
+        stamps_archived: false,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        raw_bytes_ingested_total: 1000,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_ep {
+        let mut recs = Vec::with_capacity(n_stars2);
+        for si in 0..n_stars2 {
+            // Deterministic uncorrelated per-star per-epoch pseudo-noise (~3.5% MAD scatter)
+            let h = (si
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(ei.wrapping_mul(2_246_822_519)))
+                ^ (si.wrapping_mul(374_761_393).rotate_left((ei % 17) as u32));
+            let phase = ((h % 11) as f32) - 5.0; // -5..+5
+            let jitter = 1.0 + phase * 0.009; // MAD ~ 0.027, 1.4826*MAD ~ 0.040
+            let mult = if si == 24 && (10..=13).contains(&ei) {
+                // Genuine deep 35% eclipsing binary
+                0.65
+            } else if si == 23 && (10..=11).contains(&ei) {
+                // Small 4.5% bump (would be > 7 sigma under 0.6% floor, but ~1.1 sigma under 4% floor!)
+                1.045
+            } else {
+                jitter
+            };
+            let f = base_flux * mult;
+            recs.push(RawStarEpoch {
+                flux_r15: f,
+                err_r15: 2.0, // severely underestimated 0.2% formal error!
+                flux_r25: f,
+                err_r25: 2.0,
+                flux_r35: f,
+                err_r35: 2.0,
+                flux_psf: f,
+                err_psf: 2.0,
+                flux_dia: f,
+                err_dia: 2.0,
+                sky_bg: 10.0,
+                sky_rms: 1.0,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: clean_ap_flags | RawStarEpoch::FLAG_HAS_PSF_DIA | RawStarEpoch::FLAG_HAS_DIA,
+            });
+        }
+        let obs_id = format!("ep_{ei:03}");
+        let (ef, psha, asha) = arc2.save_epoch_records(&obs_id, &recs).unwrap();
+        let hr = ei as f64 * 0.25;
+        let total_min = ei * 15;
+        let start_iso = format!("2026-10-05T{:02}:{:02}:00Z", total_min / 60, total_min % 60);
+        man2.epochs.push(ArchiveEpochEntry {
+            obs_id: obs_id.clone(),
+            source_uri: format!("https://stpubdata.s3.amazonaws.com/roman/{obs_id}.asdf"),
+            start_time: start_iso.clone(),
+            mid_time: Some(start_iso),
+            exp_time_s: Some(60.0),
+            hours_since_start: hr,
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            conversion_megajanskys: Some(1.0),
+            raw_bytes: 1000,
+            input_sha256: format!("{:064x}", ei + 100),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Affine2D::identity(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars2,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc2.save_manifest(&mut man2).unwrap();
+
+    let (sum2, pkts2) = reanalyze_archive(
+        &arc2,
+        &ReanalyzeConfig {
+            top_candidates: 12,
+            aperture: ApertureChoice::R25,
+            write_outputs: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        !sum2.empirical_noise_bins.is_empty(),
+        "25 stars in one 1-mag bin must activate empirical quiet-star noise calibration"
+    );
+    let bin = &sum2.empirical_noise_bins[0];
+    assert!(bin.quiet_stars >= 15);
+    assert!(
+        bin.calibrated_sys_floor_frac >= 0.025,
+        "Empirical floor must reflect ~3-4% actual scatter, got {:?}",
+        bin
+    );
+    // Star #23 (4.5% bump inside 4% noise floor) must NOT be promoted as a false discovery!
+    assert!(
+        !pkts2
+            .iter()
+            .any(|p| p.star_id == 23 && p.confidence.as_deref() == Some("HIGH")),
+        "4.5% bump in 4%-scatter bin must NOT become a HIGH false discovery"
+    );
+    // Star #24 (35% genuine eclipse) MUST still be recovered cleanly as HIGH EclipsingBinary!
+    let p24 = pkts2
+        .iter()
+        .find(|p| p.star_id == 24)
+        .expect("Genuine 35% EB #24 must survive empirical noise calibration");
+    assert_eq!(p24.discovery_group, Some(DiscoveryGroup::EclipsingBinary));
+    assert_eq!(p24.confidence.as_deref(), Some("HIGH"));
+
+    // Verify `lookup_object` parity both WITH and WITHOUT `run_summary.json` / `proof_packets.json`!
+    let lookup_cfg = roman_star_analyzer::lookup::LookupConfig {
+        allow_online_resolve: false,
+        enrich_online: false,
+        fetch_rgb_cutouts: false,
+        ..Default::default()
+    };
+    let roots2 = std::slice::from_ref(&dir2);
+    let _ = fs::remove_file(dir2.join("analysis").join("proof_packets.json"));
+    let d24_with_sum =
+        roman_star_analyzer::lookup::lookup_object(roots2, "#24", &lookup_cfg).unwrap();
+    let _ = fs::remove_file(dir2.join("analysis").join("run_summary.json"));
+    let d24_no_sum =
+        roman_star_analyzer::lookup::lookup_object(roots2, "#24", &lookup_cfg).unwrap();
+    assert!(
+        (d24_with_sum.var_chi2_red - p24.var_chi2_red).abs() < 0.05,
+        "Uncached lookup with run_summary.json must match reanalyze var_chi2_red: {} vs {}",
+        d24_with_sum.var_chi2_red,
+        p24.var_chi2_red
+    );
+    assert!(
+        (d24_no_sum.var_chi2_red - p24.var_chi2_red).abs() < 0.05,
+        "Uncached lookup WITHOUT run_summary.json must compute identical empirical bins: {} vs {}",
+        d24_no_sum.var_chi2_red,
+        p24.var_chi2_red
+    );
+
+    let _ = fs::remove_dir_all(&dir2);
+}

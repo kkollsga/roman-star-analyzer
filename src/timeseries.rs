@@ -332,6 +332,14 @@ pub struct ProofPacket {
     /// Monotonic confidence policy version (`CONFIDENCE_POLICY_VERSION`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence_policy_version: Option<u32>,
+    /// Explicit PSF photometry cross-check state (`CONFIRMED`, `CONTRADICTED`, `UNAVAILABLE`,
+    /// or `INSUFFICIENT_SAMPLES`) for the primary event on this star.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psf_evidence: Option<crate::confidence::ChannelEvidence>,
+    /// Explicit genuine DIA (`FLAG_HAS_DIA`) cross-check state (`CONFIRMED`, `CONTRADICTED`,
+    /// `UNAVAILABLE`, or `INSUFFICIENT_SAMPLES`) for the primary event on this star.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia_evidence: Option<crate::confidence::ChannelEvidence>,
     pub vetting_status: String,
     pub aperture_used: String,
     pub catalog_digest: String,
@@ -647,6 +655,203 @@ pub fn backfill_candidate_stamps(
     })
 }
 
+/// Minimum quiet stars required in a 1-mag bin to activate empirical excess-scatter calibration.
+pub const MIN_EMPIRICAL_NOISE_BIN_STARS: usize = 15;
+/// Upper safety cap on per-bin empirical systematic uncertainty floor (15%).
+pub const MAX_EMPIRICAL_SYS_FLOOR_FRAC: f32 = 0.15;
+
+/// Per-magnitude-bin empirical quiet-star photometric uncertainty calibration summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmpiricalNoiseBin {
+    pub mag_min: f32,
+    pub mag_max: f32,
+    pub total_stars: usize,
+    pub quiet_stars: usize,
+    pub median_formal_err_frac: f32,
+    pub median_empirical_rms_frac: f32,
+    pub calibrated_sys_floor_frac: f32,
+}
+
+/// Computes per-1-mag-bin empirical quiet-star systematic floors from `(med_mag, robust_rms_frac,
+/// med_formal_err_frac)` tuples. Uses MAD-clipped quiet bulk (`s_i <= s_med + 2 * MAD_s`, capped
+/// at 25%) so underestimated formal errors never suppress quiet-star selection, and never shrinks
+/// below `base_floor`.
+pub fn compute_empirical_noise_bins(
+    samples: &[(f32, f32, f32)],
+    base_floor: f32,
+) -> Vec<EmpiricalNoiseBin> {
+    let mut by_bin: BTreeMap<i32, Vec<(f32, f32)>> = BTreeMap::new();
+    for &(mag, rms_frac, formal_frac) in samples {
+        if !mag.is_finite()
+            || !(5.0..=35.0).contains(&mag)
+            || !rms_frac.is_finite()
+            || rms_frac < 0.0
+            || !formal_frac.is_finite()
+            || formal_frac < 0.0
+        {
+            continue;
+        }
+        by_bin
+            .entry(mag.floor() as i32)
+            .or_default()
+            .push((rms_frac, formal_frac));
+    }
+
+    let mut bins = Vec::new();
+    for (b, entries) in by_bin {
+        if entries.len() < MIN_EMPIRICAL_NOISE_BIN_STARS {
+            continue;
+        }
+        let mut scatters: Vec<f32> = entries.iter().map(|&(s, _)| s).collect();
+        scatters.sort_by(|a, b| a.total_cmp(b));
+        let s_med = symmetric_median_f32(&scatters);
+        let mut devs: Vec<f32> = scatters.iter().map(|&s| (s - s_med).abs()).collect();
+        devs.sort_by(|a, b| a.total_cmp(b));
+        let mad_s = 1.4826 * symmetric_median_f32(&devs);
+        let quiet_cap = (s_med + 2.0 * mad_s).min(0.25);
+
+        let quiet: Vec<(f32, f32)> = entries
+            .iter()
+            .copied()
+            .filter(|&(s, _)| s <= quiet_cap)
+            .collect();
+        if quiet.len() < MIN_EMPIRICAL_NOISE_BIN_STARS {
+            continue;
+        }
+
+        let mut q_rms: Vec<f32> = quiet.iter().map(|&(s, _)| s).collect();
+        let mut q_err: Vec<f32> = quiet.iter().map(|&(_, f)| f).collect();
+        let mut q_excess: Vec<f32> = quiet
+            .iter()
+            .map(|&(s, f)| ((s as f64).powi(2) - (f as f64).powi(2)).max(0.0).sqrt() as f32)
+            .collect();
+        q_rms.sort_by(|a, b| a.total_cmp(b));
+        q_err.sort_by(|a, b| a.total_cmp(b));
+        q_excess.sort_by(|a, b| a.total_cmp(b));
+
+        let med_emp = symmetric_median_f32(&q_rms);
+        let med_formal = symmetric_median_f32(&q_err);
+        let med_excess = symmetric_median_f32(&q_excess);
+        let cal_raw = med_excess.max(base_floor).min(MAX_EMPIRICAL_SYS_FLOOR_FRAC);
+        let round5 = |v: f32| (v * 100_000.0).round() / 100_000.0;
+
+        bins.push(EmpiricalNoiseBin {
+            mag_min: b as f32,
+            mag_max: (b + 1) as f32,
+            total_stars: entries.len(),
+            quiet_stars: quiet.len(),
+            median_formal_err_frac: round5(med_formal),
+            median_empirical_rms_frac: round5(med_emp),
+            calibrated_sys_floor_frac: round5(cal_raw),
+        });
+    }
+    bins
+}
+
+/// Returns the calibrated fractional systematic floor for `mag`, falling back to `base_floor`
+/// when that 1-mag bin had fewer than `MIN_EMPIRICAL_NOISE_BIN_STARS` quiet stars.
+#[inline]
+pub fn lookup_empirical_sys_floor(bins: &[EmpiricalNoiseBin], mag: f32, base_floor: f32) -> f32 {
+    if !mag.is_finite() || bins.is_empty() {
+        return base_floor;
+    }
+    let m_bin = mag.floor();
+    for b in bins {
+        if (b.mag_min - m_bin).abs() < 0.01 {
+            return b.calibrated_sys_floor_frac.max(base_floor);
+        }
+    }
+    base_floor
+}
+
+/// Computes empirical quiet-star noise bins directly from loaded epoch records (used by uncached
+/// `lookup_object` when `analysis/run_summary.json` is absent so it matches `reanalyze_archive`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_empirical_noise_bins_from_epoch_records(
+    catalog: &[ArchiveStar],
+    epoch_records: &[Vec<RawStarEpoch>],
+    zp_scales: &[f32],
+    accepted_hours: &[f64],
+    master_idx: usize,
+    aperture: ApertureChoice,
+    pixel_area_sr: f64,
+    base_floor: f32,
+) -> Vec<EmpiricalNoiseBin> {
+    let n_stars = catalog.len();
+    let n_epochs = epoch_records.len();
+    if n_stars < MIN_EMPIRICAL_NOISE_BIN_STARS || n_epochs < 4 {
+        return Vec::new();
+    }
+    let (visit_groups, n_visit_groups) = assign_visit_groups(accepted_hours);
+    let mut fluxes = vec![0.0f32; n_epochs];
+    let mut errs = vec![0.0f32; n_epochs];
+    let mut cleans = vec![false; n_epochs];
+    let mut samples = Vec::with_capacity(n_stars);
+    let min_clean = (n_epochs * 3 / 4).max(2);
+
+    for (si, st) in catalog.iter().enumerate() {
+        let mut clean_fluxes = Vec::with_capacity(n_epochs);
+        for ei in 0..n_epochs {
+            let r = epoch_records[ei].get(si).copied().unwrap_or_default();
+            let zp = zp_scales.get(ei).copied().unwrap_or(1.0);
+            let f = r.flux(aperture) * zp;
+            let fe = r.flux_err(aperture) * zp;
+            let ok = r.dq_clean(aperture) && f.is_finite() && f > 0.0;
+            fluxes[ei] = f;
+            errs[ei] = fe;
+            cleans[ei] = ok;
+            if ok {
+                clean_fluxes.push(f);
+            }
+        }
+        if clean_fluxes.len() < min_clean {
+            continue;
+        }
+        clean_fluxes.sort_by(|a, b| a.total_cmp(b));
+        let ap_ref = st.ref_flux(aperture);
+        let ref_anchor = if ap_ref.is_finite() && ap_ref > 0.0 {
+            Some(ap_ref * zp_scales.get(master_idx).copied().unwrap_or(1.0))
+        } else if cleans[master_idx] {
+            Some(fluxes[master_idx])
+        } else {
+            None
+        };
+        let med_f = estimate_robust_baseline_flux_with_visits(
+            &fluxes,
+            &cleans,
+            Some(accepted_hours),
+            Some((&visit_groups, n_visit_groups)),
+            ref_anchor,
+        )
+        .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
+        if !med_f.is_finite() || med_f <= 0.0 {
+            continue;
+        }
+        let med_mag = flux_to_ab_mag(med_f, pixel_area_sr);
+        let mut rels: Vec<f32> = (0..n_epochs)
+            .filter(|&ei| cleans[ei])
+            .map(|ei| fluxes[ei] / med_f)
+            .collect();
+        let mut ferrs: Vec<f32> = (0..n_epochs)
+            .filter(|&ei| cleans[ei] && errs[ei].is_finite() && errs[ei] >= 0.0)
+            .map(|ei| errs[ei] / med_f)
+            .collect();
+        if rels.len() < min_clean || ferrs.is_empty() {
+            continue;
+        }
+        rels.sort_by(|a, b| a.total_cmp(b));
+        ferrs.sort_by(|a, b| a.total_cmp(b));
+        let med_r = symmetric_median_f32(&rels);
+        let mut devs: Vec<f32> = rels.iter().map(|&r| (r - med_r).abs()).collect();
+        devs.sort_by(|a, b| a.total_cmp(b));
+        let robust_rms = 1.4826 * symmetric_median_f32(&devs);
+        let med_formal = symmetric_median_f32(&ferrs);
+        samples.push((med_mag, robust_rms, med_formal));
+    }
+    compute_empirical_noise_bins(&samples, base_floor)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimeSeriesSummary {
@@ -672,6 +877,8 @@ pub struct TimeSeriesSummary {
     pub transit_candidates_found: usize,
     pub proof_packets_saved: usize,
     pub elapsed_sec: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empirical_noise_bins: Vec<EmpiricalNoiseBin>,
     pub epochs: Vec<EpochMeta>,
 }
 
@@ -3083,6 +3290,133 @@ pub fn reanalyze_archive(
             .collect()
     };
 
+    // Pass 1a (`det-v10`): Empirical quiet-star photometric uncertainty calibration per 1-mag bin.
+    // Measures actual epoch-to-epoch MAD scatter of quiet stars in each magnitude bin and inflates
+    // underestimated formal error floors before variability screening and template fitting (strictly
+    // offline on archived RCE3 records; zero rescan and never shrinks below `cfg.sys_floor_frac`).
+    let empirical_noise_bins: Vec<EmpiricalNoiseBin> = if n_stars >= MIN_EMPIRICAL_NOISE_BIN_STARS
+        && n_epochs >= 4
+    {
+        let mut noise_samples: Vec<(f32, f32, f32)> = Vec::with_capacity(n_stars);
+        let min_clean_pre = (n_epochs * 3 / 4).max(2);
+        for &(block_start, block_end, rcts2_bi) in &block_ranges {
+            let b_len = block_end - block_start;
+            blk_flux.clear();
+            blk_err.clear();
+            blk_clean.clear();
+            blk_flux.resize_with(b_len, || vec![0.0f32; n_epochs]);
+            blk_err.resize_with(b_len, || vec![0.0f32; n_epochs]);
+            blk_clean.resize_with(b_len, || vec![false; n_epochs]);
+
+            if let (Some(bi), Some(ref mut rdr)) = (rcts2_bi, rcts2_reader.as_mut()) {
+                let (_s0, stars_pts) = rdr.read_block(bi)?;
+                for (bi_loc, pts) in stars_pts.iter().enumerate() {
+                    let st = &catalog[block_start + bi_loc];
+                    for (ei, pt) in pts.iter().enumerate() {
+                        let zp = if cfg.detrend {
+                            zp_planes[ei].eval(st.x_ref, st.y_ref)
+                        } else {
+                            zp_scales[ei]
+                        };
+                        blk_flux[bi_loc][ei] = pt.flux(cfg.aperture) * zp;
+                        blk_err[bi_loc][ei] = pt.err(cfg.aperture) * zp;
+                        blk_clean[bi_loc][ei] = pt.dq_clean(cfg.aperture);
+                    }
+                }
+            } else {
+                for (ei, ep) in accepted_entries.iter().enumerate() {
+                    let zp_scalar = zp_scales[ei];
+                    let plane = zp_planes[ei];
+                    let recs_guard;
+                    let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
+                        &loaded_epochs[ei]
+                    } else {
+                        recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                        &recs_guard
+                    };
+                    for (bi_loc, r) in recs[block_start..block_end].iter().enumerate() {
+                        let zp = if cfg.detrend {
+                            let st = &catalog[block_start + bi_loc];
+                            plane.eval(st.x_ref, st.y_ref)
+                        } else {
+                            zp_scalar
+                        };
+                        blk_flux[bi_loc][ei] = r.flux(cfg.aperture) * zp;
+                        blk_err[bi_loc][ei] = r.flux_err(cfg.aperture) * zp;
+                        blk_clean[bi_loc][ei] = r.dq_clean(cfg.aperture);
+                    }
+                }
+            }
+
+            for bi in 0..b_len {
+                let si = block_start + bi;
+                let mut clean_fluxes: Vec<f32> = (0..n_epochs)
+                    .filter(|&ei| {
+                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                    })
+                    .map(|ei| blk_flux[bi][ei])
+                    .collect();
+                if clean_fluxes.len() < min_clean_pre {
+                    continue;
+                }
+                clean_fluxes.sort_by(|a, b| a.total_cmp(b));
+                let ap_ref = catalog[si].ref_flux(cfg.aperture);
+                let ref_anchor = if ap_ref.is_finite() && ap_ref > 0.0 {
+                    Some(ap_ref * zp_scales[master_idx])
+                } else if blk_clean[bi][master_idx]
+                    && blk_flux[bi][master_idx].is_finite()
+                    && blk_flux[bi][master_idx] > 0.0
+                {
+                    Some(blk_flux[bi][master_idx])
+                } else {
+                    None
+                };
+                let med_f = estimate_robust_baseline_flux_with_visits(
+                    &blk_flux[bi],
+                    &blk_clean[bi],
+                    Some(&accepted_hours),
+                    Some((&epoch_visit_groups, n_visit_groups)),
+                    ref_anchor,
+                )
+                .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
+                if !med_f.is_finite() || med_f <= 0.0 {
+                    continue;
+                }
+                let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
+                let mut rels: Vec<f32> = (0..n_epochs)
+                    .filter(|&ei| {
+                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                    })
+                    .map(|ei| blk_flux[bi][ei] / med_f)
+                    .collect();
+                let mut ferrs: Vec<f32> = (0..n_epochs)
+                    .filter(|&ei| {
+                        blk_clean[bi][ei]
+                            && blk_flux[bi][ei].is_finite()
+                            && blk_flux[bi][ei] > 0.0
+                            && blk_err[bi][ei].is_finite()
+                            && blk_err[bi][ei] >= 0.0
+                    })
+                    .map(|ei| blk_err[bi][ei] / med_f)
+                    .collect();
+                if rels.len() < min_clean_pre || ferrs.is_empty() {
+                    continue;
+                }
+                rels.sort_by(|a, b| a.total_cmp(b));
+                ferrs.sort_by(|a, b| a.total_cmp(b));
+                let med_r = symmetric_median_f32(&rels);
+                let mut devs: Vec<f32> = rels.iter().map(|&r| (r - med_r).abs()).collect();
+                devs.sort_by(|a, b| a.total_cmp(b));
+                let robust_rms = 1.4826 * symmetric_median_f32(&devs);
+                let med_formal = symmetric_median_f32(&ferrs);
+                noise_samples.push((med_mag, robust_rms, med_formal));
+            }
+        }
+        compute_empirical_noise_bins(&noise_samples, cfg.sys_floor_frac)
+    } else {
+        Vec::new()
+    };
+
     for (block_start, block_end, rcts2_bi) in block_ranges {
         let b_len = block_end - block_start;
         blk_flux.clear();
@@ -3186,7 +3520,9 @@ pub fn reanalyze_archive(
                 2.0
             };
 
-            let sys_err = med_f * cfg.sys_floor_frac;
+            let eff_sys_floor =
+                lookup_empirical_sys_floor(&empirical_noise_bins, med_mag, cfg.sys_floor_frac);
+            let sys_err = med_f * eff_sys_floor;
             let mut chi2 = 0.0f64;
             let mut n_good = 0usize;
             let mut max_dip_sig = 0.0f32;
@@ -3743,7 +4079,9 @@ pub fn reanalyze_archive(
         let mut rer = Vec::with_capacity(n_epochs);
         let mut val_mask = Vec::with_capacity(n_epochs);
 
-        let sys_err = sc.med_f * cfg.sys_floor_frac;
+        let eff_sys_floor =
+            lookup_empirical_sys_floor(&empirical_noise_bins, sc.med_mag, cfg.sys_floor_frac);
+        let sys_err = sc.med_f * eff_sys_floor;
         for (ei, em) in epoch_metas.iter().enumerate() {
             let f = flux_table[pos][ei];
             let fe = err_table[pos][ei];
@@ -3970,6 +4308,8 @@ pub fn reanalyze_archive(
             confidence: Some(confidence),
             confidence_reasons: Vec::new(),
             confidence_policy_version: Some(crate::confidence::CONFIDENCE_POLICY_VERSION),
+            psf_evidence: None,
+            dia_evidence: None,
             vetting_status,
             aperture_used: cfg.aperture.as_str().to_string(),
             catalog_digest: manifest.catalog_digest.clone(),
@@ -4017,7 +4357,8 @@ pub fn reanalyze_archive(
     // 4. Preserved ambiguous model evidence (`FitAmbiguity` + 2-pt cadence-limited dips -> MEDIUM),
     // 5. Authoritative `evaluate_stellar_confidence` assigning `HIGH / MEDIUM / LOW / VETOED / INSUFFICIENT`.
     use crate::confidence::{
-        evaluate_stellar_confidence, hard_veto_from_status, ReasonCode, StellarConfidenceInput,
+        evaluate_stellar_confidence, hard_veto_from_status, ChannelEvidence, ReasonCode,
+        StellarConfidenceInput,
     };
 
     let packet_in_tr_epochs: Vec<Vec<usize>> = packets
@@ -4055,6 +4396,34 @@ pub fn reanalyze_archive(
     let mut psf_available = vec![false; packets.len()];
     let mut psf_confirmed = vec![false; packets.len()];
     let mut dia_confirmed = vec![false; packets.len()];
+    let mut psf_evidence = vec![ChannelEvidence::Unavailable; packets.len()];
+    let mut dia_evidence = vec![ChannelEvidence::Unavailable; packets.len()];
+    for pi in 0..packets.len() {
+        if let Some(&si) = top_indices.get(pi) {
+            if let Some(&pos) = needed_pos.get(&si) {
+                let has_psf = (0..n_epochs).any(|ei| {
+                    psf_clean_table[pos][ei]
+                        && psf_table[pos][ei].is_finite()
+                        && psf_table[pos][ei] > 0.0
+                });
+                let has_dia = (0..n_epochs).any(|ei| {
+                    dia_clean_table[pos][ei]
+                        && dia_table[pos][ei].is_finite()
+                        && dia_table[pos][ei] > 0.0
+                });
+                psf_evidence[pi] = if has_psf {
+                    ChannelEvidence::InsufficientSamples
+                } else {
+                    ChannelEvidence::Unavailable
+                };
+                dia_evidence[pi] = if has_dia {
+                    ChannelEvidence::InsufficientSamples
+                } else {
+                    ChannelEvidence::Unavailable
+                };
+            }
+        }
+    }
 
     let mut sys_vetoed = vec![false; packets.len()];
     let mut corr_vetoed = vec![false; packets.len()];
@@ -4200,6 +4569,9 @@ pub fn reanalyze_archive(
             }
         }
     }
+    // Local pairwise brightening correlation check (`det-v10`): catches bright co-occurring
+    // local positive artifacts (ghost reflections, diffraction spikes, sky-patch jumps within
+    // 250 px) whose affected neighbors exceed `star_var_chi2 >= 2.2` and therefore are not
     for (pi, &is_sys) in sys_vetoed.iter().enumerate() {
         if is_sys {
             let rc = if corr_vetoed[pi] {
@@ -4212,6 +4584,107 @@ pub fn reanalyze_archive(
             }
             if packets[pi].vetting_status == "PASS" {
                 packets[pi].vetting_status = "EPOCH_SYSTEMATIC".to_string();
+            }
+        }
+    }
+
+    // Local pairwise brightening correlation check (`det-v10`): catches bright co-occurring
+    // local positive artifacts (ghost reflections, diffraction spikes, sky-patch jumps within
+    // 250 px) on remaining PASS packets whose affected neighbors exceed `star_var_chi2 >= 2.2`
+    // and therefore are not selected into quiet `comparison_stars`. Runs AFTER chip-wide
+    // `EPOCH_SYSTEMATIC` so synchronized full-detector jumps keep their `EPOCH_SYSTEMATIC` label.
+    let packet_bright_epochs: Vec<Vec<usize>> = packets
+        .iter()
+        .map(|p| {
+            let is_bright = p.vetting_status == "PASS"
+                && p.max_spike_sigma >= 3.5
+                && p.max_spike_sigma > p.max_dip_sigma
+                && p.classification != "transit_candidate";
+            if !is_bright {
+                return Vec::new();
+            }
+            let max_rel = p
+                .light_curve
+                .iter()
+                .filter(|pt| pt.dq_clean)
+                .map(|pt| pt.rel_flux as f64)
+                .fold(1.0f64, f64::max);
+            let max_spk = (max_rel - 1.0).max(0.0);
+            if max_spk < 0.015 {
+                return Vec::new();
+            }
+            let thr = 1.0 + 0.45 * max_spk;
+            p.light_curve
+                .iter()
+                .enumerate()
+                .filter(|&(_, pt)| pt.dq_clean && (pt.rel_flux as f64) >= thr)
+                .map(|(ei, _)| ei)
+                .collect()
+        })
+        .collect();
+    let mut local_bright_corr = vec![false; packets.len()];
+    for i in 0..packets.len() {
+        if packet_bright_epochs[i].len() < 2 {
+            continue;
+        }
+        for j in (i + 1)..packets.len() {
+            if packet_bright_epochs[j].len() < 2 {
+                continue;
+            }
+            let dist_px =
+                (packets[i].x_ref - packets[j].x_ref).hypot(packets[i].y_ref - packets[j].y_ref);
+            if dist_px > 250.0 {
+                continue;
+            }
+            let shared = packet_bright_epochs[i]
+                .iter()
+                .filter(|ep| packet_bright_epochs[j].contains(ep))
+                .count();
+            if shared >= 2
+                && (shared * 2 >= packet_bright_epochs[i].len()
+                    || shared * 2 >= packet_bright_epochs[j].len())
+            {
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for (a, b) in packets[i]
+                    .light_curve
+                    .iter()
+                    .zip(packets[j].light_curve.iter())
+                {
+                    if a.dq_clean && b.dq_clean {
+                        xs.push(a.rel_flux as f64);
+                        ys.push(b.rel_flux as f64);
+                    }
+                }
+                if xs.len() >= 6 {
+                    let mx = xs.iter().sum::<f64>() / xs.len() as f64;
+                    let my = ys.iter().sum::<f64>() / ys.len() as f64;
+                    let mut num = 0.0;
+                    let mut vx = 0.0;
+                    let mut vy = 0.0;
+                    for (&x, &y) in xs.iter().zip(ys.iter()) {
+                        let dx = x - mx;
+                        let dy = y - my;
+                        num += dx * dy;
+                        vx += dx * dx;
+                        vy += dy * dy;
+                    }
+                    let denom = (vx * vy).sqrt();
+                    if denom > 1e-12 && (num / denom) >= 0.65 {
+                        local_bright_corr[i] = true;
+                        local_bright_corr[j] = true;
+                    }
+                }
+            }
+        }
+    }
+    for (pi, &is_corr) in local_bright_corr.iter().enumerate() {
+        if is_corr {
+            if !hard_vetoes[pi].contains(&ReasonCode::ComparisonCorrelated) {
+                hard_vetoes[pi].push(ReasonCode::ComparisonCorrelated);
+            }
+            if packets[pi].vetting_status == "PASS" {
+                packets[pi].vetting_status = "COMPARISON_CORRELATED".to_string();
             }
         }
     }
@@ -4335,6 +4808,22 @@ pub fn reanalyze_archive(
                 // r15 aperture dip can NEVER bypass `PSF_MISMATCH` via `BLENDED_BINARY`!
                 let psf_contradicts_early =
                     d_r25 >= 0.008 && d_psf_opt.is_some_and(|dp| dp < 0.35 * d_r25);
+                if d_r25 >= 0.008 {
+                    if let Some(dp) = d_psf_opt {
+                        psf_evidence[pi] = if dp >= 0.35 * d_r25 {
+                            ChannelEvidence::Confirmed
+                        } else {
+                            ChannelEvidence::Contradicted
+                        };
+                    }
+                    if let Some(dd) = d_dia_opt {
+                        dia_evidence[pi] = if dd >= 0.35 * d_r25 {
+                            ChannelEvidence::Confirmed
+                        } else {
+                            ChannelEvidence::Contradicted
+                        };
+                    }
+                }
                 if psf_contradicts_early {
                     psf_available[pi] = true;
                     psf_confirmed[pi] = false;
@@ -4527,13 +5016,87 @@ pub fn reanalyze_archive(
                 };
                 let psf_amp_opt = chan_bright(&psf_table[pos], &psf_clean_table[pos]);
                 let dia_amp_opt = chan_bright(&dia_table[pos], &dia_clean_table[pos]);
+                if let Some(pa) = psf_amp_opt {
+                    psf_evidence[pi] = if pa >= 0.30 * ev_amp {
+                        ChannelEvidence::Confirmed
+                    } else {
+                        ChannelEvidence::Contradicted
+                    };
+                }
+                if let Some(da) = dia_amp_opt {
+                    dia_evidence[pi] = if da >= 0.30 * ev_amp {
+                        ChannelEvidence::Confirmed
+                    } else {
+                        ChannelEvidence::Contradicted
+                    };
+                }
                 psf_available[pi] = psf_amp_opt.is_some();
                 psf_confirmed[pi] = psf_amp_opt.is_some_and(|pa| pa >= 0.30 * ev_amp);
                 dia_confirmed[pi] = dia_amp_opt.is_some_and(|da| da >= 0.30 * ev_amp);
 
-                if psf_amp_opt.is_some_and(|pa| pa < 0.30 * ev_amp) {
-                    pkt.vetting_status = "PSF_MISMATCH".to_string();
-                    if !hard_vetoes[pi].contains(&ReasonCode::PsfContradicted) {
+                // Symmetric DQ-clean positive comparison-star correlation veto (`det-v10`):
+                // mirrors the dip co-event check so local positive systematic jumps / sky-ring
+                // brightenings shared with nearby comparison stars are vetoed as
+                // `COMPARISON_CORRELATED` rather than promoted as stellar flares or lenses.
+                let comp_correlated = pkt.comparison_stars.iter().enumerate().any(|(csi, cs)| {
+                    let comp_clean_row = comp_lists
+                        .get(pi)
+                        .and_then(|lst| lst.get(csi))
+                        .and_then(|&(j, _)| needed_pos.get(&j))
+                        .map(|&cpos| &clean_table[cpos]);
+                    let mut c_in = Vec::new();
+                    let mut c_out = Vec::new();
+                    let mut co_bright_hits = 0usize;
+                    for (ei, pt) in pkt.light_curve.iter().enumerate() {
+                        if !pt.dq_clean {
+                            continue;
+                        }
+                        if comp_clean_row.is_some_and(|row| !row[ei]) {
+                            continue;
+                        }
+                        let Some(&cf) = cs.rel_fluxes.get(ei) else {
+                            continue;
+                        };
+                        if !cf.is_finite() || cf <= 0.0 {
+                            continue;
+                        }
+                        if ev_eps.contains(&ei) {
+                            c_in.push(cf as f64);
+                            let t_rise = pt.rel_flux as f64 - 1.0;
+                            let c_rise = cf as f64 - 1.0;
+                            if t_rise >= 0.02 && c_rise >= 0.55 * t_rise {
+                                co_bright_hits += 1;
+                            }
+                        } else if base_eps.contains(&ei) {
+                            c_out.push(cf as f64);
+                        }
+                    }
+                    if c_in.len() >= 2 && c_out.len() >= 4 {
+                        c_in.sort_by(|a, b| a.total_cmp(b));
+                        c_out.sort_by(|a, b| a.total_cmp(b));
+                        let c_med_out = c_out[c_out.len() / 2];
+                        let c_med_in = c_in[c_in.len() / 2];
+                        let c_amp = if c_med_out > 0.0 {
+                            (c_med_in - c_med_out) / c_med_out
+                        } else {
+                            0.0
+                        };
+                        (c_amp >= 0.50 * ev_amp && c_amp >= 0.012) || co_bright_hits >= 2
+                    } else {
+                        co_bright_hits >= 2
+                    }
+                });
+                let psf_contradicts = psf_amp_opt.is_some_and(|pa| pa < 0.30 * ev_amp);
+                if comp_correlated || psf_contradicts {
+                    if comp_correlated {
+                        pkt.vetting_status = "COMPARISON_CORRELATED".to_string();
+                        if !hard_vetoes[pi].contains(&ReasonCode::ComparisonCorrelated) {
+                            hard_vetoes[pi].push(ReasonCode::ComparisonCorrelated);
+                        }
+                    } else {
+                        pkt.vetting_status = "PSF_MISMATCH".to_string();
+                    }
+                    if psf_contradicts && !hard_vetoes[pi].contains(&ReasonCode::PsfContradicted) {
                         hard_vetoes[pi].push(ReasonCode::PsfContradicted);
                     }
                 }
@@ -4649,6 +5212,8 @@ pub fn reanalyze_archive(
             hard_vetoes: hard_vetoes[pi].clone(),
             ambiguity_reasons: ambiguity_reasons[pi].clone(),
         });
+        pkt.psf_evidence = Some(psf_evidence[pi]);
+        pkt.dia_evidence = Some(dia_evidence[pi]);
         pkt.confidence = Some(decision.confidence_label().to_string());
         pkt.confidence_reasons = decision.reason_strings();
         pkt.confidence_policy_version = Some(decision.policy_version);
@@ -4866,6 +5431,7 @@ pub fn reanalyze_archive(
         transit_candidates_found,
         proof_packets_saved: packets.len(),
         elapsed_sec: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        empirical_noise_bins,
         epochs: epoch_metas,
     };
     if cfg.write_outputs {

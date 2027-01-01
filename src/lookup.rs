@@ -7,8 +7,10 @@ use crate::registry::{
     TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{
-    classify_proof_signal, compute_differential_zeropoint, compute_star_curve_stats_with_hours,
-    estimate_robust_baseline_flux, ComparisonStarCurve, ProofPacket,
+    classify_proof_signal, compute_differential_zeropoint,
+    compute_empirical_noise_bins_from_epoch_records, compute_star_curve_stats_with_hours,
+    estimate_robust_baseline_flux, lookup_empirical_sys_floor, ComparisonStarCurve,
+    EmpiricalNoiseBin, ProofPacket, TimeSeriesSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -339,8 +341,24 @@ pub fn lookup_object(
     let mut mags_clean = Vec::new();
     let med_r25: f32;
     let mut zp_ap_master: f32 = 1.0;
+    let eff_sys_floor_primary: f32;
     let mut rcts_reader_opt: Option<crate::tsdb::RctsReader> = None;
     let mut epoch_records: Vec<Vec<RawStarEpoch>> = Vec::new();
+    let cached_empirical_bins: Vec<EmpiricalNoiseBin> =
+        fs::read(arc.analysis_dir().join("run_summary.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<TimeSeriesSummary>(&b).ok())
+            .filter(|s| {
+                s.aperture_used.eq_ignore_ascii_case(cfg.aperture.as_str())
+                    && (manifest.catalog_digest.is_empty()
+                        || (!s.catalog_digest.is_empty()
+                            && s.catalog_digest == manifest.catalog_digest))
+                    && (manifest.snapshot_digest.is_empty()
+                        || (!s.snapshot_digest.is_empty()
+                            && s.snapshot_digest == manifest.snapshot_digest))
+            })
+            .map(|s| s.empirical_noise_bins)
+            .unwrap_or_default();
     let zp_r25: Vec<f64> = accepted_epochs
         .iter()
         .map(|e| {
@@ -366,11 +384,14 @@ pub fn lookup_object(
         let mut rdr = crate::tsdb::RctsReader::open(&rcts_path)?;
         let ts = rdr.load_star(star_idx)?;
         med_r25 = ts.base_flux_r25.max(1e-6);
+        let med_mag_rcts = to_ab_mag(med_r25);
+        eff_sys_floor_primary =
+            lookup_empirical_sys_floor(&cached_empirical_bins, med_mag_rcts, 0.006);
         for (ei, pt) in ts.points.iter().enumerate() {
             let ep_meta = accepted_epochs.get(ei);
             let raw25 = pt.rel_r25 * med_r25;
             let ab_mag = to_ab_mag(raw25);
-            let (p_rel, p_err, p_clean) = match cfg.aperture {
+            let (p_rel, p_err_base, p_clean) = match cfg.aperture {
                 ApertureChoice::R15 => (pt.rel_r15, pt.rel_err_r25, pt.dq_clean_r15),
                 ApertureChoice::R25 => (pt.rel_r25, pt.rel_err_r25, pt.dq_clean_r25),
                 ApertureChoice::R35 => (pt.rel_r35, pt.rel_err_r25, pt.dq_clean_r35),
@@ -385,6 +406,7 @@ pub fn lookup_object(
                     pt.dq_clean_r15 && pt.dq_clean_r35,
                 ),
             };
+            let p_err = p_err_base.max(eff_sys_floor_primary);
             hours_vec.push(pt.hours);
             rel_primary.push(p_rel);
             err_primary.push(p_err);
@@ -530,13 +552,31 @@ pub fn lookup_object(
             primary_ref_anchor,
             star.ref_flux(cfg.aperture).max(1e-6),
         );
+        let emp_bins = if !cached_empirical_bins.is_empty() {
+            cached_empirical_bins.clone()
+        } else {
+            compute_empirical_noise_bins_from_epoch_records(
+                &full_catalog,
+                &epoch_records,
+                &zp_ap,
+                &ep_hours,
+                master_idx,
+                cfg.aperture,
+                sr_per_px,
+                0.006,
+            )
+        };
+        let med_mag_pri = crate::timeseries::flux_to_ab_mag(med_primary, sr_per_px);
+        eff_sys_floor_primary = lookup_empirical_sys_floor(&emp_bins, med_mag_pri, 0.006);
+        let med_mag_r25 = crate::timeseries::flux_to_ab_mag(med_r25, sr_per_px);
+        let eff_sys_floor_r25 = lookup_empirical_sys_floor(&emp_bins, med_mag_r25, 0.006);
 
         for (ei, ep) in accepted_epochs.iter().enumerate() {
             let r = epoch_records[ei].get(star_idx).copied().unwrap_or_default();
             let rel15 = (raw_r15[ei] / med_r15).clamp(0.0, 100.0);
             let rel25 = (raw_r25[ei] / med_r25).clamp(0.0, 100.0);
             let rel35 = (raw_r35[ei] / med_r35).clamp(0.0, 100.0);
-            let rel_e25 = ((err_r25[ei] / med_r25).hypot(0.006)).max(1e-6);
+            let rel_e25 = ((err_r25[ei] / med_r25).hypot(eff_sys_floor_r25)).max(1e-6);
             let ab_mag = to_ab_mag(raw_r25[ei]);
             let ab_mag_pri = to_ab_mag(raw_primary[ei]);
 
@@ -545,7 +585,8 @@ pub fn lookup_object(
             let c35 = clean_r35_v[ei];
 
             let p_rel = (raw_primary[ei] / med_primary).clamp(0.0, 100.0);
-            let p_err = ((err_primary_raw[ei] / med_primary).hypot(0.006)).max(1e-6);
+            let p_err =
+                ((err_primary_raw[ei] / med_primary).hypot(eff_sys_floor_primary)).max(1e-6);
             let p_clean = clean_pri_v[ei];
 
             hours_vec.push(ep.hours_since_start);
@@ -653,7 +694,7 @@ pub fn lookup_object(
                 &clean_primary,
                 Some(&hours_vec),
                 primary_anchor_opt,
-                0.006,
+                eff_sys_floor_primary,
                 sr_per_px,
             ) {
             let cls =

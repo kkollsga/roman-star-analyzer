@@ -73,7 +73,7 @@ Click any preview card below to watch the Full-HD MP4 video (hosted on [GitHub R
 </table>
 
 ### 7 Discovery Groups, Confidence Tiers & Algorithm Documentation
-To keep the scientific ledger honest, every signal is classified into one of **7 discovery groups** under our **`det-v9-visit-baseline-eb-morphology`** detector and separated into **3 confidence tiers** (`HIGH`, `MEDIUM`, `LOW`). The current public STScI commissioning datasets span **5.0–5.4 hours** (Galactic Bulge, 108 sectors) and **21.2 hours** (LMC, 18 sectors), so this inventory is a ranked commissioning-data candidate catalog rather than a confirmed discovery survey.
+To keep the scientific ledger honest, every signal is classified into one of **7 discovery groups** under our **`det-v10-empirical-noise-vetting`** detector (building on `det-v9-visit-baseline-eb-morphology` with empirical quiet-star uncertainty calibration, positive-flare comparison-star correlation vetoes, explicit per-channel `psfEvidence`/`diaEvidence` states, and 25-star MAD-clipped cross-visit zeropoint gating) and separated into **3 confidence tiers** (`HIGH`, `MEDIUM`, `LOW`). The current public STScI commissioning datasets span **5.0–5.4 hours** (Galactic Bulge, 108 sectors) and **21.2 hours** (LMC, 18 sectors), so this inventory is a ranked commissioning-data candidate catalog rather than a confirmed discovery survey.
 
 Read the full **[Algorithms & Methodology Guide](docs/algorithms/README.md)** (inspired by ASD-STE100 Simplified Technical English, paired with exact code thresholds and references for professional QC):
 

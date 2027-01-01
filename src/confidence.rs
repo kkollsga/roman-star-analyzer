@@ -49,6 +49,46 @@ impl Confidence {
     }
 }
 
+/// Explicit per-channel photometric confirmation state for independent cross-checks (PSF, DIA).
+///
+/// Separates genuine channel confirmation from missing channel data or insufficient clean epochs
+/// inside the event window so neither JSON exports nor callers conflate `UNAVAILABLE` with
+/// `CONFIRMED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ChannelEvidence {
+    Confirmed,
+    Contradicted,
+    Unavailable,
+    InsufficientSamples,
+}
+
+impl ChannelEvidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChannelEvidence::Confirmed => "CONFIRMED",
+            ChannelEvidence::Contradicted => "CONTRADICTED",
+            ChannelEvidence::Unavailable => "UNAVAILABLE",
+            ChannelEvidence::InsufficientSamples => "INSUFFICIENT_SAMPLES",
+        }
+    }
+
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, ChannelEvidence::Confirmed)
+    }
+
+    pub fn is_contradicted(&self) -> bool {
+        matches!(self, ChannelEvidence::Contradicted)
+    }
+
+    pub fn is_evaluated(&self) -> bool {
+        matches!(
+            self,
+            ChannelEvidence::Confirmed | ChannelEvidence::Contradicted
+        )
+    }
+}
+
 /// Top-level publication disposition separating eligible candidates from hard instrumental vetoes
 /// and uncorroborated/insufficient evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
