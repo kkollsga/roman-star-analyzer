@@ -894,7 +894,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         write_outputs: bool,
 
-        /// Query NASA JPL Small-Body Identification (`sb_ident.api`, Roman L2 code `289`) for each track
+        /// Query NASA JPL Small-Body Identification (`sb_ident.api`, verified geocentric ICRF `xobs`) for each track
         #[arg(long, default_value_t = false)]
         enrich_jpl: bool,
     },
@@ -932,6 +932,227 @@ enum Commands {
         /// Optional JSON output path (e.g. `out/sky_links/lmc_crossvisit.json`)
         #[arg(long)]
         out_json: Option<PathBuf>,
+    },
+
+    /// Reusable, single-source-of-truth cloud work-plan & zero-SSH GCP orchestration
+    Cloud {
+        #[command(subcommand)]
+        action: CloudAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudAction {
+    /// Build a declarative, resumable cloud work plan (`cloud_plan.json`) with exact S3 URLs & cost estimates
+    Plan {
+        /// Preset (`lmc-wfi04-proof`, `lmc-nov29-all18`, `lmc-full-all18`, `ngc6811`, `m13`, `gbtds`, `custom`)
+        #[arg(long, default_value = "lmc-full-all18")]
+        preset: String,
+
+        /// Optional explicit plan identifier
+        #[arg(long)]
+        plan_id: Option<String>,
+
+        /// Public contributor handle stamped into exported shards
+        #[arg(long, default_value = "kkollsga")]
+        contributor: String,
+
+        /// Photometry mode (`psf` recommended for crowded LMC/Bulge fields, or `r25`, `r15`, `r35`, `dia`)
+        #[arg(long, default_value = "psf")]
+        aperture: String,
+
+        /// Maximum stars per detector (`0` = uncapped SNR-thresholded extraction, default)
+        #[arg(long, default_value_t = 0)]
+        max_stars: usize,
+
+        /// Disable NASA's `roman.dumo` ramp-jump compensation plane (default: enabled)
+        #[arg(long, default_value_t = false)]
+        no_dumo: bool,
+
+        /// Maximum Proof Packets per detector (`0` = uncapped, retain all eligible discoveries)
+        #[arg(long, default_value_t = 0)]
+        top_candidates: usize,
+
+        /// Exposures per resumable `ingest-l2` chunk (default: 32)
+        #[arg(long, default_value_t = roman_star_analyzer::cloud::DEFAULT_CHUNK_SIZE)]
+        chunk_size: usize,
+
+        /// Maximum exposures per target (`0` = ALL available on STScI S3, default)
+        #[arg(long, default_value_t = 0)]
+        max_epochs: usize,
+
+        /// Optional detector subset (repeatable or comma-separated, e.g. `--detectors wfi04,wfi05`)
+        #[arg(long)]
+        detectors: Vec<String>,
+
+        /// Disable automatic cross-visit linking (`link-visits`) across paired visits
+        #[arg(long, default_value_t = false)]
+        no_link_visits: bool,
+
+        /// Custom S3 prefix under `roman/...` (required when `--preset custom`)
+        #[arg(long)]
+        s3_prefix: Option<String>,
+
+        /// Custom Roman program ID (used with `--preset custom`)
+        #[arg(long)]
+        program_id: Option<String>,
+
+        /// Custom sky region ID (used with `--preset custom`)
+        #[arg(long)]
+        region_id: Option<String>,
+
+        /// Custom optical filter (used with `--preset custom`, default `F146`)
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Output path for the work plan JSON
+        #[arg(long, default_value = "out/cloud_plan.json")]
+        out: PathBuf,
+    },
+
+    /// Execute a `cloud_plan.json` locally or inside any cloud VM with parallel workers & live telemetry
+    Run {
+        /// Path to `cloud_plan.json`
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Local working directory for archives, exports, logs, and `progress.json`
+        #[arg(long, default_value = "out/cloud_work")]
+        work_dir: PathBuf,
+
+        /// Parallel detector workers (`0` = auto-tuned from CPU cores)
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+
+        /// Resume from existing archives & skip targets already marked done
+        #[arg(long, default_value_t = true)]
+        resume: bool,
+
+        /// Optional `gs://<bucket>/runs/<run_id>` URI for live progress & shard uploads
+        #[arg(long)]
+        gcs_run_uri: Option<String>,
+
+        /// Upload compressed full binary archive tarballs (`*.tar.gz`) to GCS alongside thin shards
+        #[arg(long, default_value_t = false)]
+        upload_binary_archives: bool,
+
+        /// Prune local `epochs/` after GCS upload (only when `link_visits` is false)
+        #[arg(long, default_value_t = false)]
+        prune_local_epochs: bool,
+
+        /// Optional explicit run ID
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+
+    /// Launch a zero-SSH, auto-deleting GCP Compute Engine VM (`us-east4`) executing a `cloud_plan.json`
+    GcpLaunch {
+        /// Path to `cloud_plan.json`
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// GCP project ID (e.g. `roman-star-analyzer-2027`)
+        #[arg(long)]
+        project: String,
+
+        /// GCP zone (default `us-east4-a`, adjacent to NASA STScI S3 `us-east-1`, $0 ingress)
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_ZONE)]
+        zone: String,
+
+        /// GCP machine type (default `n2-standard-32`, 32 vCPU / 128 GB RAM)
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_MACHINE_TYPE)]
+        machine_type: String,
+
+        /// Boot SSD size in GB (default: 300)
+        #[arg(long, default_value_t = roman_star_analyzer::cloud::DEFAULT_GCP_DISK_GB)]
+        disk_gb: u32,
+
+        /// Parallel detector workers inside the VM (`0` = auto-tuned from vCPUs)
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+
+        /// Hard safety auto-shutdown limit in hours (`1..=24`, default: 6)
+        #[arg(long, default_value_t = roman_star_analyzer::cloud::DEFAULT_MAX_HOURS)]
+        max_hours: u32,
+
+        /// Use Spot provisioning (~65% cheaper when project has `PREEMPTIBLE_CPUS` quota)
+        #[arg(long, default_value_t = false)]
+        spot: bool,
+
+        /// Keep VM stopped instead of auto-deleting upon completion
+        #[arg(long, default_value_t = false)]
+        no_auto_delete: bool,
+
+        /// Skip uploading full binary archive tarballs to GCS (upload thin shards & reports only)
+        #[arg(long, default_value_t = false)]
+        thin_only: bool,
+
+        /// Prune local `epochs/` after GCS upload (when `link_visits` is false)
+        #[arg(long, default_value_t = false)]
+        prune_local_epochs: bool,
+
+        /// Git repository URL built inside the VM (binary is cached by exact commit SHA in GCS)
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_REPO_URL)]
+        repo_url: String,
+
+        /// Git branch, tag, or commit SHA to build/cache (default: `main`)
+        #[arg(long, default_value = "main")]
+        git_ref: String,
+
+        /// Optional regional GCS bucket name (default `<project>-roman-cloud`)
+        #[arg(long)]
+        bucket: Option<String>,
+
+        /// Optional explicit run ID
+        #[arg(long)]
+        run_id: Option<String>,
+
+        /// Optional explicit VM instance name
+        #[arg(long)]
+        vm_name: Option<String>,
+
+        /// Print the launch plan & cost estimate without creating any cloud resources
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Check live GCS `progress.json` & VM status for a GCP cloud run (zero SSH)
+    GcpStatus {
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_ZONE)]
+        zone: String,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        vm: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+    },
+
+    /// Download finished thin shards, cross-visit links, and reports from GCS to local disk
+    GcpFetch {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long, default_value = "out/cloud_runs")]
+        out: PathBuf,
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Also download full compressed binary archive tarballs (`archives/*.tar.gz`)
+        #[arg(long, default_value_t = false)]
+        include_archives: bool,
+    },
+
+    /// Immediately delete a GCP worker VM (manual kill switch)
+    GcpDestroy {
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value = roman_star_analyzer::cloud::DEFAULT_GCP_ZONE)]
+        zone: String,
+        #[arg(long)]
+        vm: String,
     },
 }
 
@@ -3268,5 +3489,226 @@ fn main() {
                 serde_json::to_string_pretty(&report).unwrap_or_default()
             );
         }
+
+        Commands::Cloud { action } => match action {
+            CloudAction::Plan {
+                preset,
+                plan_id,
+                contributor,
+                aperture,
+                max_stars,
+                no_dumo,
+                top_candidates,
+                chunk_size,
+                max_epochs,
+                detectors,
+                no_link_visits,
+                s3_prefix,
+                program_id,
+                region_id,
+                filter,
+                out,
+            } => {
+                let opts = roman_star_analyzer::cloud::CloudPlanOptions {
+                    preset,
+                    plan_id,
+                    contributor,
+                    aperture,
+                    max_stars,
+                    use_dumo: !no_dumo,
+                    top_candidates,
+                    chunk_size,
+                    max_epochs,
+                    detectors,
+                    link_visits: !no_link_visits,
+                    custom_s3_prefix: s3_prefix,
+                    custom_program_id: program_id,
+                    custom_region_id: region_id,
+                    custom_filter: filter,
+                };
+                let plan =
+                    roman_star_analyzer::cloud::build_cloud_work_plan(&opts).unwrap_or_else(|e| {
+                        eprintln!("cloud plan failed: {e}");
+                        std::process::exit(1);
+                    });
+                if let Some(parent) = out.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let json = serde_json::to_string_pretty(&plan).unwrap_or_default();
+                if let Err(e) = std::fs::write(&out, &json) {
+                    eprintln!("Failed to write {}: {e}", out.display());
+                    std::process::exit(1);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "planPath": out.display().to_string(),
+                        "planId": plan.plan_id,
+                        "preset": plan.preset,
+                        "aperture": plan.aperture,
+                        "maxStars": plan.max_stars,
+                        "useDumo": plan.use_dumo,
+                        "targets": plan.targets.len(),
+                        "estimate": plan.estimate,
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+
+            CloudAction::Run {
+                plan,
+                work_dir,
+                workers,
+                resume,
+                gcs_run_uri,
+                upload_binary_archives,
+                prune_local_epochs,
+                run_id,
+            } => {
+                let loaded = roman_star_analyzer::cloud::load_cloud_work_plan(&plan)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Failed to load cloud plan {}: {e}", plan.display());
+                        std::process::exit(1);
+                    });
+                let opts = roman_star_analyzer::cloud::CloudRunOptions {
+                    work_dir,
+                    workers,
+                    resume,
+                    gcs_run_uri,
+                    upload_binary_archives,
+                    prune_local_epochs,
+                    run_id,
+                };
+                let prog = roman_star_analyzer::cloud::run_cloud_work_plan(&loaded, &opts)
+                    .unwrap_or_else(|e| {
+                        eprintln!("cloud run failed: {e}");
+                        std::process::exit(1);
+                    });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&prog).unwrap_or_default()
+                );
+                if prog.targets_failed > 0 {
+                    std::process::exit(1);
+                }
+            }
+
+            CloudAction::GcpLaunch {
+                plan,
+                project,
+                zone,
+                machine_type,
+                disk_gb,
+                workers,
+                max_hours,
+                spot,
+                no_auto_delete,
+                thin_only,
+                prune_local_epochs,
+                repo_url,
+                git_ref,
+                bucket,
+                run_id,
+                vm_name,
+                dry_run,
+            } => {
+                let opts = roman_star_analyzer::cloud::GcpLaunchOptions {
+                    project,
+                    zone,
+                    machine_type,
+                    disk_gb,
+                    workers,
+                    max_hours,
+                    spot,
+                    auto_delete: !no_auto_delete,
+                    upload_binary_archives: !thin_only,
+                    prune_local_epochs,
+                    repo_url,
+                    git_ref,
+                    bucket,
+                    run_id,
+                    vm_name,
+                    dry_run,
+                };
+                let summary = roman_star_analyzer::cloud::launch_gcp_cloud_run(&plan, &opts)
+                    .unwrap_or_else(|e| {
+                        eprintln!("cloud gcp-launch failed: {e}");
+                        std::process::exit(1);
+                    });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+            }
+
+            CloudAction::GcpStatus {
+                project,
+                zone,
+                run_id,
+                vm,
+                bucket,
+            } => {
+                let status = roman_star_analyzer::cloud::check_gcp_cloud_status(
+                    &project,
+                    &zone,
+                    &run_id,
+                    vm.as_deref(),
+                    bucket.as_deref(),
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("cloud gcp-status failed: {e}");
+                    std::process::exit(1);
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).unwrap_or_default()
+                );
+            }
+
+            CloudAction::GcpFetch {
+                project,
+                run_id,
+                out,
+                bucket,
+                include_archives,
+            } => {
+                let dir = roman_star_analyzer::cloud::fetch_gcp_cloud_run(
+                    &project,
+                    &run_id,
+                    &out,
+                    bucket.as_deref(),
+                    include_archives,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("cloud gcp-fetch failed: {e}");
+                    std::process::exit(1);
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "fetchedDir": dir.display().to_string(),
+                        "runId": run_id,
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+
+            CloudAction::GcpDestroy { project, zone, vm } => {
+                roman_star_analyzer::cloud::destroy_gcp_cloud_vm(&project, &zone, &vm)
+                    .unwrap_or_else(|e| {
+                        eprintln!("cloud gcp-destroy failed: {e}");
+                        std::process::exit(1);
+                    });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "deletedVm": vm,
+                        "zone": zone,
+                        "project": project,
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+        },
     }
 }

@@ -236,6 +236,28 @@ We hold our pipeline to strict research honesty:
 | `compare-catalog` / `benchmark-official` / `completeness` | Benchmark single frames or entire `RCC1` directories against official STScI L4 `*_cat.parquet` catalogs & run artificial-star recovery |
 | `count-tiles` / `scan-grid` / `benchmark` | High-speed SIMD DeepZoom JPEG mosaic star counting |
 
+### Reusable Cloud Batch Pipeline (`cloud plan|run|gcp-*`)
+Single-source-of-truth cloud orchestration using the exact same Rust binary (`Cargo.lock`), declarative work plans (`cloud_plan.json`), GCS binary caching by commit SHA, zero-SSH GCS progress telemetry, hard auto-shutdown safety caps, and automatic VM self-deletion on completion:
+
+```bash
+# 1. Build a resumable work plan with exact STScI S3 exposure lists & cost/time estimate
+#    Presets: lmc-wfi04-proof | lmc-nov29-all18 | lmc-full-all18 | ngc6811 | m13 | gbtds | custom
+./target/release/roman-star-analyzer cloud plan \
+  --preset lmc-full-all18 --aperture psf --out out/lmc_full_plan.json
+
+# Or any future Roman science drop via custom S3 prefix:
+./target/release/roman-star-analyzer cloud plan \
+  --preset custom --s3-prefix roman/public/<prog>/L2/ --filter F146 --region-id <name> --out out/custom_plan.json
+
+# 2. Launch a zero-SSH us-east4 VM ($0 S3 ingress, auto-deletes when done; add --dry-run to preview)
+./target/release/roman-star-analyzer cloud gcp-launch \
+  --plan out/lmc_full_plan.json --project <gcp-project> --zone us-east4-a --machine-type n2-standard-32 --max-hours 6
+
+# 3. Monitor live progress & fetch exported thin shards + cross-visit links (zero SSH)
+./target/release/roman-star-analyzer cloud gcp-status --project <gcp-project> --run-id <run-id> --vm <vm-name>
+./target/release/roman-star-analyzer cloud gcp-fetch  --project <gcp-project> --run-id <run-id> --out out/cloud_runs/<run-id>
+```
+
 See [docs/ARCHIVE_FORMAT.md](docs/ARCHIVE_FORMAT.md) for the binary specification (`RCE3`, `RCC1`, `RCTS1`, `RCI1`).
 
 ---
