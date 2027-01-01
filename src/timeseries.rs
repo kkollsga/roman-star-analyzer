@@ -1424,6 +1424,29 @@ pub fn ingest_l2_series(
         }
     }
 
+    // Bounded parallel S3 prefetcher: overlaps `K` concurrent remote downloads + SHA-256 hashing
+    // with multi-core CPU photometry while keeping peak temp disk bounded to `<= K` ASDF frames
+    // and preserving exact input-order ingestion + RAII temp cleanup on any error.
+    let pending_remote: Vec<(usize, String)> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !seen_obs.contains(&source_obs_id(s))
+                && (s.starts_with("http://") || s.starts_with("https://"))
+        })
+        .map(|(i, s)| (i, s.clone()))
+        .collect();
+    let prefetch_k = configured_prefetch_workers();
+    let mut prefetcher = if pending_remote.len() >= 2 && prefetch_k > 1 {
+        Some(SourcePrefetcher::start(
+            pending_remote,
+            tmp_dir.clone(),
+            prefetch_k,
+        ))
+    } else {
+        None
+    };
+
     for (idx, src) in sources.iter().enumerate() {
         let obs_id = source_obs_id(src);
         if seen_obs.contains(&obs_id) {
@@ -1437,7 +1460,15 @@ pub fn ingest_l2_series(
             continue;
         }
 
-        let mut dl = materialize_source(src, &tmp_dir, idx)?;
+        let mut dl = if let Some(ref mut pf) = prefetcher {
+            if src.starts_with("http://") || src.starts_with("https://") {
+                pf.take(idx)?
+            } else {
+                materialize_source(src, &tmp_dir, idx)?
+            }
+        } else {
+            materialize_source(src, &tmp_dir, idx)?
+        };
         let img = load_science_image(&dl.local_path)?;
 
         // Immediately reclaim raw `.asdf` storage (~207 MB/frame) BEFORE alignment/extraction
@@ -3278,7 +3309,10 @@ pub fn reanalyze_archive(
         None
     };
 
-    const BLOCK_STARS: usize = 4_096;
+    // Dynamically size streaming blocks to ~128 MB of float buffers so deep uncapped archives
+    // (e.g. 229k stars × 648 epochs) avoid 100+ redundant full-epoch LZ4 disk reads while still
+    // keeping peak RAM strictly bounded on 16 GiB machines.
+    let dynamic_block_stars: usize = (16_000_000usize / n_epochs.max(1)).clamp(4_096, 65_536);
     let mut blk_flux: Vec<Vec<f32>> = Vec::new();
     let mut blk_err: Vec<Vec<f32>> = Vec::new();
     let mut blk_clean: Vec<Vec<bool>> = Vec::new();
@@ -3294,7 +3328,7 @@ pub fn reanalyze_archive(
         let block_size = if keep_all_epochs_in_ram {
             n_stars.max(1)
         } else {
-            BLOCK_STARS
+            dynamic_block_stars
         };
         (0..n_stars)
             .step_by(block_size)
@@ -6715,6 +6749,135 @@ fn dir_bytes_recursive(dir: &Path) -> u64 {
     total
 }
 
+/// Returns the thread count for internal CPU-bound photometry/warping passes.
+/// Honors `ROMAN_THREADS` when explicitly configured (useful when running multiple detector
+/// workers on the same host), otherwise defaults to `available_parallelism()`.
+pub fn configured_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("ROMAN_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n >= 1 {
+                return n.min(64);
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(64)
+}
+
+/// Returns the concurrent S3 prefetch worker count for `ingest_l2_series` (`ROMAN_PREFETCH_WORKERS`,
+/// default `4`, bounded `1..=8`).
+pub fn configured_prefetch_workers() -> usize {
+    if let Ok(raw) = std::env::var("ROMAN_PREFETCH_WORKERS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 8);
+        }
+    }
+    4
+}
+
+struct PrefetchState {
+    queue: std::collections::VecDeque<(usize, String)>,
+    ready: BTreeMap<usize, io::Result<MaterializedSource>>,
+    in_flight: usize,
+    cancel: bool,
+}
+
+struct SourcePrefetcher {
+    shared: std::sync::Arc<(std::sync::Mutex<PrefetchState>, std::sync::Condvar)>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SourcePrefetcher {
+    fn start(pending: Vec<(usize, String)>, tmp_dir: PathBuf, max_in_flight: usize) -> Self {
+        let cap = max_in_flight.clamp(1, 8);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(PrefetchState {
+                queue: pending.into_iter().collect(),
+                ready: BTreeMap::new(),
+                in_flight: 0,
+                cancel: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let mut handles = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let sh = std::sync::Arc::clone(&shared);
+            let td = tmp_dir.clone();
+            handles.push(std::thread::spawn(move || loop {
+                let job = {
+                    let (mtx, cv) = &*sh;
+                    let mut st = mtx.lock().unwrap();
+                    loop {
+                        if st.cancel {
+                            return;
+                        }
+                        if st.ready.len() + st.in_flight < cap {
+                            if let Some(next) = st.queue.pop_front() {
+                                st.in_flight += 1;
+                                break next;
+                            } else {
+                                return;
+                            }
+                        }
+                        st = cv.wait(st).unwrap();
+                    }
+                };
+                let (idx, url) = job;
+                let res = materialize_source(&url, &td, idx);
+                let (mtx, cv) = &*sh;
+                let mut st = mtx.lock().unwrap();
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if st.cancel {
+                    // Drop `res` immediately so RAII removes temp file on cancellation.
+                    drop(res);
+                    cv.notify_all();
+                    return;
+                }
+                st.ready.insert(idx, res);
+                cv.notify_all();
+            }));
+        }
+        Self { shared, handles }
+    }
+
+    fn take(&mut self, idx: usize) -> io::Result<MaterializedSource> {
+        let (mtx, cv) = &*self.shared;
+        let mut st = mtx.lock().unwrap();
+        loop {
+            if let Some(res) = st.ready.remove(&idx) {
+                cv.notify_all();
+                return res;
+            }
+            if st.cancel {
+                return Err(io::Error::other("SourcePrefetcher cancelled"));
+            }
+            st = cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Drop for SourcePrefetcher {
+    fn drop(&mut self) {
+        {
+            let (mtx, cv) = &*self.shared;
+            let mut st = mtx.lock().unwrap();
+            st.cancel = true;
+            st.queue.clear();
+            st.ready.clear();
+            cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+        let (mtx, _) = &*self.shared;
+        if let Ok(mut st) = mtx.lock() {
+            st.ready.clear();
+        }
+    }
+}
+
 struct MaterializedSource {
     local_path: PathBuf,
     is_temp: bool,
@@ -7085,13 +7248,14 @@ pub fn extract_multi_aperture_epoch(
     ref_frame: Option<RefFrameSlice<'_>>,
     extract_stamps: bool,
 ) -> (Vec<RawStarEpoch>, Vec<Vec<f32>>) {
-    let mut obs = Vec::with_capacity(catalog.len());
+    let n_stars = catalog.len();
+    let n_threads = configured_worker_threads();
+    let mut obs = vec![RawStarEpoch::default(); n_stars];
     let mut stamps = if extract_stamps {
-        Vec::with_capacity(catalog.len())
+        vec![Vec::new(); n_stars]
     } else {
         Vec::new()
     };
-    let mut ann_vals = Vec::with_capacity(96);
 
     // Phase 2: Build a spatially varying 2x2 empirical oversampled ePSF + neighbor index on real
     // Roman detector frames (>= 16 catalog stars) for simultaneous crowded-field scene photometry!
@@ -7099,7 +7263,7 @@ pub fn extract_multi_aperture_epoch(
         .iter()
         .map(|ms| affine.apply(ms.x_ref, ms.y_ref))
         .collect();
-    let epsf_grid = if catalog.len() >= 16 {
+    let epsf_grid = if n_stars >= 16 {
         let g = crate::epsf::EmpiricalPsfGrid::build(clean, valid, w, h, catalog, &positions, 2);
         if g.total_stars_used >= 10 {
             Some(g)
@@ -7113,260 +7277,274 @@ pub fn extract_multi_aperture_epoch(
         .as_ref()
         .map(|_| crate::epsf::StarSpatialIndex::build(w, h, &positions));
 
-    for (si, ms) in catalog.iter().enumerate() {
-        let (tx, ty) = positions[si];
-        let cx = tx.round() as isize;
-        let cy = ty.round() as isize;
-
+    // Pass 1: Parallel per-star sky annulus, 3-aperture, Gaussian PSF, crowded ePSF, and optional
+    // postage-stamp extraction (100% independent per star -> bit-exact identical across threads).
+    let epsf_ref = epsf_grid.as_ref();
+    let sidx_ref = spatial_idx.as_ref();
+    let pos_ref = positions.as_slice();
+    let pass1_chunk = |start_si: usize,
+                       obs_slice: &mut [RawStarEpoch],
+                       mut stamps_slice: Option<&mut [Vec<f32>]>| {
+        let mut ann_vals = Vec::with_capacity(96);
         let margin = STAMP_HALF as isize + 3;
-        if cx < margin || cy < margin || (cx + margin) as usize >= w || (cy + margin) as usize >= h
-        {
-            obs.push(RawStarEpoch::default());
-            if extract_stamps {
-                stamps.push(vec![0.0f32; STAMP_SIZE * STAMP_SIZE]);
-            }
-            continue;
-        }
+        for (loc_i, out_rec) in obs_slice.iter_mut().enumerate() {
+            let si = start_si + loc_i;
+            let ms = &catalog[si];
+            let (tx, ty) = pos_ref[si];
+            let cx = tx.round() as isize;
+            let cy = ty.round() as isize;
 
-        // Local sky annulus (`r in [5.5, 8.0] px`, 40th percentile + robust MAD scatter).
-        ann_vals.clear();
-        for dy in -8isize..=8 {
-            let sy = (cy + dy) as usize;
-            let row = sy * w;
-            for dx in -8isize..=8 {
-                let r2 = (dx * dx + dy * dy) as f64;
-                if (30.25..=64.0).contains(&r2) {
-                    let sx = (cx + dx) as usize;
-                    if valid[row + sx] != 0 {
-                        ann_vals.push(clean[row + sx]);
+            if cx < margin
+                || cy < margin
+                || (cx + margin) as usize >= w
+                || (cy + margin) as usize >= h
+            {
+                *out_rec = RawStarEpoch::default();
+                if let Some(ref mut ss) = stamps_slice {
+                    ss[loc_i] = vec![0.0f32; STAMP_SIZE * STAMP_SIZE];
+                }
+                continue;
+            }
+
+            // Local sky annulus (`r in [5.5, 8.0] px`, 40th percentile + robust MAD scatter).
+            ann_vals.clear();
+            for dy in -8isize..=8 {
+                let sy = (cy + dy) as usize;
+                let row = sy * w;
+                for dx in -8isize..=8 {
+                    let r2 = (dx * dx + dy * dy) as f64;
+                    if (30.25..=64.0).contains(&r2) {
+                        let sx = (cx + dx) as usize;
+                        if valid[row + sx] != 0 {
+                            ann_vals.push(clean[row + sx]);
+                        }
                     }
                 }
             }
-        }
-        let (local_bg, sky_rms) = if ann_vals.len() >= 10 {
-            ann_vals.sort_by(|a, b| a.total_cmp(b));
-            let p40 = ann_vals[(ann_vals.len() * 40) / 100];
-            let p16 = ann_vals[(ann_vals.len() * 16) / 100];
-            let p50 = ann_vals[ann_vals.len() / 2];
-            let rms = ((p50 - p16).abs() * 1.1).max(1e-4);
-            (p40, rms)
-        } else {
-            (bg_fallback, 1.0)
-        };
+            let (local_bg, sky_rms) = if ann_vals.len() >= 10 {
+                ann_vals.sort_by(|a, b| a.total_cmp(b));
+                let p40 = ann_vals[(ann_vals.len() * 40) / 100];
+                let p16 = ann_vals[(ann_vals.len() * 16) / 100];
+                let p50 = ann_vals[ann_vals.len() / 2];
+                let rms = ((p50 - p16).abs() * 1.1).max(1e-4);
+                (p40, rms)
+            } else {
+                (bg_fallback, 1.0)
+            };
 
-        let mut clean_15 = true;
-        let mut clean_25 = true;
-        let mut clean_35 = true;
-        let mut dq_15 = 0u32;
-        let mut dq_25 = 0u32;
-        let mut dq_35 = 0u32;
+            let mut clean_15 = true;
+            let mut clean_25 = true;
+            let mut clean_35 = true;
+            let mut dq_15 = 0u32;
+            let mut dq_25 = 0u32;
+            let mut dq_35 = 0u32;
 
-        let mut flux_15 = 0.0f64;
-        let mut flux_25 = 0.0f64;
-        let mut flux_35 = 0.0f64;
-        let mut var_15 = 0.0f64;
-        let mut var_25 = 0.0f64;
-        let mut var_35 = 0.0f64;
-        let mut area_15 = 0.0f64;
-        let mut area_25 = 0.0f64;
-        let mut area_35 = 0.0f64;
-        let mut sum_w = 0.0f64;
-        let mut sum_dx = 0.0f64;
-        let mut sum_dy = 0.0f64;
+            let mut flux_15 = 0.0f64;
+            let mut flux_25 = 0.0f64;
+            let mut flux_35 = 0.0f64;
+            let mut var_15 = 0.0f64;
+            let mut var_25 = 0.0f64;
+            let mut var_35 = 0.0f64;
+            let mut area_15 = 0.0f64;
+            let mut area_25 = 0.0f64;
+            let mut area_35 = 0.0f64;
+            let mut sum_w = 0.0f64;
+            let mut sum_dx = 0.0f64;
+            let mut sum_dy = 0.0f64;
 
-        // 2D Gaussian PSF-weighted optimal extraction
-        let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
-        let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
-        let mut psf_num = 0.0f64;
-        let mut psf_den = 0.0f64;
-        let mut psf_wsum = 0.0f64;
+            // 2D Gaussian PSF-weighted optimal extraction
+            let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
+            let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
+            let mut psf_num = 0.0f64;
+            let mut psf_den = 0.0f64;
+            let mut psf_wsum = 0.0f64;
 
-        for dy in -4isize..=4 {
-            let sy = (cy + dy) as usize;
-            let row = sy * w;
-            for dx in -4isize..=4 {
-                let sx = (cx + dx) as usize;
-                let idx = row + sx;
-                let dxf = sx as f64 - tx;
-                let dyf = sy as f64 - ty;
-                let dist = dxf.hypot(dyf);
+            for dy in -4isize..=4 {
+                let sy = (cy + dy) as usize;
+                let row = sy * w;
+                for dx in -4isize..=4 {
+                    let sx = (cx + dx) as usize;
+                    let idx = row + sx;
+                    let dxf = sx as f64 - tx;
+                    let dyf = sy as f64 - ty;
+                    let dist = dxf.hypot(dyf);
 
-                let f35 = subpixel_circle_frac(dxf, dyf, 3.5);
-                if f35 <= 0.0 {
-                    continue;
-                }
-                let f25 = if dist - 0.7072 < 2.5 {
-                    subpixel_circle_frac(dxf, dyf, 2.5)
-                } else {
-                    0.0
-                };
-                let f15 = if dist - 0.7072 < 1.5 {
-                    subpixel_circle_frac(dxf, dyf, 1.5)
-                } else {
-                    0.0
-                };
+                    let f35 = subpixel_circle_frac(dxf, dyf, 3.5);
+                    if f35 <= 0.0 {
+                        continue;
+                    }
+                    let f25 = if dist - 0.7072 < 2.5 {
+                        subpixel_circle_frac(dxf, dyf, 2.5)
+                    } else {
+                        0.0
+                    };
+                    let f15 = if dist - 0.7072 < 1.5 {
+                        subpixel_circle_frac(dxf, dyf, 1.5)
+                    } else {
+                        0.0
+                    };
 
-                let px_dq = dq.map(|d| d[idx]).unwrap_or(0);
-                if f15 > 0.0 {
-                    dq_15 |= px_dq;
-                }
-                if f25 > 0.0 {
-                    dq_25 |= px_dq;
-                }
-                dq_35 |= px_dq;
-
-                if valid[idx] == 0 || (px_dq & 0x0000_0003) != 0 {
+                    let px_dq = dq.map(|d| d[idx]).unwrap_or(0);
                     if f15 > 0.0 {
-                        clean_15 = false;
+                        dq_15 |= px_dq;
                     }
                     if f25 > 0.0 {
-                        clean_25 = false;
+                        dq_25 |= px_dq;
                     }
-                    clean_35 = false;
-                    continue;
-                }
+                    dq_35 |= px_dq;
 
-                let net = (clean[idx] - local_bg) as f64;
-                let sig = err
-                    .map(|e| {
-                        if e[idx].is_finite() && e[idx] > 0.0 {
-                            e[idx] as f64
-                        } else {
-                            sky_rms as f64
+                    if valid[idx] == 0 || (px_dq & 0x0000_0003) != 0 {
+                        if f15 > 0.0 {
+                            clean_15 = false;
                         }
-                    })
-                    .unwrap_or(sky_rms as f64);
+                        if f25 > 0.0 {
+                            clean_25 = false;
+                        }
+                        clean_35 = false;
+                        continue;
+                    }
 
-                flux_15 += f15 * net;
-                flux_25 += f25 * net;
-                flux_35 += f35 * net;
-                var_15 += f15 * f15 * sig * sig;
-                var_25 += f25 * f25 * sig * sig;
-                var_35 += f35 * f35 * sig * sig;
-                area_15 += f15;
-                area_25 += f25;
-                area_35 += f35;
+                    let net = (clean[idx] - local_bg) as f64;
+                    let sig = err
+                        .map(|e| {
+                            if e[idx].is_finite() && e[idx] > 0.0 {
+                                e[idx] as f64
+                            } else {
+                                sky_rms as f64
+                            }
+                        })
+                        .unwrap_or(sky_rms as f64);
 
-                if dist <= 3.0 {
-                    let g = (-(dxf * dxf + dyf * dyf) * inv_2sig2).exp();
-                    let inv_v = 1.0 / (sig * sig).max(1e-8);
-                    psf_num += g * net * inv_v;
-                    psf_den += g * g * inv_v;
-                    psf_wsum += g;
-                }
+                    flux_15 += f15 * net;
+                    flux_25 += f25 * net;
+                    flux_35 += f35 * net;
+                    var_15 += f15 * f15 * sig * sig;
+                    var_25 += f25 * f25 * sig * sig;
+                    var_35 += f35 * f35 * sig * sig;
+                    area_15 += f15;
+                    area_25 += f25;
+                    area_35 += f35;
 
-                if dist <= 1.8 {
-                    let wt = net.max(0.0);
-                    sum_w += wt;
-                    sum_dx += wt * dxf;
-                    sum_dy += wt * dyf;
-                }
-            }
-        }
+                    if dist <= 3.0 {
+                        let g = (-(dxf * dxf + dyf * dyf) * inv_2sig2).exp();
+                        let inv_v = 1.0 / (sig * sig).max(1e-8);
+                        psf_num += g * net * inv_v;
+                        psf_den += g * g * inv_v;
+                        psf_wsum += g;
+                    }
 
-        let n_sky = ann_vals.len().max(10) as f64;
-        let bg_var_per_px = (sky_rms as f64).powi(2) / n_sky;
-        var_15 += area_15 * area_15 * bg_var_per_px;
-        var_25 += area_25 * area_25 * bg_var_per_px;
-        var_35 += area_35 * area_35 * bg_var_per_px;
-
-        let (mut flux_psf, mut err_psf) = if psf_den > 1e-12 && psf_wsum > 0.0 {
-            let amp = psf_num / psf_den;
-            let amp_err = (1.0 / psf_den).sqrt();
-            ((amp * psf_wsum) as f32, (amp_err * psf_wsum) as f32)
-        } else {
-            (flux_25 as f32, var_25.sqrt() as f32)
-        };
-
-        // Upgrade PSF flux to empirical spatially-varying ePSF + simultaneous neighbor subtraction
-        // whenever a well-sampled empirical ePSF is available on this exposure!
-        if let (Some(ref epsf), Some(ref sidx)) = (&epsf_grid, &spatial_idx) {
-            let nbrs = sidx.neighbors_within(si, tx, ty, &positions, 4.5, 4);
-            if let Some((sf, se)) = crate::epsf::fit_crowded_scene_flux(
-                clean,
-                valid,
-                err,
-                dq,
-                w,
-                h,
-                tx,
-                ty,
-                local_bg as f64,
-                sky_rms as f64,
-                epsf,
-                &nbrs,
-            ) {
-                if sf.is_finite() && sf > 0.0 && se.is_finite() && se > 0.0 {
-                    flux_psf = sf;
-                    err_psf = se;
+                    if dist <= 1.8 {
+                        let wt = net.max(0.0);
+                        sum_w += wt;
+                        sum_dx += wt * dxf;
+                        sum_dy += wt * dyf;
+                    }
                 }
             }
-        }
 
-        let dx_cent = if sum_w > 0.0 {
-            (sum_dx / sum_w).clamp(-1.5, 1.5)
-        } else {
-            0.0
-        };
-        let dy_cent = if sum_w > 0.0 {
-            (sum_dy / sum_w).clamp(-1.5, 1.5)
-        } else {
-            0.0
-        };
+            let n_sky = ann_vals.len().max(10) as f64;
+            let bg_var_per_px = (sky_rms as f64).powi(2) / n_sky;
+            var_15 += area_15 * area_15 * bg_var_per_px;
+            var_25 += area_25 * area_25 * bg_var_per_px;
+            var_35 += area_35 * area_35 * bg_var_per_px;
 
-        let mut flags = RawStarEpoch::FLAG_IN_BOUNDS | RawStarEpoch::FLAG_HAS_PSF_DIA;
-        if clean_15 {
-            flags |= RawStarEpoch::FLAG_CLEAN_R15;
-        }
-        if clean_25 {
-            flags |= RawStarEpoch::FLAG_CLEAN_R25;
-        }
-        if clean_35 {
-            flags |= RawStarEpoch::FLAG_CLEAN_R35;
-        }
+            let (mut flux_psf, mut err_psf) = if psf_den > 1e-12 && psf_wsum > 0.0 {
+                let amp = psf_num / psf_den;
+                let amp_err = (1.0 / psf_den).sqrt();
+                ((amp * psf_wsum) as f32, (amp_err * psf_wsum) as f32)
+            } else {
+                (flux_25 as f32, var_25.sqrt() as f32)
+            };
 
-        obs.push(RawStarEpoch {
-            flux_r15: flux_15 as f32,
-            flux_r25: flux_25 as f32,
-            flux_r35: flux_35 as f32,
-            err_r15: var_15.sqrt() as f32,
-            err_r25: var_25.sqrt() as f32,
-            err_r35: var_35.sqrt() as f32,
-            sky_bg: local_bg,
-            sky_rms,
-            dx_px: dx_cent as f32,
-            dy_px: dy_cent as f32,
-            dq_r15: dq_15,
-            dq_r25: dq_25,
-            dq_r35: dq_35,
-            flags,
-            flux_psf,
-            err_psf,
-            // Explicitly zero until real reference-frame DIA subtraction succeeds (`FLAG_HAS_DIA`)!
-            flux_dia: 0.0,
-            err_dia: 0.0,
-        });
+            // Upgrade PSF flux to empirical spatially-varying ePSF + simultaneous neighbor subtraction
+            // whenever a well-sampled empirical ePSF is available on this exposure!
+            if let (Some(epsf), Some(sidx)) = (epsf_ref, sidx_ref) {
+                let nbrs = sidx.neighbors_within(si, tx, ty, pos_ref, 4.5, 4);
+                if let Some((sf, se)) = crate::epsf::fit_crowded_scene_flux(
+                    clean,
+                    valid,
+                    err,
+                    dq,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    local_bg as f64,
+                    sky_rms as f64,
+                    epsf,
+                    &nbrs,
+                ) {
+                    if sf.is_finite() && sf > 0.0 && se.is_finite() && se > 0.0 {
+                        flux_psf = sf;
+                        err_psf = se;
+                    }
+                }
+            }
 
-        let _ = si;
+            let dx_cent = if sum_w > 0.0 {
+                (sum_dx / sum_w).clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+            let dy_cent = if sum_w > 0.0 {
+                (sum_dy / sum_w).clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
 
-        if extract_stamps {
-            let mut stamp = vec![0.0f32; STAMP_SIZE * STAMP_SIZE];
-            for dy in -(STAMP_HALF as isize)..=(STAMP_HALF as isize) {
-                let fy = ty + dy as f64;
-                let y0 = fy.floor() as usize;
-                let tyf = (fy - y0 as f64) as f32;
-                for dx in -(STAMP_HALF as isize)..=(STAMP_HALF as isize) {
-                    let fx = tx + dx as f64;
-                    let x0 = fx.floor() as usize;
-                    let txf = (fx - x0 as f64) as f32;
+            let mut flags = RawStarEpoch::FLAG_IN_BOUNDS | RawStarEpoch::FLAG_HAS_PSF_DIA;
+            if clean_15 {
+                flags |= RawStarEpoch::FLAG_CLEAN_R15;
+            }
+            if clean_25 {
+                flags |= RawStarEpoch::FLAG_CLEAN_R25;
+            }
+            if clean_35 {
+                flags |= RawStarEpoch::FLAG_CLEAN_R35;
+            }
 
-                    let i00 = y0 * w + x0;
-                    let i10 = i00 + 1;
-                    let i01 = i00 + w;
-                    let i11 = i01 + 1;
+            *out_rec = RawStarEpoch {
+                flux_r15: flux_15 as f32,
+                flux_r25: flux_25 as f32,
+                flux_r35: flux_35 as f32,
+                err_r15: var_15.sqrt() as f32,
+                err_r25: var_25.sqrt() as f32,
+                err_r35: var_35.sqrt() as f32,
+                sky_bg: local_bg,
+                sky_rms,
+                dx_px: dx_cent as f32,
+                dy_px: dy_cent as f32,
+                dq_r15: dq_15,
+                dq_r25: dq_25,
+                dq_r35: dq_35,
+                flags,
+                flux_psf,
+                err_psf,
+                // Explicitly zero until real reference-frame DIA subtraction succeeds (`FLAG_HAS_DIA`)!
+                flux_dia: 0.0,
+                err_dia: 0.0,
+            };
 
-                    let v =
-                        if valid[i00] != 0 && valid[i10] != 0 && valid[i01] != 0 && valid[i11] != 0
+            if let Some(ref mut ss) = stamps_slice {
+                let mut stamp = vec![0.0f32; STAMP_SIZE * STAMP_SIZE];
+                for dy in -(STAMP_HALF as isize)..=(STAMP_HALF as isize) {
+                    let fy = ty + dy as f64;
+                    let y0 = fy.floor() as usize;
+                    let tyf = (fy - y0 as f64) as f32;
+                    for dx in -(STAMP_HALF as isize)..=(STAMP_HALF as isize) {
+                        let fx = tx + dx as f64;
+                        let x0 = fx.floor() as usize;
+                        let txf = (fx - x0 as f64) as f32;
+
+                        let i00 = y0 * w + x0;
+                        let i10 = i00 + 1;
+                        let i01 = i00 + w;
+                        let i11 = i01 + 1;
+
+                        let v = if valid[i00] != 0
+                            && valid[i10] != 0
+                            && valid[i01] != 0
+                            && valid[i11] != 0
                         {
                             let top = clean[i00] + (clean[i10] - clean[i00]) * txf;
                             let bot = clean[i01] + (clean[i11] - clean[i01]) * txf;
@@ -7374,13 +7552,41 @@ pub fn extract_multi_aperture_epoch(
                         } else {
                             0.0
                         };
-                    let pi = (dy + STAMP_HALF as isize) as usize * STAMP_SIZE
-                        + (dx + STAMP_HALF as isize) as usize;
-                    stamp[pi] = v;
+                        let pi = (dy + STAMP_HALF as isize) as usize * STAMP_SIZE
+                            + (dx + STAMP_HALF as isize) as usize;
+                        stamp[pi] = v;
+                    }
+                }
+                ss[loc_i] = stamp;
+            }
+        }
+    };
+
+    if n_stars >= 1024 && n_threads > 1 {
+        let chunk_len = n_stars.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            if extract_stamps {
+                for (ci, (ochunk, schunk)) in obs
+                    .chunks_mut(chunk_len)
+                    .zip(stamps.chunks_mut(chunk_len))
+                    .enumerate()
+                {
+                    let start_si = ci * chunk_len;
+                    let f = &pass1_chunk;
+                    s.spawn(move || f(start_si, ochunk, Some(schunk)));
+                }
+            } else {
+                for (ci, ochunk) in obs.chunks_mut(chunk_len).enumerate() {
+                    let start_si = ci * chunk_len;
+                    let f = &pass1_chunk;
+                    s.spawn(move || f(start_si, ochunk, None));
                 }
             }
-            stamps.push(stamp);
-        }
+        });
+    } else if extract_stamps {
+        pass1_chunk(0, &mut obs, Some(&mut stamps));
+    } else {
+        pass1_chunk(0, &mut obs, None);
     }
 
     // P0.2 FIX: Second-pass self-consistent 2D Local Difference Image Analysis (DIA) using
@@ -7440,7 +7646,7 @@ pub fn extract_multi_aperture_epoch(
         };
 
         let affine_inv = affine.inverse().unwrap_or_else(Affine2D::identity);
-        let mut p_ratios = Vec::with_capacity(catalog.len());
+        let mut p_ratios = Vec::with_capacity(n_stars);
         for (si, (ms, r)) in catalog.iter().zip(obs.iter()).enumerate() {
             let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0);
             if r.dq_clean(ApertureChoice::Psf)
@@ -7462,15 +7668,16 @@ pub fn extract_multi_aperture_epoch(
 
         // P0/P1 DIA UPGRADE (v4): 4-basis zero-sum-preserving 2D Alard-Lupton/Bramich matched
         // kernel `K = c0*B0 + c1*∂²_x + c2*∂²_y + c3*∇²_diag` on top of Lanczos-3 resampling!
-        // Because Lanczos-3 Nyquist attenuation scales as `1 - α|k|²`, adding zero-sum second-
-        // derivative terms simultaneously cancels subpixel resampling blur across BOTH narrow
-        // undersampled Roman PSFs (FWHM 1.25-1.7 px) and wide PSFs (2.0-3.0 px) without biasing
-        // total photometric flux (`∫ B1 = ∫ B2 = ∫ B3 = 0`).
+        // Skip the 20 unreachable corner pixels (`|px| + |py| > 7`) never read by `eval_basis`
+        // for any `(dx, dy)` within `hypot(dxf, dyf) <= 3.5` (bit-exact identical).
         let sample_ref_patch = |cx: isize, cy: isize, r_bg: f64| -> [Option<f64>; 121] {
             let mut patch = [None; 121];
             for py in -5isize..=5 {
                 let sy = cy + py;
                 for px in -5isize..=5 {
+                    if px.abs() + py.abs() > 7 {
+                        continue;
+                    }
                     let sx = cx + px;
                     let (rx, ry) = affine_inv.apply(sx as f64, sy as f64);
                     if let Some(rv_val) = sample_lanczos3(rx, ry) {
@@ -7502,27 +7709,63 @@ pub fn extract_multi_aperture_epoch(
             Some([b0, b1, b2, b3])
         };
 
+        // Pass 2A: Parallel per-star `sample_ref_patch` followed by exact original pixel-by-pixel
+        // `f64` accumulation into `ata`/`atb` so `kernel_c` is 100% bit-exact regardless of threads!
+        let kernel_star_indices: Vec<usize> = catalog
+            .iter()
+            .zip(obs.iter())
+            .enumerate()
+            .filter_map(|(si, (ms, r))| {
+                if !r.dq_clean(ApertureChoice::Psf) || ms.ref_snr < 40.0 || ms.is_extended {
+                    return None;
+                }
+                let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0) as f64;
+                if f_ref <= 1e-4 {
+                    return None;
+                }
+                Some(si)
+            })
+            .collect();
+
+        let mut kernel_patches: Vec<[Option<f64>; 121]> =
+            vec![[None; 121]; kernel_star_indices.len()];
+        if kernel_star_indices.len() >= 128 && n_threads > 1 {
+            let chunk_len = kernel_star_indices.len().div_ceil(n_threads);
+            let k_idx_ref = kernel_star_indices.as_slice();
+            let sp = &sample_ref_patch;
+            std::thread::scope(|s| {
+                for (ci, out_chunk) in kernel_patches.chunks_mut(chunk_len).enumerate() {
+                    let start = ci * chunk_len;
+                    s.spawn(move || {
+                        for (loc_i, slot) in out_chunk.iter_mut().enumerate() {
+                            let si = k_idx_ref[start + loc_i];
+                            let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0) as f64;
+                            let (tx, ty) = pos_ref[si];
+                            *slot = sp(tx.round() as isize, ty.round() as isize, r_bg);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (slot, &si) in kernel_patches.iter_mut().zip(kernel_star_indices.iter()) {
+                let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0) as f64;
+                let (tx, ty) = pos_ref[si];
+                *slot = sample_ref_patch(tx.round() as isize, ty.round() as isize, r_bg);
+            }
+        }
+
         let mut ata = [[0.0f64; 4]; 4];
         let mut atb = [0.0f64; 4];
         let mut n_kernel_stars = 0usize;
 
-        for (si, (ms, r)) in catalog.iter().zip(obs.iter()).enumerate() {
-            if !r.dq_clean(ApertureChoice::Psf) || ms.ref_snr < 40.0 || ms.is_extended {
-                continue;
-            }
-            let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0) as f64;
-            if f_ref <= 1e-4 {
-                continue;
-            }
-            let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0) as f64;
-            let (tx, ty) = affine.apply(ms.x_ref, ms.y_ref);
+        for (patch, &si) in kernel_patches.iter().zip(kernel_star_indices.iter()) {
+            let r = &obs[si];
+            let f_ref = ref_flux_psf[si] as f64;
+            let (tx, ty) = pos_ref[si];
             let cx = tx.round() as isize;
             let cy = ty.round() as isize;
-            let _ = ms.fwhm_px;
-            let patch = sample_ref_patch(cx, cy, r_bg);
             let inv_f2 = 1.0 / (f_ref * f_ref);
             let mut used_px = 0usize;
-
             for dy in -4isize..=4 {
                 let sy = (cy + dy) as usize;
                 let row = sy * w;
@@ -7534,7 +7777,7 @@ pub fn extract_multi_aperture_epoch(
                     if dxf.hypot(dyf) > 3.5 || valid[idx] == 0 {
                         continue;
                     }
-                    let Some(b) = eval_basis(&patch, dx, dy) else {
+                    let Some(b) = eval_basis(patch, dx, dy) else {
                         continue;
                     };
                     let net = (clean[idx] - r.sky_bg) as f64;
@@ -7571,86 +7814,104 @@ pub fn extract_multi_aperture_epoch(
             [p_t, 0.0, 0.0, 0.0]
         };
 
-        for (si, (ms, r)) in catalog.iter().zip(obs.iter_mut()).enumerate() {
-            if !r.in_bounds() {
-                continue;
-            }
-            let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0);
-            let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0) as f64;
-            if f_ref <= 0.0 {
-                continue;
-            }
-            let (tx, ty) = affine.apply(ms.x_ref, ms.y_ref);
-            let cx = tx.round() as isize;
-            let cy = ty.round() as isize;
-            let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
-            let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
-            // Use a Nyquist-safe DIA weighting width (`dia_sigma >= 1.40 px`) paired with the
-            // exact unbiased `g_dia * g_psf` normalization inside `r <= 3.5 px` so zero-sum
-            // Lanczos-3 subpixel Nyquist ripples on narrow Roman PSFs cancel out!
-            let dia_sigma = psf_sigma.max(1.40);
-            let inv_2dia2 = 1.0 / (2.0 * dia_sigma * dia_sigma);
-            let patch = sample_ref_patch(cx, cy, r_bg);
+        // Pass 2B: Parallel per-star DIA flux extraction (100% independent per star -> bit-exact).
+        let pass2b_chunk = |start_si: usize, obs_slice: &mut [RawStarEpoch]| {
+            for (loc_i, r) in obs_slice.iter_mut().enumerate() {
+                if !r.in_bounds() {
+                    continue;
+                }
+                let si = start_si + loc_i;
+                let ms = &catalog[si];
+                let f_ref = ref_flux_psf.get(si).copied().unwrap_or(0.0);
+                let r_bg = ref_local_bgs.get(si).copied().unwrap_or(0.0) as f64;
+                if f_ref <= 0.0 {
+                    continue;
+                }
+                let (tx, ty) = pos_ref[si];
+                let cx = tx.round() as isize;
+                let cy = ty.round() as isize;
+                let psf_sigma = (ms.fwhm_px.clamp(1.2, 4.0) as f64) / 2.35482;
+                let inv_2sig2 = 1.0 / (2.0 * psf_sigma * psf_sigma);
+                // Use a Nyquist-safe DIA weighting width (`dia_sigma >= 1.40 px`) paired with the
+                // exact unbiased `g_dia * g_psf` normalization inside `r <= 3.5 px` so zero-sum
+                // Lanczos-3 subpixel Nyquist ripples on narrow Roman PSFs cancel out!
+                let dia_sigma = psf_sigma.max(1.40);
+                let inv_2dia2 = 1.0 / (2.0 * dia_sigma * dia_sigma);
+                let patch = sample_ref_patch(cx, cy, r_bg);
 
-            let mut dia_num = 0.0f64;
-            let mut dia_den = 0.0f64;
-            let mut dia_var_num = 0.0f64;
-            let mut psf_wsum = 0.0f64;
+                let mut dia_num = 0.0f64;
+                let mut dia_den = 0.0f64;
+                let mut dia_var_num = 0.0f64;
+                let mut psf_wsum = 0.0f64;
 
-            for dy in -4isize..=4 {
-                let sy = (cy + dy) as usize;
-                let row = sy * w;
-                for dx in -4isize..=4 {
-                    let sx = (cx + dx) as usize;
-                    let idx = row + sx;
-                    let dxf = sx as f64 - tx;
-                    let dyf = sy as f64 - ty;
-                    let dist = dxf.hypot(dyf);
-                    if dist > 3.5 || valid[idx] == 0 {
-                        continue;
+                for dy in -4isize..=4 {
+                    let sy = (cy + dy) as usize;
+                    let row = sy * w;
+                    for dx in -4isize..=4 {
+                        let sx = (cx + dx) as usize;
+                        let idx = row + sx;
+                        let dxf = sx as f64 - tx;
+                        let dyf = sy as f64 - ty;
+                        let dist = dxf.hypot(dyf);
+                        if dist > 3.5 || valid[idx] == 0 {
+                            continue;
+                        }
+                        let px_dq = dq.map(|d| d[idx]).unwrap_or(0);
+                        if (px_dq & 0x0000_0003) != 0 {
+                            continue;
+                        }
+                        let Some(b) = eval_basis(&patch, dx, dy) else {
+                            continue;
+                        };
+                        let model_ref = kernel_c[0] * b[0]
+                            + kernel_c[1] * b[1]
+                            + kernel_c[2] * b[2]
+                            + kernel_c[3] * b[3];
+                        let net = (clean[idx] - r.sky_bg) as f64;
+                        let diff = net - model_ref;
+
+                        let sig = err
+                            .map(|e| {
+                                if e[idx].is_finite() && e[idx] > 0.0 {
+                                    e[idx] as f64
+                                } else {
+                                    r.sky_rms as f64
+                                }
+                            })
+                            .unwrap_or(r.sky_rms as f64);
+                        let var_tot = (sig * sig * (1.0 + p_t * p_t)).max(1e-8);
+                        let r2 = dxf * dxf + dyf * dyf;
+                        let g_psf = (-r2 * inv_2sig2).exp();
+                        let g_dia = (-r2 * inv_2dia2).exp();
+                        let inv_v = 1.0 / var_tot;
+                        dia_num += g_dia * diff * inv_v;
+                        dia_den += g_dia * g_psf * inv_v;
+                        dia_var_num += g_dia * g_dia * inv_v;
+                        psf_wsum += g_psf;
                     }
-                    let px_dq = dq.map(|d| d[idx]).unwrap_or(0);
-                    if (px_dq & 0x0000_0003) != 0 {
-                        continue;
-                    }
-                    let Some(b) = eval_basis(&patch, dx, dy) else {
-                        continue;
-                    };
-                    let model_ref = kernel_c[0] * b[0]
-                        + kernel_c[1] * b[1]
-                        + kernel_c[2] * b[2]
-                        + kernel_c[3] * b[3];
-                    let net = (clean[idx] - r.sky_bg) as f64;
-                    let diff = net - model_ref;
+                }
 
-                    let sig = err
-                        .map(|e| {
-                            if e[idx].is_finite() && e[idx] > 0.0 {
-                                e[idx] as f64
-                            } else {
-                                r.sky_rms as f64
-                            }
-                        })
-                        .unwrap_or(r.sky_rms as f64);
-                    let var_tot = (sig * sig * (1.0 + p_t * p_t)).max(1e-8);
-                    let r2 = dxf * dxf + dyf * dyf;
-                    let g_psf = (-r2 * inv_2sig2).exp();
-                    let g_dia = (-r2 * inv_2dia2).exp();
-                    let inv_v = 1.0 / var_tot;
-                    dia_num += g_dia * diff * inv_v;
-                    dia_den += g_dia * g_psf * inv_v;
-                    dia_var_num += g_dia * g_dia * inv_v;
-                    psf_wsum += g_psf;
+                if dia_den > 1e-12 && psf_wsum > 0.0 {
+                    let delta_f = (dia_num / dia_den) * psf_wsum;
+                    let err_d = (dia_var_num.sqrt() / dia_den) * psf_wsum / p_t;
+                    r.flux_dia = (f_ref as f64 + delta_f / p_t).max(1e-6) as f32;
+                    r.err_dia = err_d as f32;
+                    r.flags |= RawStarEpoch::FLAG_HAS_DIA;
                 }
             }
+        };
 
-            if dia_den > 1e-12 && psf_wsum > 0.0 {
-                let delta_f = (dia_num / dia_den) * psf_wsum;
-                let err_d = (dia_var_num.sqrt() / dia_den) * psf_wsum / p_t;
-                r.flux_dia = (f_ref as f64 + delta_f / p_t).max(1e-6) as f32;
-                r.err_dia = err_d as f32;
-                r.flags |= RawStarEpoch::FLAG_HAS_DIA;
-            }
+        if n_stars >= 1024 && n_threads > 1 {
+            let chunk_len = n_stars.div_ceil(n_threads);
+            let f = &pass2b_chunk;
+            std::thread::scope(|s| {
+                for (ci, ochunk) in obs.chunks_mut(chunk_len).enumerate() {
+                    let start_si = ci * chunk_len;
+                    s.spawn(move || f(start_si, ochunk));
+                }
+            });
+        } else {
+            pass2b_chunk(0, &mut obs);
         }
     }
 

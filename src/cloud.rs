@@ -705,7 +705,13 @@ fn sync_progress_to_gcs(progress_path: &Path, gcs_run_uri: Option<&str>) {
     }
 }
 
-fn run_self_cli(exe: &Path, args: &[String], log_file: &Path) -> io::Result<()> {
+fn run_self_cli(
+    exe: &Path,
+    args: &[String],
+    log_file: &Path,
+    threads_per_worker: usize,
+    prefetch_workers: usize,
+) -> io::Result<()> {
     let f = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -713,6 +719,11 @@ fn run_self_cli(exe: &Path, args: &[String], log_file: &Path) -> io::Result<()> 
     let f_err = f.try_clone()?;
     let status = Command::new(exe)
         .args(args)
+        .env("ROMAN_THREADS", threads_per_worker.max(1).to_string())
+        .env(
+            "ROMAN_PREFETCH_WORKERS",
+            prefetch_workers.clamp(1, 8).to_string(),
+        )
         .stdout(Stdio::from(f))
         .stderr(Stdio::from(f_err))
         .status()?;
@@ -739,6 +750,25 @@ fn count_manifest_epochs(archive_dir: &Path) -> usize {
         .and_then(|e| e.as_array())
         .map(|a| a.len())
         .unwrap_or(0)
+}
+
+/// Live exposure counter that inspects `epochs/*.rce3.lz4` files written atomically after every
+/// exposure (so telemetry updates exposure-by-exposure instead of only at chunk boundaries).
+fn count_archive_epochs_live(archive_dir: &Path) -> usize {
+    let ep_dir = archive_dir.join("epochs");
+    let file_cnt = fs::read_dir(&ep_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.ends_with(".rce3.lz4"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    file_cnt.max(count_manifest_epochs(archive_dir))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -877,9 +907,57 @@ pub fn run_cloud_work_plan(
     let targets = Arc::new(plan.targets.clone());
     let plan_arc = Arc::new(plan.clone());
     let gcs_uri_arc = Arc::new(opts.gcs_run_uri.clone());
+    let threads_per_worker = (n_cpus / workers.max(1)).max(1);
+    let prefetch_per_worker = if workers <= 4 { 6 } else { 4 };
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(workers));
 
     std::thread::scope(|s| {
+        // Live 20-second exposure-level heartbeat so `gcp-status` shows smooth real-time progress.
+        {
+            let active_hb = Arc::clone(&active_workers);
+            let state_hb = Arc::clone(&state);
+            let targets_hb = Arc::clone(&targets);
+            let archives_hb = archives_root.clone();
+            let progress_hb = progress_path.clone();
+            let gcs_hb = Arc::clone(&gcs_uri_arc);
+            s.spawn(move || {
+                while active_hb.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    for _ in 0..20 {
+                        if active_hb.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    let mut changed = false;
+                    {
+                        let mut st = state_hb.lock().unwrap();
+                        for t in targets_hb.iter() {
+                            if let Some(tp) = st.targets.get_mut(&t.target_id) {
+                                if tp.status == "ingesting" {
+                                    let live =
+                                        count_archive_epochs_live(&archives_hb.join(&t.target_id))
+                                            .min(tp.exposures_total);
+                                    if live != tp.exposures_done {
+                                        tp.exposures_done = live;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        st.exposures_done = st.targets.values().map(|x| x.exposures_done).sum();
+                        st.elapsed_secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                        st.updated_at_utc = utc_iso_now();
+                        let _ = write_json_atomic(&progress_hb, &*st);
+                    }
+                    if changed || gcs_hb.is_some() {
+                        sync_progress_to_gcs(&progress_hb, gcs_hb.as_deref());
+                    }
+                }
+            });
+        }
+
         for _ in 0..workers {
+            let active_w = Arc::clone(&active_workers);
             let cursor = Arc::clone(&cursor);
             let targets = Arc::clone(&targets);
             let plan = Arc::clone(&plan_arc);
@@ -894,197 +972,226 @@ pub fn run_cloud_work_plan(
             let upload_bins = opts.upload_binary_archives;
             let prune_epochs = opts.prune_local_epochs;
 
-            s.spawn(move || loop {
-                let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if idx >= targets.len() {
-                    break;
-                }
-                let target = &targets[idx];
-                let t_start = Instant::now();
-                let archive_dir = archives_root.join(&target.target_id);
-                let export_dir = exports_root.join(&target.sector_id).join(&plan.contributor);
-                let done_marker = export_dir.join(".cloud_target_done");
-                let log_file = logs_root.join(format!("{}.log", target.target_id));
-
-                let update_state = |status_str: &str,
-                                    done_ep: usize,
-                                    metrics: Option<TargetMetrics>,
-                                    err: Option<String>| {
-                    let mut st = state.lock().unwrap();
-                    if let Some(tp) = st.targets.get_mut(&target.target_id) {
-                        tp.status = status_str.to_string();
-                        tp.exposures_done = done_ep;
-                        tp.elapsed_secs = (t_start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-                        if let Some(m) = metrics {
-                            tp.stars_tracked = m.stars;
-                            tp.discoveries_total = m.discoveries_total;
-                            tp.discoveries_high = m.discoveries_high;
-                            tp.movers_total = m.movers_total;
-                            tp.transients_total = m.transients_total;
-                        }
-                        tp.error = err;
+            s.spawn(move || {
+                loop {
+                    let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if idx >= targets.len() {
+                        break;
                     }
-                    st.targets_done = st.targets.values().filter(|x| x.status == "done").count();
-                    st.targets_failed =
-                        st.targets.values().filter(|x| x.status == "failed").count();
-                    st.exposures_done = st.targets.values().map(|x| x.exposures_done).sum();
-                    st.elapsed_secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-                    st.updated_at_utc = utc_iso_now();
-                    let _ = write_json_atomic(&progress_path, &*st);
-                    sync_progress_to_gcs(&progress_path, gcs_uri.as_deref());
-                };
+                    let target = &targets[idx];
+                    let t_start = Instant::now();
+                    let archive_dir = archives_root.join(&target.target_id);
+                    let export_dir = exports_root.join(&target.sector_id).join(&plan.contributor);
+                    let done_marker = export_dir.join(".cloud_target_done");
+                    let log_file = logs_root.join(format!("{}.log", target.target_id));
 
-                if resume && done_marker.is_file() {
-                    let ep_n = count_manifest_epochs(&archive_dir).max(target.exposure_urls.len());
-                    let m = read_target_metrics(&archive_dir);
-                    update_state("done", ep_n, Some(m), None);
-                    continue;
-                }
-
-                let target_result: io::Result<()> = (|| {
-                    fs::create_dir_all(&archive_dir)?;
-                    let chunk_size = plan.chunk_size.max(1);
-                    for chunk in target.exposure_urls.chunks(chunk_size) {
-                        let ep_now = count_manifest_epochs(&archive_dir);
-                        update_state("ingesting", ep_now, None, None);
-                        let mut args = vec![
-                            "ingest-l2".to_string(),
-                            "--archive".to_string(),
-                            archive_dir.to_string_lossy().to_string(),
-                            "--max-stars".to_string(),
-                            plan.max_stars.to_string(),
-                            "--aperture".to_string(),
-                            plan.aperture.clone(),
-                            "--top-candidates".to_string(),
-                            plan.top_candidates.to_string(),
-                            "--no-analyze".to_string(),
-                        ];
-                        if !plan.use_dumo {
-                            args.push("--no-dumo".to_string());
-                        }
-                        args.extend(chunk.iter().cloned());
-                        run_self_cli(&exe, &args, &log_file)?;
-                    }
-
-                    let ep_after = count_manifest_epochs(&archive_dir);
-                    update_state("analyzing", ep_after, None, None);
-                    run_self_cli(
-                        &exe,
-                        &[
-                            "reanalyze".to_string(),
-                            "--archive".to_string(),
-                            archive_dir.to_string_lossy().to_string(),
-                            "--aperture".to_string(),
-                            plan.aperture.clone(),
-                            "--top-candidates".to_string(),
-                            plan.top_candidates.to_string(),
-                        ],
-                        &log_file,
-                    )?;
-                    run_self_cli(
-                        &exe,
-                        &[
-                            "link-movers".to_string(),
-                            "--archive".to_string(),
-                            archive_dir.to_string_lossy().to_string(),
-                            "--write-outputs".to_string(),
-                        ],
-                        &log_file,
-                    )?;
-                    run_self_cli(
-                        &exe,
-                        &[
-                            "find-transients".to_string(),
-                            "--archive".to_string(),
-                            archive_dir.to_string_lossy().to_string(),
-                            "--write-outputs".to_string(),
-                        ],
-                        &log_file,
-                    )?;
-
-                    update_state("exporting", ep_after, None, None);
-                    if let Some(parent) = export_dir.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    run_self_cli(
-                        &exe,
-                        &[
-                            "export-shard".to_string(),
-                            "--archive".to_string(),
-                            archive_dir.to_string_lossy().to_string(),
-                            "--out".to_string(),
-                            export_dir.to_string_lossy().to_string(),
-                            "--contributor".to_string(),
-                            plan.contributor.clone(),
-                            "--sector-id".to_string(),
-                            target.sector_id.clone(),
-                            "--region-id".to_string(),
-                            target.region_id.clone(),
-                            "--tile-gx".to_string(),
-                            target.tile_gx.to_string(),
-                            "--tile-gy".to_string(),
-                            target.tile_gy.to_string(),
-                            "--force".to_string(),
-                        ],
-                        &log_file,
-                    )?;
-
-                    // Upload thin JSON artifacts immediately to GCS (plus optional compressed binary tarball).
-                    if let Some(ref uri) = *gcs_uri {
-                        let base = uri.trim_end_matches('/');
-                        let thin_dst =
-                            format!("{base}/exports/{}/{}/", target.sector_id, plan.contributor);
-                        for rel in ["manifest.json", "contribution.json"] {
-                            let p = export_dir.join(rel);
-                            if p.is_file() {
-                                gcs_cp(&p.to_string_lossy(), &format!("{thin_dst}{rel}"), false)?;
+                    let update_state =
+                        |status_str: &str,
+                         done_ep: usize,
+                         metrics: Option<TargetMetrics>,
+                         err: Option<String>| {
+                            let mut st = state.lock().unwrap();
+                            if let Some(tp) = st.targets.get_mut(&target.target_id) {
+                                tp.status = status_str.to_string();
+                                tp.exposures_done = done_ep;
+                                tp.elapsed_secs =
+                                    (t_start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                                if let Some(m) = metrics {
+                                    tp.stars_tracked = m.stars;
+                                    tp.discoveries_total = m.discoveries_total;
+                                    tp.discoveries_high = m.discoveries_high;
+                                    tp.movers_total = m.movers_total;
+                                    tp.transients_total = m.transients_total;
+                                }
+                                tp.error = err;
                             }
-                        }
-                        let analysis_dir = export_dir.join("analysis");
-                        if analysis_dir.is_dir() {
-                            gcs_cp(
-                                &analysis_dir.to_string_lossy(),
-                                &format!("{thin_dst}analysis"),
-                                true,
+                            st.targets_done =
+                                st.targets.values().filter(|x| x.status == "done").count();
+                            st.targets_failed =
+                                st.targets.values().filter(|x| x.status == "failed").count();
+                            st.exposures_done = st.targets.values().map(|x| x.exposures_done).sum();
+                            st.elapsed_secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                            st.updated_at_utc = utc_iso_now();
+                            let _ = write_json_atomic(&progress_path, &*st);
+                            sync_progress_to_gcs(&progress_path, gcs_uri.as_deref());
+                        };
+
+                    if resume && done_marker.is_file() {
+                        let ep_n =
+                            count_manifest_epochs(&archive_dir).max(target.exposure_urls.len());
+                        let m = read_target_metrics(&archive_dir);
+                        update_state("done", ep_n, Some(m), None);
+                        continue;
+                    }
+
+                    let target_result: io::Result<()> = (|| {
+                        fs::create_dir_all(&archive_dir)?;
+                        let chunk_size = plan.chunk_size.max(1);
+                        for chunk in target.exposure_urls.chunks(chunk_size) {
+                            let ep_now = count_archive_epochs_live(&archive_dir);
+                            update_state("ingesting", ep_now, None, None);
+                            let mut args = vec![
+                                "ingest-l2".to_string(),
+                                "--archive".to_string(),
+                                archive_dir.to_string_lossy().to_string(),
+                                "--max-stars".to_string(),
+                                plan.max_stars.to_string(),
+                                "--aperture".to_string(),
+                                plan.aperture.clone(),
+                                "--top-candidates".to_string(),
+                                plan.top_candidates.to_string(),
+                                "--no-analyze".to_string(),
+                            ];
+                            if !plan.use_dumo {
+                                args.push("--no-dumo".to_string());
+                            }
+                            args.extend(chunk.iter().cloned());
+                            run_self_cli(
+                                &exe,
+                                &args,
+                                &log_file,
+                                threads_per_worker,
+                                prefetch_per_worker,
                             )?;
                         }
-                        if upload_bins {
-                            let tar_path =
-                                archives_root.join(format!("{}.tar.gz", target.target_id));
-                            let tar_status = Command::new("tar")
-                                .args([
-                                    "-czf",
-                                    &tar_path.to_string_lossy(),
-                                    "-C",
-                                    &archives_root.to_string_lossy(),
-                                    &target.target_id,
-                                ])
-                                .status()?;
-                            if tar_status.success() && tar_path.is_file() {
+
+                        let ep_after = count_manifest_epochs(&archive_dir);
+                        update_state("analyzing", ep_after, None, None);
+                        run_self_cli(
+                            &exe,
+                            &[
+                                "reanalyze".to_string(),
+                                "--archive".to_string(),
+                                archive_dir.to_string_lossy().to_string(),
+                                "--aperture".to_string(),
+                                plan.aperture.clone(),
+                                "--top-candidates".to_string(),
+                                plan.top_candidates.to_string(),
+                            ],
+                            &log_file,
+                            threads_per_worker,
+                            prefetch_per_worker,
+                        )?;
+                        run_self_cli(
+                            &exe,
+                            &[
+                                "link-movers".to_string(),
+                                "--archive".to_string(),
+                                archive_dir.to_string_lossy().to_string(),
+                                "--write-outputs".to_string(),
+                            ],
+                            &log_file,
+                            threads_per_worker,
+                            prefetch_per_worker,
+                        )?;
+                        run_self_cli(
+                            &exe,
+                            &[
+                                "find-transients".to_string(),
+                                "--archive".to_string(),
+                                archive_dir.to_string_lossy().to_string(),
+                                "--write-outputs".to_string(),
+                            ],
+                            &log_file,
+                            threads_per_worker,
+                            prefetch_per_worker,
+                        )?;
+
+                        update_state("exporting", ep_after, None, None);
+                        if let Some(parent) = export_dir.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        run_self_cli(
+                            &exe,
+                            &[
+                                "export-shard".to_string(),
+                                "--archive".to_string(),
+                                archive_dir.to_string_lossy().to_string(),
+                                "--out".to_string(),
+                                export_dir.to_string_lossy().to_string(),
+                                "--contributor".to_string(),
+                                plan.contributor.clone(),
+                                "--sector-id".to_string(),
+                                target.sector_id.clone(),
+                                "--region-id".to_string(),
+                                target.region_id.clone(),
+                                "--tile-gx".to_string(),
+                                target.tile_gx.to_string(),
+                                "--tile-gy".to_string(),
+                                target.tile_gy.to_string(),
+                                "--force".to_string(),
+                            ],
+                            &log_file,
+                            threads_per_worker,
+                            prefetch_per_worker,
+                        )?;
+
+                        // Upload thin JSON artifacts immediately to GCS (plus optional compressed binary tarball).
+                        if let Some(ref uri) = *gcs_uri {
+                            let base = uri.trim_end_matches('/');
+                            let thin_dst = format!(
+                                "{base}/exports/{}/{}/",
+                                target.sector_id, plan.contributor
+                            );
+                            for rel in ["manifest.json", "contribution.json"] {
+                                let p = export_dir.join(rel);
+                                if p.is_file() {
+                                    gcs_cp(
+                                        &p.to_string_lossy(),
+                                        &format!("{thin_dst}{rel}"),
+                                        false,
+                                    )?;
+                                }
+                            }
+                            let analysis_dir = export_dir.join("analysis");
+                            if analysis_dir.is_dir() {
                                 gcs_cp(
-                                    &tar_path.to_string_lossy(),
-                                    &format!("{base}/archives/{}.tar.gz", target.target_id),
-                                    false,
+                                    &analysis_dir.to_string_lossy(),
+                                    &format!("{thin_dst}analysis"),
+                                    true,
                                 )?;
-                                let _ = fs::remove_file(&tar_path);
+                            }
+                            if upload_bins {
+                                let tar_path =
+                                    archives_root.join(format!("{}.tar.gz", target.target_id));
+                                let tar_status = Command::new("tar")
+                                    .args([
+                                        "-czf",
+                                        &tar_path.to_string_lossy(),
+                                        "-C",
+                                        &archives_root.to_string_lossy(),
+                                        &target.target_id,
+                                    ])
+                                    .status()?;
+                                if tar_status.success() && tar_path.is_file() {
+                                    gcs_cp(
+                                        &tar_path.to_string_lossy(),
+                                        &format!("{base}/archives/{}.tar.gz", target.target_id),
+                                        false,
+                                    )?;
+                                    let _ = fs::remove_file(&tar_path);
+                                }
+                            }
+                            if prune_epochs && !plan.link_visits {
+                                let _ = fs::remove_dir_all(archive_dir.join("epochs"));
+                                let _ = fs::remove_dir_all(export_dir.join("epochs"));
                             }
                         }
-                        if prune_epochs && !plan.link_visits {
-                            let _ = fs::remove_dir_all(archive_dir.join("epochs"));
-                            let _ = fs::remove_dir_all(export_dir.join("epochs"));
+
+                        fs::write(&done_marker, utc_iso_now())?;
+                        Ok(())
+                    })();
+
+                    let ep_final = count_manifest_epochs(&archive_dir);
+                    let metrics = read_target_metrics(&archive_dir);
+                    match target_result {
+                        Ok(()) => update_state("done", ep_final, Some(metrics), None),
+                        Err(e) => {
+                            update_state("failed", ep_final, Some(metrics), Some(e.to_string()))
                         }
                     }
-
-                    fs::write(&done_marker, utc_iso_now())?;
-                    Ok(())
-                })();
-
-                let ep_final = count_manifest_epochs(&archive_dir);
-                let metrics = read_target_metrics(&archive_dir);
-                match target_result {
-                    Ok(()) => update_state("done", ep_final, Some(metrics), None),
-                    Err(e) => update_state("failed", ep_final, Some(metrics), Some(e.to_string())),
                 }
+                active_w.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
     });
@@ -1123,7 +1230,7 @@ pub fn run_cloud_work_plan(
                 args.push("--extra-archive".to_string());
                 args.push(extra.to_string_lossy().to_string());
             }
-            if run_self_cli(&exe, &args, &link_log).is_ok() && out_json.is_file() {
+            if run_self_cli(&exe, &args, &link_log, n_cpus, 1).is_ok() && out_json.is_file() {
                 links_written += 1;
                 if let Some(ref uri) = opts.gcs_run_uri {
                     let dst = format!(
@@ -1257,14 +1364,20 @@ RESOLVED_SHA=$(git ls-remote "${{REPO_URL}}" "${{GIT_REF}}" | awk 'NR==1{{print 
 if [ -z "${{RESOLVED_SHA}}" ]; then
   RESOLVED_SHA="${{GIT_REF}}"
 fi
-BIN_CACHE_URI="gs://${{BUCKET}}/bin/${{RESOLVED_SHA}}-linux-x86_64/roman-star-analyzer"
+CPU_TAG="generic"
+if grep -q "avx512f" /proc/cpuinfo 2>/dev/null; then
+  CPU_TAG="avx512"
+elif grep -q "avx2" /proc/cpuinfo 2>/dev/null; then
+  CPU_TAG="avx2"
+fi
+BIN_CACHE_URI="gs://${{BUCKET}}/bin/${{RESOLVED_SHA}}-linux-$(uname -m)-${{CPU_TAG}}/roman-star-analyzer"
 
 BIN="/opt/roman-bin/roman-star-analyzer"
 if gcloud storage cp "${{BIN_CACHE_URI}}" "${{BIN}}" 2>/dev/null; then
   chmod +x "${{BIN}}"
   echo "=== Reused prebuilt Linux release binary from ${{BIN_CACHE_URI}} ==="
 else
-  echo "=== Building Linux release binary once from ${{REPO_URL}} @ ${{GIT_REF}} (${{RESOLVED_SHA}}) ==="
+  echo "=== Building native (${{CPU_TAG}}) Linux release binary once from ${{REPO_URL}} @ ${{GIT_REF}} (${{RESOLVED_SHA}}) ==="
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config
   if ! command -v cargo >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -1275,7 +1388,7 @@ else
     git clone "${{REPO_URL}}" /opt/roman-src && git -C /opt/roman-src checkout "${{GIT_REF}}"
   )
   cd /opt/roman-src
-  cargo build --release --locked
+  RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
   cp target/release/roman-star-analyzer "${{BIN}}"
   chmod +x "${{BIN}}"
   gcloud storage cp "${{BIN}}" "${{BIN_CACHE_URI}}" || true

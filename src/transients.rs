@@ -1075,6 +1075,52 @@ pub fn warp_frame_to_ref(
     }
     let wm2 = (w.saturating_sub(2)) as f64;
     let hm2 = (h.saturating_sub(2)) as f64;
+    let n_threads = crate::timeseries::configured_worker_threads();
+    if h >= 256 && n_threads > 1 {
+        let rows_per_chunk = h.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (ci, (out_chunk, ov_chunk)) in out
+                .chunks_mut(rows_per_chunk * w)
+                .zip(out_v.chunks_mut(rows_per_chunk * w))
+                .enumerate()
+            {
+                let y_start = ci * rows_per_chunk;
+                let chunk_rows = out_chunk.len() / w;
+                s.spawn(move || {
+                    for ly in 0..chunk_rows {
+                        let y = y_start + ly;
+                        let yf = y as f64;
+                        let row_off = ly * w;
+                        for x in 0..w {
+                            let (sx, sy) = affine.apply(x as f64, yf);
+                            if sx < 0.0 || sy < 0.0 || sx >= wm2 || sy >= hm2 {
+                                continue;
+                            }
+                            let x0 = sx as usize;
+                            let y0 = sy as usize;
+                            let fx = (sx - x0 as f64) as f32;
+                            let fy = (sy - y0 as f64) as f32;
+                            let i00 = y0 * w + x0;
+                            let i10 = i00 + 1;
+                            let i01 = i00 + w;
+                            let i11 = i01 + 1;
+                            if src_valid[i00] != 0
+                                && src_valid[i10] != 0
+                                && src_valid[i01] != 0
+                                && src_valid[i11] != 0
+                            {
+                                let v0 = src[i00] * (1.0 - fx) + src[i10] * fx;
+                                let v1 = src[i01] * (1.0 - fx) + src[i11] * fx;
+                                out_chunk[row_off + x] = (v0 * (1.0 - fy) + v1 * fy) - bg_src;
+                                ov_chunk[row_off + x] = 1;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        return (out, out_v);
+    }
     for y in 0..h {
         let yf = y as f64;
         let row_off = y * w;
