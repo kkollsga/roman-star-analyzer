@@ -2602,6 +2602,42 @@ fn phase3_benchmark_archive_and_weighted_tangent_mover_refit() {
         "Input archive manifest.json must remain byte-identical after rejected --out-json"
     );
 
+    // 1b-ii. GPT-6.3-Astra P1 #3: External hard link to `<archive>/manifest.json` MUST ALSO fail
+    //        closed (exit 2) without mutating `manifest.json`!
+    #[cfg(unix)]
+    {
+        let ext_hl = std::env::temp_dir().join(format!(
+            "roman_bench_hardlink_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&ext_hl);
+        fs::hard_link(dir_b.join("manifest.json"), &ext_hl).expect("create external hard link");
+        let out_hl = std::process::Command::new(bin)
+            .args([
+                "benchmark-archive",
+                "--archive",
+                dir_b.to_str().unwrap(),
+                "--trials",
+                "2",
+                "--out-json",
+                ext_hl.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run benchmark-archive CLI with hardlink --out-json");
+        let _ = fs::remove_file(&ext_hl);
+        assert_eq!(
+            out_hl.status.code(),
+            Some(2),
+            "Writing --out-json through an external hard link to archive manifest must exit 2, stderr={}",
+            String::from_utf8_lossy(&out_hl.stderr)
+        );
+        assert_eq!(
+            fs::read(dir_b.join("manifest.json")).unwrap(),
+            manifest_bytes_before,
+            "Input archive manifest.json must remain byte-identical after hard-link --out-json"
+        );
+    }
+
     let _ = fs::remove_dir_all(&dir_b);
 
     // 1c. Uncapped science defaults (`top_candidates == 0`, `max_stars == 0`, `use_dumo == true`,

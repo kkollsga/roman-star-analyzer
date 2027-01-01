@@ -797,12 +797,24 @@ fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
     // 5. Malformed/incomplete payloads MUST fail closed as Err:
     //    - empty JSON object
     //    - declared n_first_pass > 0 with missing data array
+    //    - declared n_first_pass > 0 with empty data_first_pass array (count mismatch!)
     //    - positive data row without fields_first definitions
     //    - rows with zero parseable coordinates
+    //    - mixed valid out-of-field row + malformed row (must fail closed, never Ok(None)!)
     assert!(parse_jpl_sbident_response(b"{}", 266.4, -29.0, 2.0).is_err());
     assert!(
         parse_jpl_sbident_response(br#"{"n_first_pass":1}"#, 266.4, -29.0, 2.0).is_err(),
         "n_first_pass=1 without data_first_pass must fail closed"
+    );
+    assert!(
+        parse_jpl_sbident_response(
+            br#"{"n_first_pass":1,"data_first_pass":[]}"#,
+            266.4,
+            -29.0,
+            2.0
+        )
+        .is_err(),
+        "n_first_pass=1 with empty data_first_pass must fail closed"
     );
     assert!(
         parse_jpl_sbident_response(
@@ -823,6 +835,56 @@ fn jpl_sbident_sexagesimal_formatting_ra_wrap_and_error_propagation() {
         )
         .is_err(),
         "Non-empty rows with zero parseable coordinates must fail closed"
+    );
+    assert!(
+        parse_jpl_sbident_response(
+            br#"{"n_first_pass":2,"fields_first":["Object name","Astrometric RA (hh:mm:ss)","Astrometric Dec (dd mm'ss\")"],"data_first_pass":[["FarObj","01:00:00","+10 00'00\""],["BrokenObj","bad-ra","bad-dec"]]}"#,
+            266.4,
+            -29.0,
+            2.0
+        )
+        .is_err(),
+        "Mixed valid out-of-field row + malformed row must fail closed instead of returning Ok(None)"
+    );
+
+    // 5b. Non-geocentric / barycentric 1 AU observer vectors MUST be rejected for JPL xobs
+    assert!(
+        roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(
+            Some("ICRS/BCRS"),
+            [150_022_952.5, 0.0, 0.0]
+        )
+        .is_err(),
+        "Barycentric ICRS/BCRS 1 AU vector must be rejected for JPL geocentric xobs"
+    );
+    assert!(
+        roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(Some("ICRS/BCRS"), l2_pos)
+            .is_err(),
+        "Explicit BCRS frame must be rejected even at L2 distance"
+    );
+    assert!(
+        roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(None, l2_pos).is_err(),
+        "Missing ephemeris reference frame must fail closed"
+    );
+    assert!(
+        build_jpl_sbident_query_params(
+            266.4,
+            -29.0,
+            "2026-10-01T00:00:00Z",
+            2.0,
+            [150_022_952.5, 0.0, 0.0],
+            None
+        )
+        .is_err(),
+        "1 AU barycentric position must be rejected directly by build_jpl_sbident_query_params"
+    );
+    assert!(
+        roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(Some("ICRS"), l2_pos)
+            .is_err(),
+        "Bare ICRS without explicit geocentric origin must fail closed for JPL xobs"
+    );
+    assert!(
+        roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(Some("GCRS"), l2_pos)
+            .is_ok()
     );
 
     // 6. Explicit zero-match response returns Ok(None)

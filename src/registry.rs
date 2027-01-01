@@ -2686,6 +2686,54 @@ fn format_jpl_dec_sexagesimal(dec_deg: f64) -> String {
     format!("{prefix}{d:02}-{m:02}-{:02}.{}", ds / 10, ds % 10)
 }
 
+/// Validates that an epoch's ephemeris frame and Cartesian position vector represent a
+/// geocentric ICRF observer state suitable for NASA JPL `sb_ident.api` `xobs` (km from Earth
+/// center). Rejects barycentric/heliocentric frames (e.g. `ICRS/BCRS`, `HELIOCENTRIC`, `SSB`),
+/// missing/unrecognized frames, and positions outside `[100, 5_000_000]` km (Roman at Sun–Earth L2
+/// is ~1.5 million km from Earth, whereas heliocentric/barycentric coordinates are ~150 million km).
+pub fn validate_jpl_geocentric_ephemeris(
+    frame: Option<&str>,
+    pos_km: [f64; 3],
+) -> Result<(), String> {
+    if !pos_km.iter().all(|v| v.is_finite()) {
+        return Err(
+            "Non-finite spacecraft position vector for JPL sb_ident xobs query".to_string(),
+        );
+    }
+    let pos_norm = (pos_km[0].powi(2) + pos_km[1].powi(2) + pos_km[2].powi(2)).sqrt();
+    if !(100.0..=5_000_000.0).contains(&pos_norm) {
+        return Err(format!(
+            "Spacecraft position norm ({pos_norm:.2} km) is outside geocentric Earth-to-L2 bounds [100, 5000000] km required by JPL sb_ident.api xobs"
+        ));
+    }
+    let Some(raw_frame) = frame.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(
+            "Epoch lacks explicit ephemeris reference frame metadata required to verify geocentric ICRF coordinates for JPL xobs"
+                .to_string(),
+        );
+    };
+    let upper = raw_frame.to_ascii_uppercase();
+    for forbidden in [
+        "BCRS", "BARY", "HELIO", "SSB", "SUN", "ITRS", "ECLIPTIC", "TOPO",
+    ] {
+        if upper.contains(forbidden) {
+            return Err(format!(
+                "Ephemeris frame '{raw_frame}' is non-geocentric (JPL sb_ident.api xobs requires geocentric ICRF/GCRS coordinates)"
+            ));
+        }
+    }
+    let ok_frame = matches!(
+        upper.as_str(),
+        "GCRS" | "GEOCENTRIC" | "GEOCENTRIC_ICRF" | "GEOCENTRIC_ICRS"
+    );
+    if !ok_frame {
+        return Err(format!(
+            "Ephemeris reference frame '{raw_frame}' does not certify a geocentric origin for JPL sb_ident.api xobs (expected GCRS, GEOCENTRIC, GEOCENTRIC_ICRF, or GEOCENTRIC_ICRS)"
+        ));
+    }
+    Ok(())
+}
+
 /// Builds validated query parameters for NASA JPL Small-Body Identification (`sb_ident.api`)
 /// using the center + half-width FOV convention (`fov-ra-center`, `fov-dec-center`,
 /// `fov-ra-hwidth`, `fov-dec-hwidth`), whole-second UTC `obs-time` (`YYYY-MM-DD_HH:MM:SS`), and
@@ -2714,11 +2762,11 @@ pub fn build_jpl_sbident_query_params(
     let pos_norm =
         (observer_pos_km[0].powi(2) + observer_pos_km[1].powi(2) + observer_pos_km[2].powi(2))
             .sqrt();
-    if pos_norm < 100.0 {
+    if !(100.0..=5_000_000.0).contains(&pos_norm) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "Degenerate spacecraft position vector (norm={pos_norm:.2} km) for JPL sb_ident xobs query"
+                "Spacecraft position vector norm ({pos_norm:.2} km) is outside geocentric Earth-to-L2 bounds [100, 5000000] km for JPL sb_ident xobs"
             ),
         ));
     }
@@ -2799,20 +2847,33 @@ pub fn parse_jpl_sbident_response(
             "JPL sb_ident.api error ({code}): {msg}"
         )));
     }
-    let (rows_opt, fields_val) = if let Some(r) = val.get("data_second_pass") {
-        (r.as_array(), val.get("fields_second"))
-    } else if let Some(r) = val.get("data_first_pass") {
-        (r.as_array(), val.get("fields_first"))
-    } else if let Some(r) = val.get("data") {
-        (
-            r.as_array(),
-            val.get("fields")
-                .or_else(|| val.get("fields_first"))
-                .or_else(|| val.get("fields_second")),
-        )
-    } else {
-        (None, None)
-    };
+    let (count_label, declared_count_val, rows_opt, fields_val) =
+        if let Some(r) = val.get("data_second_pass") {
+            (
+                "n_second_pass",
+                val.get("n_second_pass"),
+                r.as_array(),
+                val.get("fields_second"),
+            )
+        } else if let Some(r) = val.get("data_first_pass") {
+            (
+                "n_first_pass",
+                val.get("n_first_pass"),
+                r.as_array(),
+                val.get("fields_first"),
+            )
+        } else if let Some(r) = val.get("data") {
+            (
+                "n_first_pass",
+                val.get("n_first_pass").or_else(|| val.get("n_second_pass")),
+                r.as_array(),
+                val.get("fields")
+                    .or_else(|| val.get("fields_first"))
+                    .or_else(|| val.get("fields_second")),
+            )
+        } else {
+            ("", None, None, None)
+        };
     let Some(rows) = rows_opt else {
         // Explicit zero-match responses carry `n_first_pass == 0` or `n_second_pass == 0` with no data array.
         // Any declared count > 0 without data rows MUST fail closed as `InvalidData`.
@@ -2847,6 +2908,23 @@ pub fn parse_jpl_sbident_response(
         }
         return Ok(None);
     };
+    if let Some(cv) = declared_count_val {
+        let Some(declared_n) = cv.as_u64() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("JPL sb_ident.api response has non-integer {count_label}"),
+            ));
+        };
+        if declared_n != rows.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "JPL sb_ident.api response count mismatch: {count_label}={declared_n} but received {} row(s)",
+                    rows.len()
+                ),
+            ));
+        }
+    }
     if rows.is_empty() {
         return Ok(None);
     }
@@ -2916,9 +2994,11 @@ pub fn parse_jpl_sbident_response(
     });
 
     let mut parsed_rows = 0usize;
+    let mut malformed_rows = 0usize;
     let mut best: Option<JplMoverMatch> = None;
     for row in rows {
         let Some(arr) = row.as_array() else {
+            malformed_rows += 1;
             continue;
         };
         let name = arr
@@ -2929,10 +3009,15 @@ pub fn parse_jpl_sbident_response(
             .to_string();
         let ra_s = arr.get(idx_ra).and_then(|v| v.as_str()).unwrap_or("");
         let dec_s = arr.get(idx_dec).and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            malformed_rows += 1;
+            continue;
+        }
         let (Some(ra), Some(dec)) = (
             parse_sexagesimal_deg(ra_s, true),
             parse_sexagesimal_deg(dec_s, false),
         ) else {
+            malformed_rows += 1;
             continue;
         };
         parsed_rows += 1;
@@ -2961,6 +3046,15 @@ pub fn parse_jpl_sbident_response(
                 rate_arcsec_hr: rate,
             });
         }
+    }
+    if malformed_rows > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "JPL sb_ident.api response contains {malformed_rows} malformed row(s) out of {} (refusing to certify partial/negative result)",
+                rows.len()
+            ),
+        ));
     }
     if parsed_rows == 0 {
         return Err(io::Error::new(

@@ -2951,7 +2951,27 @@ fn main() {
                 std::process::exit(2);
             });
             if let Some(ref out_p) = out_json {
-                // Strictly refuse writing `--out-json` inside or symlinked into `--archive`.
+                // Strictly refuse writing `--out-json` inside, symlinked into, or hard-linked to
+                // any file inside `--archive`.
+                #[cfg(unix)]
+                fn dir_contains_inode(dir: &std::path::Path, dev: u64, ino: u64) -> bool {
+                    use std::os::unix::fs::MetadataExt;
+                    let Ok(rd) = std::fs::read_dir(dir) else {
+                        return false;
+                    };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            if m.dev() == dev && m.ino() == ino {
+                                return true;
+                            }
+                            if m.is_dir() && dir_contains_inode(&p, dev, ino) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
                 if let Ok(meta) = std::fs::symlink_metadata(out_p) {
                     if meta.file_type().is_symlink() {
                         eprintln!(
@@ -2964,6 +2984,17 @@ fn main() {
                         if target_canon.starts_with(&archive_canon) {
                             eprintln!(
                                 "Refusing to write --out-json inside input archive directory: {}",
+                                out_p.display()
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if dir_contains_inode(&archive_canon, meta.dev(), meta.ino()) {
+                            eprintln!(
+                                "Refusing to write --out-json to path hard-linked into input archive: {}",
                                 out_p.display()
                             );
                             std::process::exit(2);
@@ -3056,7 +3087,25 @@ fn main() {
             });
             let json = serde_json::to_string_pretty(&report).unwrap_or_default();
             if let Some(out_p) = out_json {
-                if let Err(e) = std::fs::write(&out_p, &json) {
+                // Write atomically via a fresh sibling temp file + rename so an existing inode can
+                // never be truncated in-place even under concurrent hard-link creation.
+                let parent = out_p
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let uniq = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_out = parent.join(format!(
+                    ".roman_bench_out_{}_{}.tmp",
+                    std::process::id(),
+                    uniq
+                ));
+                if let Err(e) =
+                    std::fs::write(&tmp_out, &json).and_then(|()| std::fs::rename(&tmp_out, &out_p))
+                {
+                    let _ = std::fs::remove_file(&tmp_out);
                     eprintln!("Failed to write {}: {e}", out_p.display());
                     std::process::exit(1);
                 }
@@ -3107,6 +3156,20 @@ fn main() {
                                 }));
                                 continue;
                             };
+                            let frame = ep_opt.and_then(|e| e.ephemeris_reference_frame.as_deref());
+                            if let Err(reason) =
+                                roman_star_analyzer::registry::validate_jpl_geocentric_ephemeris(
+                                    frame, pos_km,
+                                )
+                            {
+                                matches.push(serde_json::json!({
+                                    "trackId": tr.track_id,
+                                    "jplStatus": "UNAVAILABLE_UNVERIFIED_EPHEMERIS",
+                                    "jplMatch": serde_json::Value::Null,
+                                    "jplError": reason,
+                                }));
+                                continue;
+                            }
                             let vel_kms = ep_opt.and_then(|e| e.spacecraft_vel_kms);
                             match roman_star_analyzer::registry::query_jpl_sbident_l2(
                                 mid_pt.ra_deg,
