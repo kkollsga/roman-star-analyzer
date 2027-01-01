@@ -1322,6 +1322,67 @@ fn phase3_astra_gate3_regressions_incremental_forced_zp_filter_dedup_and_labels(
     assert_eq!(rep_zero.band_zeropoints[0].zp_ratio, None);
     assert_eq!(rep_zero.band_zeropoints[0].zp_ratio_err, None);
 
+    // P1 #5 regression: Duplicate Visit B match onto the SAME Visit A calibrator MUST NOT
+    // count twice to spoof the 25-star gate (24 distinct Visit A stars + 1 duplicate = 24 -> uncalibrated)!
+    let mut cat_dup_b: Vec<ArchiveStar> = base[..24]
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 500.0, 50.0))
+        .collect();
+    // Place star #24 within 0.22" (2.0 px) of Visit A star #0 instead of Visit A star #24!
+    let (_, u0, v0) = base[0];
+    cat_dup_b.push(make_star(24, u0 + 1.8, v0, 500.0, 50.0));
+    cat_dup_b.push(make_star(994, 50.0, 50.0, 100.0, 20.0));
+    let d_dup_b = root.join("zp_dup_b");
+    write_cat_visit(
+        &d_dup_b,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_dup_b,
+    );
+    let rep_dup = link_visits_cross_match(&[d_zpa.clone(), d_dup_b], None).unwrap();
+    assert_eq!(
+        rep_dup.matched_star_pairs, 24,
+        "Duplicate Visit B match to the same Visit A star must deduplicate 1-to-1 to 24 matches"
+    );
+    assert!(!rep_dup.band_zeropoints[0].calibrated);
+    assert_eq!(rep_dup.band_zeropoints[0].calibration_stars, 0);
+    assert_eq!(rep_dup.inter_visit_zp_ratio, None);
+    assert!(!rep_dup.multi_visit_sources[0].same_filter_validated);
+
+    // Additional #2 regression: Valid tiny ZP ratio (0.000001) must NOT round to 0.0!
+    let cat_tiny_a: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 0.001, 50.0))
+        .collect();
+    let cat_tiny_b: Vec<ArchiveStar> = base
+        .iter()
+        .map(|&(i, u, v)| make_star(i, u, v, 1000.0, 50.0))
+        .collect();
+    let d_ta = root.join("zp_tiny_a");
+    let d_tb = root.join("zp_tiny_b");
+    write_cat_visit(
+        &d_ta,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-01T00:00:00Z",
+        &cat_tiny_a,
+    );
+    write_cat_visit(
+        &d_tb,
+        Some("F146"),
+        Some("F146"),
+        "2026-11-05T00:00:00Z",
+        &cat_tiny_b,
+    );
+    let rep_tiny = link_visits_cross_match(&[d_ta, d_tb], None).unwrap();
+    assert!(rep_tiny.band_zeropoints[0].calibrated);
+    assert!(
+        rep_tiny.inter_visit_zp_ratio.unwrap_or(0.0) > 0.0,
+        "Tiny calibrated ZP ratio 1e-6 must not round down to 0.0: {:?}",
+        rep_tiny.inter_visit_zp_ratio
+    );
+
     // 2b. Missing zeropoint calibration (all matched steady stars below SNR 40 calibration gate)
     //     MUST NOT default to ZP=1.0 to fabricate sensitivityValidated / sameFilterValidated!
     let cat_lowsnr_a: Vec<ArchiveStar> = base

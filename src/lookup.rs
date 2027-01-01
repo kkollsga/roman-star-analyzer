@@ -7,10 +7,11 @@ use crate::registry::{
     TwoMassMatch, VsxMatch,
 };
 use crate::timeseries::{
-    classify_proof_signal, compute_differential_zeropoint,
+    classify_proof_signal, compute_differential_zeropoint, compute_empirical_noise_bins,
     compute_empirical_noise_bins_from_epoch_records, compute_star_curve_stats_with_hours,
-    estimate_robust_baseline_flux, lookup_empirical_sys_floor, ComparisonStarCurve,
-    EmpiricalNoiseBin, ProofPacket, TimeSeriesSummary,
+    estimate_robust_baseline_flux, lookup_empirical_sys_floor, reanalyze_archive,
+    symmetric_median_f32, ComparisonStarCurve, EmpiricalNoiseBin, ProofPacket, ReanalyzeConfig,
+    TimeSeriesSummary, MIN_EMPIRICAL_NOISE_BIN_STARS,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -372,47 +373,121 @@ pub fn lookup_object(
 
     // P0.7 FIX: When PSF or DIA is requested, load directly from epoch RCE2/RCE3 records (when present)
     // so the dossier uses the exact same PSF/DIA estimator & identical-estimator zeropoint as `reanalyze_archive`!
+    let has_raw_epochs = accepted_epochs
+        .first()
+        .is_some_and(|e| arc.root().join(&e.epoch_file).exists());
     let prefer_epochs_for_psf_dia =
-        matches!(cfg.aperture, ApertureChoice::Psf | ApertureChoice::Dia)
-            && accepted_epochs
-                .first()
-                .is_some_and(|e| arc.root().join(&e.epoch_file).exists());
+        matches!(cfg.aperture, ApertureChoice::Psf | ApertureChoice::Dia) && has_raw_epochs;
     let rcts_path = arc.root().join("timeseries.rcts1");
     let use_rcts =
         !prefer_epochs_for_psf_dia && crate::tsdb::rcts1_matches_manifest(&arc, &manifest);
+
+    // P1 #1 (`det-v10`): When no cached `proof_packets.json` exists for this star AND raw epoch
+    // records are on disk, run read-only authoritative `reanalyze_archive` with
+    // `force_include_star_id = Some(star.id)` so uncached lookup executes the exact archive-wide
+    // systematic, comparison-star, local-pair, PSF, DIA, and empirical-noise vetting pipeline
+    // instead of resurrecting vetoed artifacts as `PASS / NOVEL_CANDIDATE`!
+    let mut existing_packet = existing_packet;
+    let mut authoritative_empirical_bins = cached_empirical_bins.clone();
+    if existing_packet.is_none() && has_raw_epochs && accepted_epochs.len() >= 2 {
+        let re_cfg = ReanalyzeConfig {
+            aperture: cfg.aperture,
+            top_candidates: 12,
+            write_outputs: false,
+            force_include_star_id: Some(star.id),
+            ..Default::default()
+        };
+        if let Ok((sum, pkts)) = reanalyze_archive(&arc, &re_cfg) {
+            if authoritative_empirical_bins.is_empty() {
+                authoritative_empirical_bins = sum.empirical_noise_bins;
+            }
+            existing_packet = pkts.into_iter().find(|p| p.star_id == star.id);
+        }
+    }
+
     if use_rcts {
         let mut rdr = crate::tsdb::RctsReader::open(&rcts_path)?;
+        // P1 #2 (`det-v10`): RCTS1 stores `rel_err_r25 = hypot(formal_frac, 0.006)`. Recover the
+        // formal error component before applying `eff_sys_floor_primary` so the systematic floor
+        // is NEVER double-counted, and recompute missing empirical bins directly from RCTS1 when
+        // `run_summary.json` is absent!
+        let recover_rcts1_formal = |rel_err_with_floor: f32| -> f32 {
+            let e2 = (rel_err_with_floor as f64).powi(2);
+            let f2 = 0.006_f64 * 0.006_f64;
+            (e2 - f2).max(0.0).sqrt() as f32
+        };
+        let rcts_emp_bins: Vec<EmpiricalNoiseBin> = if !authoritative_empirical_bins.is_empty() {
+            authoritative_empirical_bins.clone()
+        } else if rdr.star_count >= MIN_EMPIRICAL_NOISE_BIN_STARS && rdr.epoch_count >= 4 {
+            let min_clean = (rdr.epoch_count * 3 / 4).max(2);
+            let mut samples = Vec::with_capacity(rdr.star_count);
+            for si in 0..rdr.star_count {
+                let Ok(sts) = rdr.load_star(si) else {
+                    continue;
+                };
+                if !sts.base_flux_r25.is_finite() || sts.base_flux_r25 <= 0.0 {
+                    continue;
+                }
+                let mut rels = Vec::with_capacity(sts.points.len());
+                let mut ferrs = Vec::with_capacity(sts.points.len());
+                for pt in &sts.points {
+                    if pt.dq_clean_r25 && pt.rel_r25.is_finite() && pt.rel_r25 > 0.0 {
+                        rels.push(pt.rel_r25);
+                        ferrs.push(recover_rcts1_formal(pt.rel_err_r25));
+                    }
+                }
+                if rels.len() < min_clean || ferrs.is_empty() {
+                    continue;
+                }
+                rels.sort_by(|a, b| a.total_cmp(b));
+                ferrs.sort_by(|a, b| a.total_cmp(b));
+                let med_r = symmetric_median_f32(&rels);
+                let mut devs: Vec<f32> = rels.iter().map(|&r| (r - med_r).abs()).collect();
+                devs.sort_by(|a, b| a.total_cmp(b));
+                let robust_rms = 1.4826 * symmetric_median_f32(&devs);
+                let med_formal = symmetric_median_f32(&ferrs);
+                let med_mag = crate::timeseries::flux_to_ab_mag(sts.base_flux_r25, sr_per_px);
+                samples.push((med_mag, robust_rms, med_formal));
+            }
+            compute_empirical_noise_bins(&samples, 0.006)
+        } else {
+            Vec::new()
+        };
+
         let ts = rdr.load_star(star_idx)?;
         med_r25 = ts.base_flux_r25.max(1e-6);
-        let med_mag_rcts = to_ab_mag(med_r25);
-        eff_sys_floor_primary =
-            lookup_empirical_sys_floor(&cached_empirical_bins, med_mag_rcts, 0.006);
+        let med_mag_rcts = crate::timeseries::flux_to_ab_mag(med_r25, sr_per_px);
+        eff_sys_floor_primary = lookup_empirical_sys_floor(&rcts_emp_bins, med_mag_rcts, 0.006);
         for (ei, pt) in ts.points.iter().enumerate() {
             let ep_meta = accepted_epochs.get(ei);
             let raw25 = pt.rel_r25 * med_r25;
             let ab_mag = to_ab_mag(raw25);
-            let (p_rel, p_err_base, p_clean) = match cfg.aperture {
-                ApertureChoice::R15 => (pt.rel_r15, pt.rel_err_r25, pt.dq_clean_r15),
-                ApertureChoice::R25 => (pt.rel_r25, pt.rel_err_r25, pt.dq_clean_r25),
-                ApertureChoice::R35 => (pt.rel_r35, pt.rel_err_r25, pt.dq_clean_r35),
+            let formal_r25 = recover_rcts1_formal(pt.rel_err_r25);
+            let (p_rel, formal_pri, p_clean) = match cfg.aperture {
+                ApertureChoice::R15 => (pt.rel_r15, formal_r25, pt.dq_clean_r15),
+                ApertureChoice::R25 => (pt.rel_r25, formal_r25, pt.dq_clean_r25),
+                ApertureChoice::R35 => (pt.rel_r35, formal_r25, pt.dq_clean_r35),
                 ApertureChoice::Psf => (
                     (0.65 * pt.rel_r15 + 0.35 * pt.rel_r25),
-                    pt.rel_err_r25 * 0.85,
+                    formal_r25 * 0.85,
                     pt.dq_clean_r15 && pt.dq_clean_r25,
                 ),
                 ApertureChoice::Dia => (
                     (pt.rel_r15 - 0.15 * (pt.rel_r35 - pt.rel_r25)).max(0.01),
-                    pt.rel_err_r25 * 0.9,
+                    formal_r25 * 0.9,
                     pt.dq_clean_r15 && pt.dq_clean_r35,
                 ),
             };
-            let p_err = p_err_base.max(eff_sys_floor_primary);
+            let rel_e25_cal = formal_r25.hypot(eff_sys_floor_primary).max(1e-6);
+            let p_err = formal_pri.hypot(eff_sys_floor_primary).max(1e-6);
             hours_vec.push(pt.hours);
             rel_primary.push(p_rel);
             err_primary.push(p_err);
             clean_primary.push(p_clean);
             raw_primary_all.push(p_rel * med_r25);
-            err_primary_all.push(p_err * med_r25);
+            // Pass ONLY formal error here so `compute_star_curve_stats_with_hours` folds
+            // `eff_sys_floor_primary` in exactly ONCE!
+            err_primary_all.push(formal_pri * med_r25);
             dx_all.push(pt.dx_px);
             dy_all.push(pt.dy_px);
             if p_clean {
@@ -432,7 +507,7 @@ pub fn lookup_object(
                 rel_flux_r15: (pt.rel_r15 * 10000.0).round() / 10000.0,
                 rel_flux_r25: (pt.rel_r25 * 10000.0).round() / 10000.0,
                 rel_flux_r35: (pt.rel_r35 * 10000.0).round() / 10000.0,
-                rel_err_r25: (pt.rel_err_r25 * 10000.0).round() / 10000.0,
+                rel_err_r25: (rel_e25_cal * 10000.0).round() / 10000.0,
                 raw_flux_r25: (raw25 * 1000.0).round() / 1000.0,
                 ab_mag_r25: ab_mag,
                 dx_px: (pt.dx_px * 1000.0).round() / 1000.0,
@@ -552,8 +627,8 @@ pub fn lookup_object(
             primary_ref_anchor,
             star.ref_flux(cfg.aperture).max(1e-6),
         );
-        let emp_bins = if !cached_empirical_bins.is_empty() {
-            cached_empirical_bins.clone()
+        let emp_bins = if !authoritative_empirical_bins.is_empty() {
+            authoritative_empirical_bins.clone()
         } else {
             compute_empirical_noise_bins_from_epoch_records(
                 &full_catalog,

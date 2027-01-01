@@ -4257,6 +4257,24 @@ pub fn link_visits_cross_match(
         Some((med1, zp_err, clipped.len()))
     };
 
+    let round_sig_f64 = |v: f64, sig_figs: i32| -> f64 {
+        if !v.is_finite() || v == 0.0 {
+            return 0.0;
+        }
+        let exp = v.abs().log10().floor() as i32;
+        let power = (sig_figs - 1 - exp).clamp(-300, 300);
+        let scale = 10.0f64.powi(power);
+        if !scale.is_finite() || scale == 0.0 {
+            return v;
+        }
+        let r = (v * scale).round() / scale;
+        if r.is_finite() && r != 0.0 {
+            r
+        } else {
+            v
+        }
+    };
+
     for vi in 0..visits.len() {
         for vj in (vi + 1)..visits.len() {
             let va = &visits[vi];
@@ -4264,8 +4282,12 @@ pub fn link_visits_cross_match(
             // Never fabricate same-filter validation when either visit lacks a known filter!
             let same_filter =
                 va.filter != "UNKNOWN" && vb.filter != "UNKNOWN" && va.filter == vb.filter;
-            let mut matched_pairs = 0usize;
-            let mut zp_ratios = Vec::new();
+            // Enforce strict one-to-one Visit A <-> Visit B calibration matching (`det-v10`):
+            // if multiple Visit B detections fall within 0.25" of the same Visit A star, retain
+            // only the closest unique Visit B match (tie-break by smaller `bi`) so duplicate
+            // associations can never inflate `matched_stars` or the 25-star calibration gate!
+            let mut best_match_by_a: std::collections::BTreeMap<usize, (f64, usize, Option<f64>)> =
+                std::collections::BTreeMap::new();
             let mut unmatched_candidates: Vec<(usize, f64, f64, bool)> = Vec::new();
 
             // Pass 1: Match steady stars within 0.25" to compute the exact inter-visit
@@ -4279,19 +4301,28 @@ pub fn link_visits_cross_match(
                 }
                 let (best_sep, best_a_idx, near_ext) = va.nearest_star_and_host(ra, dec, cell_rad);
                 if best_sep <= 0.25 {
-                    matched_pairs += 1;
-                    if same_filter {
-                        if let Some(ai) = best_a_idx {
-                            let sa = &va.catalog[ai];
-                            if !sa.is_extended
-                                && !sb.is_extended
-                                && sa.ref_snr >= 40.0
-                                && sb.ref_snr >= 40.0
-                                && sa.ref_flux_r25 > 0.0
-                                && sb.ref_flux_r25 > 0.0
-                            {
-                                zp_ratios.push((sa.ref_flux_r25 / sb.ref_flux_r25) as f64);
+                    if let Some(ai) = best_a_idx {
+                        let sa = &va.catalog[ai];
+                        let zp_opt = if same_filter
+                            && !sa.is_extended
+                            && !sb.is_extended
+                            && sa.ref_snr >= 40.0
+                            && sb.ref_snr >= 40.0
+                            && sa.ref_flux_r25 > 0.0
+                            && sb.ref_flux_r25 > 0.0
+                        {
+                            Some((sa.ref_flux_r25 / sb.ref_flux_r25) as f64)
+                        } else {
+                            None
+                        };
+                        let replace = match best_match_by_a.get(&ai) {
+                            None => true,
+                            Some(&(cur_sep, cur_bi, _)) => {
+                                best_sep < cur_sep || (best_sep == cur_sep && bi < cur_bi)
                             }
+                        };
+                        if replace {
+                            best_match_by_a.insert(ai, (best_sep, bi, zp_opt));
                         }
                     }
                 } else if best_sep > 0.50
@@ -4303,10 +4334,30 @@ pub fn link_visits_cross_match(
                 }
             }
 
+            let matched_pairs = best_match_by_a.len();
+            let zp_ratios: Vec<f64> = best_match_by_a
+                .values()
+                .filter_map(|&(_, _, z)| z)
+                .collect();
+
             let zp_cal = compute_mad_clipped_zp(&zp_ratios);
             let zp_raw = zp_cal.map(|(z, _, _)| z);
-            let zp_reported = zp_raw.map(|z| (z * 10000.0).round() / 10000.0);
-            let zp_err_reported = zp_cal.map(|(_, e, _)| (e * 1_000_000.0).round() / 1_000_000.0);
+            let zp_reported = zp_raw.map(|z| {
+                if z >= 0.01 {
+                    (z * 10000.0).round() / 10000.0
+                } else {
+                    round_sig_f64(z, 6)
+                }
+            });
+            let zp_err_reported = zp_cal.map(|(_, e, _)| {
+                if e == 0.0 {
+                    0.0
+                } else if e >= 1e-4 {
+                    (e * 1_000_000.0).round() / 1_000_000.0
+                } else {
+                    round_sig_f64(e, 6)
+                }
+            });
             let cal_stars = zp_cal.map(|(_, _, n)| n).unwrap_or(0);
 
             // Pass 2: Evaluate unmatched sources using Visit A's exact unrounded photometric flux

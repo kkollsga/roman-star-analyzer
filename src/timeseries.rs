@@ -3238,7 +3238,8 @@ pub fn reanalyze_archive(
     let (epoch_visit_groups, n_visit_groups) = assign_visit_groups(&accepted_hours);
     let mut median_fluxes = vec![0.0f32; n_stars];
     let mut median_mags = vec![25.0f32; n_stars];
-    let mut star_var_chi2 = vec![0.0f32; n_stars];
+    let mut star_var_chi2 = vec![-1.0f32; n_stars];
+    let mut star_max_spike_sig = vec![0.0f32; n_stars];
     let mut all_rms_pct: Vec<f64> = Vec::with_capacity(n_stars);
     let mut quiet_rms_pct: Vec<f64> = Vec::with_capacity(n_stars);
     let mut transit_candidates_found = 0usize;
@@ -3257,14 +3258,21 @@ pub fn reanalyze_archive(
     let mut star_spike_eps: Vec<(usize, f64)> = Vec::with_capacity(n_epochs);
     let mut star_spike2_eps: Vec<usize> = Vec::with_capacity(n_epochs);
 
-    // Pass 2: High-speed star-major RCTS2 read path (when packed & valid) OR bounded 4,096-star
-    // block-streaming over epoch files (keeping peak RAM < 300 MB even at 228k x 795+!).
-    let mut rcts2_reader =
-        if !keep_all_epochs_in_ram && crate::tsdb::rcts2_matches_manifest(archive, &manifest) {
-            crate::tsdb::Rcts2Reader::open(&archive.root().join("timeseries.rcts2")).ok()
-        } else {
-            None
-        };
+    // Pass 2: High-speed star-major RCTS2 read path (when packed, valid, and aperture error
+    // column is preserved by RCTS2 — R15/R35 lack separate error columns in RCTS2 and stream
+    // raw RCE3 epoch files so empirical noise calibration & screening use exact aperture errors).
+    let rcts2_supports_aperture = matches!(
+        cfg.aperture,
+        ApertureChoice::R25 | ApertureChoice::Psf | ApertureChoice::Dia
+    );
+    let mut rcts2_reader = if !keep_all_epochs_in_ram
+        && rcts2_supports_aperture
+        && crate::tsdb::rcts2_matches_manifest(archive, &manifest)
+    {
+        crate::tsdb::Rcts2Reader::open(&archive.root().join("timeseries.rcts2")).ok()
+    } else {
+        None
+    };
 
     const BLOCK_STARS: usize = 4_096;
     let mut blk_flux: Vec<Vec<f32>> = Vec::new();
@@ -3611,6 +3619,7 @@ pub fn reanalyze_archive(
             }
             let chi2_red = (chi2 / (n_good - 1) as f64) as f32;
             star_var_chi2[si] = chi2_red;
+            star_max_spike_sig[si] = max_spike_sig;
             if chi2_red < 2.2 {
                 quiet_rms_pct.push(var_r.sqrt() * 100.0);
             }
@@ -3866,9 +3875,11 @@ pub fn reanalyze_archive(
     }
     let top_indices: Vec<usize> = top_scores.iter().map(|s| s.si).collect();
 
-    // Pre-select the 4 nearest quiet comparison stars for each top candidate so Pass 3 streams
-    // full curves ONLY for the ~12-100 top candidates + their comparison stars (tiny RAM!).
+    // Pre-select the 4 nearest quiet comparison stars for each top candidate (plus up to 32
+    // nearby brightening neighbors within 250 px for quota-independent local brightening
+    // correlation vetting) so Pass 3 streams full curves ONLY for needed stars (tiny RAM!).
     let mut comp_lists: Vec<Vec<(usize, f64)>> = Vec::with_capacity(top_scores.len());
+    let mut local_bright_lists: Vec<Vec<usize>> = Vec::with_capacity(top_scores.len());
     let mut needed_stars = BTreeSet::<usize>::new();
     for sc in &top_scores {
         needed_stars.insert(sc.si);
@@ -3879,7 +3890,7 @@ pub fn reanalyze_archive(
             .filter(|&(j, other)| {
                 j != sc.si
                     && median_fluxes[j] > 0.0
-                    && star_var_chi2[j] > 0.0
+                    && star_var_chi2[j] >= 0.0
                     && star_var_chi2[j] < 2.2
                     && (median_mags[j] - sc.med_mag).abs() <= 0.8
                     && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) >= 20.0
@@ -3892,6 +3903,30 @@ pub fn reanalyze_archive(
             needed_stars.insert(j);
         }
         comp_lists.push(comp_cands);
+
+        let mut local_nb: Vec<(usize, f64)> =
+            if sc.max_spike_sig >= 3.5 && sc.max_spike_sig > sc.max_dip_sig {
+                catalog
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, other)| {
+                        j != sc.si
+                            && median_fluxes[j] > 0.0
+                            && star_max_spike_sig[j] >= 3.5
+                            && (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref) <= 250.0
+                    })
+                    .map(|(j, other)| (j, (other.x_ref - ms.x_ref).hypot(other.y_ref - ms.y_ref)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        local_nb.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        local_nb.truncate(32);
+        let nb_ids: Vec<usize> = local_nb.into_iter().map(|(j, _)| j).collect();
+        for &j in &nb_ids {
+            needed_stars.insert(j);
+        }
+        local_bright_lists.push(nb_ids);
     }
 
     let needed_vec: Vec<usize> = needed_stars.into_iter().collect();
@@ -3940,11 +3975,23 @@ pub fn reanalyze_archive(
                 r15_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R15);
                 r35_table[pos][ei] = r.flux_r35 * zp;
                 r35_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R35);
-                psf_table[pos][ei] = r.flux_psf * zp;
-                psf_clean_table[pos][ei] = r.dq_clean(ApertureChoice::Psf);
-                // Genuine independent DIA channel (exclude master epoch where DIA == PSF).
-                dia_table[pos][ei] = r.flux_dia * zp;
-                dia_clean_table[pos][ei] = ei != master_idx && r.dq_clean(ApertureChoice::Dia);
+                psf_table[pos][ei] = if r.has_psf_dia() {
+                    r.flux_psf * zp
+                } else {
+                    0.0
+                };
+                psf_clean_table[pos][ei] = r.has_psf_dia() && r.dq_clean(ApertureChoice::Psf);
+                // Genuine independent DIA channel (exclude master epoch where DIA == PSF,
+                // and require explicit RCE3 PSF+DIA flags so unflagged/stale values stay UNAVAILABLE).
+                dia_table[pos][ei] = if r.has_psf_dia() && r.has_dia() {
+                    r.flux_dia * zp
+                } else {
+                    0.0
+                };
+                dia_clean_table[pos][ei] = ei != master_idx
+                    && r.has_psf_dia()
+                    && r.has_dia()
+                    && r.dq_clean(ApertureChoice::Dia);
                 dx_table[pos][ei] = r.dx_px;
                 dy_table[pos][ei] = r.dy_px;
                 clean_table[pos][ei] = r.dq_clean(cfg.aperture);
@@ -4588,72 +4635,88 @@ pub fn reanalyze_archive(
         }
     }
 
-    // Local pairwise brightening correlation check (`det-v10`): catches bright co-occurring
-    // local positive artifacts (ghost reflections, diffraction spikes, sky-patch jumps within
-    // 250 px) on remaining PASS packets whose affected neighbors exceed `star_var_chi2 >= 2.2`
-    // and therefore are not selected into quiet `comparison_stars`. Runs AFTER chip-wide
+    // Quota-independent local brightening correlation check (`det-v10`): catches bright
+    // co-occurring local positive artifacts (ghost reflections, diffraction spikes, sky-patch
+    // jumps within 250 px) against ALL qualifying nearby brightening stars in `local_bright_lists`
+    // (loaded independently of `top_candidates` / shortlist truncation!). Runs AFTER chip-wide
     // `EPOCH_SYSTEMATIC` so synchronized full-detector jumps keep their `EPOCH_SYSTEMATIC` label.
-    let packet_bright_epochs: Vec<Vec<usize>> = packets
-        .iter()
-        .map(|p| {
-            let is_bright = p.vetting_status == "PASS"
-                && p.max_spike_sigma >= 3.5
-                && p.max_spike_sigma > p.max_dip_sigma
-                && p.classification != "transit_candidate";
-            if !is_bright {
-                return Vec::new();
-            }
-            let max_rel = p
-                .light_curve
-                .iter()
-                .filter(|pt| pt.dq_clean)
-                .map(|pt| pt.rel_flux as f64)
-                .fold(1.0f64, f64::max);
-            let max_spk = (max_rel - 1.0).max(0.0);
-            if max_spk < 0.015 {
-                return Vec::new();
-            }
-            let thr = 1.0 + 0.45 * max_spk;
-            p.light_curve
-                .iter()
-                .enumerate()
-                .filter(|&(_, pt)| pt.dq_clean && (pt.rel_flux as f64) >= thr)
-                .map(|(ei, _)| ei)
-                .collect()
-        })
-        .collect();
     let mut local_bright_corr = vec![false; packets.len()];
-    for i in 0..packets.len() {
-        if packet_bright_epochs[i].len() < 2 {
+    for (pi, p) in packets.iter().enumerate() {
+        let is_bright = p.vetting_status == "PASS"
+            && p.max_spike_sigma >= 3.5
+            && p.max_spike_sigma > p.max_dip_sigma
+            && p.classification != "transit_candidate";
+        if !is_bright {
             continue;
         }
-        for j in (i + 1)..packets.len() {
-            if packet_bright_epochs[j].len() < 2 {
+        let max_rel = p
+            .light_curve
+            .iter()
+            .filter(|pt| pt.dq_clean)
+            .map(|pt| pt.rel_flux as f64)
+            .fold(1.0f64, f64::max);
+        let max_spk = (max_rel - 1.0).max(0.0);
+        if max_spk < 0.015 {
+            continue;
+        }
+        let thr = 1.0 + 0.45 * max_spk;
+        let my_eps: Vec<usize> = p
+            .light_curve
+            .iter()
+            .enumerate()
+            .filter(|&(_, pt)| pt.dq_clean && (pt.rel_flux as f64) >= thr)
+            .map(|(ei, _)| ei)
+            .collect();
+        if my_eps.len() < 2 {
+            continue;
+        }
+
+        let Some(nb_list) = local_bright_lists.get(pi) else {
+            continue;
+        };
+        for &nj in nb_list {
+            let Some(&npos) = needed_pos.get(&nj) else {
+                continue;
+            };
+            let nmf = median_fluxes[nj] as f64;
+            if !nmf.is_finite() || nmf <= 0.0 {
                 continue;
             }
-            let dist_px =
-                (packets[i].x_ref - packets[j].x_ref).hypot(packets[i].y_ref - packets[j].y_ref);
-            if dist_px > 250.0 {
+            let nb_flux = &flux_table[npos];
+            let nb_clean = &clean_table[npos];
+            let mut nb_max_rel = 1.0f64;
+            for ei in 0..n_epochs {
+                if nb_clean[ei] && nb_flux[ei].is_finite() && nb_flux[ei] > 0.0 {
+                    let r = nb_flux[ei] as f64 / nmf;
+                    if r > nb_max_rel {
+                        nb_max_rel = r;
+                    }
+                }
+            }
+            let nb_max_spk = (nb_max_rel - 1.0).max(0.0);
+            if nb_max_spk < 0.015 {
                 continue;
             }
-            let shared = packet_bright_epochs[i]
-                .iter()
-                .filter(|ep| packet_bright_epochs[j].contains(ep))
-                .count();
-            if shared >= 2
-                && (shared * 2 >= packet_bright_epochs[i].len()
-                    || shared * 2 >= packet_bright_epochs[j].len())
-            {
+            let nb_thr = 1.0 + 0.45 * nb_max_spk;
+            let nb_eps: Vec<usize> = (0..n_epochs)
+                .filter(|&ei| {
+                    nb_clean[ei]
+                        && nb_flux[ei].is_finite()
+                        && nb_flux[ei] > 0.0
+                        && (nb_flux[ei] as f64 / nmf) >= nb_thr
+                })
+                .collect();
+            if nb_eps.len() < 2 {
+                continue;
+            }
+            let shared = my_eps.iter().filter(|ep| nb_eps.contains(ep)).count();
+            if shared >= 2 && (shared * 2 >= my_eps.len() || shared * 2 >= nb_eps.len()) {
                 let mut xs = Vec::new();
                 let mut ys = Vec::new();
-                for (a, b) in packets[i]
-                    .light_curve
-                    .iter()
-                    .zip(packets[j].light_curve.iter())
-                {
-                    if a.dq_clean && b.dq_clean {
-                        xs.push(a.rel_flux as f64);
-                        ys.push(b.rel_flux as f64);
+                for (ei, pt) in p.light_curve.iter().enumerate() {
+                    if pt.dq_clean && nb_clean[ei] && nb_flux[ei].is_finite() && nb_flux[ei] > 0.0 {
+                        xs.push(pt.rel_flux as f64);
+                        ys.push(nb_flux[ei] as f64 / nmf);
                     }
                 }
                 if xs.len() >= 6 {
@@ -4671,8 +4734,8 @@ pub fn reanalyze_archive(
                     }
                     let denom = (vx * vy).sqrt();
                     if denom > 1e-12 && (num / denom) >= 0.65 {
-                        local_bright_corr[i] = true;
-                        local_bright_corr[j] = true;
+                        local_bright_corr[pi] = true;
+                        break;
                     }
                 }
             }
@@ -4690,11 +4753,12 @@ pub fn reanalyze_archive(
     }
 
     // Multi-aperture dilution + independent PSF / DIA / comparison-star confirmation on ALL
-    // dip-dominated AND brightening-dominated PASS packets (shared pre-classification vetting!).
+    // dip-dominated AND brightening-dominated packets. Channel evidence (`psf_evidence`,
+    // `dia_evidence`) is evaluated for ALL packets (including already-vetoed ones so fully
+    // sampled vetoed packets report truthful CONFIRMED/CONTRADICTED rather than INSUFFICIENT_SAMPLES),
+    // while vetting mutations apply strictly to previously-PASS packets.
     for (pi, pkt) in packets.iter_mut().enumerate() {
-        if pkt.vetting_status != "PASS" {
-            continue;
-        }
+        let was_pass = pkt.vetting_status == "PASS";
         let Some(&si) = top_indices.get(pi) else {
             continue;
         };
@@ -4824,97 +4888,101 @@ pub fn reanalyze_archive(
                         };
                     }
                 }
-                if psf_contradicts_early {
-                    psf_available[pi] = true;
-                    psf_confirmed[pi] = false;
-                    dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
-                    pkt.vetting_status = "PSF_MISMATCH".to_string();
-                    if !hard_vetoes[pi].contains(&ReasonCode::PsfContradicted) {
-                        hard_vetoes[pi].push(ReasonCode::PsfContradicted);
-                    }
-                } else if is_transit_like && (d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06)
-                {
-                    pkt.vetting_status = "BLENDED_BINARY".to_string();
-                    pkt.classification = "eclipsing_binary".to_string();
-                    pkt.discovery_group = Some(DiscoveryGroup::EclipsingBinary);
-                    pkt.evidence_badge = Some(EvidenceBadge::PsfBlendedEclipse);
-                    psf_available[pi] = d_psf_opt.is_some();
-                    psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
-                    dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
-                } else if d_r25 >= 0.008 {
-                    psf_available[pi] = d_psf_opt.is_some();
-                    psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
-                    dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
+                if was_pass {
+                    if psf_contradicts_early {
+                        psf_available[pi] = true;
+                        psf_confirmed[pi] = false;
+                        dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
+                        pkt.vetting_status = "PSF_MISMATCH".to_string();
+                        if !hard_vetoes[pi].contains(&ReasonCode::PsfContradicted) {
+                            hard_vetoes[pi].push(ReasonCode::PsfContradicted);
+                        }
+                    } else if is_transit_like
+                        && (d_psf > 0.045 || d_r15 > 0.045 || psf_full_dip > 0.06)
+                    {
+                        pkt.vetting_status = "BLENDED_BINARY".to_string();
+                        pkt.classification = "eclipsing_binary".to_string();
+                        pkt.discovery_group = Some(DiscoveryGroup::EclipsingBinary);
+                        pkt.evidence_badge = Some(EvidenceBadge::PsfBlendedEclipse);
+                        psf_available[pi] = d_psf_opt.is_some();
+                        psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
+                        dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
+                    } else if d_r25 >= 0.008 {
+                        psf_available[pi] = d_psf_opt.is_some();
+                        psf_confirmed[pi] = d_psf_opt.is_some_and(|dp| dp >= 0.35 * d_r25);
+                        dia_confirmed[pi] = d_dia_opt.is_some_and(|dd| dd >= 0.35 * d_r25);
 
-                    let psf_contradicts = d_psf_opt.is_some_and(|dp| dp < 0.35 * d_r25);
-                    let core_contradicts = d_r15_opt.is_some_and(|d15| d15 < 0.45 * d_r25);
-                    let outward_blend = core_contradicts
-                        || match (d_r15_opt, d_r35_opt) {
-                            (Some(d15), Some(d35)) => {
-                                d35 > 2.2 * d15.max(0.001) && d15 < 0.50 * d_r25
-                            }
-                            _ => false,
-                        };
-                    let comp_correlated =
-                        pkt.comparison_stars.iter().enumerate().any(|(csi, cs)| {
-                            let comp_clean_row = comp_lists
-                                .get(pi)
-                                .and_then(|lst| lst.get(csi))
-                                .and_then(|&(j, _)| needed_pos.get(&j))
-                                .map(|&cpos| &clean_table[cpos]);
-                            let mut c_in = Vec::new();
-                            let mut c_out = Vec::new();
-                            let mut co_deep_hits = 0usize;
-                            for (ei, pt) in pkt.light_curve.iter().enumerate() {
-                                if !pt.dq_clean {
-                                    continue;
+                        let psf_contradicts = d_psf_opt.is_some_and(|dp| dp < 0.35 * d_r25);
+                        let core_contradicts = d_r15_opt.is_some_and(|d15| d15 < 0.45 * d_r25);
+                        let outward_blend = core_contradicts
+                            || match (d_r15_opt, d_r35_opt) {
+                                (Some(d15), Some(d35)) => {
+                                    d35 > 2.2 * d15.max(0.001) && d15 < 0.50 * d_r25
                                 }
-                                if comp_clean_row.is_some_and(|row| !row[ei]) {
-                                    continue;
-                                }
-                                let Some(&cf) = cs.rel_fluxes.get(ei) else {
-                                    continue;
-                                };
-                                if !cf.is_finite() || cf <= 0.0 {
-                                    continue;
-                                }
-                                if ev_eps.contains(&ei) {
-                                    c_in.push(cf as f64);
-                                    let t_dip = 1.0 - pt.rel_flux as f64;
-                                    let c_dip = 1.0 - cf as f64;
-                                    if t_dip >= 0.02 && c_dip >= 0.55 * t_dip {
-                                        co_deep_hits += 1;
+                                _ => false,
+                            };
+                        let comp_correlated =
+                            pkt.comparison_stars.iter().enumerate().any(|(csi, cs)| {
+                                let comp_clean_row = comp_lists
+                                    .get(pi)
+                                    .and_then(|lst| lst.get(csi))
+                                    .and_then(|&(j, _)| needed_pos.get(&j))
+                                    .map(|&cpos| &clean_table[cpos]);
+                                let mut c_in = Vec::new();
+                                let mut c_out = Vec::new();
+                                let mut co_deep_hits = 0usize;
+                                for (ei, pt) in pkt.light_curve.iter().enumerate() {
+                                    if !pt.dq_clean {
+                                        continue;
                                     }
-                                } else {
-                                    c_out.push(cf as f64);
+                                    if comp_clean_row.is_some_and(|row| !row[ei]) {
+                                        continue;
+                                    }
+                                    let Some(&cf) = cs.rel_fluxes.get(ei) else {
+                                        continue;
+                                    };
+                                    if !cf.is_finite() || cf <= 0.0 {
+                                        continue;
+                                    }
+                                    if ev_eps.contains(&ei) {
+                                        c_in.push(cf as f64);
+                                        let t_dip = 1.0 - pt.rel_flux as f64;
+                                        let c_dip = 1.0 - cf as f64;
+                                        if t_dip >= 0.02 && c_dip >= 0.55 * t_dip {
+                                            co_deep_hits += 1;
+                                        }
+                                    } else {
+                                        c_out.push(cf as f64);
+                                    }
                                 }
-                            }
-                            if c_in.len() >= 2 && c_out.len() >= 4 {
-                                c_in.sort_by(|a, b| a.total_cmp(b));
-                                c_out.sort_by(|a, b| a.total_cmp(b));
-                                let c_med_out = c_out[c_out.len() / 2];
-                                let c_med_in = c_in[c_in.len() / 2];
-                                let c_depth = if c_med_out > 0.0 {
-                                    (c_med_out - c_med_in) / c_med_out
+                                if c_in.len() >= 2 && c_out.len() >= 4 {
+                                    c_in.sort_by(|a, b| a.total_cmp(b));
+                                    c_out.sort_by(|a, b| a.total_cmp(b));
+                                    let c_med_out = c_out[c_out.len() / 2];
+                                    let c_med_in = c_in[c_in.len() / 2];
+                                    let c_depth = if c_med_out > 0.0 {
+                                        (c_med_out - c_med_in) / c_med_out
+                                    } else {
+                                        0.0
+                                    };
+                                    (c_depth >= 0.50 * d_r25 && c_depth >= 0.012)
+                                        || co_deep_hits >= 2
                                 } else {
-                                    0.0
-                                };
-                                (c_depth >= 0.50 * d_r25 && c_depth >= 0.012) || co_deep_hits >= 2
+                                    co_deep_hits >= 2
+                                }
+                            });
+                        if psf_contradicts || outward_blend || comp_correlated {
+                            let (vstat, rc) = if comp_correlated {
+                                ("COMPARISON_CORRELATED", ReasonCode::ComparisonCorrelated)
+                            } else if outward_blend {
+                                ("APERTURE_BLEND", ReasonCode::ApertureBlend)
                             } else {
-                                co_deep_hits >= 2
+                                ("PSF_MISMATCH", ReasonCode::PsfContradicted)
+                            };
+                            pkt.vetting_status = vstat.to_string();
+                            if !hard_vetoes[pi].contains(&rc) {
+                                hard_vetoes[pi].push(rc);
                             }
-                        });
-                    if psf_contradicts || outward_blend || comp_correlated {
-                        let (vstat, rc) = if comp_correlated {
-                            ("COMPARISON_CORRELATED", ReasonCode::ComparisonCorrelated)
-                        } else if outward_blend {
-                            ("APERTURE_BLEND", ReasonCode::ApertureBlend)
-                        } else {
-                            ("PSF_MISMATCH", ReasonCode::PsfContradicted)
-                        };
-                        pkt.vetting_status = vstat.to_string();
-                        if !hard_vetoes[pi].contains(&rc) {
-                            hard_vetoes[pi].push(rc);
                         }
                     }
                 }
@@ -4922,7 +4990,7 @@ pub fn reanalyze_archive(
         }
 
         // --- B. Brightening-dominated multi-channel vetting (flares, lenses, outbursts, ambiguous) ---
-        let is_bright_event = pkt.vetting_status == "PASS"
+        let is_bright_event = (!was_pass || pkt.vetting_status == "PASS")
             && (pkt.planet_analysis.flare.is_some()
                 || pkt.planet_analysis.microlensing.is_some()
                 || pkt.planet_analysis.ambiguity.is_some()
@@ -4969,8 +5037,28 @@ pub fn reanalyze_archive(
                     .collect();
                 if clean_rels.len() >= 6 {
                     clean_rels.sort_by(|a, b| a.total_cmp(b));
-                    let f_base = clean_rels[clean_rels.len() / 4];
+                    let f_low = clean_rels[0];
+                    let f_q25 = clean_rels[clean_rels.len() / 4];
                     let f_max = *clean_rels.last().unwrap();
+                    // For sustained outbursts occupying >= 75% of the window (e.g. 6 quiescent +
+                    // 18 plateau epochs), `f_q25` sits on the elevated plateau while the P1.2
+                    // floor-anchored quiescent continuum sits near `1.0`. Anchor `f_base` to the
+                    // quiescent floor cluster whenever >= 4 clean points sit near `f_low`!
+                    let f_base = if f_q25 > 1.25 && f_low <= 1.20 && f_max > f_low + 0.05 {
+                        let floor_cut = f_low + 0.20 * (f_max - f_low);
+                        let floor_vals: Vec<f64> = clean_rels
+                            .iter()
+                            .copied()
+                            .filter(|&r| r <= floor_cut)
+                            .collect();
+                        if floor_vals.len() >= 4 {
+                            floor_vals[floor_vals.len() / 2]
+                        } else {
+                            f_q25
+                        }
+                    } else {
+                        f_q25
+                    };
                     if f_base > 0.0 {
                         ev_amp = (f_max - f_base) / f_base;
                         let peak_thresh = f_base + 0.30 * (f_max - f_base);
@@ -5087,7 +5175,7 @@ pub fn reanalyze_archive(
                     }
                 });
                 let psf_contradicts = psf_amp_opt.is_some_and(|pa| pa < 0.30 * ev_amp);
-                if comp_correlated || psf_contradicts {
+                if was_pass && (comp_correlated || psf_contradicts) {
                     if comp_correlated {
                         pkt.vetting_status = "COMPARISON_CORRELATED".to_string();
                         if !hard_vetoes[pi].contains(&ReasonCode::ComparisonCorrelated) {
