@@ -1249,9 +1249,9 @@ mkdir -p "${{WORK_DIR}}" /opt/roman-bin
 export HOME="/root"
 export PATH="/root/.cargo/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin"
 
-echo "=== Bootstrapping dependencies (libturbojpeg + curl + git) ==="
+echo "=== Bootstrapping dependencies (libturbojpeg0-dev + curl + git) ==="
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libturbojpeg0 curl ca-certificates tar gzip git
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libturbojpeg0-dev curl ca-certificates tar gzip git
 
 RESOLVED_SHA=$(git ls-remote "${{REPO_URL}}" "${{GIT_REF}}" | awk 'NR==1{{print $1}}')
 if [ -z "${{RESOLVED_SHA}}" ]; then
@@ -1265,7 +1265,7 @@ if gcloud storage cp "${{BIN_CACHE_URI}}" "${{BIN}}" 2>/dev/null; then
   echo "=== Reused prebuilt Linux release binary from ${{BIN_CACHE_URI}} ==="
 else
   echo "=== Building Linux release binary once from ${{REPO_URL}} @ ${{GIT_REF}} (${{RESOLVED_SHA}}) ==="
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libturbojpeg0-dev
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config
   if ! command -v cargo >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
     export PATH="/root/.cargo/bin:$PATH"
