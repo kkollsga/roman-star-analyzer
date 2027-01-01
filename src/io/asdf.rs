@@ -649,6 +649,328 @@ pub fn load_science_image(path: &Path) -> io::Result<AsdfScienceImage> {
     })
 }
 
+/// Zero-disk in-memory equivalent of `load_science_image`: parses an entire ASDF byte buffer
+/// directly from RAM, zero-copy slicing compressed blocks and decoding all planes in parallel
+/// (100% bit-exact with `load_science_image`).
+pub fn load_science_image_from_bytes(bytes: &[u8]) -> io::Result<AsdfScienceImage> {
+    let (yaml_text, first_block_offset) = match find_subslice(bytes, BLOCK_MAGIC) {
+        Some(pos) => {
+            if pos > 64 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ASDF YAML header exceeded 64 MiB without encountering binary block magic",
+                ));
+            }
+            (
+                String::from_utf8_lossy(&bytes[..pos]).into_owned(),
+                pos as u64,
+            )
+        }
+        None => {
+            if bytes.len() > 64 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ASDF YAML header exceeded 64 MiB without encountering binary block magic",
+                ));
+            }
+            (
+                String::from_utf8_lossy(bytes).into_owned(),
+                bytes.len() as u64,
+            )
+        }
+    };
+
+    let blocks = scan_binary_blocks_slice(bytes, first_block_offset);
+    let parsed = parse_yaml_summary(&yaml_text);
+
+    let target = parsed
+        .arrays
+        .iter()
+        .find(|a| a.name == "data" && a.shape.len() == 2 && a.datatype == "float32")
+        .or_else(|| {
+            parsed
+                .arrays
+                .iter()
+                .find(|a| a.shape.len() == 2 && a.datatype == "float32")
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "No 2D float32 science ndarray found in ASDF header",
+            )
+        })?;
+
+    let height = target.shape[0];
+    let width = target.shape[1];
+    if width == 0 || height == 0 || width > MAX_ASDF_DIM || height > MAX_ASDF_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid ASDF image dimensions {width}x{height}"),
+        ));
+    }
+    let _ = width
+        .checked_mul(height)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ASDF dimension overflow"))?;
+
+    let scale_c: Option<f32> = if parsed.is_level2 {
+        parsed
+            .conversion_megajanskys
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .map(|c| c as f32)
+    } else {
+        None
+    };
+
+    let err_meta = parsed.arrays.iter().find(|a| {
+        a.name == "err"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    });
+    let weight_meta = parsed.arrays.iter().find(|a| {
+        a.name == "weight"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    });
+    let dumo_meta = parsed.arrays.iter().find(|a| {
+        a.name == "dumo"
+            && a.shape == [height, width]
+            && (a.datatype == "float32" || a.datatype == "float16")
+    });
+    let dq_meta = parsed
+        .arrays
+        .iter()
+        .find(|a| a.name == "dq" && a.shape == [height, width] && a.datatype == "uint32");
+
+    let data_slice = slice_block_raw(bytes, &blocks, target.source_block)?;
+    let err_slice = match err_meta {
+        Some(m) => Some((m, slice_block_raw(bytes, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let weight_slice = match weight_meta {
+        Some(m) => Some((m, slice_block_raw(bytes, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let dumo_slice = match dumo_meta {
+        Some(m) => Some((m, slice_block_raw(bytes, &blocks, m.source_block)?)),
+        None => None,
+    };
+    let dq_slice = match dq_meta {
+        Some(m) => Some((m, slice_block_raw(bytes, &blocks, m.source_block)?)),
+        None => None,
+    };
+
+    let (data_res, err_res, weight_res, dumo_res, dq_res) = std::thread::scope(|s| {
+        let h_data = s.spawn(|| {
+            decode_float_plane_from_slice(
+                data_slice.0,
+                data_slice.1,
+                target,
+                width,
+                height,
+                scale_c,
+            )
+        });
+        let h_err = err_slice.map(|(m, (blk, sl))| {
+            s.spawn(move || decode_float_plane_from_slice(blk, sl, m, width, height, scale_c))
+        });
+        let h_weight = weight_slice.map(|(m, (blk, sl))| {
+            s.spawn(move || decode_float_plane_from_slice(blk, sl, m, width, height, None))
+        });
+        let h_dumo = dumo_slice.map(|(m, (blk, sl))| {
+            s.spawn(move || decode_float_plane_from_slice(blk, sl, m, width, height, scale_c))
+        });
+        let h_dq = dq_slice.map(|(m, (blk, sl))| {
+            s.spawn(move || decode_u32_plane_from_slice(blk, sl, m, width, height))
+        });
+
+        let data_r = h_data.join().unwrap();
+        let err_r = h_err.map(|h| h.join().unwrap()).transpose();
+        let weight_r = h_weight.map(|h| h.join().unwrap()).transpose();
+        let dumo_r = h_dumo.map(|h| h.join().unwrap()).transpose();
+        let dq_r = h_dq.map(|h| h.join().unwrap()).transpose();
+        (data_r, err_r, weight_r, dumo_r, dq_r)
+    });
+
+    let data = data_res?;
+    let err = err_res?;
+    let weight = weight_res?;
+    let dumo = dumo_res?;
+    let dq = dq_res?;
+
+    let wcs = parsed
+        .wcs
+        .or_else(|| resolve_binary_fits_wcs_slice(bytes, &blocks, &parsed.arrays));
+
+    Ok(AsdfScienceImage {
+        width,
+        height,
+        filter: parsed.filter,
+        detector: parsed.detector,
+        is_level2: parsed.is_level2,
+        original_unit: if parsed.is_level2 {
+            "DN/s".to_string()
+        } else {
+            "MJy/sr".to_string()
+        },
+        conversion_megajanskys: parsed.conversion_megajanskys,
+        pixel_area_sr: parsed.pixel_area_sr,
+        start_time: parsed.start_time,
+        mid_time: parsed.mid_time,
+        end_time: parsed.end_time,
+        ra_v1: parsed.ra_v1,
+        dec_v1: parsed.dec_v1,
+        spacecraft_xyz_km: parsed.spacecraft_xyz_km,
+        spacecraft_vxyz_kms: parsed.spacecraft_vxyz_kms,
+        ephemeris_reference_frame: parsed.ephemeris_reference_frame,
+        ephemeris_time: parsed.ephemeris_time,
+        ephemeris_type: parsed.ephemeris_type,
+        wcs,
+        data,
+        dumo,
+        err,
+        weight,
+        dq,
+    })
+}
+
+fn scan_binary_blocks_slice(bytes: &[u8], start_offset: u64) -> Vec<AsdfBlockInfo> {
+    let file_len = bytes.len() as u64;
+    let mut blocks = Vec::new();
+    let mut pos = start_offset;
+    let mut index = 0usize;
+
+    while pos + 54 <= file_len {
+        let p = pos as usize;
+        if &bytes[p..p + 4] != BLOCK_MAGIC {
+            break;
+        }
+        let header_size = u16::from_be_bytes([bytes[p + 4], bytes[p + 5]]) as u64;
+        if header_size < 48 || pos + 6 + header_size > file_len {
+            break;
+        }
+        let hdr = &bytes[p + 6..p + 6 + header_size as usize];
+        let comp_raw = &hdr[4..8];
+        let compression = comp_raw
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0)
+            .map(|b| b as char)
+            .collect::<String>();
+        let compression = if compression.is_empty() {
+            "none".to_string()
+        } else {
+            compression
+        };
+        let allocated_size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+        let used_size = u64::from_be_bytes(hdr[16..24].try_into().unwrap());
+        let data_size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
+
+        let payload_offset = pos + 6 + header_size;
+        blocks.push(AsdfBlockInfo {
+            index,
+            offset: payload_offset,
+            compression,
+            allocated_size,
+            used_size,
+            data_size,
+        });
+        pos = payload_offset.saturating_add(allocated_size);
+        index += 1;
+    }
+    blocks
+}
+
+fn slice_block_raw<'a>(
+    bytes: &'a [u8],
+    blocks: &'a [AsdfBlockInfo],
+    source_block: usize,
+) -> io::Result<(&'a AsdfBlockInfo, &'a [u8])> {
+    let blk = blocks.get(source_block).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Referenced ASDF block {source_block} out of range"),
+        )
+    })?;
+    if blk.used_size as usize > MAX_ASDF_BLOCK_BYTES
+        || blk.data_size as usize > MAX_ASDF_BLOCK_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "ASDF block {} exceeds safety limit ({} / {} bytes > {})",
+                blk.index, blk.used_size, blk.data_size, MAX_ASDF_BLOCK_BYTES
+            ),
+        ));
+    }
+    let start = blk.offset as usize;
+    let end = start.checked_add(blk.used_size as usize).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "ASDF block offset overflow")
+    })?;
+    if end > bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "ASDF block {} truncated ({end} > {})",
+                blk.index,
+                bytes.len()
+            ),
+        ));
+    }
+    Ok((blk, &bytes[start..end]))
+}
+
+fn resolve_binary_fits_wcs_slice(
+    bytes: &[u8],
+    blocks: &[AsdfBlockInfo],
+    arrays: &[AsdfNdarrayMeta],
+) -> Option<AsdfWcs> {
+    let decode_vec = |meta: &AsdfNdarrayMeta, expected_len: usize| -> Option<Vec<f64>> {
+        if meta.datatype != "float64" {
+            return None;
+        }
+        let (blk, sl) = slice_block_raw(bytes, blocks, meta.source_block).ok()?;
+        let raw = decompress_block_payload_slice(blk, sl).ok()?;
+        let need = expected_len * 8;
+        if raw.len() < need {
+            return None;
+        }
+        let big = meta.byteorder == "big";
+        let mut out = Vec::with_capacity(expected_len);
+        for &arr in raw[..need].as_chunks::<8>().0 {
+            let v = if big {
+                f64::from_be_bytes(arr)
+            } else {
+                f64::from_le_bytes(arr)
+            };
+            if !v.is_finite() {
+                return None;
+            }
+            out.push(v);
+        }
+        Some(out)
+    };
+    let find_1d2 = |name: &str| {
+        arrays
+            .iter()
+            .find(|a| a.name == name && a.shape == [2] && a.datatype == "float64")
+    };
+    let crpix_v = decode_vec(find_1d2("crpix")?, 2)?;
+    let crval_v = decode_vec(find_1d2("crval")?, 2)?;
+    let cdelt_v = decode_vec(find_1d2("cdelt")?, 2)?;
+    let pc = arrays
+        .iter()
+        .find(|a| a.name == "pc" && a.shape == [2, 2] && a.datatype == "float64")
+        .and_then(|m| decode_vec(m, 4))
+        .map(|v| [[v[0], v[1]], [v[2], v[3]]])
+        .unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+    Some(AsdfWcs::FitsTan {
+        crpix: [crpix_v[0], crpix_v[1]],
+        crval: [crval_v[0], crval_v[1]],
+        cdelt: [cdelt_v[0], cdelt_v[1]],
+        pc,
+    })
+}
+
 fn decode_f64_vec(
     file: &mut File,
     blocks: &[AsdfBlockInfo],
@@ -738,12 +1060,12 @@ fn read_block_raw<'a>(
     Ok((blk, compressed))
 }
 
-fn decompress_block_payload(blk: &AsdfBlockInfo, compressed: Vec<u8>) -> io::Result<Vec<u8>> {
+fn decompress_block_payload_slice(blk: &AsdfBlockInfo, compressed: &[u8]) -> io::Result<Vec<u8>> {
     match blk.compression.as_str() {
-        "none" => Ok(compressed),
+        "none" => Ok(compressed.to_vec()),
         "zlib" => {
             let max_out = (blk.data_size as usize).min(MAX_ASDF_BLOCK_BYTES);
-            let mut dec = ZlibDecoder::new(compressed.as_slice()).take((max_out + 1) as u64);
+            let mut dec = ZlibDecoder::new(compressed).take((max_out + 1) as u64);
             let mut out = Vec::with_capacity(max_out);
             dec.read_to_end(&mut out)?;
             if out.len() > max_out {
@@ -754,12 +1076,41 @@ fn decompress_block_payload(blk: &AsdfBlockInfo, compressed: Vec<u8>) -> io::Res
             }
             Ok(out)
         }
-        "lz4" => decompress_asdf_lz4(&compressed, blk.data_size as usize),
+        "lz4" => decompress_asdf_lz4(compressed, blk.data_size as usize),
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("Unsupported ASDF block compression '{other}'"),
         )),
     }
+}
+
+fn decompress_block_payload(blk: &AsdfBlockInfo, compressed: Vec<u8>) -> io::Result<Vec<u8>> {
+    if blk.compression == "none" {
+        return Ok(compressed);
+    }
+    decompress_block_payload_slice(blk, &compressed)
+}
+
+fn decode_float_plane_from_slice(
+    blk: &AsdfBlockInfo,
+    compressed: &[u8],
+    meta: &AsdfNdarrayMeta,
+    width: usize,
+    height: usize,
+    scale: Option<f32>,
+) -> io::Result<Vec<f32>> {
+    let elem_bytes = if meta.datatype == "float16" { 2 } else { 4 };
+    let expected_bytes = width * height * elem_bytes;
+    let raw_bytes = decompress_block_payload_slice(blk, compressed)?;
+    decode_float_plane_bytes(
+        blk.index,
+        &raw_bytes,
+        meta,
+        width,
+        height,
+        scale,
+        expected_bytes,
+    )
 }
 
 fn decode_float_plane_from_raw(
@@ -773,12 +1124,33 @@ fn decode_float_plane_from_raw(
     let elem_bytes = if meta.datatype == "float16" { 2 } else { 4 };
     let expected_bytes = width * height * elem_bytes;
     let raw_bytes = decompress_block_payload(blk, compressed)?;
+    decode_float_plane_bytes(
+        blk.index,
+        &raw_bytes,
+        meta,
+        width,
+        height,
+        scale,
+        expected_bytes,
+    )
+}
+
+fn decode_float_plane_bytes(
+    blk_index: usize,
+    raw_bytes: &[u8],
+    meta: &AsdfNdarrayMeta,
+    width: usize,
+    height: usize,
+    scale: Option<f32>,
+    expected_bytes: usize,
+) -> io::Result<Vec<f32>> {
+    let elem_bytes = if meta.datatype == "float16" { 2 } else { 4 };
     if raw_bytes.len() < expected_bytes {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!(
                 "ASDF block {} has {} bytes, expected at least {}",
-                blk.index,
+                blk_index,
                 raw_bytes.len(),
                 expected_bytes
             ),
@@ -832,6 +1204,33 @@ fn decode_float_plane_from_raw(
             };
             out.push(val);
         }
+    }
+    Ok(out)
+}
+
+fn decode_u32_plane_from_slice(
+    blk: &AsdfBlockInfo,
+    compressed: &[u8],
+    meta: &AsdfNdarrayMeta,
+    width: usize,
+    height: usize,
+) -> io::Result<Vec<u32>> {
+    let expected_bytes = width * height * 4;
+    let raw_bytes = decompress_block_payload_slice(blk, compressed)?;
+    if raw_bytes.len() < expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated uint32 ASDF block",
+        ));
+    }
+    let big_endian = meta.byteorder == "big";
+    let mut out = Vec::with_capacity(width * height);
+    for &arr in raw_bytes[..expected_bytes].as_chunks::<4>().0 {
+        out.push(if big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        });
     }
     Ok(out)
 }

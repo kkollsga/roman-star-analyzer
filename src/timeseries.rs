@@ -1437,11 +1437,17 @@ pub fn ingest_l2_series(
         .map(|(i, s)| (i, s.clone()))
         .collect();
     let prefetch_k = configured_prefetch_workers();
+    let stream_in_memory = !cfg.keep_raw;
     let mut prefetcher = if pending_remote.len() >= 2 && prefetch_k > 1 {
         Some(SourcePrefetcher::start(
             pending_remote,
             tmp_dir.clone(),
-            prefetch_k,
+            if stream_in_memory {
+                prefetch_k.min(3)
+            } else {
+                prefetch_k
+            },
+            stream_in_memory,
         ))
     } else {
         None
@@ -1466,10 +1472,15 @@ pub fn ingest_l2_series(
             } else {
                 materialize_source(src, &tmp_dir, idx)?
             }
+        } else if stream_in_memory && (src.starts_with("http://") || src.starts_with("https://")) {
+            materialize_source_streaming(src, &tmp_dir, idx)?
         } else {
             materialize_source(src, &tmp_dir, idx)?
         };
-        let img = load_science_image(&dl.local_path)?;
+        let img = match dl.preloaded_img.take() {
+            Some(pre) => pre,
+            None => load_science_image(&dl.local_path)?,
+        };
 
         // Immediately reclaim raw `.asdf` storage (~207 MB/frame) BEFORE alignment/extraction
         // so peak disk usage stays bounded to a single frame even across 1,000+ epoch runs!
@@ -6915,7 +6926,12 @@ struct SourcePrefetcher {
 }
 
 impl SourcePrefetcher {
-    fn start(pending: Vec<(usize, String)>, tmp_dir: PathBuf, max_in_flight: usize) -> Self {
+    fn start(
+        pending: Vec<(usize, String)>,
+        tmp_dir: PathBuf,
+        max_in_flight: usize,
+        stream_in_memory: bool,
+    ) -> Self {
         let cap = max_in_flight.clamp(1, 8);
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(PrefetchState {
@@ -6950,7 +6966,11 @@ impl SourcePrefetcher {
                     }
                 };
                 let (idx, url) = job;
-                let res = materialize_source(&url, &td, idx);
+                let res = if stream_in_memory {
+                    materialize_source_streaming(&url, &td, idx)
+                } else {
+                    materialize_source(&url, &td, idx)
+                };
                 let (mtx, cv) = &*sh;
                 let mut st = mtx.lock().unwrap();
                 st.in_flight = st.in_flight.saturating_sub(1);
@@ -7010,6 +7030,113 @@ struct MaterializedSource {
     input_sha256: String,
     etag: Option<String>,
     version_id: Option<String>,
+    preloaded_img: Option<AsdfScienceImage>,
+}
+
+/// Zero-disk remote streaming fetch: streams HTTP bytes directly into RAM while computing the
+/// exact full-file SHA-256 on the fly, then decodes all ASDF science planes in memory and frees
+/// the raw compressed buffer immediately (0 bytes of temp `.asdf` disk I/O, 100% bit-exact
+/// `input_sha256` and `snapshotDigest`).
+fn materialize_source_streaming(
+    src: &str,
+    tmp_dir: &Path,
+    idx: usize,
+) -> io::Result<MaterializedSource> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::process::Stdio;
+
+    if !(src.starts_with("http://") || src.starts_with("https://")) {
+        return materialize_source(src, tmp_dir, idx);
+    }
+
+    let hdr_path = tmp_dir.join(format!("epoch_{idx:04}.hdr"));
+    let mut child = Command::new("curl")
+        .args([
+            "-fL",
+            "-s",
+            "-S",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "-D",
+        ])
+        .arg(&hdr_path)
+        .arg(src)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Failed to capture curl stdout"))?;
+    const MAX_STREAM_ASDF_BYTES: usize = 1024 * 1024 * 1024;
+    let mut buf = Vec::with_capacity(8 * 1024 * 1024);
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        let n = stdout.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_STREAM_ASDF_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&hdr_path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Remote ASDF stream {src} exceeded 1 GiB safety bound"),
+            ));
+        }
+        hasher.update(&chunk[..n]);
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&hdr_path);
+        return Err(io::Error::other(format!(
+            "curl streaming failed downloading {src}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let mut etag = None;
+    let mut version_id = None;
+    if let Ok(hdr_text) = fs::read_to_string(&hdr_path) {
+        for line in hdr_text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('"').to_string();
+                if kl == "etag" && !val.is_empty() {
+                    etag = Some(val);
+                } else if kl == "x-amz-version-id" && !val.is_empty() {
+                    version_id = Some(val);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&hdr_path);
+
+    let raw_bytes = buf.len() as u64;
+    let input_sha256 = format!("{:x}", hasher.finalize());
+    let img = crate::io::asdf::load_science_image_from_bytes(&buf)?;
+    drop(buf);
+
+    Ok(MaterializedSource {
+        local_path: PathBuf::new(),
+        is_temp: false,
+        raw_bytes,
+        input_sha256,
+        etag,
+        version_id,
+        preloaded_img: Some(img),
+    })
 }
 
 impl MaterializedSource {
@@ -7081,6 +7208,7 @@ fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<Mater
             input_sha256,
             etag,
             version_id,
+            preloaded_img: None,
         })
     } else {
         let p = PathBuf::from(src);
@@ -7093,6 +7221,7 @@ fn materialize_source(src: &str, tmp_dir: &Path, idx: usize) -> io::Result<Mater
             input_sha256,
             etag: None,
             version_id: None,
+            preloaded_img: None,
         })
     }
 }
