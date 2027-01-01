@@ -1097,6 +1097,7 @@ pub fn run_cloud_work_plan(
                                 "--tile-gy".to_string(),
                                 target.tile_gy.to_string(),
                                 "--force".to_string(),
+                                "--thin".to_string(),
                             ],
                             &log_file,
                             threads_per_worker,

@@ -552,6 +552,11 @@ enum Commands {
         /// Allow overwriting an existing exported shard directory
         #[arg(long, default_value_t = false)]
         force: bool,
+
+        /// Export a thin shard (manifest + contribution.json + sanitized analysis/* only, skipping
+        /// binary epochs/ and catalog.rcc1; used for uncapped cloud and archival runs)
+        #[arg(long, default_value_t = false)]
+        thin: bool,
     },
 
     /// Zero-trust verifier for untrusted community contribution shards (used in GitHub Actions CI).
@@ -2562,6 +2567,7 @@ fn main() {
             tile_gx,
             tile_gy,
             force,
+            thin,
         } => {
             let sid = sector_id.unwrap_or_else(|| {
                 archive
@@ -2577,16 +2583,29 @@ fn main() {
                     "milky-way-heart".to_string()
                 }
             });
-            let meta = roman_star_analyzer::share::export_contribution_shard_with_options(
-                &archive,
-                &out,
-                &contributor,
-                &sid,
-                &rid,
-                tile_gx,
-                tile_gy,
-                force,
-            )
+            let meta = if thin {
+                roman_star_analyzer::share::export_contribution_shard_thin_with_options(
+                    &archive,
+                    &out,
+                    &contributor,
+                    &sid,
+                    &rid,
+                    tile_gx,
+                    tile_gy,
+                    force,
+                )
+            } else {
+                roman_star_analyzer::share::export_contribution_shard_with_options(
+                    &archive,
+                    &out,
+                    &contributor,
+                    &sid,
+                    &rid,
+                    tile_gx,
+                    tile_gy,
+                    force,
+                )
+            }
             .unwrap_or_else(|e| {
                 eprintln!("Export shard failed: {e}");
                 std::process::exit(1);

@@ -764,6 +764,58 @@ pub fn export_contribution_shard_with_options(
     tile_gy: Option<u32>,
     force: bool,
 ) -> io::Result<ContributionMetadata> {
+    export_contribution_shard_internal(
+        archive_dir,
+        out_dir,
+        contributor,
+        sector_id,
+        region_id,
+        tile_gx,
+        tile_gy,
+        force,
+        false,
+    )
+}
+
+/// Exports a validated thin contribution shard (`manifest.json`, `contribution.json`, and
+/// sanitized `analysis/*` only — no binary `epochs/` or `catalog.rcc1` copy). Designed for
+/// uncapped cloud/archival runs where raw binary epochs exceed the 128 MiB GitHub PR cap.
+#[allow(clippy::too_many_arguments)]
+pub fn export_contribution_shard_thin_with_options(
+    archive_dir: &Path,
+    out_dir: &Path,
+    contributor: &str,
+    sector_id: &str,
+    region_id: &str,
+    tile_gx: Option<u32>,
+    tile_gy: Option<u32>,
+    force: bool,
+) -> io::Result<ContributionMetadata> {
+    export_contribution_shard_internal(
+        archive_dir,
+        out_dir,
+        contributor,
+        sector_id,
+        region_id,
+        tile_gx,
+        tile_gy,
+        force,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_contribution_shard_internal(
+    archive_dir: &Path,
+    out_dir: &Path,
+    contributor: &str,
+    sector_id: &str,
+    region_id: &str,
+    tile_gx: Option<u32>,
+    tile_gy: Option<u32>,
+    force: bool,
+    thin: bool,
+) -> io::Result<ContributionMetadata> {
     if !is_valid_handle(contributor) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -834,42 +886,44 @@ pub fn export_contribution_shard_with_options(
     ));
     let _ = fs::remove_dir_all(&stage_dir);
     let mut stage_guard = StageDirGuard::new(stage_dir.clone());
-    fs::create_dir_all(stage_dir.join("epochs"))?;
     fs::create_dir_all(stage_dir.join("analysis"))?;
 
-    // Copy canonical manifest + catalog + compressed epoch shards (NEVER raw/ or local paths!).
+    // Copy canonical manifest (+ catalog & compressed epoch shards unless `--thin`!).
     fs::copy(
         archive_dir.join("manifest.json"),
         stage_dir.join("manifest.json"),
     )?;
-    for cat_name in ["catalog.rcc1", "catalog.json"] {
-        let p = archive_dir.join(cat_name);
-        if p.exists() {
-            fs::copy(&p, stage_dir.join(cat_name))?;
+    if !thin {
+        fs::create_dir_all(stage_dir.join("epochs"))?;
+        for cat_name in ["catalog.rcc1", "catalog.json"] {
+            let p = archive_dir.join(cat_name);
+            if p.exists() {
+                fs::copy(&p, stage_dir.join(cat_name))?;
+            }
         }
-    }
-    for ep in &manifest.epochs {
-        let src_ep = src.resolve_safe_rel(&ep.epoch_file)?;
-        let dst_ep = stage_dir.join(&ep.epoch_file);
-        if let Some(parent) = dst_ep.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&src_ep, &dst_ep)?;
-        if let Some(ref sf) = ep.stamp_file {
-            let src_st = src.resolve_safe_rel(sf)?;
-            let dst_st = stage_dir.join(sf);
-            if let Some(parent) = dst_st.parent() {
+        for ep in &manifest.epochs {
+            let src_ep = src.resolve_safe_rel(&ep.epoch_file)?;
+            let dst_ep = stage_dir.join(&ep.epoch_file);
+            if let Some(parent) = dst_ep.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&src_st, &dst_st)?;
-        }
-        if let Some(ref tf) = ep.transient_file {
-            let src_tr = src.resolve_safe_rel(tf)?;
-            let dst_tr = stage_dir.join(tf);
-            if let Some(parent) = dst_tr.parent() {
-                fs::create_dir_all(parent)?;
+            fs::copy(&src_ep, &dst_ep)?;
+            if let Some(ref sf) = ep.stamp_file {
+                let src_st = src.resolve_safe_rel(sf)?;
+                let dst_st = stage_dir.join(sf);
+                if let Some(parent) = dst_st.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_st, &dst_st)?;
             }
-            fs::copy(&src_tr, &dst_tr)?;
+            if let Some(ref tf) = ep.transient_file {
+                let src_tr = src.resolve_safe_rel(tf)?;
+                let dst_tr = stage_dir.join(tf);
+                if let Some(parent) = dst_tr.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_tr, &dst_tr)?;
+            }
         }
     }
 
@@ -906,17 +960,20 @@ pub fn export_contribution_shard_with_options(
         }
     }
 
-    // Validate the staged shard BEFORE moving into `out_dir` so exported shards are guaranteed self-consistent!
-    let staged_arc = RomanArchive::open_existing(&stage_dir)?;
-    let staged_val = staged_arc.validate()?;
-    if !staged_val.valid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Exported shard failed post-copy validation: {:?}",
-                staged_val.errors
-            ),
-        ));
+    // Validate the staged shard BEFORE moving into `out_dir` so full exported shards are
+    // guaranteed self-consistent (thin shards were already validated on the full source archive).
+    if !thin {
+        let staged_arc = RomanArchive::open_existing(&stage_dir)?;
+        let staged_val = staged_arc.validate()?;
+        if !staged_val.valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Exported shard failed post-copy validation: {:?}",
+                    staged_val.errors
+                ),
+            ));
+        }
     }
 
     let claims_planet = packets_claim_planet(&packets, reg_opt.as_ref());
@@ -951,10 +1008,18 @@ pub fn export_contribution_shard_with_options(
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
 
-    // Post-`contribution.json` 32 MiB hard-limit recheck (Phase 2): guarantees that writing
-    // `contribution.json` itself can NEVER push the finalized shard over the GitHub PR limit,
-    // and updates `meta.total_bytes` to the exact on-disk staged size!
+    // Post-`contribution.json` hard-limit recheck: enforces GitHub PR byte caps for standard
+    // full shards while always enforcing symlink/raw security checks and exact `meta.total_bytes`.
     let (final_total_bytes, final_size_errs) = check_shard_size_limits(&stage_dir)?;
+    let effective_errs = |errs: Vec<String>| -> Vec<String> {
+        if thin {
+            errs.into_iter()
+                .filter(|e| !e.contains("exceeds"))
+                .collect()
+        } else {
+            errs
+        }
+    };
     if final_total_bytes != meta.total_bytes {
         meta.total_bytes = final_total_bytes;
         fs::write(
@@ -962,11 +1027,12 @@ pub fn export_contribution_shard_with_options(
             serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
         )?;
         let (recheck_bytes, recheck_errs) = check_shard_size_limits(&stage_dir)?;
+        let recheck_errs = effective_errs(recheck_errs);
         if !recheck_errs.is_empty() {
             let hint = if manifest.stamps_archived {
-                " (hint: ingest without --stamps to keep community shards under the 32 MiB GitHub limit)"
+                " (hint: ingest without --stamps or pass --thin for uncapped cloud/archival exports)"
             } else {
-                ""
+                " (hint: pass --thin to export metadata and analysis JSON without copying binary epochs)"
             };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -974,16 +1040,19 @@ pub fn export_contribution_shard_with_options(
             ));
         }
         meta.total_bytes = recheck_bytes;
-    } else if !final_size_errs.is_empty() {
-        let hint = if manifest.stamps_archived {
-            " (hint: ingest without --stamps to keep community shards under the 32 MiB GitHub limit)"
-        } else {
-            ""
-        };
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}{hint}", final_size_errs.join("; ")),
-        ));
+    } else {
+        let final_size_errs = effective_errs(final_size_errs);
+        if !final_size_errs.is_empty() {
+            let hint = if manifest.stamps_archived {
+                " (hint: ingest without --stamps or pass --thin for uncapped cloud/archival exports)"
+            } else {
+                " (hint: pass --thin to export metadata and analysis JSON without copying binary epochs)"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}{hint}", final_size_errs.join("; ")),
+            ));
+        }
     }
 
     // Commit staged shard into `out_dir` with recoverable backup swap (never delete `out_dir`
