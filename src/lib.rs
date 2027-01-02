@@ -10,6 +10,7 @@ pub mod detect;
 pub mod detrend;
 pub mod epsf;
 pub mod imgdb;
+pub mod instrument;
 pub mod io;
 pub mod lookup;
 pub mod planet;

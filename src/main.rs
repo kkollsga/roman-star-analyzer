@@ -944,6 +944,13 @@ enum Commands {
         #[command(subcommand)]
         action: CloudAction,
     },
+
+    /// Inspect or validate a structured telescope/instrument profile JSON (`instruments/*.json`)
+    Instrument {
+        /// Optional path to a custom instrument JSON file (defaults to embedded `instruments/roman-wfi.json`)
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3812,5 +3819,23 @@ fn main() {
                 );
             }
         },
+
+        Commands::Instrument { file } => {
+            let prof = match file {
+                Some(path) => roman_star_analyzer::instrument::InstrumentProfile::load(&path)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Failed to load instrument profile {}: {e}", path.display());
+                        std::process::exit(1);
+                    }),
+                None => roman_star_analyzer::instrument::InstrumentProfile::roman_wfi().clone(),
+            };
+            let out = serde_json::json!({
+                "valid": true,
+                "digest": prof.digest(),
+                "computedPixelAreaSr": prof.computed_pixel_area_sr(),
+                "profile": prof,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        }
     }
 }

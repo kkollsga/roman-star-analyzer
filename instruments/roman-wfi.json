@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "roman-wfi",
+  "name": "Nancy Grace Roman Space Telescope — Wide Field Instrument",
+  "archiveFormat": "asdf",
+  "defaultS3BaseUrl": "https://stpubdata.s3.amazonaws.com/",
+  "detector": {
+    "widthPx": 4088,
+    "heightPx": 4088,
+    "centerX": 2044.0,
+    "centerY": 2044.0,
+    "pixelScaleArcsec": 0.11,
+    "defaultPixelAreaSr": 2.84e-13,
+    "detectorPrefix": "WFI",
+    "detectorCount": 18,
+    "detectors": [
+      "WFI01", "WFI02", "WFI03", "WFI04", "WFI05", "WFI06",
+      "WFI07", "WFI08", "WFI09", "WFI10", "WFI11", "WFI12",
+      "WFI13", "WFI14", "WFI15", "WFI16", "WFI17", "WFI18"
+    ]
+  },
+  "photometry": {
+    "apertureRadiiPx": {
+      "core": 1.5,
+      "nominal": 2.5,
+      "wide": 3.5
+    },
+    "minSysFloorFrac": 0.006,
+    "saturatedCoreMinAreaPx": 240,
+    "dqSaturatedBit": 1,
+    "centroidPassMaxPx": 0.25,
+    "centroidWarnMaxPx": 0.5,
+    "empiricalNoiseMinBinStars": 25
+  },
+  "filters": {
+    "defaultSurveyFilter": "F146",
+    "supported": [
+      "F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"
+    ],
+    "rgbDefault": {
+      "blue": "F087",
+      "green": "F146",
+      "red": "F213"
+    }
+  },
+  "astrometry": {
+    "mpcObservatoryCode": "289",
+    "horizonsNaifId": "-211",
+    "observerRegime": "sun_earth_l2",
+    "geocentricMinKm": 100.0,
+    "geocentricMaxKm": 5000000.0,
+    "catalogMatchRadiusArcsec": 0.25
+  }
+}

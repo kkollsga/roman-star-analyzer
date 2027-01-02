@@ -69,8 +69,9 @@ impl SpatialZeropointPlane {
             if f_obs > 1e-3 && f_ref > 1e-3 {
                 let ratio = f_ref / f_obs;
                 if ratio.is_finite() && (0.75..=1.35).contains(&ratio) {
-                    let u = (star.x_ref - 2044.0) / 2044.0;
-                    let v = (star.y_ref - 2044.0) / 2044.0;
+                    let det = &crate::instrument::InstrumentProfile::roman_wfi().detector;
+                    let u = (star.x_ref - det.center_x) / det.center_x.max(1.0);
+                    let v = (star.y_ref - det.center_y) / det.center_y.max(1.0);
                     pts.push((u, v, ratio));
                 }
             }
@@ -181,8 +182,9 @@ impl SpatialZeropointPlane {
 
     #[inline]
     pub fn eval(&self, x: f64, y: f64) -> f32 {
-        let u = (x - 2044.0) / 2044.0;
-        let v = (y - 2044.0) / 2044.0;
+        let det = &crate::instrument::InstrumentProfile::roman_wfi().detector;
+        let u = (x - det.center_x) / det.center_x.max(1.0);
+        let v = (y - det.center_y) / det.center_y.max(1.0);
         (self.c0 + self.c1 * u + self.c2 * v).clamp(0.82, 1.18) as f32
     }
 }

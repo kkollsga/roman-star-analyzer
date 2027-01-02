@@ -329,30 +329,34 @@ pub fn validate_aperture(aperture: &str) -> io::Result<()> {
 
 /// Normalizes a detector list (`["wfi04", "WFI05"]` -> `{"WFI04", "WFI05"}`).
 pub fn normalize_detector_filter(detectors: &[String]) -> io::Result<BTreeSet<String>> {
+    let prof = crate::instrument::InstrumentProfile::roman_wfi();
     let mut set = BTreeSet::new();
     for raw in detectors {
         for part in raw.split(',') {
-            let trimmed = part.trim().to_ascii_uppercase();
+            let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.len() != 5
-                || !trimmed.starts_with("WFI")
-                || !trimmed[3..].bytes().all(|b| b.is_ascii_digit())
-            {
+            let Some(canonical) = prof.normalize_detector(trimmed) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Invalid Roman detector '{part}' (expected WFI01..WFI18)"),
+                    format!(
+                        "Invalid detector '{part}' for instrument '{}' (expected one of {}..{})",
+                        prof.id,
+                        prof.detector
+                            .detectors
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("?"),
+                        prof.detector
+                            .detectors
+                            .last()
+                            .map(String::as_str)
+                            .unwrap_or("?"),
+                    ),
                 ));
-            }
-            let num: u32 = trimmed[3..].parse().unwrap_or(0);
-            if !(1..=18).contains(&num) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Detector '{trimmed}' out of range WFI01..WFI18"),
-                ));
-            }
-            set.insert(trimmed);
+            };
+            set.insert(canonical);
         }
     }
     Ok(set)
