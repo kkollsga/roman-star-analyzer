@@ -1090,8 +1090,7 @@ pub fn run_cloud_work_plan(
     let targets = Arc::new(plan.targets.clone());
     let plan_arc = Arc::new(plan.clone());
     let gcs_uri_arc = Arc::new(opts.gcs_run_uri.clone());
-    let threads_per_worker = (n_cpus / workers.max(1)).max(1);
-    let prefetch_per_worker = if workers <= 4 { 6 } else { 4 };
+    let prefetch_per_worker = if workers <= 4 { 8 } else { 4 };
     let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(workers));
 
     std::thread::scope(|s| {
@@ -1229,13 +1228,10 @@ pub fn run_cloud_work_plan(
                                 args.push("--no-dumo".to_string());
                             }
                             args.extend(chunk.iter().cloned());
-                            run_self_cli(
-                                &exe,
-                                &args,
-                                &log_file,
-                                threads_per_worker,
-                                prefetch_per_worker,
-                            )?;
+                            let dyn_threads = (n_cpus
+                                / active_w.load(std::sync::atomic::Ordering::Relaxed).max(1))
+                            .max(1);
+                            run_self_cli(&exe, &args, &log_file, dyn_threads, prefetch_per_worker)?;
                         }
 
                         let ep_after = count_manifest_epochs(&archive_dir);
@@ -1252,11 +1248,14 @@ pub fn run_cloud_work_plan(
                         if plan.detrend {
                             reanalyze_args.push("--detrend".to_string());
                         }
+                        let dyn_threads_re = (n_cpus
+                            / active_w.load(std::sync::atomic::Ordering::Relaxed).max(1))
+                        .max(1);
                         run_self_cli(
                             &exe,
                             &reanalyze_args,
                             &log_file,
-                            threads_per_worker,
+                            dyn_threads_re,
                             prefetch_per_worker,
                         )?;
                         // Note: `reanalyze` already executes `link_movers_from_archive` and
@@ -1265,6 +1264,9 @@ pub fn run_cloud_work_plan(
                         if let Some(parent) = export_dir.parent() {
                             fs::create_dir_all(parent)?;
                         }
+                        let dyn_threads_exp = (n_cpus
+                            / active_w.load(std::sync::atomic::Ordering::Relaxed).max(1))
+                        .max(1);
                         run_self_cli(
                             &exe,
                             &[
@@ -1287,7 +1289,7 @@ pub fn run_cloud_work_plan(
                                 "--thin".to_string(),
                             ],
                             &log_file,
-                            threads_per_worker,
+                            dyn_threads_exp,
                             prefetch_per_worker,
                         )?;
 

@@ -3521,10 +3521,7 @@ pub fn reanalyze_archive(
                     }
                 }
 
-                let n_threads_p1a = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .clamp(1, 16);
+                let n_threads_p1a = configured_worker_threads().max(1);
                 let p1a_chunk = b_len.div_ceil(n_threads_p1a).max(64);
                 let early_sr_ref = early_sysrem_basis.as_ref();
                 let eval_p1a = |c0: usize, c1: usize| -> Vec<(f32, f32, f32)> {
@@ -3708,7 +3705,7 @@ pub fn reanalyze_archive(
             star_scores: Vec<StarScore>,
         }
 
-        let n_score_threads = configured_worker_threads().min(8);
+        let n_score_threads = configured_worker_threads().max(1);
         let chunk_sz = if n_score_threads <= 1 || b_len < 256 {
             b_len.max(1)
         } else {
@@ -7874,7 +7871,7 @@ fn preprocess_l2_frame(img: &AsdfScienceImage, use_dumo: bool) -> (Vec<f32>, Vec
     let dq = img.dq.as_deref();
     let mut clean = vec![0.0f32; n];
     let mut valid = vec![0u8; n];
-    let n_threads = configured_worker_threads().min(8);
+    let n_threads = configured_worker_threads().max(1);
     let mut sample = Vec::with_capacity(n / 64 + 1);
 
     if n_threads <= 1 || n < 65_536 {
