@@ -994,6 +994,10 @@ enum CloudAction {
         #[arg(long, default_value_t = false)]
         no_link_visits: bool,
 
+        /// Disable SpatialZeropointPlane + 4-mode early-pass SysRem + 2D sub-pixel detrending (default: enabled)
+        #[arg(long, default_value_t = false)]
+        no_detrend: bool,
+
         /// Custom S3 prefix under `roman/...` (required when `--preset custom`)
         #[arg(long)]
         s3_prefix: Option<String>,
@@ -3549,6 +3553,7 @@ fn main() {
                 max_epochs,
                 detectors,
                 no_link_visits,
+                no_detrend,
                 s3_prefix,
                 program_id,
                 region_id,
@@ -3567,6 +3572,7 @@ fn main() {
                     max_epochs,
                     detectors,
                     link_visits: !no_link_visits,
+                    detrend: !no_detrend,
                     custom_s3_prefix: s3_prefix,
                     custom_program_id: program_id,
                     custom_region_id: region_id,

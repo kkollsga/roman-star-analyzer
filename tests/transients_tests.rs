@@ -2026,3 +2026,192 @@ fn zero_rescan_det_recurrence_stamp_negref_and_cross_detector_mover_coalescing()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cross_visit_wcs_shift_saturated_core_guard_and_host_embedded_supernova() {
+    use roman_star_analyzer::archive::SaturatedCoreFootprint;
+
+    let root = make_temp_dir("crossvisit_sn_host");
+    let dir_a = root.join("ngc6811_v03");
+    let dir_b = root.join("ngc6811_v04");
+    let arc_a = RomanArchive::open_or_create(&dir_a).unwrap();
+    let arc_b = RomanArchive::open_or_create(&dir_b).unwrap();
+
+    // 30 steady calibration stars + 1 extended host galaxy (id=30, AT2026amqr analogue!)
+    let dec0 = 46.20_f64;
+    let ra0 = 294.50_f64;
+    let cosd = dec0.to_radians().cos();
+    let scale_deg_px = 0.11 / 3600.0;
+
+    let mut cat_a = Vec::new();
+    let mut cat_b = Vec::new();
+
+    // Constant +0.65" RA, -0.45" Dec commissioning WCS offset in Visit B!
+    let wcs_off_ra_deg = (0.65 / 3600.0) / cosd;
+    let wcs_off_dec_deg = -0.45 / 3600.0;
+
+    for id in 0..30usize {
+        let x = 400.0 + (id % 6) as f64 * 550.0;
+        let y = 400.0 + (id / 6) as f64 * 600.0;
+        let ra = ra0 + (x - 2044.0) * scale_deg_px / cosd;
+        let dec = dec0 + (y - 2044.0) * scale_deg_px;
+        cat_a.push(ArchiveStar {
+            id,
+            x_ref: x,
+            y_ref: y,
+            ra_deg: Some(ra),
+            dec_deg: Some(dec),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 120.0,
+            fwhm_px: 2.0,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        });
+        cat_b.push(ArchiveStar {
+            id,
+            x_ref: x,
+            y_ref: y,
+            ra_deg: Some(ra + wcs_off_ra_deg),
+            dec_deg: Some(dec + wcs_off_dec_deg),
+            ref_flux_r15: 800.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 120.0,
+            fwhm_px: 2.0,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        });
+    }
+
+    // Extended host galaxy at (2044, 2044) hosting a +85% calibrated Type Ia SN in Visit B!
+    cat_a.push(ArchiveStar {
+        id: 30,
+        x_ref: 2044.0,
+        y_ref: 2044.0,
+        ra_deg: Some(ra0),
+        dec_deg: Some(dec0),
+        ref_flux_r15: 120.0,
+        ref_flux_r25: 200.0,
+        ref_flux_r35: 260.0,
+        ref_snr: 22.0,
+        fwhm_px: 4.5,
+        sharpness: 0.35,
+        roundness: 0.15,
+        psf_chi2: 2.5,
+        is_extended: true,
+    });
+    cat_b.push(ArchiveStar {
+        id: 30,
+        x_ref: 2044.0,
+        y_ref: 2044.0,
+        ra_deg: Some(ra0 + wcs_off_ra_deg),
+        dec_deg: Some(dec0 + wcs_off_dec_deg),
+        ref_flux_r15: 270.0,
+        ref_flux_r25: 370.0,
+        ref_flux_r35: 430.0,
+        ref_snr: 38.0,
+        fwhm_px: 3.1,
+        sharpness: 0.55,
+        roundness: 0.10,
+        psf_chi2: 1.8,
+        is_extended: true,
+    });
+
+    // Spurious bright-star diffraction knot in Visit B sitting inside Visit A's saturated core!
+    let sat_x = 1500.0;
+    let sat_y = 1500.0;
+    let sat_ra = ra0 + (sat_x - 2044.0) * scale_deg_px / cosd;
+    let sat_dec = dec0 + (sat_y - 2044.0) * scale_deg_px;
+    cat_b.push(ArchiveStar {
+        id: 31,
+        x_ref: sat_x + 4.0,
+        y_ref: sat_y + 3.0,
+        ra_deg: Some(sat_ra + wcs_off_ra_deg),
+        dec_deg: Some(sat_dec + wcs_off_dec_deg),
+        ref_flux_r15: 500.0,
+        ref_flux_r25: 600.0,
+        ref_flux_r35: 650.0,
+        ref_snr: 80.0,
+        fwhm_px: 2.2,
+        sharpness: 0.70,
+        roundness: 0.05,
+        psf_chi2: 1.2,
+        is_extended: false,
+    });
+
+    let sat_core = SaturatedCoreFootprint {
+        centroid_x: sat_x,
+        centroid_y: sat_y,
+        r_eq_px: 25.0,
+        area_px: 1960,
+        bbox: [1470, 1470, 1530, 1530],
+        cause: "saturated".into(),
+        edge_touch: false,
+    };
+
+    for (arc_v, cat_v, sat_v, obs_label) in [
+        (&arc_a, &cat_a, Some(vec![sat_core]), "ngc_v03"),
+        (&arc_b, &cat_b, None, "ngc_v04"),
+    ] {
+        let dig = arc_v.save_catalog(cat_v).unwrap();
+        let prof = ExtractionProfile::default();
+        let mut mv = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: "0.3.0".into(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof,
+            detector: Some("WFI04".into()),
+            filter: Some("F146".into()),
+            master_obs_id: obs_label.into(),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            ra_v1: Some(ra0),
+            dec_v1: Some(dec0),
+            catalog_digest: dig,
+            master_stars_count: cat_v.len(),
+            total_detected_ref_stars: cat_v.len(),
+            stamps_archived: false,
+            stamp_size: 0,
+            transients_archived: false,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            saturated_cores: sat_v,
+            snapshot_digest: String::new(),
+            raw_bytes_ingested_total: 0,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        arc_v.save_manifest(&mut mv).unwrap();
+    }
+
+    let rep = link_visits_cross_match(&[dir_a, dir_b], None).unwrap();
+    assert_eq!(
+        rep.matched_star_pairs, 31,
+        "WCS shift registration must match all 30 steady stars + 1 host galaxy despite 0.79\" offset"
+    );
+    assert!(
+        rep.cross_visit_new_sources.is_empty(),
+        "WCS shift + saturated-core guard must produce 0 false NEW_SOURCE_TRANSIENTs, got {:?}",
+        rep.cross_visit_new_sources
+    );
+    assert_eq!(
+        rep.cross_visit_brightenings.len(),
+        1,
+        "Must detect the +85% host-embedded supernova brightening"
+    );
+    let sn = &rep.cross_visit_brightenings[0];
+    assert!(sn.host_embedded);
+    assert_eq!(sn.star_id_in_bright, 30);
+    assert!(sn.delta_mag < -0.5);
+    assert!(sn.brightening_snr >= 6.0);
+
+    let _ = fs::remove_dir_all(&root);
+}

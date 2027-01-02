@@ -2413,3 +2413,368 @@ fn epoch_systematic_resets_confidence_and_dq_invalid_r35_or_comp_never_falsely_v
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn early_sysrem_drops_empirical_floor_and_recovers_shallow_lens_plus_m13_settling_veto() {
+    use roman_star_analyzer::planet::paczynski_amp_fs;
+
+    // Part A: 60 stars x 80 epochs with a 3% correlated chip-wide breathing mode (lifting raw
+    // empirical noise floor to ~3%, mimicking un-detrended LMC WFI04) + a shallow +4% FSPL lens
+    // on star #59. With `--detrend`, early-pass SysRem crushes the empirical floor and recovers #59!
+    let dir_a = std::env::temp_dir().join(format!("roman_early_sysrem_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_a);
+    let arc_a = RomanArchive::open_or_create(&dir_a).unwrap();
+    let n_stars = 60usize;
+    let n_epochs = 80usize;
+    let span = 12.0f64;
+
+    let catalog: Vec<ArchiveStar> = (0..n_stars)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 200.0 + (id % 10) as f64 * 350.0,
+            y_ref: 200.0 + (id / 10) as f64 * 550.0,
+            ra_deg: Some(80.5 + (id % 10) as f64 * 0.01),
+            dec_deg: Some(-69.3 + (id / 10) as f64 * 0.01),
+            ref_flux_r15: 750.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 180.0,
+            fwhm_px: 2.0,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_dig = arc_a.save_catalog(&catalog).unwrap();
+    let prof = ExtractionProfile::default();
+    let mut manifest = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "0.3.0".into(),
+        profile_digest: prof.digest(),
+        extraction_profile: prof,
+        detector: Some("WFI04".into()),
+        filter: Some("F146".into()),
+        master_obs_id: "sysrem_ep0".into(),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        ra_v1: Some(80.5),
+        dec_v1: Some(-69.3),
+        catalog_digest: cat_dig,
+        master_stars_count: n_stars,
+        total_detected_ref_stars: n_stars,
+        stamps_archived: false,
+        stamp_size: 0,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        snapshot_digest: String::new(),
+        raw_bytes_ingested_total: 0,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+
+    for ei in 0..n_epochs {
+        let t = ei as f64 * (span / (n_epochs - 1) as f64);
+        // Non-spatial common-mode thermal/jitter wave (+/- 3.8%, zero mean) that scalar ZP/plane
+        // cannot remove because each star has its own coupling coefficient `0.5..1.5`!
+        let mode1 = 0.038 * (std::f64::consts::TAU * t / 3.1).sin();
+        let mode2 = 0.022 * (std::f64::consts::TAU * t / 1.37 + 0.7).cos();
+        let mut recs = Vec::with_capacity(n_stars);
+        for id in 0..n_stars {
+            // Alternate sign of coupling so the chip-wide median stays ~1.0 (uncorrected by scalar ZP!)
+            let sign = if id % 2 == 0 { 1.0 } else { -1.0 };
+            let c1 = sign * (0.7 + 0.5 * ((id % 5) as f64 / 4.0));
+            let c2 = if id % 3 == 0 { 0.8 } else { -0.6 };
+            let mut rel = 1.0 + c1 * mode1 + c2 * mode2;
+            if id == 59 {
+                // Shallow +4.2% FSPL microlensing bump at t0 = 6.2h (Rubin & Szapudi regime)
+                let amp = paczynski_amp_fs(t, 6.2, 0.25, 2.2, 4.0);
+                rel *= amp;
+            }
+            let f = (1000.0 * rel) as f32;
+            recs.push(RawStarEpoch {
+                flux_r15: f * 0.75,
+                err_r15: 3.0,
+                flux_r25: f,
+                err_r25: 3.5,
+                flux_r35: f * 1.05,
+                err_r35: 4.5,
+                flux_psf: f,
+                err_psf: 3.5,
+                flux_dia: (f - 1000.0),
+                err_dia: 3.5,
+                sky_bg: 10.0,
+                sky_rms: 0.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35
+                    | RawStarEpoch::FLAG_HAS_PSF_DIA
+                    | RawStarEpoch::FLAG_HAS_DIA,
+            });
+        }
+        let obs_id = format!("sysrem_ep{ei:03}");
+        let (ef, psha, asha) = arc_a.save_epoch_records(&obs_id, &recs).unwrap();
+        manifest.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("s3://test/{ei}"),
+            start_time: format!("2026-11-29T{:02}:{:02}:00Z", ei / 6, (ei % 6) * 10),
+            mid_time: None,
+            exp_time_s: Some(60.0),
+            hours_since_start: t,
+            filter: Some("F146".into()),
+            detector: Some("WFI04".into()),
+            conversion_megajanskys: Some(0.215),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars,
+            alignment_accepted: true,
+            global_sky_bg: 10.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc_a.save_manifest(&mut manifest).unwrap();
+
+    let cfg_raw = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 0,
+        min_chi2_red: 4.0,
+        sys_floor_frac: 0.003,
+        export_csv: false,
+        write_outputs: false,
+        force_include_star_id: None,
+        detrend: false,
+    };
+    let (sum_raw, _) = reanalyze_archive(&arc_a, &cfg_raw).unwrap();
+    let raw_floor = sum_raw.empirical_noise_bins[0].calibrated_sys_floor_frac;
+    assert!(
+        raw_floor > 0.020,
+        "Un-detrended empirical floor must reflect >2% correlated jitter, got {raw_floor:.4}"
+    );
+
+    let cfg_det = ReanalyzeConfig {
+        detrend: true,
+        ..cfg_raw
+    };
+    let (sum_det, pkts_det) = reanalyze_archive(&arc_a, &cfg_det).unwrap();
+    let det_floor = sum_det.empirical_noise_bins[0].calibrated_sys_floor_frac;
+    assert!(
+        det_floor < 0.008,
+        "Early-pass SysRem must drop empirical floor from {raw_floor:.4} to <0.008, got {det_floor:.4}"
+    );
+    let p59 = pkts_det.iter().find(|p| p.star_id == 59).unwrap_or_else(|| {
+        panic!(
+            "Shallow FSPL star #59 missing with --detrend (raw_floor={raw_floor:.4}, det_floor={det_floor:.4}, var_cands={}, tr_cands={}, pkts={:?})",
+            sum_det.variable_candidates_found,
+            sum_det.transit_candidates_found,
+            pkts_det.iter().map(|p| (p.star_id, &p.classification, &p.vetting_status, p.confidence.as_deref())).collect::<Vec<_>>()
+        )
+    });
+    assert_eq!(p59.classification, "microlensing_candidate");
+    assert_eq!(p59.vetting_status, "PASS");
+    let _ = fs::remove_dir_all(&dir_a);
+
+    // Part B: Synchronized start-of-visit settling ramp (`ep=3..10`, 18 stars in a 60-star,
+    // 100-epoch M13-like archive) + 1 genuine isolated mid-visit FSPL lens (#59 at `ep=55..62`).
+    // All 18 synchronized `ep=3..10` ramps MUST be vetoed while isolated lens #59 stays PASS!
+    let dir_b = std::env::temp_dir().join(format!("roman_m13_sync_veto_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_b);
+    let arc_b = RomanArchive::open_or_create(&dir_b).unwrap();
+    let n_stars_b = 60usize;
+    let n_epochs_b = 100usize;
+    let span_b = 16.0f64;
+
+    let cat_b: Vec<ArchiveStar> = (0..n_stars_b)
+        .map(|id| ArchiveStar {
+            id,
+            x_ref: 300.0 + (id % 10) as f64 * 360.0,
+            y_ref: 300.0 + (id / 10) as f64 * 520.0,
+            ra_deg: Some(250.4 + (id % 10) as f64 * 0.01),
+            dec_deg: Some(36.4 + (id / 10) as f64 * 0.01),
+            ref_flux_r15: 750.0,
+            ref_flux_r25: 1000.0,
+            ref_flux_r35: 1050.0,
+            ref_snr: 140.0,
+            fwhm_px: 2.0,
+            sharpness: 0.72,
+            roundness: 0.02,
+            psf_chi2: 1.0,
+            is_extended: false,
+        })
+        .collect();
+    let cat_dig_b = arc_b.save_catalog(&cat_b).unwrap();
+    let prof_b = ExtractionProfile::default();
+    let mut man_b = ArchiveManifest {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        extractor_version: "0.3.0".into(),
+        profile_digest: prof_b.digest(),
+        extraction_profile: prof_b,
+        detector: Some("WFI14".into()),
+        filter: Some("F146".into()),
+        master_obs_id: "m13_ep0".into(),
+        pixel_scale_arcsec: 0.11,
+        pixel_area_sr: 2.84e-13,
+        ra_v1: Some(250.4),
+        dec_v1: Some(36.4),
+        catalog_digest: cat_dig_b,
+        master_stars_count: n_stars_b,
+        total_detected_ref_stars: n_stars_b,
+        stamps_archived: false,
+        stamp_size: 0,
+        transients_archived: false,
+        ref_frame_digest: None,
+        master_dia_digest: None,
+        ref_diff_bootstrap_obs_ids: None,
+        saturated_cores: None,
+        snapshot_digest: String::new(),
+        raw_bytes_ingested_total: 0,
+        archive_bytes_total: 0,
+        compression_ratio: 0.0,
+        epochs: Vec::new(),
+    };
+    for ei in 0..n_epochs_b {
+        let t = ei as f64 * (span_b / (n_epochs_b - 1) as f64);
+        let mut recs = Vec::with_capacity(n_stars_b);
+        for id in 0..n_stars_b {
+            let mut rel = 1.0f64;
+            if id < 18 && (3..=10).contains(&ei) {
+                // Synchronized +25% start-of-visit settling hump across 18 distinct stars!
+                rel = 1.25;
+            } else if id == 59 {
+                rel = paczynski_amp_fs(t, 9.5, 0.35, 0.85, 1.5);
+            }
+            let f = (1000.0 * rel) as f32;
+            recs.push(RawStarEpoch {
+                flux_r15: f * 0.75,
+                err_r15: 4.0,
+                flux_r25: f,
+                err_r25: 5.0,
+                flux_r35: f * 1.05,
+                err_r35: 6.0,
+                flux_psf: f,
+                err_psf: 5.0,
+                flux_dia: f - 1000.0,
+                err_dia: 5.0,
+                sky_bg: 8.0,
+                sky_rms: 0.5,
+                dx_px: 0.0,
+                dy_px: 0.0,
+                dq_r15: 0,
+                dq_r25: 0,
+                dq_r35: 0,
+                flags: RawStarEpoch::FLAG_IN_BOUNDS
+                    | RawStarEpoch::FLAG_CLEAN_R15
+                    | RawStarEpoch::FLAG_CLEAN_R25
+                    | RawStarEpoch::FLAG_CLEAN_R35
+                    | RawStarEpoch::FLAG_HAS_PSF_DIA
+                    | RawStarEpoch::FLAG_HAS_DIA,
+            });
+        }
+        let obs_id = format!("m13_ep{ei:03}");
+        let (ef, psha, asha) = arc_b.save_epoch_records(&obs_id, &recs).unwrap();
+        man_b.epochs.push(ArchiveEpochEntry {
+            obs_id,
+            source_uri: format!("s3://test/m13_{ei}"),
+            start_time: format!("2026-11-04T{:02}:{:02}:00Z", ei / 6, (ei % 6) * 10),
+            mid_time: None,
+            exp_time_s: Some(70.0),
+            hours_since_start: t,
+            filter: Some("F146".into()),
+            detector: Some("WFI14".into()),
+            conversion_megajanskys: Some(0.20),
+            raw_bytes: 1000,
+            input_sha256: format!("{ei:064x}"),
+            input_etag: None,
+            input_version_id: None,
+            epoch_file: ef,
+            payload_sha256: psha,
+            artifact_sha256: asha,
+            stamp_file: None,
+            stamp_sha256: None,
+            transient_file: None,
+            transient_sha256: None,
+            transient_count: None,
+            affine: Default::default(),
+            shift_x: 0.0,
+            shift_y: 0.0,
+            rotation_arcsec: 0.0,
+            align_rms_px: 0.01,
+            matched_align_stars: n_stars_b,
+            alignment_accepted: true,
+            global_sky_bg: 8.0,
+            zeropoint_r25_est: 1.0,
+            spacecraft_pos_km: None,
+            spacecraft_vel_kms: None,
+            ephemeris_reference_frame: None,
+            ephemeris_time: None,
+            ephemeris_type: None,
+            median_fwhm_px: None,
+            sky_rms: None,
+            transient_total_detected: None,
+            transient_min_retained_snr: None,
+            transient_ref_frames: None,
+        });
+    }
+    arc_b.save_manifest(&mut man_b).unwrap();
+
+    let cfg_b = ReanalyzeConfig {
+        aperture: ApertureChoice::R25,
+        top_candidates: 0,
+        min_chi2_red: 4.0,
+        sys_floor_frac: 0.003,
+        export_csv: false,
+        write_outputs: false,
+        force_include_star_id: None,
+        detrend: false,
+    };
+    let (_sum_b, pkts_b) = reanalyze_archive(&arc_b, &cfg_b).unwrap();
+    let pass_sync = pkts_b
+        .iter()
+        .filter(|p| p.star_id < 18 && p.vetting_status == "PASS")
+        .count();
+    assert_eq!(
+        pass_sync, 0,
+        "All 18 synchronized start-of-visit ep=3..10 settling ramps must be vetoed!"
+    );
+    let p_iso = pkts_b
+        .iter()
+        .find(|p| p.star_id == 59)
+        .expect("Isolated mid-visit FSPL lens #59 must be preserved");
+    assert_eq!(p_iso.vetting_status, "PASS");
+    assert_eq!(p_iso.classification, "microlensing_candidate");
+    let _ = fs::remove_dir_all(&dir_b);
+}

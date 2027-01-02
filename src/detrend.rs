@@ -209,8 +209,10 @@ pub fn detrend_subpixel_and_centroid(
         return rel_flux.to_vec();
     }
 
-    // 5 regressors: [1, dx, dy, cos(2pi*dx), sin(2pi*dx)] — compact & strongly regularized.
-    const P: usize = 5;
+    // 7 regressors: [1, dx, dy, cos(2pi*dx)-1, sin(2pi*dx), cos(2pi*dy)-1, sin(2pi*dy)] —
+    // removes periodic 2D intra-pixel sensitivity & centroid jitter in BOTH x and y on Roman's
+    // undersampled square WFI pixels while IRLS downweighting protects transits & lenses!
+    const P: usize = 7;
     let mut coef = [0.0f64; P];
     let mut pred = vec![1.0f64; n];
 
@@ -235,7 +237,8 @@ pub fn detrend_subpixel_and_centroid(
             let dx = (dx_px[i] as f64).clamp(-1.5, 1.5);
             let dy = (dy_px[i] as f64).clamp(-1.5, 1.5);
             let (s_x, c_x) = (std::f64::consts::TAU * dx).sin_cos();
-            let row = [1.0, dx, dy, c_x - 1.0, s_x];
+            let (s_y, c_y) = (std::f64::consts::TAU * dy).sin_cos();
+            let row = [1.0, dx, dy, c_x - 1.0, s_x, c_y - 1.0, s_y];
             for r in 0..P {
                 atb[r] += w * row[r] * y;
                 for c in 0..P {
@@ -248,7 +251,7 @@ pub fn detrend_subpixel_and_centroid(
         for (k, row) in ata.iter_mut().enumerate().take(P).skip(1) {
             row[k] += (row[k] * 0.02).max(1e-6);
         }
-        let Some(next_coef) = solve_5x5(ata, atb) else {
+        let Some(next_coef) = solve_7x7(ata, atb) else {
             return rel_flux.to_vec();
         };
         coef = next_coef;
@@ -256,8 +259,14 @@ pub fn detrend_subpixel_and_centroid(
             let dx = (dx_px[i] as f64).clamp(-1.5, 1.5);
             let dy = (dy_px[i] as f64).clamp(-1.5, 1.5);
             let (s_x, c_x) = (std::f64::consts::TAU * dx).sin_cos();
-            let trend =
-                coef[0] + coef[1] * dx + coef[2] * dy + coef[3] * (c_x - 1.0) + coef[4] * s_x;
+            let (s_y, c_y) = (std::f64::consts::TAU * dy).sin_cos();
+            let trend = coef[0]
+                + coef[1] * dx
+                + coef[2] * dy
+                + coef[3] * (c_x - 1.0)
+                + coef[4] * s_x
+                + coef[5] * (c_y - 1.0)
+                + coef[6] * s_y;
             pred[i] = 1.0 + trend;
         }
     }
@@ -272,8 +281,14 @@ pub fn detrend_subpixel_and_centroid(
         let dx = (dx_px[i] as f64).clamp(-1.5, 1.5);
         let dy = (dy_px[i] as f64).clamp(-1.5, 1.5);
         let (s_x, c_x) = (std::f64::consts::TAU * dx).sin_cos();
-        let sys = (coef[1] * dx + coef[2] * dy + coef[3] * (c_x - 1.0) + coef[4] * s_x)
-            .clamp(-0.04, 0.04);
+        let (s_y, c_y) = (std::f64::consts::TAU * dy).sin_cos();
+        let sys = (coef[1] * dx
+            + coef[2] * dy
+            + coef[3] * (c_x - 1.0)
+            + coef[4] * s_x
+            + coef[5] * (c_y - 1.0)
+            + coef[6] * s_y)
+            .clamp(-0.06, 0.06);
         out.push((rel_flux[i] as f64 / (1.0 + sys).max(0.5)) as f32);
     }
     out
@@ -439,11 +454,17 @@ impl SysRemBasis {
     /// Applies the trained SysRem basis to one target star using IRLS regression with a free
     /// baseline intercept so genuine transits and microlensing peaks are preserved (`< 5%` depth bias).
     pub fn apply(&self, rel_flux: &[f32], rel_err: &[f32], valid: &[bool]) -> Vec<f32> {
+        let mut out = rel_flux.to_vec();
+        self.apply_in_place(&mut out, rel_err, valid);
+        out
+    }
+
+    /// Allocation-free in-place SysRem detrending for high-throughput Pass 1a / Pass 2 screening.
+    pub fn apply_in_place(&self, rel_flux: &mut [f32], rel_err: &[f32], valid: &[bool]) {
         let n = rel_flux.len();
         if self.modes.is_empty() || self.modes[0].len() != n {
-            return rel_flux.to_vec();
+            return;
         }
-        let mut out: Vec<f64> = rel_flux.iter().map(|&v| v as f64).collect();
         for mode in &self.modes {
             // 4-pass IRLS fit of `y_i = c0 + coef * mode[i]` (protecting > 2.0σ excursions!)
             let mut c0 = 0.0f64;
@@ -451,12 +472,13 @@ impl SysRemBasis {
             for iter in 0..4 {
                 let (mut s11, mut s1a, mut saa, mut s1y, mut say) = (0.0, 0.0, 0.0, 0.0, 0.0);
                 for i in 0..n {
-                    if !valid[i] || !out[i].is_finite() || out[i] <= 0.0 {
+                    let v = rel_flux[i] as f64;
+                    if !valid[i] || !v.is_finite() || v <= 0.0 {
                         continue;
                     }
                     let sig = (rel_err[i] as f64).max(0.001);
                     let mut w = 1.0 / (sig * sig);
-                    let y = out[i] - 1.0;
+                    let y = v - 1.0;
                     if iter > 0 {
                         let res = (y - (c0 + coef * mode[i])).abs() / sig;
                         if res > 2.0 {
@@ -481,13 +503,13 @@ impl SysRemBasis {
                 }
             }
             for i in 0..n {
-                if valid[i] && out[i].is_finite() && out[i] > 0.0 {
-                    let corr = (coef * mode[i]).clamp(-0.04, 0.04);
-                    out[i] -= corr;
+                let v = rel_flux[i] as f64;
+                if valid[i] && v.is_finite() && v > 0.0 {
+                    let corr = (coef * mode[i]).clamp(-0.08, 0.08);
+                    rel_flux[i] = (v - corr).max(1e-4) as f32;
                 }
             }
         }
-        out.into_iter().map(|v| v as f32).collect()
     }
 }
 
@@ -524,10 +546,10 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> [f64; 3] {
     x
 }
 
-fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
-    for col in 0..5 {
+fn solve_7x7(mut a: [[f64; 7]; 7], mut b: [f64; 7]) -> Option<[f64; 7]> {
+    for col in 0..7 {
         let mut piv = col;
-        for r in (col + 1)..5 {
+        for r in (col + 1)..7 {
             if a[r][col].abs() > a[piv][col].abs() {
                 piv = r;
             }
@@ -538,18 +560,18 @@ fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f64; 5]> {
         a.swap(col, piv);
         b.swap(col, piv);
         let diag = a[col][col];
-        for r in (col + 1)..5 {
+        for r in (col + 1)..7 {
             let f = a[r][col] / diag;
-            for c in col..5 {
+            for c in col..7 {
                 a[r][c] -= f * a[col][c];
             }
             b[r] -= f * b[col];
         }
     }
-    let mut x = [0.0; 5];
-    for r in (0..5).rev() {
+    let mut x = [0.0; 7];
+    for r in (0..7).rev() {
         let mut s = b[r];
-        for c in (r + 1)..5 {
+        for c in (r + 1)..7 {
             s -= a[r][c] * x[c];
         }
         x[r] = s / a[r][r];

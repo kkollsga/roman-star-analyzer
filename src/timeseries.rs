@@ -3388,6 +3388,11 @@ pub fn reanalyze_archive(
     // Measures actual epoch-to-epoch MAD scatter of quiet stars in each magnitude bin and inflates
     // underestimated formal error floors before variability screening and template fitting (strictly
     // offline on archived RCE3 records; zero rescan and never shrinks below `cfg.sys_floor_frac`).
+    // When `cfg.detrend` is active (`n_epochs >= 10`), also trains a 4-mode `SysRemBasis` from up
+    // to 512 quiet high-SNR reference stars on the first loaded block and applies it BEFORE both
+    // empirical noise calibration and Pass 2 screening so correlated detector jitter/ramps never
+    // inflate the noise floor above shallow microlensing/transit regimes!
+    let mut early_sysrem_basis: Option<crate::detrend::SysRemBasis> = None;
     let empirical_noise_bins: Vec<EmpiricalNoiseBin> =
         if n_stars >= MIN_EMPIRICAL_NOISE_BIN_STARS && n_epochs >= 4 {
             let mut noise_samples: Vec<(f32, f32, f32)> = Vec::with_capacity(n_stars);
@@ -3443,13 +3448,89 @@ pub fn reanalyze_archive(
 
                 loaded_block = Some((block_start, block_end));
 
+                // Train early SysRem basis once on the first block when `--detrend` is on.
+                // Strictly require spike-free quiet reference stars (`max_rel_dev <= 3.5 * mad_rms`)
+                // so a genuine transit or microlensing star can NEVER contaminate the SysRem basis!
+                if cfg.detrend && n_epochs >= 10 && early_sysrem_basis.is_none() {
+                    let mut cand_refs: Vec<(f32, usize, f32)> = Vec::new();
+                    for bi in 0..b_len {
+                        let st = &catalog[block_start + bi];
+                        if st.is_extended || st.ref_snr < 35.0 {
+                            continue;
+                        }
+                        let mut clean_f: Vec<f32> = (0..n_epochs)
+                            .filter(|&ei| {
+                                blk_clean[bi][ei]
+                                    && blk_flux[bi][ei].is_finite()
+                                    && blk_flux[bi][ei] > 0.0
+                            })
+                            .map(|ei| blk_flux[bi][ei])
+                            .collect();
+                        if clean_f.len() < min_clean_pre {
+                            continue;
+                        }
+                        clean_f.sort_by(|a, b| a.total_cmp(b));
+                        let mf = symmetric_median_f32(&clean_f);
+                        if !mf.is_finite() || mf <= 0.0 {
+                            continue;
+                        }
+                        let mut devs: Vec<f32> =
+                            clean_f.iter().map(|&v| (v / mf - 1.0).abs()).collect();
+                        devs.sort_by(|a, b| a.total_cmp(b));
+                        let mad_rms = 1.4826 * symmetric_median_f32(&devs);
+                        let max_dev = devs.last().copied().unwrap_or(1.0);
+                        let max_allowed_dev = (mad_rms * 3.5).clamp(0.004, 0.12);
+                        if mad_rms.is_finite() && mad_rms <= 0.06 && max_dev <= max_allowed_dev {
+                            cand_refs.push((mad_rms, bi, mf));
+                        }
+                    }
+                    // Deterministic quietest-first selection (up to 512 spike-free reference stars).
+                    cand_refs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let take_n = cand_refs.len().min(512);
+                    if take_n >= 25 {
+                        let mut ref_rels = Vec::with_capacity(take_n);
+                        let mut ref_errs = Vec::with_capacity(take_n);
+                        let mut ref_cleans = Vec::with_capacity(take_n);
+                        let sys_f = cfg.sys_floor_frac;
+                        for &(_, bi, mf) in cand_refs.iter().take(take_n) {
+                            let se = mf * sys_f;
+                            ref_rels.push(
+                                blk_flux[bi]
+                                    .iter()
+                                    .map(|&f| if mf > 0.0 { f / mf } else { 1.0 })
+                                    .collect(),
+                            );
+                            ref_errs.push(
+                                blk_err[bi]
+                                    .iter()
+                                    .map(|&e| ((e * e + se * se).sqrt() / mf.max(1e-6)).max(0.001))
+                                    .collect(),
+                            );
+                            ref_cleans.push(blk_clean[bi].clone());
+                        }
+                        let n_modes = if take_n >= 100 { 4 } else { 2 };
+                        let basis = crate::detrend::SysRemBasis::fit(
+                            &ref_rels,
+                            &ref_errs,
+                            &ref_cleans,
+                            n_modes,
+                        );
+                        if !basis.modes.is_empty() {
+                            early_sysrem_basis = Some(basis);
+                        }
+                    }
+                }
+
                 let n_threads_p1a = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
                     .clamp(1, 16);
                 let p1a_chunk = b_len.div_ceil(n_threads_p1a).max(64);
+                let early_sr_ref = early_sysrem_basis.as_ref();
                 let eval_p1a = |c0: usize, c1: usize| -> Vec<(f32, f32, f32)> {
                     let mut local = Vec::with_capacity(c1 - c0);
+                    let mut tmp_rel = vec![1.0f32; n_epochs];
+                    let mut tmp_err = vec![0.02f32; n_epochs];
                     for bi in c0..c1 {
                         let si = block_start + bi;
                         let mut clean_fluxes: Vec<f32> = (0..n_epochs)
@@ -3487,13 +3568,25 @@ pub fn reanalyze_archive(
                             continue;
                         }
                         let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
+                        for ei in 0..n_epochs {
+                            tmp_rel[ei] = blk_flux[bi][ei] / med_f;
+                            let fe = blk_err[bi][ei] / med_f;
+                            tmp_err[ei] = (fe * fe + cfg.sys_floor_frac * cfg.sys_floor_frac)
+                                .sqrt()
+                                .max(0.001);
+                        }
+                        if let Some(sb) = early_sr_ref {
+                            sb.apply_in_place(&mut tmp_rel, &tmp_err, &blk_clean[bi]);
+                        }
                         let mut rels: Vec<f32> = (0..n_epochs)
                             .filter(|&ei| {
                                 blk_clean[bi][ei]
                                     && blk_flux[bi][ei].is_finite()
                                     && blk_flux[bi][ei] > 0.0
+                                    && tmp_rel[ei].is_finite()
+                                    && tmp_rel[ei] > 0.0
                             })
-                            .map(|ei| blk_flux[bi][ei] / med_f)
+                            .map(|ei| tmp_rel[ei])
                             .collect();
                         let mut ferrs: Vec<f32> = (0..n_epochs)
                             .filter(|&ei| {
@@ -3676,12 +3769,35 @@ pub fn reanalyze_archive(
                 .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
                 let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
 
+                let eff_sys_floor =
+                    lookup_empirical_sys_floor(&empirical_noise_bins, med_mag, cfg.sys_floor_frac);
+                let sys_err = med_f * eff_sys_floor;
+
+                for ei in 0..n_epochs {
+                    let f = blk_flux[bi][ei];
+                    let fe = blk_err[bi][ei];
+                    let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
+                    l_rel_buf[ei] = if med_f > 0.0 { f / med_f } else { 1.0 };
+                    l_err_buf[ei] = if med_f > 0.0 { sig / med_f } else { 0.02 };
+                }
+                if let Some(ref sb) = early_sysrem_basis {
+                    sb.apply_in_place(&mut l_rel_buf, &l_err_buf, &blk_clean[bi]);
+                }
+
                 let rels: Vec<f64> = (0..n_epochs)
                     .filter(|&ei| {
-                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
+                        blk_clean[bi][ei]
+                            && blk_flux[bi][ei].is_finite()
+                            && blk_flux[bi][ei] > 0.0
+                            && l_rel_buf[ei].is_finite()
+                            && l_rel_buf[ei] > 0.0
                     })
-                    .map(|ei| (blk_flux[bi][ei] / med_f) as f64)
+                    .map(|ei| l_rel_buf[ei] as f64)
                     .collect();
+                if rels.len() < 2 {
+                    out.star_updates.push((si, med_f, med_mag, 0.0, 0.0));
+                    continue;
+                }
                 let mean_r = rels.iter().sum::<f64>() / rels.len() as f64;
                 let var_r = rels.iter().map(|r| (r - mean_r).powi(2)).sum::<f64>()
                     / (rels.len() - 1).max(1) as f64;
@@ -3695,9 +3811,6 @@ pub fn reanalyze_archive(
                     2.0
                 };
 
-                let eff_sys_floor =
-                    lookup_empirical_sys_floor(&empirical_noise_bins, med_mag, cfg.sys_floor_frac);
-                let sys_err = med_f * eff_sys_floor;
                 let mut chi2 = 0.0f64;
                 let mut n_good = 0usize;
                 let mut max_dip_sig = 0.0f32;
@@ -3714,19 +3827,20 @@ pub fn reanalyze_archive(
                 l_spike_eps.clear();
                 l_spike2_eps.clear();
                 for ei in 0..n_epochs {
-                    let f = blk_flux[bi][ei];
-                    let fe = blk_err[bi][ei];
-                    let sig = (fe * fe + sys_err * sys_err).sqrt().max(1e-6);
-                    l_rel_buf[ei] = if med_f > 0.0 { f / med_f } else { 1.0 };
-                    l_err_buf[ei] = if med_f > 0.0 { sig / med_f } else { 0.02 };
-
-                    if !blk_clean[bi][ei] || !f.is_finite() || f <= 0.0 {
+                    let raw_f = blk_flux[bi][ei];
+                    if !blk_clean[bi][ei] || !raw_f.is_finite() || raw_f <= 0.0 {
                         continue;
                     }
+                    let rel_v = l_rel_buf[ei];
+                    if !rel_v.is_finite() || rel_v <= 0.0 {
+                        continue;
+                    }
+                    let f = rel_v * med_f;
+                    let sig = (l_err_buf[ei] * med_f).max(1e-6);
                     let dev = (f - med_f) / sig;
                     if catalog[si].ref_snr >= 25.0 {
                         out.epoch_clean_cnt[ei] += 1;
-                        let rel_r = (f / med_f) as f64;
+                        let rel_r = rel_v as f64;
                         if dev <= -2.5 {
                             l_dip_eps.push((ei, (1.0 - rel_r).max(0.0)));
                         }
@@ -4397,8 +4511,12 @@ pub fn reanalyze_archive(
         }
     }
 
-    // Optional Phase 2 SysRem basis trained on quiet comparison stars when `cfg.detrend` is active.
-    let sysrem_basis = if cfg.detrend && n_epochs >= 10 {
+    // Optional Phase 2 SysRem basis: reuse the Pass-1a 4-mode basis when trained (ensuring exact
+    // consistency between empirical floor calibration, Pass-2 screening, and Pass-4 proof packets),
+    // otherwise fit from quiet comparison stars in `needed_vec` when `cfg.detrend` is active.
+    let sysrem_basis = if let Some(early) = early_sysrem_basis {
+        Some(early)
+    } else if cfg.detrend && n_epochs >= 10 {
         let mut ref_rels = Vec::new();
         let mut ref_errs = Vec::new();
         let mut ref_cleans = Vec::new();
@@ -4425,11 +4543,94 @@ pub fn reanalyze_archive(
             &ref_rels,
             &ref_errs,
             &ref_cleans,
-            2,
+            4,
         ))
     } else {
         None
     };
+
+    // Apply SysRem consistently across ALL Pass-3/4 channels (`flux_table` for targets,
+    // comparison stars & local neighbors, plus `r15`/`r35`/`psf`/`dia` for candidate packets)
+    // when `--detrend` is active, so un-detrended comparison stars or PSF/DIA channels can NEVER
+    // falsely contradict a SysRem-detrended shallow transit or microlensing signal!
+    if cfg.detrend {
+        if let Some(ref sb) = sysrem_basis {
+            let mut tmp_rel = vec![1.0f32; n_epochs];
+            let mut tmp_err = vec![0.02f32; n_epochs];
+            for (pos, &si) in needed_vec.iter().enumerate() {
+                let mf = median_fluxes[si];
+                if !mf.is_finite() || mf <= 0.0 {
+                    continue;
+                }
+                let eff_floor = lookup_empirical_sys_floor(
+                    &empirical_noise_bins,
+                    median_mags[si],
+                    cfg.sys_floor_frac,
+                );
+                let sys_e = mf * eff_floor;
+                for ei in 0..n_epochs {
+                    let f = flux_table[pos][ei];
+                    let fe = err_table[pos][ei];
+                    tmp_rel[ei] = f / mf;
+                    tmp_err[ei] = ((fe * fe + sys_e * sys_e).sqrt() / mf).max(0.001);
+                }
+                sb.apply_in_place(&mut tmp_rel, &tmp_err, &clean_table[pos]);
+                for ei in 0..n_epochs {
+                    if clean_table[pos][ei] && tmp_rel[ei].is_finite() && tmp_rel[ei] > 0.0 {
+                        flux_table[pos][ei] = tmp_rel[ei] * mf;
+                    }
+                }
+                if pos < n_top {
+                    let detrend_aux = |row: &mut [f32], mask: &[bool]| {
+                        let mut vals: Vec<f32> = (0..n_epochs)
+                            .filter(|&ei| mask[ei] && row[ei].is_finite() && row[ei] > 0.0)
+                            .map(|ei| row[ei])
+                            .collect();
+                        if vals.len() < 10 {
+                            return;
+                        }
+                        vals.sort_by(|a, b| a.total_cmp(b));
+                        let amf = symmetric_median_f32(&vals);
+                        if !amf.is_finite() || amf <= 0.0 {
+                            return;
+                        }
+                        let mut arel: Vec<f32> = (0..n_epochs)
+                            .map(|ei| if mask[ei] { row[ei] / amf } else { 1.0 })
+                            .collect();
+                        sb.apply_in_place(&mut arel, &tmp_err, mask);
+                        for ei in 0..n_epochs {
+                            if mask[ei] && arel[ei].is_finite() && arel[ei] > 0.0 {
+                                row[ei] = arel[ei] * amf;
+                            }
+                        }
+                    };
+                    detrend_aux(&mut r15_table[pos], &r15_clean_table[pos]);
+                    detrend_aux(&mut r35_table[pos], &r35_clean_table[pos]);
+                    detrend_aux(&mut psf_table[pos], &psf_clean_table[pos]);
+                    let dia_valid_cnt = (0..n_epochs)
+                        .filter(|&ei| dia_clean_table[pos][ei] && dia_table[pos][ei].is_finite())
+                        .count();
+                    if dia_valid_cnt >= 10 {
+                        let mut drel: Vec<f32> = (0..n_epochs)
+                            .map(|ei| {
+                                if dia_clean_table[pos][ei] && dia_table[pos][ei].is_finite() {
+                                    (1.0 + dia_table[pos][ei] / mf).max(0.05)
+                                } else {
+                                    1.0
+                                }
+                            })
+                            .collect();
+                        sb.apply_in_place(&mut drel, &tmp_err, &dia_clean_table[pos]);
+                        for ei in 0..n_epochs {
+                            if dia_clean_table[pos][ei] && drel[ei].is_finite() {
+                                dia_table[pos][ei] = (drel[ei] - 1.0) * mf;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Offline multi-channel transient analysis (Channel B: Solar System movers + Channel C: new-source
     // explosions/novae) directly from archived `transients/*.rctd1.lz4` with ZERO NASA re-downloads!
@@ -4504,9 +4705,9 @@ pub fn reanalyze_archive(
         }
 
         if cfg.detrend {
-            if let Some(ref sb) = sysrem_basis {
-                rfl = sb.apply(&rfl, &rer, &val_mask);
-            }
+            // Note: `flux_table[pos]` was already SysRem-detrended consistently across targets,
+            // comparison stars, and auxiliary channels above; apply per-star 2D sub-pixel phase
+            // & centroid decorrelation here.
             rfl = crate::detrend::detrend_subpixel_and_centroid(
                 &rfl,
                 &rer,
@@ -5031,6 +5232,94 @@ pub fn reanalyze_archive(
         }
     }
 
+    // Synchronized event-epoch cluster veto (`det-v11`): catches localized-region or start-of-visit
+    // thermal/persistence settling ramps (e.g., M13 core `ep=3..11`) where >= 12 distinct PASS
+    // brightening/microlensing packets simultaneously peak on the exact same `±1` epoch window
+    // (a physical impossibility for independent astrophysical microlensing/flares!). Protects
+    // genuine bright flares/supernovae whose amplitude exceeds 3x the synchronized group median.
+    if n_epochs >= 6 && packets.len() >= 12 {
+        let mut bright_pkt_eps: Vec<(usize, Vec<usize>, f64)> = Vec::new();
+        for (pi, p) in packets.iter().enumerate() {
+            let is_bright = p.vetting_status == "PASS"
+                && ((p.max_spike_sigma >= 3.5
+                    && p.max_spike_sigma > p.max_dip_sigma
+                    && p.classification != "transit_candidate")
+                    || p.planet_analysis.microlensing.is_some());
+            if !is_bright {
+                continue;
+            }
+            let max_rel = p
+                .light_curve
+                .iter()
+                .filter(|pt| pt.dq_clean)
+                .map(|pt| pt.rel_flux as f64)
+                .fold(1.0f64, f64::max);
+            let max_spk = (max_rel - 1.0).max(0.0);
+            if max_spk < 0.015 {
+                continue;
+            }
+            let thr = 1.0 + 0.45 * max_spk;
+            let eps: Vec<usize> = p
+                .light_curve
+                .iter()
+                .enumerate()
+                .filter(|&(_, pt)| pt.dq_clean && (pt.rel_flux as f64) >= thr)
+                .map(|(ei, _)| ei)
+                .collect();
+            if eps.len() >= 2 && eps.len() * 3 <= n_epochs {
+                bright_pkt_eps.push((pi, eps, max_spk));
+            }
+        }
+        let total_bright = bright_pkt_eps.len();
+        if total_bright >= 12 {
+            let mut ep_win_stars = vec![0usize; n_epochs];
+            for (_, eps, _) in &bright_pkt_eps {
+                let mut seen = vec![false; n_epochs];
+                for &ei in eps {
+                    let lo = ei.saturating_sub(1);
+                    let hi = (ei + 1).min(n_epochs - 1);
+                    for s in &mut seen[lo..=hi] {
+                        *s = true;
+                    }
+                }
+                for (ei, &hit) in seen.iter().enumerate() {
+                    if hit {
+                        ep_win_stars[ei] += 1;
+                    }
+                }
+            }
+            let is_sync_ep: Vec<bool> = ep_win_stars
+                .iter()
+                .map(|&cnt| cnt >= 25 || (cnt >= 12 && cnt * 4 >= total_bright))
+                .collect();
+            if is_sync_ep.iter().any(|&v| v) {
+                let mut sync_spks: Vec<f64> = Vec::new();
+                let mut flagged_pkts: Vec<(usize, f64)> = Vec::new();
+                for (pi, eps, max_spk) in &bright_pkt_eps {
+                    let overlap = eps.iter().filter(|&&ei| is_sync_ep[ei]).count();
+                    if overlap * 5 >= eps.len() * 2 {
+                        sync_spks.push(*max_spk);
+                        flagged_pkts.push((*pi, *max_spk));
+                    }
+                }
+                if sync_spks.len() >= 12 {
+                    sync_spks.sort_by(|a, b| a.total_cmp(b));
+                    let med_sync_spk = sync_spks[sync_spks.len() / 2].max(0.02);
+                    for (pi, max_spk) in flagged_pkts {
+                        if max_spk <= 3.0 * med_sync_spk {
+                            if !hard_vetoes[pi].contains(&ReasonCode::ChipSystematic) {
+                                hard_vetoes[pi].push(ReasonCode::ChipSystematic);
+                            }
+                            if packets[pi].vetting_status == "PASS" {
+                                packets[pi].vetting_status = "EPOCH_SYSTEMATIC".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Quota-independent local brightening correlation check (`det-v10`): catches bright
     // co-occurring local positive artifacts (ghost reflections, diffraction spikes, sky-patch
     // jumps within 250 px) against ALL qualifying nearby brightening stars in `local_bright_lists`
@@ -5105,17 +5394,30 @@ pub fn reanalyze_archive(
             if nb_eps.len() < 2 {
                 continue;
             }
-            let shared = my_eps.iter().filter(|ep| nb_eps.contains(ep)).count();
+            let shared_eps: Vec<usize> = my_eps
+                .iter()
+                .copied()
+                .filter(|ep| nb_eps.contains(ep))
+                .collect();
+            let shared = shared_eps.len();
             if shared >= 2 && (shared * 2 >= my_eps.len() || shared * 2 >= nb_eps.len()) {
-                let mut xs = Vec::new();
-                let mut ys = Vec::new();
-                for (ei, pt) in p.light_curve.iter().enumerate() {
-                    if pt.dq_clean && nb_clean[ei] && nb_flux[ei].is_finite() && nb_flux[ei] > 0.0 {
-                        xs.push(pt.rel_flux as f64);
-                        ys.push(nb_flux[ei] as f64 / nmf);
+                let pearson_on_range = |lo: usize, hi: usize| -> Option<f64> {
+                    let mut xs = Vec::new();
+                    let mut ys = Vec::new();
+                    for ei in lo..=hi {
+                        let pt = &p.light_curve[ei];
+                        if pt.dq_clean
+                            && nb_clean[ei]
+                            && nb_flux[ei].is_finite()
+                            && nb_flux[ei] > 0.0
+                        {
+                            xs.push(pt.rel_flux as f64);
+                            ys.push(nb_flux[ei] as f64 / nmf);
+                        }
                     }
-                }
-                if xs.len() >= 6 {
+                    if xs.len() < 6 {
+                        return None;
+                    }
                     let mx = xs.iter().sum::<f64>() / xs.len() as f64;
                     let my = ys.iter().sum::<f64>() / ys.len() as f64;
                     let mut num = 0.0;
@@ -5129,10 +5431,30 @@ pub fn reanalyze_archive(
                         vy += dy * dy;
                     }
                     let denom = (vx * vy).sqrt();
-                    if denom > 1e-12 && (num / denom) >= 0.65 {
-                        local_bright_corr[pi] = true;
-                        break;
-                    }
+                    (denom > 1e-12).then_some(num / denom)
+                };
+                // Always check full-curve correlation; additionally check localized ±10-epoch
+                // event-window correlation ONLY when BOTH stars are mutually localized to the
+                // shared event epochs (so a periodic variable with many cycles never falsely
+                // vetoes an isolated microlensing event while two M13 core stars sharing a
+                // 9-epoch settling jump across 740 epochs are cleanly caught!).
+                let r_full = pearson_on_range(0, n_epochs.saturating_sub(1)).unwrap_or(0.0);
+                let mutually_localized = shared * 2 >= my_eps.len()
+                    && shared * 2 >= nb_eps.len()
+                    && my_eps.len() * 3 <= n_epochs
+                    && nb_eps.len() * 3 <= n_epochs;
+                let r_local = if mutually_localized {
+                    let min_s = shared_eps.iter().copied().min().unwrap_or(0);
+                    let max_s = shared_eps.iter().copied().max().unwrap_or(0);
+                    let win_lo = min_s.saturating_sub(10);
+                    let win_hi = (max_s + 10).min(n_epochs.saturating_sub(1));
+                    pearson_on_range(win_lo, win_hi).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if r_full.max(r_local) >= 0.65 {
+                    local_bright_corr[pi] = true;
+                    break;
                 }
             }
         }

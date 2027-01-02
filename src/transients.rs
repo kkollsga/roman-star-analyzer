@@ -4129,6 +4129,30 @@ pub struct MultiVisitSourceLightCurve {
     pub observations: Vec<VisitBandObservation>,
 }
 
+/// Calibrated cross-visit flux brightening on an already-catalogued star or extended host galaxy
+/// (e.g. a supernova exploding inside a pre-existing host galaxy such as Roman's `AT2026amqr`!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossVisitBrightening {
+    pub discovery_group: String,
+    pub evidence_badge: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub baseline_visit: String,
+    pub bright_visit: String,
+    pub filter: String,
+    pub star_id_in_baseline: usize,
+    pub star_id_in_bright: usize,
+    pub host_embedded: bool,
+    pub flux_baseline_r25: f32,
+    pub flux_bright_cal_r25: f32,
+    pub flux_ratio_r25: f32,
+    pub flux_ratio_r15: f32,
+    pub delta_mag: f32,
+    pub brightening_snr: f32,
+    pub snr_in_bright: f32,
+}
+
 /// Output summary of `link-visits` (`sky_links/<region>_crossvisit.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4140,6 +4164,8 @@ pub struct CrossVisitLinkReport {
     #[serde(default)]
     pub inter_visit_zp_err: Option<f64>,
     pub cross_visit_new_sources: Vec<CrossVisitNewSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_visit_brightenings: Vec<CrossVisitBrightening>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visits: Vec<VisitSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4217,27 +4243,54 @@ pub fn link_visits_cross_match(
         lo_y: f64,
         hi_y: f64,
         sensitivity_flux_8sig: f32,
+        saturated_cores: Vec<crate::archive::SaturatedCoreFootprint>,
     }
 
     impl LoadedVisit {
-        fn inside_footprint(&self, ra_deg: f64, dec_deg: f64) -> bool {
-            let Some(aff) = self.sky_to_px else {
-                return false;
-            };
+        fn project_px(&self, ra_deg: f64, dec_deg: f64) -> Option<(f64, f64)> {
+            let aff = self.sky_to_px?;
             let p = sky_to_unit_vec(ra_deg, dec_deg);
             let denom = dot3(p, self.c_hat);
             if !denom.is_finite() || denom <= 0.5 {
-                return false;
+                return None;
             }
             let u = (dot3(p, self.east_hat) / denom).to_degrees();
             let v = (dot3(p, self.north_hat) / denom).to_degrees();
             let (ax, ay) = aff.apply(u, v);
-            ax.is_finite()
-                && ay.is_finite()
-                && ax >= self.lo_x
-                && ax <= self.hi_x
-                && ay >= self.lo_y
-                && ay <= self.hi_y
+            (ax.is_finite() && ay.is_finite()).then_some((ax, ay))
+        }
+
+        fn inside_footprint(&self, ra_deg: f64, dec_deg: f64) -> bool {
+            let Some((ax, ay)) = self.project_px(ra_deg, dec_deg) else {
+                return false;
+            };
+            ax >= self.lo_x && ax <= self.hi_x && ay >= self.lo_y && ay <= self.hi_y
+        }
+
+        fn inside_saturated_core(&self, ra_deg: f64, dec_deg: f64) -> bool {
+            if self.saturated_cores.is_empty() {
+                return false;
+            }
+            let Some((ax, ay)) = self.project_px(ra_deg, dec_deg) else {
+                return false;
+            };
+            for core in &self.saturated_cores {
+                let rad = (core.r_eq_px * 1.5 + 8.0).max(16.0);
+                let dx = ax - core.centroid_x;
+                let dy = ay - core.centroid_y;
+                if dx * dx + dy * dy <= rad * rad {
+                    return true;
+                }
+                let pad = 8.0;
+                if ax >= core.bbox[0] as f64 - pad
+                    && ax <= core.bbox[2] as f64 + pad
+                    && ay >= core.bbox[1] as f64 - pad
+                    && ay <= core.bbox[3] as f64 + pad
+                {
+                    return true;
+                }
+            }
+            false
         }
 
         fn nearest_star_and_host(
@@ -4497,6 +4550,7 @@ pub fn link_visits_cross_match(
             lo_y,
             hi_y,
             sensitivity_flux_8sig,
+            saturated_cores: manifest.saturated_cores.clone().unwrap_or_default(),
         });
     }
 
@@ -4538,6 +4592,7 @@ pub fn link_visits_cross_match(
     let mut primary_inter_zp_err: Option<f64> = None;
     let mut band_zeropoints: Vec<BandZeropointPair> = Vec::new();
     let mut new_sources: Vec<CrossVisitNewSource> = Vec::new();
+    let mut brightenings: Vec<CrossVisitBrightening> = Vec::new();
 
     let sym_median_f64 = |sorted: &[f64]| -> f64 {
         let n = sorted.len();
@@ -4613,6 +4668,73 @@ pub fn link_visits_cross_match(
             // Never fabricate same-filter validation when either visit lacks a known filter!
             let same_filter =
                 va.filter != "UNKNOWN" && vb.filter != "UNKNOWN" && va.filter == vb.filter;
+
+            // Robust inter-visit WCS shift registration: estimate any constant (dRA*cosDec, dDec)
+            // L2 astrometric zero-point offset between Visit B and Visit A from bright (`SNR>=40`)
+            // matches within 1.5", so a 0.3–1.0" commissioning WCS shift never turns steady stars
+            // into false `NEW_SOURCE_TRANSIENT`s!
+            let (wcs_dra_arcsec, wcs_ddec_arcsec) = {
+                let mut dras = Vec::new();
+                let mut ddecs = Vec::new();
+                for sb in &vb.catalog {
+                    if sb.is_extended || sb.ref_snr < 40.0 {
+                        continue;
+                    }
+                    let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
+                        continue;
+                    };
+                    if !ra.is_finite() || !dec.is_finite() {
+                        continue;
+                    }
+                    let (sep, best_a, _) = va.nearest_star_and_host(ra, dec, cell_rad);
+                    if sep <= 1.5 {
+                        if let Some(ai) = best_a {
+                            let sa = &va.catalog[ai];
+                            if let (Some(ra_a), Some(dec_a)) = (sa.ra_deg, sa.dec_deg) {
+                                let mut dra = ra_a - ra;
+                                if dra > 180.0 {
+                                    dra -= 360.0;
+                                } else if dra < -180.0 {
+                                    dra += 360.0;
+                                }
+                                let cosd = dec_a.to_radians().cos().max(1e-4);
+                                dras.push(dra * cosd * 3600.0);
+                                ddecs.push((dec_a - dec) * 3600.0);
+                            }
+                        }
+                    }
+                }
+                if dras.len() >= 15 {
+                    dras.sort_by(|a, b| a.total_cmp(b));
+                    ddecs.sort_by(|a, b| a.total_cmp(b));
+                    let med_ra = sym_median_f64(&dras);
+                    let med_dec = sym_median_f64(&ddecs);
+                    let mut dev_ra: Vec<f64> = dras.iter().map(|&v| (v - med_ra).abs()).collect();
+                    let mut dev_dec: Vec<f64> =
+                        ddecs.iter().map(|&v| (v - med_dec).abs()).collect();
+                    dev_ra.sort_by(|a, b| a.total_cmp(b));
+                    dev_dec.sort_by(|a, b| a.total_cmp(b));
+                    let mad_ra = sym_median_f64(&dev_ra) * 1.4826;
+                    let mad_dec = sym_median_f64(&dev_dec) * 1.4826;
+                    if mad_ra <= 0.35 && mad_dec <= 0.35 {
+                        (med_ra.clamp(-2.0, 2.0), med_dec.clamp(-2.0, 2.0))
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                }
+            };
+            let register_to_a = |ra: f64, dec: f64| -> (f64, f64) {
+                if wcs_dra_arcsec == 0.0 && wcs_ddec_arcsec == 0.0 {
+                    return (ra, dec);
+                }
+                let cosd = dec.to_radians().cos().max(1e-4);
+                let ra_reg = (ra + (wcs_dra_arcsec / 3600.0) / cosd).rem_euclid(360.0);
+                let dec_reg = (dec + wcs_ddec_arcsec / 3600.0).clamp(-90.0, 90.0);
+                (ra_reg, dec_reg)
+            };
+
             // Enforce strict one-to-one Visit A <-> Visit B calibration matching (`det-v10`):
             // if multiple Visit B detections fall within 0.25" of the same Visit A star, retain
             // only the closest unique Visit B match (tie-break by smaller `bi`) so duplicate
@@ -4621,8 +4743,9 @@ pub fn link_visits_cross_match(
                 std::collections::BTreeMap::new();
             let mut unmatched_candidates: Vec<(usize, f64, f64, bool)> = Vec::new();
 
-            // Pass 1: Match steady stars within 0.25" to compute the exact inter-visit
-            // differential zeropoint ratio (`flux_A / flux_B`) BEFORE sensitivity filtering!
+            // Pass 1: Match steady stars within 0.25" (after WCS offset registration) to compute
+            // the exact inter-visit differential zeropoint ratio (`flux_A / flux_B`) BEFORE
+            // sensitivity filtering and host-embedded brightening checks!
             for (bi, sb) in vb.catalog.iter().enumerate() {
                 let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
                     continue;
@@ -4630,7 +4753,9 @@ pub fn link_visits_cross_match(
                 if !ra.is_finite() || !dec.is_finite() {
                     continue;
                 }
-                let (best_sep, best_a_idx, near_ext) = va.nearest_star_and_host(ra, dec, cell_rad);
+                let (ra_reg, dec_reg) = register_to_a(ra, dec);
+                let (best_sep, best_a_idx, near_ext) =
+                    va.nearest_star_and_host(ra_reg, dec_reg, cell_rad);
                 if best_sep <= 0.25 {
                     if let Some(ai) = best_a_idx {
                         let sa = &va.catalog[ai];
@@ -4659,7 +4784,9 @@ pub fn link_visits_cross_match(
                 } else if best_sep > 0.50
                     && !sb.is_extended
                     && sb.ref_snr >= 8.0
-                    && va.inside_footprint(ra, dec)
+                    && va.inside_footprint(ra_reg, dec_reg)
+                    && !va.inside_saturated_core(ra_reg, dec_reg)
+                    && !vb.inside_saturated_core(ra, dec)
                 {
                     unmatched_candidates.push((bi, ra, dec, near_ext));
                 }
@@ -4727,6 +4854,87 @@ pub fn link_visits_cross_match(
                     ref_flux_r25: (sb.ref_flux_r25 * 10.0).round() / 10.0,
                     near_extended_host: near_ext,
                 });
+            }
+
+            // Pass 3: Host-embedded & matched-source calibrated brightening detection (`det-v11`).
+            // Catches supernovae (like Roman's `AT2026amqr` in NGC 6811), novae, and large-amplitude
+            // outbursts sitting inside pre-existing extended host galaxies or faint stars that were
+            // already in Visit A's catalog! Strictly gated on validated same-filter ZP calibration.
+            if same_filter {
+                if let Some(z_exact) = zp_raw {
+                    for (&ai, &(_, bi, _)) in &best_match_by_a {
+                        let sa = &va.catalog[ai];
+                        let sb = &vb.catalog[bi];
+                        let (Some(ra), Some(dec)) = (sb.ra_deg, sb.dec_deg) else {
+                            continue;
+                        };
+                        if sb.ref_snr < 10.0
+                            || sa.ref_flux_r25 <= 0.0
+                            || sb.ref_flux_r25 <= 0.0
+                            || sa.ref_snr <= 0.0
+                        {
+                            continue;
+                        }
+                        let (ra_reg, dec_reg) = register_to_a(ra, dec);
+                        if va.inside_saturated_core(ra_reg, dec_reg)
+                            || vb.inside_saturated_core(ra, dec)
+                        {
+                            continue;
+                        }
+                        let f_a = sa.ref_flux_r25 as f64;
+                        let f_b_cal = (sb.ref_flux_r25 as f64) * z_exact;
+                        let ratio_r25 = f_b_cal / f_a;
+                        let ratio_r15 = if sa.ref_flux_r15 > 0.0 && sb.ref_flux_r15 > 0.0 {
+                            ((sb.ref_flux_r15 as f64) * z_exact) / (sa.ref_flux_r15 as f64)
+                        } else {
+                            ratio_r25
+                        };
+                        if ratio_r25 < 1.40 && ratio_r15 < 1.45 {
+                            continue;
+                        }
+                        let err_a = f_a / (sa.ref_snr as f64).max(1.0);
+                        let err_b = f_b_cal / (sb.ref_snr as f64).max(1.0);
+                        let sys_err = 0.04 * f_a;
+                        let comb_err = (err_a * err_a + err_b * err_b + sys_err * sys_err).sqrt();
+                        let snr_r25 = (f_b_cal - f_a) / comb_err.max(1e-6);
+                        let snr_r15 = if sa.ref_flux_r15 > 0.0 && sb.ref_flux_r15 > 0.0 {
+                            let f15_a = sa.ref_flux_r15 as f64;
+                            let f15_b = (sb.ref_flux_r15 as f64) * z_exact;
+                            let e15_a = f15_a / (sa.ref_snr as f64).max(1.0);
+                            let e15_b = f15_b / (sb.ref_snr as f64).max(1.0);
+                            let s15 = 0.05 * f15_a;
+                            (f15_b - f15_a)
+                                / (e15_a * e15_a + e15_b * e15_b + s15 * s15).sqrt().max(1e-6)
+                        } else {
+                            snr_r25
+                        };
+                        let bright_snr = snr_r25.max(snr_r15);
+                        if bright_snr < 6.0 {
+                            continue;
+                        }
+                        let eff_ratio = ratio_r25.max(ratio_r15);
+                        let delta_mag = -2.5 * eff_ratio.log10();
+                        brightenings.push(CrossVisitBrightening {
+                            discovery_group: "explosion_transient".to_string(),
+                            evidence_badge: "HOST_OR_STAR_BRIGHTENING".to_string(),
+                            ra_deg: (ra * 1e6).round() / 1e6,
+                            dec_deg: (dec * 1e6).round() / 1e6,
+                            baseline_visit: va.label.clone(),
+                            bright_visit: vb.label.clone(),
+                            filter: vb.filter.clone(),
+                            star_id_in_baseline: sa.id,
+                            star_id_in_bright: sb.id,
+                            host_embedded: sa.is_extended || sb.is_extended,
+                            flux_baseline_r25: (f_a * 10.0).round() as f32 / 10.0,
+                            flux_bright_cal_r25: (f_b_cal * 10.0).round() as f32 / 10.0,
+                            flux_ratio_r25: (ratio_r25 * 1000.0).round() as f32 / 1000.0,
+                            flux_ratio_r15: (ratio_r15 * 1000.0).round() as f32 / 1000.0,
+                            delta_mag: (delta_mag * 1000.0).round() as f32 / 1000.0,
+                            brightening_snr: (bright_snr * 10.0).round() as f32 / 10.0,
+                            snr_in_bright: (sb.ref_snr * 10.0).round() / 10.0,
+                        });
+                    }
+                }
             }
 
             if vi == 0 && vj == 1 {
@@ -4909,12 +5117,14 @@ pub fn link_visits_cross_match(
         })
         .collect();
 
+    brightenings.sort_by(|a, b| b.brightening_snr.total_cmp(&a.brightening_snr));
     let report = CrossVisitLinkReport {
         visit_archives: visits.iter().map(|v| v.path_str.clone()).collect(),
         matched_star_pairs: primary_matched_pairs,
         inter_visit_zp_ratio: primary_inter_zp,
         inter_visit_zp_err: primary_inter_zp_err,
         cross_visit_new_sources: new_sources,
+        cross_visit_brightenings: brightenings,
         visits: visit_summaries,
         band_zeropoints,
         multi_visit_sources,

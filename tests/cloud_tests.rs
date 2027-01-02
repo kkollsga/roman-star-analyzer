@@ -18,6 +18,7 @@ fn base_plan_opts(preset: &str) -> CloudPlanOptions {
         max_epochs: 0,
         detectors: vec![],
         link_visits: true,
+        detrend: true,
         custom_s3_prefix: None,
         custom_program_id: None,
         custom_region_id: None,
@@ -141,6 +142,7 @@ fn cloud_security_validators_estimate_and_dry_run_gcp_launch() {
         top_candidates: 0,
         chunk_size: 32,
         link_visits: true,
+        detrend: true,
         targets: vec![target],
         estimate: est,
     };

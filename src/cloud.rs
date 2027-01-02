@@ -80,6 +80,9 @@ pub struct CloudWorkPlan {
     pub top_candidates: usize,
     pub chunk_size: usize,
     pub link_visits: bool,
+    /// Enable SpatialZeropointPlane + 4-mode early-pass SysRem + 2D sub-pixel detrending.
+    #[serde(default)]
+    pub detrend: bool,
     pub targets: Vec<CloudTarget>,
     pub estimate: CloudEstimate,
 }
@@ -97,6 +100,7 @@ pub struct CloudPlanOptions {
     pub max_epochs: usize,
     pub detectors: Vec<String>,
     pub link_visits: bool,
+    pub detrend: bool,
     pub custom_s3_prefix: Option<String>,
     pub custom_program_id: Option<String>,
     pub custom_region_id: Option<String>,
@@ -702,6 +706,7 @@ pub fn build_cloud_work_plan(opts: &CloudPlanOptions) -> io::Result<CloudWorkPla
         top_candidates: opts.top_candidates,
         chunk_size: opts.chunk_size.max(1),
         link_visits: opts.link_visits,
+        detrend: opts.detrend,
         targets,
         estimate,
     })
@@ -801,6 +806,7 @@ pub fn split_work_plan_for_fleet(plan: &CloudWorkPlan, shards: usize) -> Vec<Clo
                 top_candidates: plan.top_candidates,
                 chunk_size: plan.chunk_size,
                 link_visits: plan.link_visits,
+                detrend: plan.detrend,
                 targets: ts,
                 estimate,
             }
@@ -1234,17 +1240,21 @@ pub fn run_cloud_work_plan(
 
                         let ep_after = count_manifest_epochs(&archive_dir);
                         update_state("analyzing", ep_after, None, None);
+                        let mut reanalyze_args = vec![
+                            "reanalyze".to_string(),
+                            "--archive".to_string(),
+                            archive_dir.to_string_lossy().to_string(),
+                            "--aperture".to_string(),
+                            plan.aperture.clone(),
+                            "--top-candidates".to_string(),
+                            plan.top_candidates.to_string(),
+                        ];
+                        if plan.detrend {
+                            reanalyze_args.push("--detrend".to_string());
+                        }
                         run_self_cli(
                             &exe,
-                            &[
-                                "reanalyze".to_string(),
-                                "--archive".to_string(),
-                                archive_dir.to_string_lossy().to_string(),
-                                "--aperture".to_string(),
-                                plan.aperture.clone(),
-                                "--top-candidates".to_string(),
-                                plan.top_candidates.to_string(),
-                            ],
+                            &reanalyze_args,
                             &log_file,
                             threads_per_worker,
                             prefetch_per_worker,
