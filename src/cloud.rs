@@ -1096,6 +1096,10 @@ pub fn run_cloud_work_plan(
     let gcs_uri_arc = Arc::new(opts.gcs_run_uri.clone());
     let prefetch_per_worker = if workers <= 4 { 8 } else { 4 };
     let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(workers));
+    // Serialize heavy `reanalyze` passes per VM while granting all `n_cpus` cores to the active
+    // analyzer: prevents Linux OOM (`SIGKILL`) on 16 GiB Spot VMs when multiple dense LMC chips
+    // finish ingestion simultaneously while sibling workers keep ingesting from S3 in parallel!
+    let reanalyze_gate = Arc::new(Mutex::new(()));
 
     std::thread::scope(|s| {
         // Live 20-second exposure-level heartbeat so `gcp-status` shows smooth real-time progress.
@@ -1144,6 +1148,7 @@ pub fn run_cloud_work_plan(
 
         for _ in 0..workers {
             let active_w = Arc::clone(&active_workers);
+            let reanalyze_gate = Arc::clone(&reanalyze_gate);
             let cursor = Arc::clone(&cursor);
             let targets = Arc::clone(&targets);
             let plan = Arc::clone(&plan_arc);
@@ -1252,16 +1257,16 @@ pub fn run_cloud_work_plan(
                         if plan.detrend {
                             reanalyze_args.push("--detrend".to_string());
                         }
-                        let dyn_threads_re = (n_cpus
-                            / active_w.load(std::sync::atomic::Ordering::Relaxed).max(1))
-                        .max(1);
+                        let _reanalyze_guard =
+                            reanalyze_gate.lock().unwrap_or_else(|e| e.into_inner());
                         run_self_cli(
                             &exe,
                             &reanalyze_args,
                             &log_file,
-                            dyn_threads_re,
+                            n_cpus.max(1),
                             prefetch_per_worker,
                         )?;
+                        drop(_reanalyze_guard);
                         // Note: `reanalyze` already executes `link_movers_from_archive` and
                         // `find_new_source_transients` with `write_outputs = true`.
                         update_state("exporting", ep_after, None, None);
