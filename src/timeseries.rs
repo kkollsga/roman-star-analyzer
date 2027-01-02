@@ -3355,13 +3355,15 @@ pub fn reanalyze_archive(
         None
     };
 
-    // Dynamically size streaming blocks to ~128 MB of float buffers so deep uncapped archives
-    // (e.g. 229k stars × 648 epochs) avoid 100+ redundant full-epoch LZ4 disk reads while still
-    // keeping peak RAM strictly bounded on 16 GiB machines.
-    let dynamic_block_stars: usize = (16_000_000usize / n_epochs.max(1)).clamp(4_096, 65_536);
+    // Dynamically size streaming blocks to ~1.4 GB of float buffers (`160M` star-epochs) so deep
+    // uncapped 648-epoch LMC archives (~240k stars) load in 1–2 streaming passes instead of 10–59
+    // redundant full-archive LZ4 disk reads, while staying well within 16 GiB RAM (and freeing
+    // `blk_*` immediately before Pass 3).
+    let dynamic_block_stars: usize = (160_000_000usize / n_epochs.max(1)).clamp(4_096, 300_000);
     let mut blk_flux: Vec<Vec<f32>> = Vec::new();
     let mut blk_err: Vec<Vec<f32>> = Vec::new();
     let mut blk_clean: Vec<Vec<bool>> = Vec::new();
+    let mut loaded_block: Option<(usize, usize)> = None;
     let block_ranges: Vec<(usize, usize, Option<usize>)> = if let Some(ref rdr) = rcts2_reader {
         (0..rdr.block_count)
             .map(|bi| {
@@ -3386,13 +3388,166 @@ pub fn reanalyze_archive(
     // Measures actual epoch-to-epoch MAD scatter of quiet stars in each magnitude bin and inflates
     // underestimated formal error floors before variability screening and template fitting (strictly
     // offline on archived RCE3 records; zero rescan and never shrinks below `cfg.sys_floor_frac`).
-    let empirical_noise_bins: Vec<EmpiricalNoiseBin> = if n_stars >= MIN_EMPIRICAL_NOISE_BIN_STARS
-        && n_epochs >= 4
-    {
-        let mut noise_samples: Vec<(f32, f32, f32)> = Vec::with_capacity(n_stars);
-        let min_clean_pre = (n_epochs * 3 / 4).max(2);
-        for &(block_start, block_end, rcts2_bi) in &block_ranges {
-            let b_len = block_end - block_start;
+    let empirical_noise_bins: Vec<EmpiricalNoiseBin> =
+        if n_stars >= MIN_EMPIRICAL_NOISE_BIN_STARS && n_epochs >= 4 {
+            let mut noise_samples: Vec<(f32, f32, f32)> = Vec::with_capacity(n_stars);
+            let min_clean_pre = (n_epochs * 3 / 4).max(2);
+            for &(block_start, block_end, rcts2_bi) in &block_ranges {
+                let b_len = block_end - block_start;
+                blk_flux.clear();
+                blk_err.clear();
+                blk_clean.clear();
+                blk_flux.resize_with(b_len, || vec![0.0f32; n_epochs]);
+                blk_err.resize_with(b_len, || vec![0.0f32; n_epochs]);
+                blk_clean.resize_with(b_len, || vec![false; n_epochs]);
+
+                if let (Some(bi), Some(ref mut rdr)) = (rcts2_bi, rcts2_reader.as_mut()) {
+                    let (_s0, stars_pts) = rdr.read_block(bi)?;
+                    for (bi_loc, pts) in stars_pts.iter().enumerate() {
+                        let st = &catalog[block_start + bi_loc];
+                        for (ei, pt) in pts.iter().enumerate() {
+                            let zp = if cfg.detrend {
+                                zp_planes[ei].eval(st.x_ref, st.y_ref)
+                            } else {
+                                zp_scales[ei]
+                            };
+                            blk_flux[bi_loc][ei] = pt.flux(cfg.aperture) * zp;
+                            blk_err[bi_loc][ei] = pt.err(cfg.aperture) * zp;
+                            blk_clean[bi_loc][ei] = pt.dq_clean(cfg.aperture);
+                        }
+                    }
+                } else {
+                    for (ei, ep) in accepted_entries.iter().enumerate() {
+                        let zp_scalar = zp_scales[ei];
+                        let plane = zp_planes[ei];
+                        let recs_guard;
+                        let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
+                            &loaded_epochs[ei]
+                        } else {
+                            recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
+                            &recs_guard
+                        };
+                        for (bi_loc, r) in recs[block_start..block_end].iter().enumerate() {
+                            let zp = if cfg.detrend {
+                                let st = &catalog[block_start + bi_loc];
+                                plane.eval(st.x_ref, st.y_ref)
+                            } else {
+                                zp_scalar
+                            };
+                            blk_flux[bi_loc][ei] = r.flux(cfg.aperture) * zp;
+                            blk_err[bi_loc][ei] = r.flux_err(cfg.aperture) * zp;
+                            blk_clean[bi_loc][ei] = r.dq_clean(cfg.aperture);
+                        }
+                    }
+                }
+
+                loaded_block = Some((block_start, block_end));
+
+                let n_threads_p1a = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .clamp(1, 16);
+                let p1a_chunk = b_len.div_ceil(n_threads_p1a).max(64);
+                let eval_p1a = |c0: usize, c1: usize| -> Vec<(f32, f32, f32)> {
+                    let mut local = Vec::with_capacity(c1 - c0);
+                    for bi in c0..c1 {
+                        let si = block_start + bi;
+                        let mut clean_fluxes: Vec<f32> = (0..n_epochs)
+                            .filter(|&ei| {
+                                blk_clean[bi][ei]
+                                    && blk_flux[bi][ei].is_finite()
+                                    && blk_flux[bi][ei] > 0.0
+                            })
+                            .map(|ei| blk_flux[bi][ei])
+                            .collect();
+                        if clean_fluxes.len() < min_clean_pre {
+                            continue;
+                        }
+                        clean_fluxes.sort_by(|a, b| a.total_cmp(b));
+                        let ap_ref = catalog[si].ref_flux(cfg.aperture);
+                        let ref_anchor = if ap_ref.is_finite() && ap_ref > 0.0 {
+                            Some(ap_ref * zp_scales[master_idx])
+                        } else if blk_clean[bi][master_idx]
+                            && blk_flux[bi][master_idx].is_finite()
+                            && blk_flux[bi][master_idx] > 0.0
+                        {
+                            Some(blk_flux[bi][master_idx])
+                        } else {
+                            None
+                        };
+                        let med_f = estimate_robust_baseline_flux_with_visits(
+                            &blk_flux[bi],
+                            &blk_clean[bi],
+                            Some(&accepted_hours),
+                            Some((&epoch_visit_groups, n_visit_groups)),
+                            ref_anchor,
+                        )
+                        .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
+                        if !med_f.is_finite() || med_f <= 0.0 {
+                            continue;
+                        }
+                        let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
+                        let mut rels: Vec<f32> = (0..n_epochs)
+                            .filter(|&ei| {
+                                blk_clean[bi][ei]
+                                    && blk_flux[bi][ei].is_finite()
+                                    && blk_flux[bi][ei] > 0.0
+                            })
+                            .map(|ei| blk_flux[bi][ei] / med_f)
+                            .collect();
+                        let mut ferrs: Vec<f32> = (0..n_epochs)
+                            .filter(|&ei| {
+                                blk_clean[bi][ei]
+                                    && blk_flux[bi][ei].is_finite()
+                                    && blk_flux[bi][ei] > 0.0
+                                    && blk_err[bi][ei].is_finite()
+                                    && blk_err[bi][ei] >= 0.0
+                            })
+                            .map(|ei| blk_err[bi][ei] / med_f)
+                            .collect();
+                        if rels.len() < min_clean_pre || ferrs.is_empty() {
+                            continue;
+                        }
+                        rels.sort_by(|a, b| a.total_cmp(b));
+                        ferrs.sort_by(|a, b| a.total_cmp(b));
+                        let med_r = symmetric_median_f32(&rels);
+                        let mut devs: Vec<f32> = rels.iter().map(|&r| (r - med_r).abs()).collect();
+                        devs.sort_by(|a, b| a.total_cmp(b));
+                        let robust_rms = 1.4826 * symmetric_median_f32(&devs);
+                        let med_formal = symmetric_median_f32(&ferrs);
+                        local.push((med_mag, robust_rms, med_formal));
+                    }
+                    local
+                };
+                let p1a_batches: Vec<Vec<(f32, f32, f32)>> = if p1a_chunk >= b_len {
+                    vec![eval_p1a(0, b_len)]
+                } else {
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::new();
+                        let mut c0 = 0usize;
+                        while c0 < b_len {
+                            let c1 = (c0 + p1a_chunk).min(b_len);
+                            let ef = &eval_p1a;
+                            handles.push(s.spawn(move || ef(c0, c1)));
+                            c0 = c1;
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    })
+                };
+                for batch in p1a_batches {
+                    noise_samples.extend(batch);
+                }
+            }
+            compute_empirical_noise_bins(&noise_samples, cfg.sys_floor_frac)
+        } else {
+            Vec::new()
+        };
+
+    for (block_start, block_end, rcts2_bi) in block_ranges {
+        let b_len = block_end - block_start;
+        // Reuse the Pass 1a loaded block directly when it matches `(block_start, block_end)`
+        // (eliminates the entire second full-archive disk read on single-block chips!).
+        if loaded_block != Some((block_start, block_end)) {
             blk_flux.clear();
             blk_err.clear();
             blk_clean.clear();
@@ -3439,123 +3594,7 @@ pub fn reanalyze_archive(
                     }
                 }
             }
-
-            for bi in 0..b_len {
-                let si = block_start + bi;
-                let mut clean_fluxes: Vec<f32> = (0..n_epochs)
-                    .filter(|&ei| {
-                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
-                    })
-                    .map(|ei| blk_flux[bi][ei])
-                    .collect();
-                if clean_fluxes.len() < min_clean_pre {
-                    continue;
-                }
-                clean_fluxes.sort_by(|a, b| a.total_cmp(b));
-                let ap_ref = catalog[si].ref_flux(cfg.aperture);
-                let ref_anchor = if ap_ref.is_finite() && ap_ref > 0.0 {
-                    Some(ap_ref * zp_scales[master_idx])
-                } else if blk_clean[bi][master_idx]
-                    && blk_flux[bi][master_idx].is_finite()
-                    && blk_flux[bi][master_idx] > 0.0
-                {
-                    Some(blk_flux[bi][master_idx])
-                } else {
-                    None
-                };
-                let med_f = estimate_robust_baseline_flux_with_visits(
-                    &blk_flux[bi],
-                    &blk_clean[bi],
-                    Some(&accepted_hours),
-                    Some((&epoch_visit_groups, n_visit_groups)),
-                    ref_anchor,
-                )
-                .unwrap_or_else(|| symmetric_median_f32(&clean_fluxes));
-                if !med_f.is_finite() || med_f <= 0.0 {
-                    continue;
-                }
-                let med_mag = flux_to_ab_mag(med_f, manifest.pixel_area_sr);
-                let mut rels: Vec<f32> = (0..n_epochs)
-                    .filter(|&ei| {
-                        blk_clean[bi][ei] && blk_flux[bi][ei].is_finite() && blk_flux[bi][ei] > 0.0
-                    })
-                    .map(|ei| blk_flux[bi][ei] / med_f)
-                    .collect();
-                let mut ferrs: Vec<f32> = (0..n_epochs)
-                    .filter(|&ei| {
-                        blk_clean[bi][ei]
-                            && blk_flux[bi][ei].is_finite()
-                            && blk_flux[bi][ei] > 0.0
-                            && blk_err[bi][ei].is_finite()
-                            && blk_err[bi][ei] >= 0.0
-                    })
-                    .map(|ei| blk_err[bi][ei] / med_f)
-                    .collect();
-                if rels.len() < min_clean_pre || ferrs.is_empty() {
-                    continue;
-                }
-                rels.sort_by(|a, b| a.total_cmp(b));
-                ferrs.sort_by(|a, b| a.total_cmp(b));
-                let med_r = symmetric_median_f32(&rels);
-                let mut devs: Vec<f32> = rels.iter().map(|&r| (r - med_r).abs()).collect();
-                devs.sort_by(|a, b| a.total_cmp(b));
-                let robust_rms = 1.4826 * symmetric_median_f32(&devs);
-                let med_formal = symmetric_median_f32(&ferrs);
-                noise_samples.push((med_mag, robust_rms, med_formal));
-            }
-        }
-        compute_empirical_noise_bins(&noise_samples, cfg.sys_floor_frac)
-    } else {
-        Vec::new()
-    };
-
-    for (block_start, block_end, rcts2_bi) in block_ranges {
-        let b_len = block_end - block_start;
-        blk_flux.clear();
-        blk_err.clear();
-        blk_clean.clear();
-        blk_flux.resize_with(b_len, || vec![0.0f32; n_epochs]);
-        blk_err.resize_with(b_len, || vec![0.0f32; n_epochs]);
-        blk_clean.resize_with(b_len, || vec![false; n_epochs]);
-
-        if let (Some(bi), Some(ref mut rdr)) = (rcts2_bi, rcts2_reader.as_mut()) {
-            let (_s0, stars_pts) = rdr.read_block(bi)?;
-            for (bi_loc, pts) in stars_pts.iter().enumerate() {
-                let st = &catalog[block_start + bi_loc];
-                for (ei, pt) in pts.iter().enumerate() {
-                    let zp = if cfg.detrend {
-                        zp_planes[ei].eval(st.x_ref, st.y_ref)
-                    } else {
-                        zp_scales[ei]
-                    };
-                    blk_flux[bi_loc][ei] = pt.flux(cfg.aperture) * zp;
-                    blk_err[bi_loc][ei] = pt.err(cfg.aperture) * zp;
-                    blk_clean[bi_loc][ei] = pt.dq_clean(cfg.aperture);
-                }
-            }
-        } else {
-            for (ei, ep) in accepted_entries.iter().enumerate() {
-                let zp_scalar = zp_scales[ei];
-                let plane = zp_planes[ei];
-                let recs_guard;
-                let recs: &[RawStarEpoch] = if keep_all_epochs_in_ram {
-                    &loaded_epochs[ei]
-                } else {
-                    recs_guard = archive.load_epoch_records(&ep.epoch_file)?;
-                    &recs_guard
-                };
-                for (bi_loc, r) in recs[block_start..block_end].iter().enumerate() {
-                    let zp = if cfg.detrend {
-                        let st = &catalog[block_start + bi_loc];
-                        plane.eval(st.x_ref, st.y_ref)
-                    } else {
-                        zp_scalar
-                    };
-                    blk_flux[bi_loc][ei] = r.flux(cfg.aperture) * zp;
-                    blk_err[bi_loc][ei] = r.flux_err(cfg.aperture) * zp;
-                    blk_clean[bi_loc][ei] = r.dq_clean(cfg.aperture);
-                }
-            }
+            loaded_block = Some((block_start, block_end));
         }
 
         // Parallelize per-block star scoring (`estimate_robust_baseline_flux`, integrated
