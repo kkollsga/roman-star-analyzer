@@ -3062,6 +3062,47 @@ pub fn verify_archive_with_replay(
     })
 }
 
+/// Cadence-aware leave-one-out single-epoch outlier detector shared across Pass 2 pre-screening,
+/// Pass 4 `reanalyze_archive`, and `benchmark_archive`.
+///
+/// Over short cadences (`n_good < 100`, e.g. 35-ep Bulge), a 1-frame outlier leaves a quiet star
+/// (`l1o_chi2_red < 1.8`) with `second_abs_z < 3.0`. Over long cadences (`n_good >= 100`, e.g.
+/// 648-ep LMC), Gaussian white noise routinely produces 1–2 random `3.0–3.6σ` points, so we scale
+/// the threshold by the extreme-value expectation `sqrt(2 ln N)` and also flag extreme single-frame
+/// spikes/dropouts (`max_abs_z >= 8.0`) whose runner-up is both `< 4.5σ` and `< 25%` of the peak.
+fn is_pure_single_epoch_z(
+    n_good: usize,
+    l1o_chi2_red: f64,
+    max_abs_z: f64,
+    second_abs_z: f64,
+) -> bool {
+    if n_good < 6 || !l1o_chi2_red.is_finite() || l1o_chi2_red >= 1.8 {
+        return false;
+    }
+    let z_thr = if n_good >= 100 {
+        (2.0 * (n_good as f64).ln()).sqrt().max(3.5)
+    } else {
+        3.0
+    };
+    second_abs_z < z_thr
+        || (max_abs_z >= 8.0 && second_abs_z < 4.5 && second_abs_z < max_abs_z * 0.25)
+}
+
+/// Checks whether a sorted list of clean-epoch indices contains at least one temporally coherent
+/// pair (`b - a <= 2` clean epochs) on long cadences (`n_good >= 60`). On short cadences
+/// (`n_good < 60`), any `>= 2` participating epochs pass so sparse 35-ep eclipses stay intact.
+fn has_coherent_epoch_pair(clean_idxs: &[usize], n_good: usize) -> bool {
+    if clean_idxs.len() < 2 {
+        return false;
+    }
+    if n_good < 60 {
+        return true;
+    }
+    clean_idxs
+        .windows(2)
+        .any(|w| w[1].saturating_sub(w[0]) <= 2)
+}
+
 /// Runs differential zeropointing, variability vetting, all-star BLS screening,
 /// blended Paczyński microlensing fitting, and Proof Packet generation completely offline
 /// from a condensed `RomanArchive` (strictly excluding `dq_clean == false` and alignment-rejected epochs!).
@@ -3719,11 +3760,20 @@ pub fn reanalyze_archive(
                 }
                 let amp_mag = (2.5 * (max_f / min_f).log10()).abs();
 
+                let forced = cfg.force_include_star_id == Some(catalog[si].id);
+                let l1o_chi2_red = if n_good >= 6 {
+                    ((chi2 - max_abs_dev * max_abs_dev).max(0.0)) / (n_good - 2) as f64
+                } else {
+                    f64::INFINITY
+                };
+                let pure_single_epoch_pre = n_good >= 60
+                    && is_pure_single_epoch_z(n_good, l1o_chi2_red, max_abs_dev, second_abs_dev);
+
                 let mut bls_screen_snr = 0.0f32;
                 let mut bls_screen_depth = 0.0f32;
                 let mut bright_screen_snr = 0.0f32;
                 let mut bright_screen_amp = 0.0f32;
-                if catalog[si].ref_snr >= 10.0 && n_good >= 6 {
+                if catalog[si].ref_snr >= 10.0 && n_good >= 6 && !pure_single_epoch_pre {
                     if let Some(ev) = fast_integrated_event_screen(
                         &hours_vec,
                         &l_rel_buf,
@@ -3753,17 +3803,9 @@ pub fn reanalyze_archive(
                     }
                 }
 
-                let forced = cfg.force_include_star_id == Some(catalog[si].id);
                 let passes_var = chi2_red >= cfg.min_chi2_red && (0.008..=15.0).contains(&amp_mag);
                 let passes_bls = bls_screen_snr >= 5.5 && amp_mag <= 15.0;
                 let passes_bright = bright_screen_snr >= 5.5 && bright_screen_amp >= 0.012;
-                let l1o_chi2_red = if n_good >= 6 {
-                    ((chi2 - max_abs_dev * max_abs_dev).max(0.0)) / (n_good - 2) as f64
-                } else {
-                    f64::INFINITY
-                };
-                let pure_single_epoch_pre =
-                    n_good >= 6 && l1o_chi2_red < 1.8 && second_abs_dev < 3.0;
                 if forced
                     || ((passes_bls || passes_bright || (passes_var && !pure_single_epoch_pre))
                         && catalog[si].ref_snr >= 10.0)
@@ -4170,37 +4212,58 @@ pub fn reanalyze_archive(
         }
     }
 
-    let mut needed_stars = BTreeSet::<usize>::new();
-    for (i, sc) in top_scores.iter().enumerate() {
-        needed_stars.insert(sc.si);
-        for &(j, _) in &comp_lists[i] {
-            needed_stars.insert(j);
-        }
-        for &j in &local_bright_lists[i] {
-            needed_stars.insert(j);
+    // Place `top_scores` candidates FIRST (`0..n_top`) and extra comparison / local-brightening
+    // neighbor stars AFTER (`n_top..n_needed`). Neighbors only ever read `flux_table` + `clean_table`
+    // (plus `err_table` when SysRem detrending is enabled), whereas the 10 heavy multi-aperture /
+    // PSF / DIA / centroid tables (`28 bytes/epoch`) are allocated ONLY for `0..n_top`. This cuts
+    // Pass-3 RAM by ~6x on dense 648-epoch uncapped chips with 100% bit-exact output!
+    let mut needed_vec: Vec<usize> = Vec::with_capacity(top_scores.len() * 4);
+    let mut needed_pos: HashMap<usize, usize> = HashMap::with_capacity(top_scores.len() * 4);
+    for sc in &top_scores {
+        if let std::collections::hash_map::Entry::Vacant(e) = needed_pos.entry(sc.si) {
+            let pos = needed_vec.len();
+            e.insert(pos);
+            needed_vec.push(sc.si);
         }
     }
-
-    let needed_vec: Vec<usize> = needed_stars.into_iter().collect();
-    let needed_pos: HashMap<usize, usize> = needed_vec
-        .iter()
-        .enumerate()
-        .map(|(pos, &si)| (si, pos))
-        .collect();
+    let n_top = needed_vec.len();
+    let mut extra_neighbors = BTreeSet::<usize>::new();
+    for i in 0..top_scores.len() {
+        for &(j, _) in &comp_lists[i] {
+            if !needed_pos.contains_key(&j) {
+                extra_neighbors.insert(j);
+            }
+        }
+        for &j in &local_bright_lists[i] {
+            if !needed_pos.contains_key(&j) {
+                extra_neighbors.insert(j);
+            }
+        }
+    }
+    for j in extra_neighbors {
+        let pos = needed_vec.len();
+        needed_pos.insert(j, pos);
+        needed_vec.push(j);
+    }
     let n_needed = needed_vec.len();
+    let n_err = if cfg.detrend && n_epochs >= 10 {
+        n_needed
+    } else {
+        n_top
+    };
     let mut flux_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut err_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut r15_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut r15_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
-    let mut r35_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut r35_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
-    let mut psf_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut psf_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
-    let mut dia_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut dia_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
-    let mut dx_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
-    let mut dy_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_needed];
     let mut clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_needed];
+    let mut err_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_err];
+    let mut r15_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
+    let mut r15_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_top];
+    let mut r35_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
+    let mut r35_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_top];
+    let mut psf_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
+    let mut psf_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_top];
+    let mut dia_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
+    let mut dia_clean_table: Vec<Vec<bool>> = vec![vec![false; n_epochs]; n_top];
+    let mut dx_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
+    let mut dy_table: Vec<Vec<f32>> = vec![vec![0.0f32; n_epochs]; n_top];
 
     if n_needed > 0 {
         for (ei, ep) in accepted_entries.iter().enumerate() {
@@ -4222,31 +4285,35 @@ pub fn reanalyze_archive(
                 };
                 let r = &recs[si];
                 flux_table[pos][ei] = r.flux(cfg.aperture) * zp;
-                err_table[pos][ei] = r.flux_err(cfg.aperture) * zp;
-                r15_table[pos][ei] = r.flux_r15 * zp;
-                r15_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R15);
-                r35_table[pos][ei] = r.flux_r35 * zp;
-                r35_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R35);
-                psf_table[pos][ei] = if r.has_psf_dia() {
-                    r.flux_psf * zp
-                } else {
-                    0.0
-                };
-                psf_clean_table[pos][ei] = r.has_psf_dia() && r.dq_clean(ApertureChoice::Psf);
-                // Genuine independent DIA channel (exclude master epoch where DIA == PSF,
-                // and require explicit RCE3 PSF+DIA flags so unflagged/stale values stay UNAVAILABLE).
-                dia_table[pos][ei] = if r.has_psf_dia() && r.has_dia() {
-                    r.flux_dia * zp
-                } else {
-                    0.0
-                };
-                dia_clean_table[pos][ei] = ei != master_idx
-                    && r.has_psf_dia()
-                    && r.has_dia()
-                    && r.dq_clean(ApertureChoice::Dia);
-                dx_table[pos][ei] = r.dx_px;
-                dy_table[pos][ei] = r.dy_px;
                 clean_table[pos][ei] = r.dq_clean(cfg.aperture);
+                if pos < n_err {
+                    err_table[pos][ei] = r.flux_err(cfg.aperture) * zp;
+                }
+                if pos < n_top {
+                    r15_table[pos][ei] = r.flux_r15 * zp;
+                    r15_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R15);
+                    r35_table[pos][ei] = r.flux_r35 * zp;
+                    r35_clean_table[pos][ei] = r.dq_clean(ApertureChoice::R35);
+                    psf_table[pos][ei] = if r.has_psf_dia() {
+                        r.flux_psf * zp
+                    } else {
+                        0.0
+                    };
+                    psf_clean_table[pos][ei] = r.has_psf_dia() && r.dq_clean(ApertureChoice::Psf);
+                    // Genuine independent DIA channel (exclude master epoch where DIA == PSF,
+                    // and require explicit RCE3 PSF+DIA flags so unflagged/stale values stay UNAVAILABLE).
+                    dia_table[pos][ei] = if r.has_psf_dia() && r.has_dia() {
+                        r.flux_dia * zp
+                    } else {
+                        0.0
+                    };
+                    dia_clean_table[pos][ei] = ei != master_idx
+                        && r.has_psf_dia()
+                        && r.has_dia()
+                        && r.dq_clean(ApertureChoice::Dia);
+                    dx_table[pos][ei] = r.dx_px;
+                    dy_table[pos][ei] = r.dy_px;
+                }
             }
         }
     }
@@ -4648,21 +4715,35 @@ pub fn reanalyze_archive(
     };
 
     let mut packets: Vec<ProofPacket> = if top_scores.len() >= 16 && n_threads_re > 1 {
-        let mut slots: Vec<Option<ProofPacket>> = (0..top_scores.len()).map(|_| None).collect();
-        let chunk_len = top_scores.len().div_ceil(n_threads_re);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next_idx = AtomicUsize::new(0);
         let ts_ref = top_scores.as_slice();
         let bp = &build_packet;
-        std::thread::scope(|s| {
-            for (ci_blk, chunk) in slots.chunks_mut(chunk_len).enumerate() {
-                let start = ci_blk * chunk_len;
-                s.spawn(move || {
-                    for (loc_i, slot) in chunk.iter_mut().enumerate() {
-                        let ci = start + loc_i;
-                        *slot = Some(bp(ci, &ts_ref[ci]));
-                    }
-                });
-            }
+        let worker_results: Vec<Vec<(usize, ProofPacket)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_threads_re)
+                .map(|_| {
+                    let next_ref = &next_idx;
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let ci = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if ci >= ts_ref.len() {
+                                break;
+                            }
+                            local.push((ci, bp(ci, &ts_ref[ci])));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        let mut slots: Vec<Option<ProofPacket>> = (0..top_scores.len()).map(|_| None).collect();
+        for batch in worker_results {
+            for (ci, pkt) in batch {
+                slots[ci] = Some(pkt);
+            }
+        }
         slots.into_iter().map(Option::unwrap).collect()
     } else {
         top_scores
@@ -5563,9 +5644,9 @@ pub fn reanalyze_archive(
                 pkt.median_ab_mag,
                 cfg.sys_floor_frac,
             );
-            let mut dip_support = 0usize;
-            let mut bright_support = 0usize;
-            let mut abs_zs: Vec<f64> = Vec::with_capacity(pkt.light_curve.len());
+            let mut max_dip_frac = 0.0f64;
+            let mut max_bright_frac = 0.0f64;
+            let mut clean_pts: Vec<(usize, f64, f64)> = Vec::with_capacity(pkt.light_curve.len());
             for pt in &pkt.light_curve {
                 if !pt.dq_clean
                     || !pt.flux.is_finite()
@@ -5579,14 +5660,33 @@ pub fn reanalyze_archive(
                     .sqrt()
                     .max(1e-6);
                 let z = ((pt.flux - med_f) / tot_err) as f64;
+                let rf = pt.rel_flux as f64;
+                if 1.0 - rf > max_dip_frac {
+                    max_dip_frac = 1.0 - rf;
+                }
+                if rf - 1.0 > max_bright_frac {
+                    max_bright_frac = rf - 1.0;
+                }
+                let cidx = clean_pts.len();
+                clean_pts.push((cidx, z, rf));
+            }
+            let dip_amp_thr = (0.20 * max_dip_frac).max(0.015);
+            let bright_amp_thr = (0.20 * max_bright_frac).max(0.015);
+            let mut dip_idxs: Vec<usize> = Vec::new();
+            let mut bright_idxs: Vec<usize> = Vec::new();
+            let mut abs_zs: Vec<f64> = Vec::with_capacity(clean_pts.len());
+            for &(cidx, z, rf) in &clean_pts {
                 abs_zs.push(z.abs());
-                if z <= -2.5 && pt.rel_flux <= 0.985 {
-                    dip_support += 1;
-                } else if z >= 2.5 && pt.rel_flux >= 1.015 {
-                    bright_support += 1;
+                if z <= -2.5 && (1.0 - rf) >= dip_amp_thr {
+                    dip_idxs.push(cidx);
+                } else if z >= 2.5 && (rf - 1.0) >= bright_amp_thr {
+                    bright_idxs.push(cidx);
                 }
             }
+            let dip_support = dip_idxs.len();
+            let bright_support = bright_idxs.len();
             abs_zs.sort_by(|a, b| b.total_cmp(a));
+            let max_z = abs_zs.first().copied().unwrap_or(0.0);
             let second_max_z = abs_zs.get(1).copied().unwrap_or(0.0);
             let l1o_chi2_red = if abs_zs.len() >= 4 {
                 let sum_sq: f64 = abs_zs.iter().skip(1).map(|&z| z * z).sum();
@@ -5594,24 +5694,27 @@ pub fn reanalyze_archive(
             } else {
                 f64::INFINITY
             };
-            // Leave-one-out single-epoch check: if removing the single most extreme epoch leaves
-            // a completely flat quiet star (`l1o_chi2_red < 1.8` and `second_max_z < 3.0`), the
-            // entire signal came from one isolated exposure (e.g. an unmasked cosmic ray in DUMO).
-            let pure_single_epoch = abs_zs.len() >= 6 && l1o_chi2_red < 1.8 && second_max_z < 3.0;
+            let pure_single_epoch =
+                is_pure_single_epoch_z(abs_zs.len(), l1o_chi2_red, max_z, second_max_z);
             let has_multi_transit = pkt
                 .planet_analysis
                 .transit
                 .as_ref()
                 .is_some_and(|t| t.valid_in_transit >= 2);
+            let has_eb_or_periodic_model = pkt.planet_analysis.eclipsing_binary.is_some()
+                || pkt.planet_analysis.periodic.is_some();
             let has_multi_model = has_multi_transit
                 || pkt.planet_analysis.microlensing.is_some()
                 || pkt.planet_analysis.flare.is_some()
-                || pkt.planet_analysis.periodic.is_some()
-                || pkt.planet_analysis.eclipsing_binary.is_some();
+                || has_eb_or_periodic_model;
+            let dip_coherent = has_coherent_epoch_pair(&dip_idxs, abs_zs.len());
+            let bright_coherent = has_coherent_epoch_pair(&bright_idxs, abs_zs.len());
             let single_epoch_artifact = pure_single_epoch
                 || match disc_group {
-                    DiscoveryGroup::ExplosionTransient => bright_support < 2,
-                    DiscoveryGroup::EclipsingBinary => dip_support < 2,
+                    DiscoveryGroup::ExplosionTransient => bright_support < 2 || !bright_coherent,
+                    DiscoveryGroup::EclipsingBinary => {
+                        dip_support < 2 || (!has_eb_or_periodic_model && !dip_coherent)
+                    }
                     DiscoveryGroup::UnexplainedSignal => {
                         !has_multi_model && dip_support < 2 && bright_support < 2
                     }
@@ -7198,60 +7301,86 @@ fn materialize_source_streaming(
     }
 
     let hdr_path = tmp_dir.join(format!("epoch_{idx:04}.hdr"));
-    let mut child = Command::new("curl")
-        .args([
-            "-fL",
-            "-s",
-            "-S",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "-D",
-        ])
-        .arg(&hdr_path)
-        .arg(src)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("Failed to capture curl stdout"))?;
     const MAX_STREAM_ASDF_BYTES: usize = 1024 * 1024 * 1024;
-    let mut buf = Vec::with_capacity(8 * 1024 * 1024);
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0u8; 256 * 1024];
-    loop {
-        let n = stdout.read(&mut chunk)?;
-        if n == 0 {
+    const MAX_STREAM_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    let mut final_buf: Option<Vec<u8>> = None;
+    let mut final_sha = String::new();
+
+    for attempt in 1..=MAX_STREAM_ATTEMPTS {
+        let _ = fs::remove_file(&hdr_path);
+        let mut child = Command::new("curl")
+            .args([
+                "-fL",
+                "-s",
+                "-S",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "-D",
+            ])
+            .arg(&hdr_path)
+            .arg(src)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Failed to capture curl stdout"))?;
+        let mut buf = Vec::with_capacity(8 * 1024 * 1024);
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut read_err: Option<io::Error> = None;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_STREAM_ASDF_BYTES {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&hdr_path);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Remote ASDF stream {src} exceeded 1 GiB safety bound"),
+                        ));
+                    }
+                    hasher.update(&chunk[..n]);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => {
+                    read_err = Some(e);
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+        let output = child.wait_with_output()?;
+        if read_err.is_none() && output.status.success() && !buf.is_empty() {
+            final_sha = format!("{:x}", hasher.finalize());
+            final_buf = Some(buf);
             break;
         }
-        if buf.len().saturating_add(n) > MAX_STREAM_ASDF_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&hdr_path);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Remote ASDF stream {src} exceeded 1 GiB safety bound"),
-            ));
+        let err_detail = if let Some(e) = read_err {
+            e.to_string()
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        };
+        last_err = format!("curl streaming failed downloading {src}: {err_detail}");
+        if attempt < MAX_STREAM_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
         }
-        hasher.update(&chunk[..n]);
-        buf.extend_from_slice(&chunk[..n]);
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let Some(buf) = final_buf else {
         let _ = fs::remove_file(&hdr_path);
-        return Err(io::Error::other(format!(
-            "curl streaming failed downloading {src}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
+        return Err(io::Error::other(last_err));
+    };
 
     let mut etag = None;
     let mut version_id = None;
@@ -7271,7 +7400,7 @@ fn materialize_source_streaming(
     let _ = fs::remove_file(&hdr_path);
 
     let raw_bytes = buf.len() as u64;
-    let input_sha256 = format!("{:x}", hasher.finalize());
+    let input_sha256 = final_sha;
     let img = crate::io::asdf::load_science_image_from_bytes(&buf)?;
     drop(buf);
 
@@ -9130,9 +9259,9 @@ pub fn benchmark_archive_recovery(
         if (vetting_status == "PASS" || vetting_status == "BLENDED_BINARY")
             && hard_vetoes.is_empty()
         {
-            let mut dip_support = 0usize;
-            let mut bright_support = 0usize;
-            let mut abs_zs: Vec<f64> = Vec::with_capacity(lc_pts.len());
+            let mut max_dip_frac = 0.0f64;
+            let mut max_bright_frac = 0.0f64;
+            let mut clean_pts: Vec<(usize, f64, f64)> = Vec::with_capacity(lc_pts.len());
             for pt in &lc_pts {
                 if !pt.dq_clean
                     || !pt.flux.is_finite()
@@ -9145,14 +9274,33 @@ pub fn benchmark_archive_recovery(
                     .sqrt()
                     .max(1e-6);
                 let z = ((pt.flux - med_f) / tot_err) as f64;
+                let rf = pt.rel_flux as f64;
+                if 1.0 - rf > max_dip_frac {
+                    max_dip_frac = 1.0 - rf;
+                }
+                if rf - 1.0 > max_bright_frac {
+                    max_bright_frac = rf - 1.0;
+                }
+                let cidx = clean_pts.len();
+                clean_pts.push((cidx, z, rf));
+            }
+            let dip_amp_thr = (0.20 * max_dip_frac).max(0.015);
+            let bright_amp_thr = (0.20 * max_bright_frac).max(0.015);
+            let mut dip_idxs: Vec<usize> = Vec::new();
+            let mut bright_idxs: Vec<usize> = Vec::new();
+            let mut abs_zs: Vec<f64> = Vec::with_capacity(clean_pts.len());
+            for &(cidx, z, rf) in &clean_pts {
                 abs_zs.push(z.abs());
-                if z <= -2.5 && pt.rel_flux <= 0.985 {
-                    dip_support += 1;
-                } else if z >= 2.5 && pt.rel_flux >= 1.015 {
-                    bright_support += 1;
+                if z <= -2.5 && (1.0 - rf) >= dip_amp_thr {
+                    dip_idxs.push(cidx);
+                } else if z >= 2.5 && (rf - 1.0) >= bright_amp_thr {
+                    bright_idxs.push(cidx);
                 }
             }
+            let dip_support = dip_idxs.len();
+            let bright_support = bright_idxs.len();
             abs_zs.sort_by(|a, b| b.total_cmp(a));
+            let max_z = abs_zs.first().copied().unwrap_or(0.0);
             let second_max_z = abs_zs.get(1).copied().unwrap_or(0.0);
             let l1o_chi2_red = if abs_zs.len() >= 4 {
                 let sum_sq: f64 = abs_zs.iter().skip(1).map(|&z| z * z).sum();
@@ -9160,17 +9308,22 @@ pub fn benchmark_archive_recovery(
             } else {
                 f64::INFINITY
             };
-            let pure_single_epoch = abs_zs.len() >= 6 && l1o_chi2_red < 1.8 && second_max_z < 3.0;
+            let pure_single_epoch =
+                is_pure_single_epoch_z(abs_zs.len(), l1o_chi2_red, max_z, second_max_z);
             let has_multi_transit = pa.transit.as_ref().is_some_and(|t| t.valid_in_transit >= 2);
+            let has_eb_or_periodic_model = pa.eclipsing_binary.is_some() || pa.periodic.is_some();
             let has_multi_model = has_multi_transit
                 || pa.microlensing.is_some()
                 || pa.flare.is_some()
-                || pa.periodic.is_some()
-                || pa.eclipsing_binary.is_some();
+                || has_eb_or_periodic_model;
+            let dip_coherent = has_coherent_epoch_pair(&dip_idxs, abs_zs.len());
+            let bright_coherent = has_coherent_epoch_pair(&bright_idxs, abs_zs.len());
             let single_epoch_artifact = pure_single_epoch
                 || match grp {
-                    DiscoveryGroup::ExplosionTransient => bright_support < 2,
-                    DiscoveryGroup::EclipsingBinary => dip_support < 2,
+                    DiscoveryGroup::ExplosionTransient => bright_support < 2 || !bright_coherent,
+                    DiscoveryGroup::EclipsingBinary => {
+                        dip_support < 2 || (!has_eb_or_periodic_model && !dip_coherent)
+                    }
                     DiscoveryGroup::UnexplainedSignal => {
                         !has_multi_model && dip_support < 2 && bright_support < 2
                     }

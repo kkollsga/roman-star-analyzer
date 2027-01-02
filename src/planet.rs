@@ -550,9 +550,32 @@ pub fn fast_integrated_event_screen(
                 let snr = (-diff) / sigma_diff;
                 let depth = (-diff) / f_out;
                 if depth <= 0.65 && snr > out.dip_snr as f64 {
-                    out.dip_snr = snr as f32;
-                    out.dip_depth = depth as f32;
-                    out.dip_n = n_in;
+                    // Leave-deepest-1-point-out (L1O) guard: prevents a single bad-pixel dropout
+                    // (`rel_flux ~ 0.01` on 1 isolated frame) from inflating a 3+ epoch window
+                    // into a fake transit/dip candidate while preserving all real multi-epoch dips.
+                    let mut min_f = f64::INFINITY;
+                    let mut min_w = 0.0f64;
+                    let mut min_wf = 0.0f64;
+                    for k in l..r {
+                        if vf[k] < min_f {
+                            min_f = vf[k];
+                            min_w = vw[k];
+                            min_wf = vw[k] * vf[k];
+                        }
+                    }
+                    let w_in_l1o = w_in - min_w;
+                    let l1o_ok = if w_in_l1o > 0.0 {
+                        let f_in_l1o = ((pref_wf[r] - pref_wf[l]) - min_wf) / w_in_l1o;
+                        let sig_l1o = (1.0 / w_in_l1o + 1.0 / w_out).sqrt();
+                        f_in_l1o < f_out && ((f_out - f_in_l1o) / sig_l1o) >= 2.5
+                    } else {
+                        false
+                    };
+                    if l1o_ok {
+                        out.dip_snr = snr as f32;
+                        out.dip_depth = depth as f32;
+                        out.dip_n = n_in;
+                    }
                 }
             } else if diff > 0.0 {
                 let snr = diff / sigma_diff;

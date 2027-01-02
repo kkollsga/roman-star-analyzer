@@ -1410,3 +1410,34 @@ fn phase3_adaptive_periodic_refinement_window_alias_and_geometric_eb_fitter() {
         }
     }
 }
+
+#[test]
+fn fast_integrated_event_screen_rejects_single_frame_dropout_keeps_real_transit() {
+    use roman_star_analyzer::planet::fast_integrated_event_screen;
+    let n = 648usize;
+    let hours: Vec<f64> = (0..n).map(|i| i as f64 * (21.2 / (n - 1) as f64)).collect();
+    let errs = vec![0.01f32; n];
+    let valid = vec![true; n];
+
+    // 1. Single isolated bad-pixel dropout (e.g. rel_flux = 0.089 on frame 443 out of 648)
+    let mut dropout_flux = vec![1.0f32; n];
+    dropout_flux[443] = 0.089;
+    let ev_drop = fast_integrated_event_screen(&hours, &dropout_flux, &errs, &valid)
+        .expect("screen runs on 648 epochs");
+    assert!(
+        ev_drop.dip_snr < 2.5,
+        "Single-frame dropout must not inflate dip_snr, got {}",
+        ev_drop.dip_snr
+    );
+
+    // 2. Genuine 4-epoch shallow -3% transit (must still trigger strongly!)
+    let mut tr_flux = vec![1.0f32; n];
+    tr_flux[200..204].fill(0.97);
+    let ev_tr = fast_integrated_event_screen(&hours, &tr_flux, &errs, &valid)
+        .expect("screen runs on transit");
+    assert!(
+        ev_tr.dip_snr >= 5.5,
+        "Real 4-epoch transit must pass L1O dip screen, got {}",
+        ev_tr.dip_snr
+    );
+}
