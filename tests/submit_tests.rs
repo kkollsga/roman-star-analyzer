@@ -213,6 +213,7 @@ fn build_synthetic_transit_archive_ext(
             epochs_replayed: n_epochs,
             all_exact_payload_match: true,
             replay_passed: true,
+            first_verified_at: None,
             verified_at: "2026-12-30T00:00:00Z".into(),
         };
         fs::write(

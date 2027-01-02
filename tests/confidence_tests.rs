@@ -429,6 +429,7 @@ fn det_v8_preserves_medium_followups_excludes_vetoed_and_fails_closed_on_corrupt
         epochs_replayed: 1,
         all_exact_payload_match: true,
         replay_passed: true,
+        first_verified_at: None,
         verified_at: "2026-12-31T00:00:00Z".into(),
     };
     fs::write(
@@ -708,6 +709,7 @@ fn astra_gate1_regressions_large_chip_spike_psf_blended_bypass_and_2pt_eb() {
         epochs_replayed: 1,
         all_exact_payload_match: true,
         replay_passed: true,
+        first_verified_at: None,
         verified_at: "2026-12-31T00:00:00Z".into(),
     };
     fs::write(

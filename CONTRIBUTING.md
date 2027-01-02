@@ -20,6 +20,13 @@ Contributions are welcome in **two ways**:
 
 Data PRs must ONLY add sanitized shard folders under `contributions/<sector_id>/<handle>/`. Never edit `inventory/community_inventory.json` or include `verification.json` — trusted post-merge CI mints receipts and updates the inventory automatically after zero-trust STScI S3 replay passes.
 
+### Attribution Policy (First-Come-First-Served Pioneer + All Verified Contributors)
+
+- **Permanent Pioneer Credit:** The first verified contributor to land a sector on `main` is permanently recorded as that sector's **Pioneer (first-to-scan)** using tamper-proof git history (`firstVerifiedAt`).
+- **All Verified Contributors Preserved:** Deepening a sector with additional epochs or an uncapped catalog upgrades the active light curve without ever erasing earlier verified contributors — every verified contributor keeps their verified sector & epoch count in `contributorStats`.
+- **First-Detector Discovery Attribution:** If a discovery was already present in an earlier verified scan of that sector, the original contributor retains `First detected by @pioneer` credit alongside `Deepened by @active`.
+- **Avoiding Overlapping PRs:** Always run `sync-inventory` first, check [open Pull Requests](https://github.com/kkollsga/roman-star-analyzer/pulls) and [Issues](https://github.com/kkollsga/roman-star-analyzer/issues) for sectors already in flight, and drop a quick note in an Issue before launching a large batch.
+
 ```bash
 # 1. Sync inventory and list open sectors
 ./target/release/roman-star-analyzer sync-inventory

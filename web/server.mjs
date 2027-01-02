@@ -795,6 +795,9 @@ function loadOrInitDiscoveriesDb() {
   // so fresh clones immediately display the full community ledger even offline!
   const invActiveIds = new Set();
   if (invLocal && Array.isArray(invLocal.discoveries)) {
+    const sectorByIdLocal = new Map(
+      (invLocal.sectors || []).map((s) => [String(s.sectorId || ''), s])
+    );
     const sectorSpan = new Map(
       (invLocal.sectors || []).map((s) => [s.sectorId, Number(s.timeSpanHours || 0)])
     );
@@ -811,6 +814,7 @@ function loadOrInitDiscoveriesDb() {
       if (seededConf === 'VETOED' || seededConf === 'INSUFFICIENT') continue;
       invActiveIds.add(d.id);
       const prev = existingById.get(d.id);
+      const invSec = sectorByIdLocal.get(String(d.sectorId || '')) || null;
       const isDipSeed = d.classification === 'transit_candidate' || d.classification === 'eclipsing_binary';
       const sevenMeta = deriveSevenGroupMeta({
         discoveryGroup: d.discoveryGroup,
@@ -822,6 +826,7 @@ function loadOrInitDiscoveriesDb() {
         isKnownVariable: d.tier === 'known_system_redetected',
         isConfirmedPlanet: d.tier === 'confirmed_planet',
       });
+      const seededHost = d.contributor || prev?.discoveredBy?.host || 'community';
       const seeded = {
         id: d.id,
         starId: d.starId,
@@ -847,11 +852,15 @@ function loadOrInitDiscoveriesDb() {
         epochCount: d.epochCount,
         spanHours: sectorSpan.get(d.sectorId) ?? null,
         trustTier: d.trustTier || 'verified_community',
-        discoveredBy: prev?.discoveredBy || {
-          host: d.contributor || 'community',
-          platform: 'github-verified',
-          isLocalSystem: false,
-        },
+        sectorPioneer: d.sectorPioneer || invSec?.pioneer || null,
+        deepenedBy: d.deepenedBy || null,
+        discoveredBy: prev?.discoveredBy?.isLocalSystem
+          ? prev.discoveredBy
+          : {
+              host: seededHost,
+              platform: 'github-verified',
+              isLocalSystem: false,
+            },
         discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
       if (prev) {
@@ -933,11 +942,15 @@ function loadOrInitDiscoveriesDb() {
         epochCount: m.detections,
         spanHours: sectorSpan.get(m.sectorId) ?? null,
         trustTier: 'verified_community',
-        discoveredBy: prev?.discoveredBy || {
-          host: m.contributor || 'community',
-          platform: 'github-verified',
-          isLocalSystem: false,
-        },
+        sectorPioneer: m.sectorPioneer || sectorByIdLocal.get(String(m.sectorId || ''))?.pioneer || null,
+        deepenedBy: m.deepenedBy || null,
+        discoveredBy: prev?.discoveredBy?.isLocalSystem
+          ? prev.discoveredBy
+          : {
+              host: m.contributor || prev?.discoveredBy?.host || 'community',
+              platform: 'github-verified',
+              isLocalSystem: false,
+            },
         discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
       if (prev) {
@@ -989,11 +1002,15 @@ function loadOrInitDiscoveriesDb() {
         confidenceReasons: Array.isArray(tr.confidenceReasons) ? tr.confidenceReasons : [],
         spanHours: sectorSpan.get(tr.sectorId) ?? null,
         trustTier: 'verified_community',
-        discoveredBy: prev?.discoveredBy || {
-          host: tr.contributor || 'community',
-          platform: 'github-verified',
-          isLocalSystem: false,
-        },
+        sectorPioneer: tr.sectorPioneer || sectorByIdLocal.get(String(tr.sectorId || ''))?.pioneer || null,
+        deepenedBy: tr.deepenedBy || null,
+        discoveredBy: prev?.discoveredBy?.isLocalSystem
+          ? prev.discoveredBy
+          : {
+              host: tr.contributor || prev?.discoveredBy?.host || 'community',
+              platform: 'github-verified',
+              isLocalSystem: false,
+            },
         discoveredAt: prev?.discoveredAt || invLocal.updatedAt || new Date().toISOString(),
       };
       if (prev) {
@@ -2163,32 +2180,29 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    const invCurrent = readCurrentCommunityInventory();
+    const invSectorForEntry = (invCurrent?.sectors || []).find(
+      (s) => String(s.sectorId || '') === String(entry.archiveName || entry.sectorId || '')
+    ) || null;
     const regions = discoverPlanetRegions();
-    const candidateDirs = [];
-    for (const reg of regions) {
-      for (const dir of reg.archives || []) {
-        const base = path.basename(dir);
-        const parent = path.basename(path.dirname(dir));
-        if (base === entry.archiveName || parent === entry.archiveName) {
-          candidateDirs.push(dir);
-        }
-      }
-    }
-    // Prefer contributor directory matching `discoveredBy.host` when multiple shards exist for a sector.
-    const ownerHost = String(entry.discoveredBy?.host || '').trim().toLowerCase();
-    candidateDirs.sort((a, b) => {
-      const aMatch = ownerHost && path.basename(a).toLowerCase() === ownerHost ? 1 : 0;
-      const bMatch = ownerHost && path.basename(b).toLowerCase() === ownerHost ? 1 : 0;
-      return bMatch - aMatch;
-    });
-
-    let detail = null;
     const isMover = entry.discoveryGroup === 'solar_system_mover' || entry.tier === 'solar_system_mover';
     const isNewSourceTransient =
       (entry.discoveryGroup === 'explosion_transient' || entry.tier === 'explosion_transient') &&
       (entry.classification === 'new_source_transient' ||
         entry.evidenceBadge === 'NEW_SOURCE_TRANSIENT' ||
         entry.isInventoryTransient === true);
+    const ownerHost = String(entry.discoveredBy?.host || '').trim().toLowerCase();
+    // Resolve disk shard directory using `sector.shardPath` / `sector.activeContributor`
+    // (or `sector.transientContributor` for transient channels) FIRST — NOT `discoveredBy.host` —
+    // so Pioneer-credited discoveries seamlessly load the deepest active light curve!
+    const candidateDirs = resolveSectorShardDirs(entry.archiveName || entry.sectorId, {
+      isTransientChannel: isMover || isNewSourceTransient,
+      ownerHost,
+      inv: invCurrent,
+      regions,
+    });
+
+    let detail = null;
 
     const loadStitchedMoverPoints = (moverEntry, allRegions) => {
       const sectorsToCheck = [];
@@ -2207,18 +2221,11 @@ const server = http.createServer((req, res) => {
 
       for (let si = 0; si < sectorsToCheck.length; si++) {
         const sid = sectorsToCheck[si];
-        const dirs = [];
-        for (const reg of allRegions) {
-          for (const dir of reg.archives || []) {
-            const base = path.basename(dir);
-            const parent = path.basename(path.dirname(dir));
-            if (base === sid || parent === sid) dirs.push(dir);
-          }
-        }
-        dirs.sort((a, b) => {
-          const am = ownerHostLow && path.basename(a).toLowerCase() === ownerHostLow ? 1 : 0;
-          const bm = ownerHostLow && path.basename(b).toLowerCase() === ownerHostLow ? 1 : 0;
-          return bm - am;
+        const dirs = resolveSectorShardDirs(sid, {
+          isTransientChannel: true,
+          ownerHost: ownerHostLow,
+          inv: invCurrent,
+          regions: allRegions,
         });
         for (const dir of dirs) {
           const mov = safeReadJson(path.join(dir, 'analysis', 'movers.json'));
@@ -2528,6 +2535,8 @@ const server = http.createServer((req, res) => {
         detail.catalogLabel = cat.catalogLabel;
       }
       detail.reportedBy = detail.reportedBy || entry.discoveredBy?.host || 'community';
+      detail.sectorPioneer = entry.sectorPioneer || invSectorForEntry?.pioneer || null;
+      detail.deepenedBy = entry.deepenedBy || null;
       detail.trustTier = detail.trustTier || entry.trustTier || 'ci_replay_verified';
     }
     sendJson(res, 200, { ok: true, entry, detail });
@@ -2553,22 +2562,16 @@ const server = http.createServer((req, res) => {
     )
       ? discoverPlanetRegions()
       : null;
+    const invForMovers = moverRegionsCache ? readCurrentCommunityInventory() : null;
     const moversJsonCache = new Map();
     const readSectorMover = (sid, ownerHostLow) => {
       const key = `${sid}::${ownerHostLow}`;
       if (moversJsonCache.has(key)) return moversJsonCache.get(key);
-      const dirs = [];
-      for (const reg of moverRegionsCache || []) {
-        for (const dir of reg.archives || []) {
-          const base = path.basename(dir);
-          const parent = path.basename(path.dirname(dir));
-          if (base === sid || parent === sid) dirs.push(dir);
-        }
-      }
-      dirs.sort((a, b) => {
-        const am = ownerHostLow && path.basename(a).toLowerCase() === ownerHostLow ? 1 : 0;
-        const bm = ownerHostLow && path.basename(b).toLowerCase() === ownerHostLow ? 1 : 0;
-        return bm - am;
+      const dirs = resolveSectorShardDirs(sid, {
+        isTransientChannel: true,
+        ownerHost: ownerHostLow,
+        inv: invForMovers,
+        regions: moverRegionsCache || [],
       });
       let resMov = null;
       for (const dir of dirs) {
@@ -3553,8 +3556,84 @@ function readCurrentCommunityInventory() {
   return cached || committed;
 }
 
-function getCommunityInventoryStatus() {
-  const inv = readCurrentCommunityInventory();
+/**
+ * Resolves candidate disk shard directories for a sector, ALWAYS prioritizing the active
+ * winning shard (`sector.shardPath` / `sector.activeContributor`, or `sector.transientContributor`
+ * for transient channels) ahead of `discoveredBy.host` so Pioneer-attributed discoveries load
+ * the deepest active light curve seamlessly.
+ */
+function resolveSectorShardDirs(
+  sectorId,
+  { isTransientChannel = false, ownerHost = '', inv = null, repoRoot = REPO_ROOT, regions = null } = {}
+) {
+  const sid = String(sectorId || '').trim();
+  if (!sid) return [];
+  const inventory = inv || readCurrentCommunityInventory();
+  const invSec = (inventory?.sectors || []).find((s) => String(s.sectorId || '') === sid) || null;
+  const seen = new Set();
+  const ordered = [];
+  const pushIfDir = (dirPath) => {
+    if (!dirPath) return;
+    const abs = path.isAbsolute(dirPath) ? path.resolve(dirPath) : path.resolve(repoRoot, dirPath);
+    if (seen.has(abs)) return;
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
+        seen.add(abs);
+        ordered.push(abs);
+      }
+    } catch {}
+  };
+
+  if (invSec) {
+    if (isTransientChannel) {
+      if (invSec.transientContributor) {
+        pushIfDir(path.join(repoRoot, 'contributions', sid, String(invSec.transientContributor)));
+      }
+      if (invSec.shardPath) pushIfDir(invSec.shardPath);
+      if (invSec.activeContributor) {
+        pushIfDir(path.join(repoRoot, 'contributions', sid, String(invSec.activeContributor)));
+      }
+    } else {
+      if (invSec.shardPath) pushIfDir(invSec.shardPath);
+      if (invSec.activeContributor) {
+        pushIfDir(path.join(repoRoot, 'contributions', sid, String(invSec.activeContributor)));
+      }
+    }
+  }
+
+  const activeRegions = Array.isArray(regions) ? regions : discoverPlanetRegions(repoRoot);
+  for (const reg of activeRegions) {
+    for (const dir of reg.archives || []) {
+      const base = path.basename(dir);
+      const parent = path.basename(path.dirname(dir));
+      if (base === sid || parent === sid) {
+        pushIfDir(dir);
+      }
+    }
+  }
+
+  const contribSecDir = path.join(repoRoot, 'contributions', sid);
+  if (fs.existsSync(contribSecDir)) {
+    const ownerLow = String(ownerHost || '').trim().toLowerCase();
+    const rest = [];
+    try {
+      for (const ent of fs.readdirSync(contribSecDir, { withFileTypes: true })) {
+        if (ent.isDirectory()) rest.push(path.join(contribSecDir, ent.name));
+      }
+    } catch {}
+    rest.sort((a, b) => {
+      const am = ownerLow && path.basename(a).toLowerCase() === ownerLow ? 1 : 0;
+      const bm = ownerLow && path.basename(b).toLowerCase() === ownerLow ? 1 : 0;
+      return bm - am || a.localeCompare(b);
+    });
+    for (const d of rest) pushIfDir(d);
+  }
+
+  return ordered;
+}
+
+function getCommunityInventoryStatus(invOverride = null) {
+  const inv = invOverride || readCurrentCommunityInventory();
   const sectors = Array.isArray(inv?.sectors) ? inv.sectors : [];
   const discoveries = Array.isArray(inv?.discoveries) ? inv.discoveries : [];
   const candCountBySector = new Map();
@@ -3632,41 +3711,102 @@ function getCommunityInventoryStatus() {
   const lmcEpochs = sectors
     .filter((s) => String(s.sectorId || '').startsWith('lmc_'))
     .reduce((a, s) => a + Number(s.epochsCount || 0), 0);
-  const contribMap = new Map();
-  const ensureContrib = (handle) => {
-    const h = String(handle || '').trim();
-    if (!h) return null;
-    if (!contribMap.has(h)) {
-      contribMap.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, totalDiscoveries: 0 });
+  let contributorStats = [];
+  if (Array.isArray(inv?.contributorStats) && inv.contributorStats.length > 0) {
+    contributorStats = inv.contributorStats
+      .map((c) => {
+        const verifiedSectors = Number(c.verifiedSectors ?? c.sectorsCount ?? 0);
+        return {
+          handle: String(c.handle || '').trim(),
+          sectorsCount: verifiedSectors,
+          verifiedSectors,
+          pioneerSectors: Number(c.pioneerSectors ?? 0),
+          activeSectors: Number(c.activeSectors ?? 0),
+          verifiedEpochs: Number(c.verifiedEpochs ?? 0),
+          highCount: Number(c.highCount ?? 0),
+          mediumCount: Number(c.mediumCount ?? 0),
+          lowCount: Number(c.lowCount ?? 0),
+          totalDiscoveries: Number(c.totalDiscoveries ?? 0),
+        };
+      })
+      .filter((c) => c.handle)
+      .sort(
+        (a, b) =>
+          b.verifiedSectors - a.verifiedSectors ||
+          b.pioneerSectors - a.pioneerSectors ||
+          b.highCount - a.highCount ||
+          a.handle.localeCompare(b.handle)
+      );
+  } else {
+    const contribMap = new Map();
+    const ensureContrib = (handle) => {
+      const h = String(handle || '').trim();
+      if (!h) return null;
+      if (!contribMap.has(h)) {
+        contribMap.set(h, {
+          handle: h,
+          sectorsCount: 0,
+          verifiedSectors: 0,
+          pioneerSectors: 0,
+          activeSectors: 0,
+          verifiedEpochs: 0,
+          highCount: 0,
+          mediumCount: 0,
+          lowCount: 0,
+          totalDiscoveries: 0,
+        });
+      }
+      return contribMap.get(h);
+    };
+    for (const h of Array.isArray(inv?.contributors) ? inv.contributors : []) ensureContrib(h);
+    for (const s of sectors) {
+      if (Array.isArray(s.contributions) && s.contributions.length > 0) {
+        for (const rec of s.contributions) {
+          const st = ensureContrib(rec.contributor);
+          if (!st) continue;
+          st.sectorsCount += 1;
+          st.verifiedSectors += 1;
+          if (rec.isPioneer) st.pioneerSectors += 1;
+          if (rec.isActiveStellar || rec.isActiveTransient) st.activeSectors += 1;
+          st.verifiedEpochs += Number(rec.epochsCount || 0);
+        }
+      } else {
+        const list = Array.isArray(s.contributors) ? s.contributors : [];
+        const pioneerHandle = s.pioneer || list[0] || null;
+        for (const h of list) {
+          const rec = ensureContrib(h);
+          if (!rec) continue;
+          rec.sectorsCount += 1;
+          rec.verifiedSectors += 1;
+          if (h === pioneerHandle) rec.pioneerSectors += 1;
+          if (!s.activeContributor || h === s.activeContributor) rec.activeSectors += 1;
+        }
+      }
     }
-    return contribMap.get(h);
-  };
-  for (const h of Array.isArray(inv?.contributors) ? inv.contributors : []) ensureContrib(h);
-  for (const s of sectors) {
-    for (const h of Array.isArray(s.contributors) ? s.contributors : []) {
-      const rec = ensureContrib(h);
-      if (rec) rec.sectorsCount += 1;
-    }
+    const countDisc = (arr, isTransient) => {
+      for (const item of Array.isArray(arr) ? arr : []) {
+        const rec = ensureContrib(item.contributor);
+        if (!rec) continue;
+        const conf = String(item.confidence || '').trim().toUpperCase();
+        if (conf === 'VETOED' || conf === 'INSUFFICIENT') continue;
+        const eff = (conf === 'HIGH' || conf === 'MEDIUM' || conf === 'LOW') ? conf : (isTransient ? 'MEDIUM' : 'LOW');
+        rec.totalDiscoveries += 1;
+        if (eff === 'HIGH') rec.highCount += 1;
+        else if (eff === 'MEDIUM') rec.mediumCount += 1;
+        else if (eff === 'LOW') rec.lowCount += 1;
+      }
+    };
+    countDisc(inv?.discoveries, false);
+    countDisc(inv?.movers, true);
+    countDisc(inv?.transients, true);
+    contributorStats = [...contribMap.values()].sort(
+      (a, b) =>
+        b.verifiedSectors - a.verifiedSectors ||
+        b.pioneerSectors - a.pioneerSectors ||
+        b.highCount - a.highCount ||
+        a.handle.localeCompare(b.handle)
+    );
   }
-  const countDisc = (arr, isTransient) => {
-    for (const item of Array.isArray(arr) ? arr : []) {
-      const rec = ensureContrib(item.contributor);
-      if (!rec) continue;
-      const conf = String(item.confidence || '').trim().toUpperCase();
-      if (conf === 'VETOED' || conf === 'INSUFFICIENT') continue;
-      const eff = (conf === 'HIGH' || conf === 'MEDIUM' || conf === 'LOW') ? conf : (isTransient ? 'MEDIUM' : 'LOW');
-      rec.totalDiscoveries += 1;
-      if (eff === 'HIGH') rec.highCount += 1;
-      else if (eff === 'MEDIUM') rec.mediumCount += 1;
-      else if (eff === 'LOW') rec.lowCount += 1;
-    }
-  };
-  countDisc(inv?.discoveries, false);
-  countDisc(inv?.movers, true);
-  countDisc(inv?.transients, true);
-  const contributorStats = [...contribMap.values()].sort(
-    (a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount || a.handle.localeCompare(b.handle)
-  );
   return {
     available: Boolean(inv),
     sourceUrl: COMMUNITY_INVENTORY_URL,
@@ -3757,6 +3897,9 @@ function mergeCommunityInventoryIntoDb(inv) {
     }
   }
 
+  const mergeSectorById = new Map(
+    (inv.sectors || []).map((s) => [String(s.sectorId || ''), s])
+  );
   const existingById = new Map((db.discoveries || []).map((d) => [d.id, d]));
   const activeCommunityIds = new Set();
   for (const d of inv.discoveries || []) {
@@ -3804,11 +3947,15 @@ function mergeCommunityInventoryIntoDb(inv) {
       medianAbMag: d.medianAbMag,
       epochCount: d.epochCount,
       trustTier: d.trustTier || 'verified_community',
-      discoveredBy: prev?.discoveredBy || {
-        host: d.contributor || 'community',
-        platform: 'github-verified',
-        isLocalSystem: false,
-      },
+      sectorPioneer: d.sectorPioneer || mergeSectorById.get(String(d.sectorId || ''))?.pioneer || null,
+      deepenedBy: d.deepenedBy || null,
+      discoveredBy: prev?.discoveredBy?.isLocalSystem
+        ? prev.discoveredBy
+        : {
+            host: d.contributor || prev?.discoveredBy?.host || 'community',
+            platform: 'github-verified',
+            isLocalSystem: false,
+          },
       discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
     };
     if (prev) {
@@ -3893,11 +4040,15 @@ function mergeCommunityInventoryIntoDb(inv) {
       medianAbMag: null,
       epochCount: m.detections,
       trustTier: 'verified_community',
-      discoveredBy: prev?.discoveredBy || {
-        host: m.contributor || 'community',
-        platform: 'github-verified',
-        isLocalSystem: false,
-      },
+      sectorPioneer: m.sectorPioneer || mergeSectorById.get(String(m.sectorId || ''))?.pioneer || null,
+      deepenedBy: m.deepenedBy || null,
+      discoveredBy: prev?.discoveredBy?.isLocalSystem
+        ? prev.discoveredBy
+        : {
+            host: m.contributor || prev?.discoveredBy?.host || 'community',
+            platform: 'github-verified',
+            isLocalSystem: false,
+          },
       discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
     };
     if (prev) {
@@ -3952,11 +4103,15 @@ function mergeCommunityInventoryIntoDb(inv) {
       }),
       confidenceReasons: Array.isArray(tr.confidenceReasons) ? tr.confidenceReasons : [],
       trustTier: 'verified_community',
-      discoveredBy: prev?.discoveredBy || {
-        host: tr.contributor || 'community',
-        platform: 'github-verified',
-        isLocalSystem: false,
-      },
+      sectorPioneer: tr.sectorPioneer || mergeSectorById.get(String(tr.sectorId || ''))?.pioneer || null,
+      deepenedBy: tr.deepenedBy || null,
+      discoveredBy: prev?.discoveredBy?.isLocalSystem
+        ? prev.discoveredBy
+        : {
+            host: tr.contributor || prev?.discoveredBy?.host || 'community',
+            platform: 'github-verified',
+            isLocalSystem: false,
+          },
       discoveredAt: prev?.discoveredAt || inv.updatedAt || new Date().toISOString(),
     };
     if (prev) {
@@ -4061,7 +4216,14 @@ async function syncCommunityInventoryFromRepo() {
   }
 }
 
-export { server, getRegionInfo, mergeCommunityInventoryIntoDb, getPlanetRegions };
+export {
+  server,
+  getRegionInfo,
+  mergeCommunityInventoryIntoDb,
+  getPlanetRegions,
+  getCommunityInventoryStatus,
+  resolveSectorShardDirs,
+};
 
 const isMainModule =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);

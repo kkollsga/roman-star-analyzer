@@ -110,10 +110,16 @@ function buildGroupCounts(list, targetConf = null) {
   return counts;
 }
 
-function resolveShardDir(sector) {
+function resolveShardDir(sector, { isTransientChannel = false } = {}) {
   const candidates = [];
-  if (sector.shardPath) candidates.push(path.join(REPO_ROOT, sector.shardPath));
   const secDir = path.join(REPO_ROOT, 'contributions', String(sector.sectorId || ''));
+  if (isTransientChannel && sector.transientContributor) {
+    candidates.push(path.join(secDir, String(sector.transientContributor)));
+  }
+  if (sector.shardPath) candidates.push(path.join(REPO_ROOT, sector.shardPath));
+  if (sector.activeContributor) {
+    candidates.push(path.join(secDir, String(sector.activeContributor)));
+  }
   if (fs.existsSync(secDir)) {
     for (const c of Array.isArray(sector.contributors) ? sector.contributors : []) {
       candidates.push(path.join(secDir, String(c)));
@@ -234,6 +240,8 @@ function compactPacketDetail(pkt, regEntry, entry, csObj = null, manifest = null
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
     reportedBy: entry.reportedBy,
+    sectorPioneer: entry.sectorPioneer || null,
+    deepenedBy: entry.deepenedBy || null,
     trustTier: entry.trustTier,
     kind: entry.discoveryGroup === 'planet_or_lens' && !isDip ? 'microlensing' : (isDip ? 'transit' : 'brightening'),
     isDip,
@@ -311,7 +319,7 @@ function loadMoverTrackPoints(entry, sectorById) {
   for (let si = 0; si < sectorsToCheck.length; si++) {
     const sid = sectorsToCheck[si];
     const sec = sectorById.get(sid) || { sectorId: sid };
-    const shardDir = resolveShardDir(sec);
+    const shardDir = resolveShardDir(sec, { isTransientChannel: true });
     if (!shardDir) continue;
     const movReport = safeReadJson(path.join(shardDir, 'analysis', 'movers.json'));
     const tracks = Array.isArray(movReport?.tracks) ? movReport.tracks : [];
@@ -402,6 +410,8 @@ function compactMoverDetail(track, movReport, entry, stitchedPoints = null) {
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
     reportedBy: entry.reportedBy,
+    sectorPioneer: entry.sectorPioneer || null,
+    deepenedBy: entry.deepenedBy || null,
     trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime,
     threatClass: 'Unassessed · Needs Orbit',
@@ -475,6 +485,8 @@ function compactTransientDetail(tr, entry) {
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
     reportedBy: entry.reportedBy,
+    sectorPioneer: entry.sectorPioneer || null,
+    deepenedBy: entry.deepenedBy || null,
     trustTier: entry.trustTier,
     morphology: tr.morphology || null,
     kind: 'brightening',
@@ -525,6 +537,8 @@ function buildMetadataFallbackDetail(entry) {
     confidence: entry.confidence,
     confidenceReasons: entry.confidenceReasons || [],
     reportedBy: entry.reportedBy,
+    sectorPioneer: entry.sectorPioneer || null,
+    deepenedBy: entry.deepenedBy || null,
     trustTier: entry.trustTier,
     orbitalRegime: entry.orbitalRegime || null,
     threatClass: entry.threatClass || null,
@@ -659,6 +673,8 @@ function main() {
       epochCount: Number(d.epochCount || sec.epochsCount || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
+      sectorPioneer: d.sectorPioneer || sec.pioneer || null,
+      deepenedBy: d.deepenedBy || null,
       discoveredBy: { host: reporter, isLocalSystem: false },
       discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: d.trustTier || sec.trustTier || 'ci_replay_verified',
@@ -734,6 +750,8 @@ function main() {
       epochCount: Number(m.detections || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
+      sectorPioneer: m.sectorPioneer || sec.pioneer || null,
+      deepenedBy: m.deepenedBy || null,
       discoveredBy: { host: reporter, isLocalSystem: false },
       discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
@@ -795,6 +813,8 @@ function main() {
       epochCount: Number(tr.nDetections || 0),
       spanHours: Math.round(Number(sec.timeSpanHours || 0) * 100) / 100,
       reportedBy: reporter,
+      sectorPioneer: tr.sectorPioneer || sec.pioneer || null,
+      deepenedBy: tr.deepenedBy || null,
       discoveredBy: { host: reporter, isLocalSystem: false },
       discoveredAt: cat.discoveredAt || inv.updatedAt || new Date().toISOString(),
       trustTier: sec.trustTier || 'ci_replay_verified',
@@ -816,6 +836,7 @@ function main() {
   for (const [sectorId, secEntries] of entriesBySector.entries()) {
     const sec = sectorById.get(sectorId) || { sectorId };
     const shardDir = resolveShardDir(sec);
+    const transientShardDir = resolveShardDir(sec, { isTransientChannel: true }) || shardDir;
     const packetsRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'proof_packets.json')) : null;
     const packetsList = Array.isArray(packetsRaw) ? packetsRaw : (Array.isArray(packetsRaw?.packets) ? packetsRaw.packets : []);
     const packetByStar = new Map(packetsList.map((p) => [Number(p.starId), p]));
@@ -823,9 +844,9 @@ function main() {
     const csObj = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'candidate_stamps.json')) : null;
     const regRaw = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'candidate_registry.json')) : null;
     const regByStar = new Map((Array.isArray(regRaw?.entries) ? regRaw.entries : []).map((r) => [Number(r.starId), r]));
-    const movReport = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'movers.json')) : null;
+    const movReport = transientShardDir ? safeReadJson(path.join(transientShardDir, 'analysis', 'movers.json')) : null;
     const trackById = new Map((Array.isArray(movReport?.tracks) ? movReport.tracks : []).map((t) => [Number(t.trackId), t]));
-    const nsReport = shardDir ? safeReadJson(path.join(shardDir, 'analysis', 'new_sources.json')) : null;
+    const nsReport = transientShardDir ? safeReadJson(path.join(transientShardDir, 'analysis', 'new_sources.json')) : null;
     const transById = new Map((Array.isArray(nsReport?.transients) ? nsReport.transients : []).map((t) => [Number(t.transientId), t]));
 
     const sectorDetails = {};
@@ -880,33 +901,94 @@ function main() {
   const medCount = discoveries.filter((d) => d.confidence === 'MEDIUM').length;
   const lowCount = discoveries.filter((d) => d.confidence === 'LOW').length;
 
-  const contribMap = new Map();
-  const ensureContrib = (handle) => {
-    const h = String(handle || '').trim();
-    if (!h) return null;
-    if (!contribMap.has(h)) {
-      contribMap.set(h, { handle: h, sectorsCount: 0, highCount: 0, mediumCount: 0, lowCount: 0, totalDiscoveries: 0 });
+  let contributorStats = [];
+  if (Array.isArray(inv.contributorStats) && inv.contributorStats.length > 0) {
+    contributorStats = inv.contributorStats
+      .map((c) => {
+        const verifiedSectors = Number(c.verifiedSectors ?? c.sectorsCount ?? 0);
+        return {
+          handle: String(c.handle || '').trim(),
+          sectorsCount: verifiedSectors,
+          verifiedSectors,
+          pioneerSectors: Number(c.pioneerSectors ?? 0),
+          activeSectors: Number(c.activeSectors ?? 0),
+          verifiedEpochs: Number(c.verifiedEpochs ?? 0),
+          highCount: Number(c.highCount ?? 0),
+          mediumCount: Number(c.mediumCount ?? 0),
+          lowCount: Number(c.lowCount ?? 0),
+          totalDiscoveries: Number(c.totalDiscoveries ?? 0),
+        };
+      })
+      .filter((c) => c.handle)
+      .sort(
+        (a, b) =>
+          b.verifiedSectors - a.verifiedSectors ||
+          b.pioneerSectors - a.pioneerSectors ||
+          b.highCount - a.highCount ||
+          a.handle.localeCompare(b.handle)
+      );
+  } else {
+    const contribMap = new Map();
+    const ensureContrib = (handle) => {
+      const h = String(handle || '').trim();
+      if (!h) return null;
+      if (!contribMap.has(h)) {
+        contribMap.set(h, {
+          handle: h,
+          sectorsCount: 0,
+          verifiedSectors: 0,
+          pioneerSectors: 0,
+          activeSectors: 0,
+          verifiedEpochs: 0,
+          highCount: 0,
+          mediumCount: 0,
+          lowCount: 0,
+          totalDiscoveries: 0,
+        });
+      }
+      return contribMap.get(h);
+    };
+    for (const h of Array.isArray(inv.contributors) ? inv.contributors : []) ensureContrib(h);
+    for (const s of sectors) {
+      if (Array.isArray(s.contributions) && s.contributions.length > 0) {
+        for (const rec of s.contributions) {
+          const st = ensureContrib(rec.contributor);
+          if (!st) continue;
+          st.sectorsCount += 1;
+          st.verifiedSectors += 1;
+          if (rec.isPioneer) st.pioneerSectors += 1;
+          if (rec.isActiveStellar || rec.isActiveTransient) st.activeSectors += 1;
+          st.verifiedEpochs += Number(rec.epochsCount || 0);
+        }
+      } else {
+        const list = Array.isArray(s.contributors) ? s.contributors : [];
+        const pioneerHandle = s.pioneer || list[0] || null;
+        for (const h of list) {
+          const rec = ensureContrib(h);
+          if (!rec) continue;
+          rec.sectorsCount += 1;
+          rec.verifiedSectors += 1;
+          if (h === pioneerHandle) rec.pioneerSectors += 1;
+          if (!s.activeContributor || h === s.activeContributor) rec.activeSectors += 1;
+        }
+      }
     }
-    return contribMap.get(h);
-  };
-  for (const h of Array.isArray(inv.contributors) ? inv.contributors : []) ensureContrib(h);
-  for (const s of sectors) {
-    for (const h of Array.isArray(s.contributors) ? s.contributors : []) {
-      const rec = ensureContrib(h);
-      if (rec) rec.sectorsCount += 1;
+    for (const d of discoveries) {
+      const rec = ensureContrib(d.reportedBy);
+      if (!rec) continue;
+      rec.totalDiscoveries += 1;
+      if (d.confidence === 'HIGH') rec.highCount += 1;
+      else if (d.confidence === 'MEDIUM') rec.mediumCount += 1;
+      else if (d.confidence === 'LOW') rec.lowCount += 1;
     }
+    contributorStats = [...contribMap.values()].sort(
+      (a, b) =>
+        b.verifiedSectors - a.verifiedSectors ||
+        b.pioneerSectors - a.pioneerSectors ||
+        b.highCount - a.highCount ||
+        a.handle.localeCompare(b.handle)
+    );
   }
-  for (const d of discoveries) {
-    const rec = ensureContrib(d.reportedBy);
-    if (!rec) continue;
-    rec.totalDiscoveries += 1;
-    if (d.confidence === 'HIGH') rec.highCount += 1;
-    else if (d.confidence === 'MEDIUM') rec.mediumCount += 1;
-    else if (d.confidence === 'LOW') rec.lowCount += 1;
-  }
-  const contributorStats = [...contribMap.values()].sort(
-    (a, b) => b.highCount - a.highCount || b.sectorsCount - a.sectorsCount || a.handle.localeCompare(b.handle)
-  );
 
   const summary = {
     totalDiscoveries: discoveries.length,

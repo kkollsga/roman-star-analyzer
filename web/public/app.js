@@ -973,6 +973,8 @@ async function openDiscoveryDetailFromSky(entry) {
           ? payload.detail.catalogLabel
           : (entry.catalogLabel || payload.detail.catalogLabel || 'No catalog match yet'),
         reportedBy: payload.detail.reportedBy || payload.detail.contributor || entry.reportedBy || entry.discoveredBy?.host || '',
+        sectorPioneer: payload.detail.sectorPioneer || entry.sectorPioneer || null,
+        deepenedBy: payload.detail.deepenedBy || entry.deepenedBy || null,
         trustTier: payload.detail.trustTier || entry.trustTier || 'ci_replay_verified',
       };
       const primaryLabel = IS_STATIC_PAGES ? 'Center on Sky Map' : 'Open Full Region Scan →';
@@ -1130,10 +1132,16 @@ async function openAboutModal() {
       ? stats.map((c) => {
           const safe = /^[A-Za-z0-9_-]{1,39}$/.test(c.handle);
           const href = safe ? `https://github.com/${encodeURIComponent(c.handle)}` : 'https://github.com/kkollsga/roman-star-analyzer';
+          const verSec = Number(c.verifiedSectors ?? c.sectorsCount ?? 0);
+          const pioSec = Number(c.pioneerSectors ?? 0);
+          const verEp = Number(c.verifiedEpochs ?? 0);
+          const secLabel = `${verSec} verified ${verSec === 1 ? 'sector' : 'sectors'}`;
+          const pioneerPart = Number.isFinite(c.pioneerSectors) ? ` (${pioSec} first-to-scan)` : '';
+          const epochsPart = verEp > 0 ? ` · ${verEp.toLocaleString()} epochs` : '';
           return `
             <a class="contrib-card" href="${href}" target="_blank" rel="noopener noreferrer">
               <span class="contrib-handle">@${escapeHtml(c.handle)} ↗</span>
-              <span class="contrib-meta">${c.sectorsCount} verified sectors · ${c.highCount} HIGH · ${c.mediumCount} MED · ${c.lowCount} LOW</span>
+              <span class="contrib-meta">${secLabel}${pioneerPart}${epochsPart} · ${c.highCount} HIGH · ${c.mediumCount} MED · ${c.lowCount} LOW</span>
             </a>
           `;
         }).join('')
@@ -1476,12 +1484,21 @@ function renderDiscoveriesLedger() {
     const fluxStr = Number.isFinite(entry.fluxChangePct) ? `${dir}${entry.fluxChangePct}% · ` : '';
     const spanStr = Number.isFinite(entry.spanHours) ? ` (${entry.spanHours}h)` : '';
     const reporter = String(entry.reportedBy || entry.discoveredBy?.host || 'contributor').trim();
-    const safeReporter = /^[A-Za-z0-9_-]{1,39}$/.test(reporter);
-    const reporterHtml = isMine && !IS_STATIC_PAGES
-      ? '<span class="ledger-local-tag">● Reported by this system</span>'
-      : safeReporter
-        ? `Reported by <a class="ledger-reported-link" href="https://github.com/${encodeURIComponent(reporter)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(reporter)}</a>`
-        : `Reported by <strong>${escapeHtml(reporter)}</strong>`;
+    const sectorPioneer = String(entry.sectorPioneer || '').trim();
+    const deepenedBy = String(entry.deepenedBy || '').trim();
+    const formatHandleLink = (handle) => (/^[A-Za-z0-9_-]{1,39}$/.test(handle)
+      ? `<a class="ledger-reported-link" href="https://github.com/${encodeURIComponent(handle)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(handle)}</a>`
+      : `<strong>${escapeHtml(handle)}</strong>`);
+    let reporterHtml;
+    if (isMine && !IS_STATIC_PAGES) {
+      reporterHtml = '<span class="ledger-local-tag">● Reported by this system</span>';
+    } else if (deepenedBy && deepenedBy !== reporter) {
+      reporterHtml = `First detected by ${formatHandleLink(reporter)} · Deepened by ${formatHandleLink(deepenedBy)}`;
+    } else if (sectorPioneer && sectorPioneer !== reporter) {
+      reporterHtml = `Reported by ${formatHandleLink(reporter)} · Sector pioneered by ${formatHandleLink(sectorPioneer)}`;
+    } else {
+      reporterHtml = `Reported by ${formatHandleLink(reporter)}`;
+    }
     btn.innerHTML = `
       <div class="ledger-entry-top">
         <span class="ledger-entry-name">${escapeHtml(entry.name)}</span>

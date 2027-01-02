@@ -1033,12 +1033,18 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
     popoutSub.textContent = item.headline;
 
     const reporter = String(item.reportedBy || item.contributor || '').trim();
+    const sectorPioneer = String(item.sectorPioneer || '').trim();
+    const deepenedBy = String(item.deepenedBy || '').trim();
     if (popoutReportedBar) {
       if (reporter) {
-        const safeHandle = /^[A-Za-z0-9_-]{1,39}$/.test(reporter) ? reporter : null;
-        const linkHtml = safeHandle
-          ? `<a href="https://github.com/${encodeURIComponent(safeHandle)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(safeHandle)}</a>`
-          : `<strong>${escapeHtml(reporter)}</strong>`;
+        const formatHandleLink = (handle) => (/^[A-Za-z0-9_-]{1,39}$/.test(handle)
+          ? `<a href="https://github.com/${encodeURIComponent(handle)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(handle)}</a>`
+          : `<strong>${escapeHtml(handle)}</strong>`);
+        const attributionHtml = deepenedBy && deepenedBy !== reporter
+          ? `First detected by ${formatHandleLink(reporter)} · Deepened by ${formatHandleLink(deepenedBy)}`
+          : sectorPioneer && sectorPioneer !== reporter
+            ? `Reported by ${formatHandleLink(reporter)} · Sector pioneered by ${formatHandleLink(sectorPioneer)}`
+            : `Reported by ${formatHandleLink(reporter)}`;
         const trustLabel = item.trustTier === 'consensus_verified'
           ? '✓ Consensus-verified (2+ independent STScI replays)'
           : '✓ Verified against NASA STScI S3';
@@ -1046,7 +1052,7 @@ export function createStarlightTheater({ getCamera, animateCameraTo, getTileByGr
           ? (tier === 'solar_system_mover' || grp === 'solar_system_mover' ? ` · Track #${item.starId}` : ` · Star #${item.starId}`)
           : '';
         popoutReportedBar.innerHTML = `
-          <span>Reported by ${linkHtml} · Sector <code>${escapeHtml(item.archiveName || 'Roman F146')}${escapeHtml(internalRef)}</code></span>
+          <span>${attributionHtml} · Sector <code>${escapeHtml(item.archiveName || 'Roman F146')}${escapeHtml(internalRef)}</code></span>
           <span class="detail-reported-verified">${trustLabel}</span>
         `;
         popoutReportedBar.hidden = false;

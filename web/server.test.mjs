@@ -9,6 +9,8 @@ import {
   getRegionInfo,
   loadRegionCandidates,
   mergeCommunityInventoryIntoDb,
+  getCommunityInventoryStatus,
+  resolveSectorShardDirs,
   server,
 } from './server.mjs';
 
@@ -819,4 +821,184 @@ test('build-pages.mjs matches Rust proof_packet schema, circular RA midpoint, an
   assert.ok(srvSrc.includes('const isNewSourceTransient ='), 'server.mjs must only route stationary new_source_transient to new_sources.json');
   const theaterSrc = fs.readFileSync(path.join(REPO_ROOT, 'web', 'public', 'theater.js'), 'utf8');
   assert.ok(theaterSrc.includes('Catalog-Star Eruptive Outburst'), 'theater.js must distinguish catalog-star outbursts from stationary new sources');
+});
+
+test('Issue #32: contributorStats preserves non-zero verified sectors after deepening and detail loads from active shardPath', async (t) => {
+  // 1. getCommunityInventoryStatus prefers inv.contributorStats directly and exposes verified/pioneer/active/epochs!
+  const mockInv = {
+    schemaVersion: 2,
+    updatedAt: '2027-01-02T00:00:00Z',
+    totalEpochs: 35,
+    totalStarsTracked: 10000,
+    totalPlanetCandidates: 1,
+    totalKnownSystems: 0,
+    contributors: ['thaumoscientific', 'rokyholler'],
+    contributorStats: [
+      {
+        handle: 'rokyholler',
+        verifiedSectors: 121,
+        pioneerSectors: 63,
+        activeSectors: 121,
+        verifiedEpochs: 4235,
+        highCount: 40,
+        mediumCount: 20,
+        lowCount: 5,
+        totalDiscoveries: 65,
+      },
+      {
+        handle: 'thaumoscientific',
+        verifiedSectors: 16,
+        pioneerSectors: 12,
+        activeSectors: 0,
+        verifiedEpochs: 112,
+        highCount: 4,
+        mediumCount: 2,
+        lowCount: 1,
+        totalDiscoveries: 7,
+      },
+    ],
+    sectors: [
+      {
+        sectorId: 'gbtds_f6_wfi12',
+        regionId: 'milky-way-heart',
+        epochsCount: 35,
+        masterStarsCount: 10000,
+        contributors: ['thaumoscientific', 'rokyholler'],
+        pioneer: 'thaumoscientific',
+        pioneerVerifiedAt: '2026-12-31T00:05:04Z',
+        activeContributor: 'rokyholler',
+        shardPath: 'contributions/gbtds_f6_wfi12/rokyholler',
+      },
+    ],
+    discoveries: [],
+  };
+  const status = getCommunityInventoryStatus(mockInv);
+  assert.equal(status.contributorStats.length, 2);
+  const thaumo = status.contributorStats.find((c) => c.handle === 'thaumoscientific');
+  assert.ok(thaumo, 'thaumoscientific must remain in contributorStats after deepening');
+  assert.equal(thaumo.sectorsCount, 16);
+  assert.equal(thaumo.verifiedSectors, 16);
+  assert.equal(thaumo.pioneerSectors, 12);
+  assert.equal(thaumo.verifiedEpochs, 112);
+
+  // 2. resolveSectorShardDirs prioritizes sector.shardPath / sector.activeContributor over discoveredBy.host!
+  const fakeRoot = fs.mkdtempSync(path.join(REPO_ROOT, 'out', 'tmp_issue32_detail_'));
+  t.after(() => fs.rmSync(fakeRoot, { recursive: true, force: true }));
+  const pioneerDir = path.join(fakeRoot, 'contributions', 'gbtds_f6_wfi12', 'thaumoscientific');
+  const activeDir = path.join(fakeRoot, 'contributions', 'gbtds_f6_wfi12', 'rokyholler');
+  fs.mkdirSync(path.join(pioneerDir, 'analysis'), { recursive: true });
+  fs.mkdirSync(path.join(activeDir, 'analysis'), { recursive: true });
+
+  const resolved = resolveSectorShardDirs('gbtds_f6_wfi12', {
+    isTransientChannel: false,
+    ownerHost: 'thaumoscientific',
+    inv: mockInv,
+    repoRoot: fakeRoot,
+    regions: [],
+  });
+  assert.equal(
+    path.resolve(resolved[0]),
+    path.resolve(activeDir),
+    'Stellar detail lookup must prioritize active sector.shardPath/activeContributor over Pioneer discoveredBy.host'
+  );
+  assert.equal(
+    path.resolve(resolved[1]),
+    path.resolve(pioneerDir),
+    'Pioneer shard should remain as secondary fallback after active shard'
+  );
+
+  // 3. End-to-end HTTP /api/discoveries/detail test with Pioneer-credited discovery whose active
+  //    shard belongs to a different contributor (`gbtds_f6_wfi12`: thaumoscientific pioneer, rokyholler active)!
+  const activePktsPath = path.join(REPO_ROOT, 'contributions', 'gbtds_f6_wfi12', 'rokyholler', 'analysis', 'proof_packets.json');
+  if (fs.existsSync(activePktsPath)) {
+    const activePkts = JSON.parse(fs.readFileSync(activePktsPath, 'utf8'));
+    const activeStar = Array.isArray(activePkts) && activePkts.length > 0 ? activePkts[0] : null;
+    if (activeStar) {
+      const cachePath = path.join(REPO_ROOT, 'out', 'community_inventory_cache.json');
+      const dbPath = path.join(REPO_ROOT, 'out', 'discoveries_db.json');
+      const prevCache = fs.existsSync(cachePath) ? fs.readFileSync(cachePath) : null;
+      const prevDb = fs.existsSync(dbPath) ? fs.readFileSync(dbPath) : null;
+      const syntheticId = `milky-way-heart:gbtds_f6_wfi12:${activeStar.starId}`;
+      const invWithPioneer = {
+        schemaVersion: 2,
+        updatedAt: '2099-01-01T00:00:00Z',
+        totalSectors: 1,
+        totalEpochs: 35,
+        totalStarsTracked: 10000,
+        totalPlanetCandidates: 0,
+        totalKnownSystems: 0,
+        contributors: ['thaumoscientific', 'rokyholler'],
+        contributorStats: mockInv.contributorStats,
+        sectors: [
+          {
+            sectorId: 'gbtds_f6_wfi12',
+            regionId: 'milky-way-heart',
+            tileGx: 10,
+            tileGy: 17,
+            epochsCount: 35,
+            masterStarsCount: 10000,
+            contributors: ['thaumoscientific', 'rokyholler'],
+            pioneer: 'thaumoscientific',
+            pioneerVerifiedAt: '2026-12-31T00:05:04Z',
+            activeContributor: 'rokyholler',
+            shardPath: 'contributions/gbtds_f6_wfi12/rokyholler',
+            trustTier: 'ci_replay_verified',
+          },
+        ],
+        discoveries: [
+          {
+            id: syntheticId,
+            sectorId: 'gbtds_f6_wfi12',
+            regionId: 'milky-way-heart',
+            starId: activeStar.starId,
+            name: `Star #${activeStar.starId}`,
+            candidateId: `Star #${activeStar.starId}`,
+            tier: 'variable_star',
+            classification: activeStar.classification || 'pulsating_variable',
+            discoveryGroup: 'pulsating_rotating_variable',
+            evidenceBadge: 'PERIODIC_WAVE',
+            noveltyStatus: 'NOVEL_CANDIDATE',
+            confidence: 'HIGH',
+            raDeg: activeStar.raDeg || 268.5,
+            decDeg: activeStar.decDeg || -28.6,
+            medianAbMag: activeStar.medianAbMag || 18.0,
+            epochCount: 35,
+            trustTier: 'ci_replay_verified',
+            contributor: 'thaumoscientific',
+            sectorPioneer: 'thaumoscientific',
+            deepenedBy: 'rokyholler',
+          },
+        ],
+        movers: [],
+        transients: [],
+      };
+      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+      fs.writeFileSync(cachePath, JSON.stringify(invWithPioneer, null, 2));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      t.after(async () => {
+        if (prevCache !== null) fs.writeFileSync(cachePath, prevCache);
+        else fs.rmSync(cachePath, { force: true });
+        if (prevDb !== null) fs.writeFileSync(dbPath, prevDb);
+        else fs.rmSync(dbPath, { force: true });
+        await new Promise((resolve) => {
+          server.closeAllConnections?.();
+          server.close(resolve);
+        });
+      });
+      const addr = server.address();
+      const detailRes = await fetch(
+        `http://127.0.0.1:${addr.port}/api/discoveries/detail?id=${encodeURIComponent(syntheticId)}`
+      );
+      assert.equal(detailRes.status, 200);
+      const detailPayload = await detailRes.json();
+      assert.equal(detailPayload.ok, true);
+      assert.equal(detailPayload.detail.reportedBy, 'thaumoscientific');
+      assert.equal(detailPayload.detail.sectorPioneer, 'thaumoscientific');
+      assert.equal(detailPayload.detail.deepenedBy, 'rokyholler');
+      assert.ok(
+        Array.isArray(detailPayload.detail.lightCurve) && detailPayload.detail.lightCurve.length >= 20,
+        `Expected deep active light curve (>=20 pts) from rokyholler's active shard, got ${detailPayload.detail.lightCurve?.length}`
+      );
+    }
+  }
 });

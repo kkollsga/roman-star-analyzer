@@ -474,6 +474,7 @@ fn offline_movers_crossing_veto_and_stationary_supernova_detection() {
         epochs_replayed: 8,
         all_exact_payload_match: true,
         replay_passed: true,
+        first_verified_at: None,
         verified_at: "2026-12-30T16:00:00Z".into(),
     };
     fs::write(
@@ -1974,6 +1975,7 @@ fn zero_rescan_det_recurrence_stamp_negref_and_cross_detector_mover_coalescing()
             epochs_replayed: 6,
             all_exact_payload_match: true,
             replay_passed: true,
+            first_verified_at: None,
             verified_at: "2026-12-31T10:00:00Z".into(),
         };
         fs::write(

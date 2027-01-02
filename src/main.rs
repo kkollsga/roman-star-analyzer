@@ -2339,6 +2339,13 @@ fn main() {
                     "ci_replay_verified"
                 }
                 .to_string();
+                let now = roman_star_analyzer::share::utc_iso_now();
+                let first_verified = roman_star_analyzer::share::preserve_first_verified_at(
+                    &archive,
+                    &sid,
+                    "roman-core",
+                    &now,
+                );
                 let receipt = roman_star_analyzer::share::VerificationReceipt {
                     schema_version: 1,
                     sector_id: sid,
@@ -2350,7 +2357,8 @@ fn main() {
                     epochs_replayed: report.epochs_replayed,
                     all_exact_payload_match: all_exact,
                     replay_passed: true,
-                    verified_at: roman_star_analyzer::share::utc_iso_now(),
+                    first_verified_at: Some(first_verified),
+                    verified_at: now,
                 };
                 if let Err(e) = std::fs::write(
                     archive.join("verification.json"),
@@ -2813,7 +2821,7 @@ fn main() {
                     rep.remaining_passes_7ep_total
                 );
                 println!(
-                    "{:<18} {:<6} {:<15} {:<5} {:>8} {:>3} {:>3} {:>3}  {:<22} CONTRIBUTORS",
+                    "{:<18} {:<6} {:<15} {:<5} {:>8} {:>3} {:>3} {:>3}  {:<22} CONTRIBUTORS (pioneer first)",
                     "SECTOR", "PROG", "REGION", "DET", "EPOCHS", "P1", "P2", "P3", "PRIORITY"
                 );
                 for s in &rep.sectors {

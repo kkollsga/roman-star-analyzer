@@ -386,6 +386,7 @@ fn batch_policy_enforces_min_sectors_open_fraction_receipts_and_offline_reanalyz
         epochs_replayed: 1,
         all_exact_payload_match: true,
         replay_passed: true,
+        first_verified_at: None,
         verified_at: "2026-12-29T00:00:00Z".into(),
     };
     fs::write(
@@ -2055,6 +2056,7 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
             epochs_replayed: 1,
             all_exact_payload_match: true,
             replay_passed: true,
+            first_verified_at: None,
             verified_at: "2026-12-30T00:00:00Z".into(),
         };
         fs::write(
@@ -2081,12 +2083,22 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
             .unwrap();
     assert_eq!(inv_a.sectors.len(), 1);
     assert_eq!(inv_a.sectors[0].epochs_count, 20);
-    assert_eq!(inv_a.sectors[0].contributors, vec!["alice"]);
+    assert_eq!(inv_a.sectors[0].pioneer.as_deref(), Some("alice"));
+    assert_eq!(
+        inv_a.sectors[0].active_contributor.as_deref(),
+        Some("alice")
+    );
+    assert_eq!(inv_a.sectors[0].contributors, vec!["alice", "zoe"]);
     assert_eq!(inv_a.sectors[0].p1_active_candidates, 0);
     assert!(
         inv_a.discoveries.is_empty(),
         "Losing shallower shard `zoe` must NEVER leak discoveries into `alice`'s winning sector!"
     );
+    assert_eq!(inv_a.contributor_stats.len(), 2);
+    assert!(inv_a
+        .contributor_stats
+        .iter()
+        .all(|c| c.verified_sectors == 1));
 
     // Order B: shallow transit `alice` (12 ep) sorted before deep quiet `zoe` (20 ep)
     let order_b = root.join("order_b");
@@ -2097,12 +2109,19 @@ fn build_inventory_atomic_winner_prunes_losing_discoveries_in_both_orders() {
             .unwrap();
     assert_eq!(inv_b.sectors.len(), 1);
     assert_eq!(inv_b.sectors[0].epochs_count, 20);
-    assert_eq!(inv_b.sectors[0].contributors, vec!["zoe"]);
+    assert_eq!(inv_b.sectors[0].pioneer.as_deref(), Some("alice"));
+    assert_eq!(inv_b.sectors[0].active_contributor.as_deref(), Some("zoe"));
+    assert_eq!(inv_b.sectors[0].contributors, vec!["alice", "zoe"]);
     assert_eq!(inv_b.sectors[0].p1_active_candidates, 0);
     assert!(
         inv_b.discoveries.is_empty(),
         "Superseded shallower shard `alice`'s discoveries must be pruned when `zoe` wins!"
     );
+    assert_eq!(inv_b.contributor_stats.len(), 2);
+    assert!(inv_b
+        .contributor_stats
+        .iter()
+        .all(|c| c.verified_sectors == 1));
 
     // Confidence boundary check:
     // - 12-epoch (<16) vetted transit is RETAINED at `LOW` confidence (not dropped!),
@@ -2392,6 +2411,7 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
             epochs_replayed: 1,
             all_exact_payload_match: true,
             replay_passed: true,
+            first_verified_at: None,
             verified_at: "2026-12-31T00:00:00Z".into(),
         };
         fs::write(
@@ -2431,8 +2451,9 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
         .contains(&"z_alice".to_string()));
     assert!(inv_b.sectors[0].contributors.contains(&"a_bob".to_string()));
 
-    // Regression (Astra #1): Superseded RCTD1 transient contributor (`1_bob` 7/6) MUST be removed
-    // from `entry.contributors` when a deeper RCTD1 shard (`2_dave` 13/12) replaces it under `0_alice` (18/0)!
+    // Regression (Issue #32 + per-channel winners): When a deeper RCTD1 shard (`2_dave` 13/12)
+    // wins the transient channel under `0_alice` (18/0), `2_dave` becomes `transient_contributor`
+    // while ALL verified contributors (`0_alice`, `1_bob`, `2_dave`) remain preserved with pioneer first!
     let dir_c1 = root.join("per_chan_c1");
     make_shard(&dir_c1, "0_alice", 18, false);
     make_shard(&dir_c1, "1_bob", 7, true);
@@ -2442,11 +2463,36 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
     assert_eq!(inv_c1.sectors[0].transient_epochs_count, 12);
     assert_eq!(inv_c1.movers.len(), 1);
     assert_eq!(inv_c1.movers[0].contributor, "2_dave");
+    assert_eq!(inv_c1.sectors[0].pioneer.as_deref(), Some("0_alice"));
+    assert_eq!(
+        inv_c1.sectors[0].active_contributor.as_deref(),
+        Some("0_alice")
+    );
+    assert_eq!(
+        inv_c1.sectors[0].transient_contributor.as_deref(),
+        Some("2_dave")
+    );
     assert_eq!(
         inv_c1.sectors[0].contributors,
-        vec!["0_alice".to_string(), "2_dave".to_string()],
-        "Superseded transient winner 1_bob must not leak into entry.contributors!"
+        vec![
+            "0_alice".to_string(),
+            "1_bob".to_string(),
+            "2_dave".to_string()
+        ],
+        "All verified contributors must be preserved chronologically with pioneer first!"
     );
+    let c1_stats: BTreeMap<&str, _> = inv_c1
+        .contributor_stats
+        .iter()
+        .map(|s| (s.handle.as_str(), s))
+        .collect();
+    assert_eq!(c1_stats["0_alice"].verified_sectors, 1);
+    assert_eq!(c1_stats["0_alice"].pioneer_sectors, 1);
+    assert_eq!(c1_stats["0_alice"].active_sectors, 1);
+    assert_eq!(c1_stats["1_bob"].verified_sectors, 1);
+    assert_eq!(c1_stats["1_bob"].active_sectors, 0);
+    assert_eq!(c1_stats["2_dave"].verified_sectors, 1);
+    assert_eq!(c1_stats["2_dave"].active_sectors, 1);
 
     // Regression (Astra #2): Equal-depth stellar tie-break (`0_alice` 18/0 vs `2_eve` 18/5) MUST
     // compare against the stellar winner's transient count (0), NOT transient winner `1_bob`'s (6)!
@@ -2492,9 +2538,22 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
         "2_eve (18/5) must beat 0_alice (18/0) on stellar tie-break even after 1_bob (7/6) raised sector transient count!"
     );
     assert_eq!(inv_d1.movers[0].contributor, "1_bob");
+    assert_eq!(inv_d1.sectors[0].pioneer.as_deref(), Some("0_alice"));
+    assert_eq!(
+        inv_d1.sectors[0].active_contributor.as_deref(),
+        Some("2_eve")
+    );
+    assert_eq!(
+        inv_d1.sectors[0].transient_contributor.as_deref(),
+        Some("1_bob")
+    );
     assert_eq!(
         inv_d1.sectors[0].contributors,
-        vec!["2_eve".to_string(), "1_bob".to_string()]
+        vec![
+            "0_alice".to_string(),
+            "1_bob".to_string(),
+            "2_eve".to_string()
+        ]
     );
 
     // Batch planner refill, short-batch recommendation, à jour warning & `--allow-repeat` override!
@@ -2525,6 +2584,15 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
                 detection_version: "det-v5".into(),
                 trust_tier: "ci_replay_verified".into(),
                 contributors: vec!["rokyholler".into()],
+                pioneer: Some("rokyholler".into()),
+                pioneer_verified_at: Some("2026-12-31T08:00:00Z".into()),
+                active_contributor: Some("rokyholler".into()),
+                transient_contributor: if i < missing_rctd1_count {
+                    None
+                } else {
+                    Some("rokyholler".into())
+                },
+                contributions: Vec::new(),
                 shard_path: format!("contributions/{}/rokyholler", s.sector_id),
                 p1_active_candidates: 0,
                 p2_unexplained_signals: 0,
@@ -2550,6 +2618,7 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
             group_counts_medium: BTreeMap::new(),
             group_counts_low: BTreeMap::new(),
             contributors: vec!["rokyholler".into()],
+            contributor_stats: Vec::new(),
             sectors,
             discoveries: Vec::new(),
             movers: Vec::new(),
@@ -2653,6 +2722,423 @@ fn per_channel_rctd1_winners_and_ajour_refill_planning() {
         .as_deref()
         .unwrap_or("")
         .contains("WARNING"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue32_pioneer_all_contributors_self_deepening_and_uncapped_upgrade_attribution() {
+    use roman_star_analyzer::archive::{
+        ArchiveEpochEntry, ArchiveManifest, ArchiveStar, ExtractionProfile, RawStarEpoch,
+        RomanArchive, ARCHIVE_SCHEMA_VERSION,
+    };
+    use roman_star_analyzer::share::{
+        build_community_inventory, preserve_first_verified_at, resolve_shard_first_verified_at,
+        ContributionMetadata, VerificationReceipt,
+    };
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    let root = std::env::temp_dir().join(format!("roman_issue32_pioneer_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    // Helper: creates a verified shard with configurable star count, epoch count, transit star IDs,
+    // `first_verified_at`, and `verified_at`.
+    #[allow(clippy::too_many_arguments)]
+    let write_shard = |base: &Path,
+                       sector: &str,
+                       contributor: &str,
+                       n_stars: usize,
+                       n_ep: usize,
+                       transit_stars: &[(usize, std::ops::Range<usize>)],
+                       first_verified_at: Option<&str>,
+                       verified_at: &str| {
+        let dir = base.join(sector).join(contributor);
+        let arc = RomanArchive::open_or_create(&dir).unwrap();
+        let stars: Vec<ArchiveStar> = (0..n_stars)
+            .map(|id| ArchiveStar {
+                id,
+                x_ref: 100.0 + (id % 10) as f64 * 25.0,
+                y_ref: 100.0 + (id / 10) as f64 * 25.0,
+                ra_deg: Some(268.45 + (id % 10) as f64 * 0.002),
+                dec_deg: Some(-29.02 + (id / 10) as f64 * 0.002),
+                ref_flux_r15: 900.0,
+                ref_flux_r25: 1000.0,
+                ref_flux_r35: 1050.0,
+                ref_snr: 200.0,
+                fwhm_px: 1.9,
+                sharpness: 0.72,
+                roundness: 0.01,
+                psf_chi2: 1.0,
+                is_extended: false,
+            })
+            .collect();
+        let cat_dig = arc.save_catalog(&stars).unwrap();
+        let prof = ExtractionProfile::default();
+        let mut m = ArchiveManifest {
+            schema_version: ARCHIVE_SCHEMA_VERSION,
+            extractor_version: env!("CARGO_PKG_VERSION").to_string(),
+            profile_digest: prof.digest(),
+            extraction_profile: prof,
+            catalog_digest: cat_dig,
+            snapshot_digest: String::new(),
+            filter: Some("F146".into()),
+            detector: Some("WFI01".into()),
+            ra_v1: Some(268.45),
+            dec_v1: Some(-29.02),
+            pixel_scale_arcsec: 0.11,
+            pixel_area_sr: 2.84e-13,
+            stamp_size: 15,
+            master_obs_id: "r0105402002001001001_0001_wfi01_f146_cal".into(),
+            master_stars_count: stars.len(),
+            total_detected_ref_stars: stars.len(),
+            stamps_archived: false,
+            transients_archived: false,
+            ref_frame_digest: None,
+            master_dia_digest: None,
+            ref_diff_bootstrap_obs_ids: None,
+            saturated_cores: None,
+            raw_bytes_ingested_total: 1000 * n_ep as u64,
+            archive_bytes_total: 0,
+            compression_ratio: 0.0,
+            epochs: Vec::new(),
+        };
+        for ei in 0..n_ep {
+            let obs_id = format!("r0105402002001001{:03}_0001_wfi01_f146_cal", ei + 1);
+            let recs: Vec<RawStarEpoch> = (0..n_stars)
+                .map(|id| {
+                    let in_dip = transit_stars
+                        .iter()
+                        .any(|(sid, rng)| *sid == id && rng.contains(&ei));
+                    let sc = if in_dip { 0.965 } else { 1.0 };
+                    RawStarEpoch {
+                        flux_r15: 900.0 * sc,
+                        flux_r25: 1000.0 * sc,
+                        flux_r35: 1050.0 * sc,
+                        err_r15: 1.0,
+                        err_r25: 1.0,
+                        err_r35: 1.0,
+                        sky_bg: 1.0,
+                        sky_rms: 0.1,
+                        dx_px: 0.0,
+                        dy_px: 0.0,
+                        dq_r15: 0,
+                        dq_r25: 0,
+                        dq_r35: 0,
+                        flags: RawStarEpoch::FLAG_IN_BOUNDS
+                            | RawStarEpoch::FLAG_CLEAN_R15
+                            | RawStarEpoch::FLAG_CLEAN_R25
+                            | RawStarEpoch::FLAG_CLEAN_R35,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let (ef, psha, asha) = arc.save_epoch_records(&obs_id, &recs).unwrap();
+            m.epochs.push(ArchiveEpochEntry {
+                obs_id: obs_id.clone(),
+                source_uri: format!(
+                    "https://stpubdata.s3.amazonaws.com/roman/public/1054/L2/{obs_id}.asdf"
+                ),
+                start_time: format!("2026-10-01T{:02}:00:00Z", ei % 24),
+                mid_time: None,
+                exp_time_s: None,
+                hours_since_start: ei as f64 * 0.5,
+                filter: Some("F146".into()),
+                detector: Some("WFI01".into()),
+                conversion_megajanskys: Some(0.215),
+                raw_bytes: 1000,
+                input_sha256: format!("{:064x}", ei + 1),
+                input_etag: None,
+                input_version_id: None,
+                epoch_file: ef,
+                payload_sha256: psha,
+                artifact_sha256: asha,
+                stamp_file: None,
+                stamp_sha256: None,
+                transient_file: None,
+                transient_sha256: None,
+                transient_count: None,
+                affine: Default::default(),
+                shift_x: 0.0,
+                shift_y: 0.0,
+                rotation_arcsec: 0.0,
+                align_rms_px: 0.01,
+                matched_align_stars: n_stars,
+                alignment_accepted: true,
+                global_sky_bg: 1.0,
+                zeropoint_r25_est: 1.0,
+                spacecraft_pos_km: None,
+                spacecraft_vel_kms: None,
+                ephemeris_reference_frame: None,
+                ephemeris_time: None,
+                ephemeris_type: None,
+                median_fwhm_px: None,
+                sky_rms: None,
+                transient_total_detected: None,
+                transient_min_retained_snr: None,
+                transient_ref_frames: None,
+            });
+        }
+        arc.save_manifest(&mut m).unwrap();
+        let meta = ContributionMetadata {
+            schema_version: 1,
+            contributor: contributor.into(),
+            sector_id: sector.into(),
+            region_id: "milky-way-heart".into(),
+            tile_gx: Some(10),
+            tile_gy: Some(17),
+            detector: Some("WFI01".into()),
+            filter: Some("F146".into()),
+            epochs_count: n_ep,
+            master_stars_count: n_stars,
+            time_span_hours: m.time_span_hours(),
+            profile_version: m.extraction_profile.algorithm_version.clone(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            exported_date_utc: "2026-12-30".into(),
+            claims_planet_candidate: !transit_stars.is_empty(),
+            total_bytes: 1000,
+        };
+        fs::write(
+            dir.join("contribution.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let receipt = VerificationReceipt {
+            schema_version: 1,
+            sector_id: sector.into(),
+            contributor: contributor.into(),
+            profile_digest: m.profile_digest.clone(),
+            catalog_digest: m.catalog_digest.clone(),
+            snapshot_digest: m.snapshot_digest.clone(),
+            trust_tier: "ci_replay_verified".into(),
+            epochs_replayed: 1,
+            all_exact_payload_match: true,
+            replay_passed: true,
+            first_verified_at: first_verified_at.map(str::to_string),
+            verified_at: verified_at.into(),
+        };
+        fs::write(
+            dir.join("verification.json"),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        (dir, meta, receipt)
+    };
+
+    // 1. First-come-first-served Pioneer preservation in BOTH lexicographical orders when
+    //    deepened by a later contributor (zoe pioneers first -> alice deepens; and vice versa).
+    let case1 = root.join("lex_order_1");
+    write_shard(
+        &case1,
+        "gbtds_f6_wfi12",
+        "zoe_pioneer",
+        12,
+        12,
+        &[(5, 4..7)],
+        None,
+        "2026-12-30T06:00:00Z",
+    );
+    write_shard(
+        &case1,
+        "gbtds_f6_wfi12",
+        "alice_deepener",
+        12,
+        20,
+        &[(5, 4..7), (8, 12..15)],
+        None,
+        "2026-12-31T12:00:00Z",
+    );
+    let inv1 = build_community_inventory(&[case1], &root.join("inv_lex1.json")).unwrap();
+    let s1 = &inv1.sectors[0];
+    assert_eq!(s1.pioneer.as_deref(), Some("zoe_pioneer"));
+    assert_eq!(
+        s1.pioneer_verified_at.as_deref(),
+        Some("2026-12-30T06:00:00Z")
+    );
+    assert_eq!(s1.active_contributor.as_deref(), Some("alice_deepener"));
+    assert_eq!(s1.contributors, vec!["zoe_pioneer", "alice_deepener"]);
+    assert_eq!(s1.epochs_count, 20);
+    // Star #5 was already detected by zoe_pioneer -> retains first-detector credit + deepened_by!
+    let d5 = inv1.discoveries.iter().find(|d| d.star_id == 5).unwrap();
+    assert_eq!(d5.contributor, "zoe_pioneer");
+    assert_eq!(d5.deepened_by.as_deref(), Some("alice_deepener"));
+    assert_eq!(d5.sector_pioneer.as_deref(), Some("zoe_pioneer"));
+    // Star #8 was newly detected in alice_deepener's deeper scan -> credited to alice_deepener!
+    let d8 = inv1.discoveries.iter().find(|d| d.star_id == 8).unwrap();
+    assert_eq!(d8.contributor, "alice_deepener");
+    assert_eq!(d8.deepened_by, None);
+    assert_eq!(d8.sector_pioneer.as_deref(), Some("zoe_pioneer"));
+    // Never drop any verified contributor to 0 sectors!
+    let st1: BTreeMap<&str, _> = inv1
+        .contributor_stats
+        .iter()
+        .map(|c| (c.handle.as_str(), c))
+        .collect();
+    assert_eq!(st1["zoe_pioneer"].verified_sectors, 1);
+    assert_eq!(st1["zoe_pioneer"].pioneer_sectors, 1);
+    assert_eq!(st1["zoe_pioneer"].verified_epochs, 12);
+    assert_eq!(st1["zoe_pioneer"].high_count, 1);
+    assert_eq!(st1["alice_deepener"].verified_sectors, 1);
+    assert_eq!(st1["alice_deepener"].pioneer_sectors, 0);
+    assert_eq!(st1["alice_deepener"].active_sectors, 1);
+    assert_eq!(st1["alice_deepener"].verified_epochs, 20);
+    assert_eq!(st1["alice_deepener"].high_count, 1);
+
+    // Reversed lexicographical handles (`alpha_pioneer` earlier, `zulu_deepener` later)
+    let case2 = root.join("lex_order_2");
+    write_shard(
+        &case2,
+        "gbtds_f6_wfi12",
+        "alpha_pioneer",
+        12,
+        12,
+        &[(5, 4..7)],
+        None,
+        "2026-12-30T06:00:00Z",
+    );
+    write_shard(
+        &case2,
+        "gbtds_f6_wfi12",
+        "zulu_deepener",
+        12,
+        20,
+        &[(5, 4..7)],
+        None,
+        "2026-12-31T12:00:00Z",
+    );
+    let inv2 = build_community_inventory(&[case2], &root.join("inv_lex2.json")).unwrap();
+    assert_eq!(inv2.sectors[0].pioneer.as_deref(), Some("alpha_pioneer"));
+    assert_eq!(
+        inv2.sectors[0].active_contributor.as_deref(),
+        Some("zulu_deepener")
+    );
+    assert_eq!(
+        inv2.sectors[0].contributors,
+        vec!["alpha_pioneer", "zulu_deepener"]
+    );
+    assert_eq!(inv2.discoveries[0].contributor, "alpha_pioneer");
+    assert_eq!(
+        inv2.discoveries[0].deepened_by.as_deref(),
+        Some("zulu_deepener")
+    );
+
+    // 2. Self-deepening by Pioneer preserves original `first_verified_at` even when a second
+    //    contributor scanned in between (preventing self-deepening from losing Pioneer status!).
+    let case3 = root.join("self_deepen");
+    let (pioneer_dir, pioneer_meta, _) = write_shard(
+        &case3,
+        "gbtds_f3_wfi07",
+        "rokyholler",
+        12,
+        12,
+        &[(5, 4..7)],
+        Some("2026-12-31T00:05:09Z"),
+        "2026-12-31T00:05:09Z",
+    );
+    let preserved = preserve_first_verified_at(
+        &pioneer_dir,
+        "gbtds_f3_wfi07",
+        "rokyholler",
+        "2027-01-01T02:16:24Z",
+    );
+    assert_eq!(preserved, "2026-12-31T00:05:09Z");
+    // Simulate self-deepening to 20 epochs with later `verified_at` but preserved `first_verified_at`:
+    let (_, _, deepened_rcpt) = write_shard(
+        &case3,
+        "gbtds_f3_wfi07",
+        "rokyholler",
+        12,
+        20,
+        &[(5, 4..7)],
+        Some(&preserved),
+        "2027-01-01T02:16:24Z",
+    );
+    assert_eq!(
+        resolve_shard_first_verified_at(&pioneer_dir, &deepened_rcpt, &pioneer_meta),
+        "2026-12-31T00:05:09Z"
+    );
+    write_shard(
+        &case3,
+        "gbtds_f3_wfi07",
+        "justinjhendrick",
+        12,
+        12,
+        &[(5, 4..7)],
+        None,
+        "2026-12-31T07:24:09Z",
+    );
+    let inv3 = build_community_inventory(&[case3], &root.join("inv_self.json")).unwrap();
+    assert_eq!(inv3.sectors[0].pioneer.as_deref(), Some("rokyholler"));
+    assert_eq!(
+        inv3.sectors[0].contributors,
+        vec!["rokyholler", "justinjhendrick"]
+    );
+    let st3: BTreeMap<&str, _> = inv3
+        .contributor_stats
+        .iter()
+        .map(|c| (c.handle.as_str(), c))
+        .collect();
+    assert_eq!(st3["rokyholler"].verified_sectors, 1);
+    assert_eq!(st3["rokyholler"].pioneer_sectors, 1);
+    assert_eq!(st3["justinjhendrick"].verified_sectors, 1);
+    assert_eq!(st3["justinjhendrick"].pioneer_sectors, 0);
+
+    // 3. Equal-epoch uncapped `master_stars_count` upgrade:
+    //    20-epoch 25-star cloud shard beats 20-epoch 12-star Pioneer shard on `master_stars_count`,
+    //    preserving Pioneer + all contributors + first-detector sky-coord match (<= 0.5") +
+    //    `deepened_by`, while newly discovered star #20 (only in 25-star catalog!) credits cloud!
+    let case4 = root.join("uncapped_upgrade");
+    write_shard(
+        &case4,
+        "gbtds_f1_wfi03",
+        "kkollsga",
+        12,
+        20,
+        &[(5, 4..7)],
+        None,
+        "2026-12-30T00:00:00Z",
+    );
+    write_shard(
+        &case4,
+        "gbtds_f1_wfi03",
+        "cloud_uncapped",
+        25,
+        20,
+        &[(5, 4..7), (20, 12..15)],
+        None,
+        "2027-01-02T00:00:00Z",
+    );
+    let inv4 = build_community_inventory(&[case4], &root.join("inv_uncapped.json")).unwrap();
+    let s4 = &inv4.sectors[0];
+    assert_eq!(s4.master_stars_count, 25);
+    assert_eq!(s4.pioneer.as_deref(), Some("kkollsga"));
+    assert_eq!(s4.active_contributor.as_deref(), Some("cloud_uncapped"));
+    assert_eq!(s4.contributors, vec!["kkollsga", "cloud_uncapped"]);
+    assert!(s4.shard_path.ends_with("cloud_uncapped"));
+    // Star #5 matched across DIFFERENT catalog_digests via <= 0.5" sky coordinates!
+    let u5 = inv4.discoveries.iter().find(|d| d.star_id == 5).unwrap();
+    assert_eq!(u5.contributor, "kkollsga");
+    assert_eq!(u5.deepened_by.as_deref(), Some("cloud_uncapped"));
+    assert_eq!(u5.sector_pioneer.as_deref(), Some("kkollsga"));
+    // Star #20 exists only in the uncapped 25-star shard -> credited to cloud_uncapped!
+    let u20 = inv4.discoveries.iter().find(|d| d.star_id == 20).unwrap();
+    assert_eq!(u20.contributor, "cloud_uncapped");
+    assert_eq!(u20.deepened_by, None);
+    assert_eq!(u20.sector_pioneer.as_deref(), Some("kkollsga"));
+    let st4: BTreeMap<&str, _> = inv4
+        .contributor_stats
+        .iter()
+        .map(|c| (c.handle.as_str(), c))
+        .collect();
+    assert_eq!(st4["kkollsga"].verified_sectors, 1);
+    assert_eq!(st4["kkollsga"].pioneer_sectors, 1);
+    assert_eq!(st4["kkollsga"].high_count, 1);
+    assert_eq!(st4["cloud_uncapped"].verified_sectors, 1);
+    assert_eq!(st4["cloud_uncapped"].active_sectors, 1);
+    assert_eq!(st4["cloud_uncapped"].high_count, 1);
 
     let _ = fs::remove_dir_all(&root);
 }

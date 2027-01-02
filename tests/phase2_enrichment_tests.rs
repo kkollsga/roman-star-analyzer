@@ -1094,6 +1094,7 @@ fn phase2_smart_256_stamp_prioritization_saturated_core_masking_and_post_export_
             schema_version: 1,
             sector_id: "gbtds_f1_wfi01".into(),
             contributor: "alice".into(),
+            first_verified_at: None,
             verified_at: "2026-10-01T12:00:00Z".into(),
             trust_tier: "ci_replay_verified".into(),
             snapshot_digest: sm.snapshot_digest.clone(),
